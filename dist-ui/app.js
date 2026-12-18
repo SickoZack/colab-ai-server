@@ -312,6 +312,8 @@ async function applySyncedPrefs() {
     if (perm && PERM_LABELS[perm.mode] && perm.mode !== currentPerm()) { localStorage.setItem("agentPermission", perm.mode); syncPermUi(); }
     const ts = (prefs || []).find((p) => p.id === "tailscale");
     if (ts && (ts.enabled !== tsPref.enabled || (ts.key || "") !== tsPref.key)) { tsPref = { enabled: !!ts.enabled, key: ts.key || "" }; renderTsUi(); }
+    const lp = (prefs || []).find((p) => p.id === "lang");
+    if (lp?.lang && window.I18N && lp.lang !== I18N.lang) { I18N.setLang(lp.lang); renderLangUi(); }
     const idle = (prefs || []).find((p) => p.id === "idle_shutdown");
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
@@ -2879,7 +2881,7 @@ async function triggerAssistantTurn() {
       messageId: assistantId,
       webSearch: webSearchEnabled || deepResearchEnabled,
       agentMode: agentModeEnabled,
-      systemPrompt: customSystemPrompt,
+      systemPrompt: withReplyLanguage(customSystemPrompt),
       temperature: chatTemperature,
       goal: typeof currentGoal === "function" ? currentGoal() : "",
       subagents: typeof subagentsEnabled !== "undefined" ? subagentsEnabled : false,
@@ -3210,7 +3212,7 @@ async function init() {
   $("selectIdleShutdown")?.addEventListener("change", async () => {
     const minutes = parseInt($("selectIdleShutdown").value || "0", 10) || 0;
     try {
-      await invoke("prefs_put", { item: { id: "idle_shutdown", minutes } });
+      await invoke("prefs_put", { entry: { id: "idle_shutdown", minutes } });
       if (typeof scheduleSync === "function") scheduleSync(800);
       appendLogLine(minutes > 0
         ? `⏱ Spegnimento automatico per inattività impostato a ${minutes} min (salva crediti GPU).`
@@ -3580,4 +3582,44 @@ async function showFilePreview(f) {
     $("modalFilePreview").classList.add("hidden");
     $("modalFilePreview").style.display = "none";
   };
+}
+
+// ---------------------------------------------------------------- interface language (synced via prefs, id "lang")
+function renderLangUi() {
+  if (!window.I18N) return;
+  const cur = $("langLabel");
+  if (cur) cur.textContent = I18N.LANGS[I18N.lang] || "";
+  const list = $("langList");
+  if (!list) return;
+  list.innerHTML = "";
+  for (const [code, name] of Object.entries(I18N.LANGS)) {
+    const b = document.createElement("button");
+    b.className = "btn-chip full-w lang-opt" + (code === I18N.lang ? " on" : "");
+    b.textContent = name;
+    b.addEventListener("click", async () => {
+      I18N.setLang(code);
+      renderLangUi();
+      $("modalLang").style.display = "none";
+      try {
+        await invoke("prefs_put", { entry: { id: "lang", lang: code } });
+        if (typeof scheduleSync === "function") scheduleSync(800);
+      } catch (_) {}
+    });
+    list.appendChild(b);
+  }
+}
+$("btnLang")?.addEventListener("click", () => {
+  renderLangUi();
+  $("modalLang").style.display = "flex";
+});
+$("btnLangClose")?.addEventListener("click", () => { $("modalLang").style.display = "none"; });
+$("modalLang")?.addEventListener("click", (e) => { if (e.target.id === "modalLang") $("modalLang").style.display = "none"; });
+renderLangUi();
+
+// The model answers in the interface language (unless the user writes in another one)
+const REPLY_LANG = { en: "English", es: "Spanish", ru: "Russian", zh: "Simplified Chinese", ja: "Japanese" };
+function withReplyLanguage(sp) {
+  const l = window.I18N?.lang;
+  if (!l || l === "it" || !REPLY_LANG[l]) return sp;
+  return `${(sp || "").replace(/Rispondi in italiano/gi, "Rispondi")}\n\nAlways reply in ${REPLY_LANG[l]}, unless the user writes in another language: then reply in theirs.`.trim();
 }

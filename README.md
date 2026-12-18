@@ -7,7 +7,8 @@ to run AI models in the cloud:
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX and more);
 - **LoRAs** detected automatically and offered only with compatible models;
 - connection to the GPU through **Cloudflare** (default) or **Tailscale** (private network, optional);
-- chats, preferences, models and LoRAs **synced** across your devices through your Google Drive.
+- chats, preferences, models and LoRAs **synced** across your devices through your Google Drive;
+- interface in **English, Italian, Spanish, Russian, Chinese and Japanese** (Settings → Language); the chat answers in the chosen language.
 
 ## Building
 

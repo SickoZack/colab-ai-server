@@ -418,7 +418,7 @@ async function syncChatsNow() {
   if (!syncEnabled || syncBusy || !snap?.isSignedIn) return;
   if (snap?.isChatStreaming) return; // never swap chats under a running answer
   syncBusy = true;
-  if ($("syncState") && !$("syncState").textContent.startsWith("Sincronizzate")) {
+  if ($("syncState") && !$("syncState").dataset.synced) {
     $("syncState").textContent = "Sincronizzazione in corso…";
   }
   try {
@@ -438,7 +438,7 @@ async function syncChatsNow() {
     try { Studio?.reloadLoras?.(); } catch (_) {}
     try { await window.applySyncedPrefs?.(); } catch (_) {}
     try { refreshMemoryList(); } catch (_) {}
-    $("syncState") && ($("syncState").textContent = `Sincronizzate ${new Date().toLocaleTimeString().slice(0, 5)}`);
+    if ($("syncState")) { $("syncState").textContent = `Sincronizzate ${new Date().toLocaleTimeString().slice(0, 5)}`; $("syncState").dataset.synced = "1"; }
   } catch (e) {
     $("syncState") && ($("syncState").textContent = `Sincronizzazione non riuscita: ${errText(e)}`);
   } finally {
