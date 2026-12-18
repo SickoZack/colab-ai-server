@@ -220,7 +220,11 @@ async fn main() {
                         .and_then(|h| std::fs::read_to_string(format!("{h}/.cache/huggingface/token")).ok())
                         .unwrap_or_default();
                     let civ = auth.get_civitai_token().await;
-                    let (env, script) = remote_launch_spec(&m, civ.trim(), hf.trim());
+                    let (mut env, script) = remote_launch_spec(&m, civ.trim(), hf.trim());
+                    // PROBE_MS='{"useRam":true}': the model settings the app would send (MODEL_SETTINGS)
+                    if let Ok(ms) = std::env::var("PROBE_MS") {
+                        env.insert("MODEL_SETTINGS".into(), ms);
+                    }
                     println!("LAUNCH {} env={:?}", m.id, env.iter().filter(|(k, _)| !k.contains("KEY") && !k.contains("TOKEN")).collect::<Vec<_>>());
                     let t = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(m.timeout_sec);
                     (script.to_string(), env, t)
