@@ -1,0 +1,36 @@
+# build output
+node_modules/
+src-tauri/target/
+dist/
+*.apk
+*.aab
+*.deb
+*.AppImage
+
+# Android build files and local settings
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/buildSrc/build/
+src-tauri/gen/android/buildSrc/.gradle/
+src-tauri/gen/android/local.properties
+
+# keys and personal settings (never commit them)
+*.jks
+*.keystore
+*.p12
+*.pem
+key.properties
+keystore.properties
+.env
+.env.*
+.claude/
+
+# editors / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+__pycache__/
+*.pyc

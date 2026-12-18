@@ -1,0 +1,322 @@
+//! Live end-to-end test tool (dev only). Uses the app's saved Google login and the app's OWN
+//! functions (same env vars, same remote scripts, same chat client) against a real Colab GPU.
+//!   cargo run --example live_probe -- status
+//!   cargo run --example live_probe -- assign L4
+//!   cargo run --example live_probe -- launch <model_id> [timeout_s]
+//!   cargo run --example live_probe -- discover
+//!   cargo run --example live_probe -- heartbeat <model_id>
+//!   cargo run --example live_probe -- exec <file.py> [timeout_s] [KEY=VAL ...]
+//!   cargo run --example live_probe -- chat <tunnel_url> <alias> <prompt> [web] [agent]
+//!   cargo run --example live_probe -- unassign
+use colab_ai_server_lib::auth::ColabAuth;
+use colab_ai_server_lib::catalog::model_by_id;
+use colab_ai_server_lib::colab_api::ColabApiClient;
+use colab_ai_server_lib::jupyter::ColabJupyterClient;
+use colab_ai_server_lib::{heartbeat_env, remote_launch_spec, remote_scripts};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn data_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home).join(".local/share/com.colabaiserver.rust")
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let auth = Arc::new(ColabAuth::new(data_dir()));
+    colab_ai_server_lib::catalog::init_api_key(&data_dir());
+    // user models for tests live apart from the app's own list
+    // syncfull must merge the APP's own models (from its data copy), never the test ones
+    let hub_dir = if cmd == "syncfull" || cmd == "mediacheck" {
+        std::env::var("SYNC_COPY").unwrap_or_else(|_| "/tmp/colab_sync_copy".into())
+    } else {
+        std::env::var("PROBE_HUB_DIR").unwrap_or_else(|_| "/tmp/colab_probe_hub".into())
+    };
+    let _ = std::fs::create_dir_all(&hub_dir);
+    colab_ai_server_lib::hub::init(std::path::Path::new(&hub_dir));
+    let api = ColabApiClient::new(Arc::clone(&auth));
+    // PROBE_GPU=A100 limits launch/exec/unassign to that accelerator (other GPUs of the user stay untouched)
+    let only_gpu = std::env::var("PROBE_GPU").unwrap_or_default();
+    let wanted = |accel: &str| only_gpu.is_empty() || accel.eq_ignore_ascii_case(&only_gpu);
+    let first_asg = || async {
+        api.list_assignments()
+            .await
+            .ok()
+            .and_then(|l| l.into_iter().find(|a| wanted(&a.accelerator)))
+    };
+    let j = ColabJupyterClient::new();
+    match cmd {
+        "drivetest" => {
+            let tok = auth.get_valid_access_token().await.expect("token");
+            let r = reqwest::Client::new()
+                .get("https://www.googleapis.com/drive/v3/files?pageSize=3&fields=files(id,name,size)&q=trashed%3Dfalse")
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .expect("req");
+            println!("DRIVE {} {}", r.status(), r.text().await.unwrap_or_default().chars().take(400).collect::<String>());
+        }
+        "mediacheck" => {
+            // checks the APP's image/video models on a copy of its data (nothing of the app is changed)
+            let copy = std::path::PathBuf::from(std::env::var("SYNC_COPY").unwrap_or_else(|_| "/tmp/colab_sync_copy".into()));
+            let _ = std::fs::remove_dir_all(&copy);
+            std::fs::create_dir_all(&copy).expect("mkdir");
+            for e in std::fs::read_dir(data_dir()).expect("data dir").flatten() {
+                if e.path().is_file() {
+                    let _ = std::fs::copy(e.path(), copy.join(e.file_name()));
+                }
+            }
+            colab_ai_server_lib::hub::init(&copy);
+            let ctrl = colab_ai_server_lib::AppController::new(copy.clone());
+            let n = colab_ai_server_lib::hub::check_media_models(&ctrl).await;
+            println!("CHECKED {n} · LoRA classificati {}", colab_ai_server_lib::hub::classify_loras(&ctrl).await);
+            for m in colab_ai_server_lib::hub::hub_list().await.unwrap_or_default() {
+                if m["kind"] == "image" || m["kind"] == "video" {
+                    println!("- {} [{}]\n    problem: {}\n    lora: {} {} {}", m["name"], m["kind"], m["problem"], m["loraFamily"], m["loraLabel"], m["loraUrl"]);
+                }
+            }
+            let ids: Vec<String> = colab_ai_server_lib::hub::hub_list().await.unwrap_or_default().iter()
+                .filter(|m| m["kind"] == "video").filter_map(|m| m["id"].as_str().map(String::from)).collect();
+            for id in ids.iter().map(String::as_str) {
+                if let Some(m) = colab_ai_server_lib::hub::custom_spec(id) {
+                    let vars = m.media_spec.as_ref().and_then(|s| s.get("variants")).cloned().unwrap_or_default();
+                    println!("{id} file={} ", m.file);
+                    for v in vars.as_array().cloned().unwrap_or_default() {
+                        println!("   {} | low={} | lowUrl={}", v["file"], v["lowNoiseFile"], v["lowNoiseCivitaiUrl"].as_str().map(|u| u.split('?').next().unwrap_or("").to_string()).unwrap_or_default());
+                    }
+                    println!("   perGpu: {}", m.media_spec.as_ref().and_then(|s| s.get("perGpu")).map(|p| p.as_array().map(|a| a.iter().map(|g| format!("{}={}", g["gpu"], g["variant"])).collect::<Vec<_>>().join(", ")).unwrap_or_default()).unwrap_or_default());
+                }
+            }
+        }
+        "syncfull" => {
+            // the app's real sync round, run on a COPY of the app data (local app files untouched)
+            let copy = std::path::PathBuf::from(std::env::var("SYNC_COPY").unwrap_or_else(|_| "/tmp/colab_sync_copy".into()));
+            let _ = std::fs::remove_dir_all(&copy);
+            std::fs::create_dir_all(&copy).expect("mkdir");
+            for e in std::fs::read_dir(data_dir()).expect("data dir").flatten() {
+                if e.path().is_file() {
+                    let _ = std::fs::copy(e.path(), copy.join(e.file_name()));
+                }
+            }
+            colab_ai_server_lib::hub::init(&copy); // re-read the copied app model list
+            println!("HUB models: {}", colab_ai_server_lib::hub::sync_values().len());
+            let ctrl = colab_ai_server_lib::AppController::new(copy.clone());
+            let t0 = std::time::Instant::now();
+            match colab_ai_server_lib::sync::sync_core(&ctrl).await {
+                Ok(j) => println!("SYNC OK in {:?}: {} bytes", t0.elapsed(), j.len()),
+                Err(e) => println!("SYNC ERR after {:?}: {e}", t0.elapsed()),
+            }
+        }
+        "syncread" => {
+            // read-only: find + download the sync file exactly like the app (same quota project)
+            let tok = auth.get_valid_access_token().await.expect("token");
+            let qp = std::fs::read_to_string(data_dir().join("drive_quota_project.txt")).ok().map(|s| s.trim().to_string());
+            let with = |rb: reqwest::RequestBuilder| {
+                let rb = rb.bearer_auth(&tok);
+                match &qp { Some(p) if !p.is_empty() => rb.header("x-goog-user-project", p), _ => rb }
+            };
+            let r = with(reqwest::Client::new().get("https://www.googleapis.com/drive/v3/files").query(&[
+                ("q", "name='colab-ai-chats.json' and trashed=false"),
+                ("spaces", "drive"),
+                ("fields", "files(id,modifiedTime,size)"),
+            ]))
+            .send()
+            .await
+            .expect("req");
+            let st = r.status();
+            let t = r.text().await.unwrap_or_default();
+            println!("LIST {st} {}", t.chars().take(400).collect::<String>());
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+            if let Some(id) = v["files"][0]["id"].as_str() {
+                let r = with(reqwest::Client::new().get(format!("https://www.googleapis.com/drive/v3/files/{id}")).query(&[("alt", "media")]))
+                    .send()
+                    .await
+                    .expect("req");
+                let st = r.status();
+                let b = r.bytes().await.unwrap_or_default();
+                println!("DOWNLOAD {st} {} bytes", b.len());
+                match serde_json::from_slice::<serde_json::Value>(&b) {
+                    Ok(j) => {
+                        println!("PARSE ok keys={:?}", j.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+                        if args.get(1).map(|s| s == "rewrite").unwrap_or(false) {
+                            // writes back the SAME content: tests the upload path only
+                            let t0 = std::time::Instant::now();
+                            let r = with(reqwest::Client::new()
+                                .patch(format!("https://www.googleapis.com/upload/drive/v3/files/{id}"))
+                                .query(&[("uploadType", "media")])
+                                .header("Content-Type", "application/json")
+                                .body(b.to_vec()))
+                            .send()
+                            .await;
+                            match r {
+                                Ok(r) => println!("UPLOAD {} in {:?} {}", r.status(), t0.elapsed(), r.text().await.unwrap_or_default().chars().take(400).collect::<String>()),
+                                Err(e) => println!("UPLOAD ERR {e} after {:?}", t0.elapsed()),
+                            }
+                        }
+                    }
+                    Err(e) => println!("PARSE ERR {e} head={}", String::from_utf8_lossy(&b[..b.len().min(300)])),
+                }
+            }
+        }
+        "status" => {
+            match api.get_usage().await {
+                Ok(u) => println!("USAGE: {} eligible={:?}", u.summary_text(), u.eligible_gpus),
+                Err(e) => println!("USAGE ERR: {e}"),
+            }
+            match api.list_assignments().await {
+                Ok(l) => {
+                    println!("ASSIGNMENTS: {}", l.len());
+                    for a in l {
+                        println!("  {} {} {}", a.accelerator, a.shape, a.endpoint);
+                    }
+                }
+                Err(e) => println!("ASSIGN ERR: {e}"),
+            }
+        }
+        "assign" => {
+            let gpu = args.get(1).cloned().unwrap_or_else(|| "L4".into());
+            match api.assign_gpu(&gpu, true).await {
+                Ok(a) => println!("ASSIGNED {} {} {}", a.accelerator, a.shape, a.endpoint),
+                Err(e) => println!("ASSIGN FAIL [{}]: {e}", e.code),
+            }
+        }
+        "unassign" => {
+            let all = api.list_assignments().await.unwrap_or_default();
+            if all.len() > 1 && only_gpu.is_empty() {
+                println!("More than one GPU is active: set PROBE_GPU to choose which one to release");
+                return;
+            }
+            for a in all.into_iter().filter(|a| wanted(&a.accelerator)) {
+                println!("UNASSIGN {} -> {:?}", a.endpoint, api.unassign(&a.endpoint).await.map_err(|e| e.to_string()));
+            }
+        }
+        "hubadd" => {
+            let hf = std::env::var("HOME")
+                .ok()
+                .and_then(|h| std::fs::read_to_string(format!("{h}/.cache/huggingface/token")).ok())
+                .unwrap_or_default();
+            match colab_ai_server_lib::hub::add_repo(args.get(1).expect("repo"), hf.trim()).await {
+                Ok(m) => {
+                    println!("ADDED {} ({} versioni, vision={})", m.id, m.quants.len(), m.mmproj.is_some());
+                    for g in colab_ai_server_lib::hub::per_gpu(&m.quants) {
+                        println!("  {g}");
+                    }
+                }
+                Err(e) => println!("ERR {e}"),
+            }
+        }
+        "launch" | "discover" | "heartbeat" | "exec" | "sexec" => {
+            let Some(a) = first_asg().await else {
+                println!("NO GPU ASSIGNED");
+                return;
+            };
+            let (script, env, timeout): (String, HashMap<String, String>, u64) = match cmd {
+                "launch" => {
+                    let m = model_by_id(args.get(1).expect("model id"));
+                    let hf = std::env::var("HOME")
+                        .ok()
+                        .and_then(|h| std::fs::read_to_string(format!("{h}/.cache/huggingface/token")).ok())
+                        .unwrap_or_default();
+                    let civ = auth.get_civitai_token().await;
+                    let (env, script) = remote_launch_spec(&m, civ.trim(), hf.trim());
+                    println!("LAUNCH {} env={:?}", m.id, env.iter().filter(|(k, _)| !k.contains("KEY") && !k.contains("TOKEN")).collect::<Vec<_>>());
+                    let t = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(m.timeout_sec);
+                    (script.to_string(), env, t)
+                }
+                "discover" => (remote_scripts().0.to_string(), HashMap::new(), 30),
+                "heartbeat" => {
+                    let m = model_by_id(args.get(1).expect("model id"));
+                    (remote_scripts().1.to_string(), heartbeat_env(&m), 60)
+                }
+                _ => {
+                    let mut env = HashMap::new();
+                    for kv in args.iter().skip(3) {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            env.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                    (
+                        std::fs::read_to_string(args.get(1).expect("script path")).expect("read script"),
+                        env,
+                        args.get(2).and_then(|s| s.parse().ok()).unwrap_or(60),
+                    )
+                }
+            };
+            // PROBE_TS=1: Tailscale on, like the app's switch (no key: the approval page opens in the browser)
+            let mut env = env;
+            if std::env::var("PROBE_TS").map(|v| v == "1").unwrap_or(false) {
+                env.insert("TS_ENABLED".into(), "1".into());
+                env.insert("TS_HOSTNAME".into(), "colab-t4-test".into());
+            }
+            let t0 = std::time::Instant::now();
+            let opened = std::sync::Mutex::new(Vec::<String>::new());
+            let print = |l: String| {
+                if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
+                    let u = u.trim().to_string();
+                    let mut o = opened.lock().unwrap();
+                    if u.starts_with("https://login.tailscale.com/") && !o.contains(&u) {
+                        let _ = std::process::Command::new("xdg-open").arg(&u).spawn();
+                        o.push(u);
+                    }
+                }
+                if !l.starts_with("METRICS_JSON=") {
+                    println!("[{:>5.0}s] {l}", t0.elapsed().as_secs_f64());
+                }
+            };
+            let res = if matches!(cmd, "discover" | "heartbeat" | "sexec") {
+                j.execute_python_side(&a.proxy_url, &a.proxy_token, &script, &env, timeout, print).await
+            } else {
+                j.execute_python(&a.proxy_url, &a.proxy_token, &script, &env, timeout, print).await
+            };
+            println!("EXEC RESULT: {res:?} after {:.0}s", t0.elapsed().as_secs_f64());
+        }
+        "chat" => {
+            let url = args.get(1).expect("url").clone();
+            let alias = args.get(2).expect("alias").clone();
+            let prompt = args.get(3).expect("prompt").clone();
+            let web = args.iter().any(|a| a == "web");
+            let agent = args.iter().any(|a| a == "agent");
+            let ws = std::env::temp_dir().join("live_probe_ws");
+            let _ = std::fs::create_dir_all(&ws);
+            let client = colab_ai_server_lib::chat::LlmChatClient::new();
+            let t0 = std::time::Instant::now();
+            let mut last_done = None;
+            client
+                .stream_chat(
+                    &url,
+                    &alias,
+                    vec![colab_ai_server_lib::chat::WireMessage {
+                        role: "user".into(),
+                        content: serde_json::json!(prompt),
+                    }],
+                    "low",
+                    web,
+                    agent,
+                    ws.clone(),
+                    None,
+                    0.7,
+                    "m1".into(),
+                    |ev| {
+                        if let Some(st) = &ev.tool_step {
+                            println!("[{:>4.0}s] TOOL {} {} done={}", t0.elapsed().as_secs_f64(), st.kind, st.label, st.done);
+                        }
+                        if ev.done {
+                            last_done = Some(ev);
+                        }
+                    },
+                )
+                .await;
+            match last_done {
+                Some(ev) => {
+                    println!("DONE after {:.0}s tps={:?} tokens={:?} error={:?}", t0.elapsed().as_secs_f64(), ev.tokens_per_sec, ev.total_tokens, ev.error);
+                    println!("FILES: {:?}", ev.created_files.map(|v| v.into_iter().map(|f| f.path).collect::<Vec<_>>()));
+                    println!("ANSWER:\n{}", ev.replace_content.unwrap_or_default().chars().take(1500).collect::<String>());
+                }
+                None => println!("NO FINAL EVENT"),
+            }
+        }
+        other => println!("unknown command {other}"),
+    }
+}

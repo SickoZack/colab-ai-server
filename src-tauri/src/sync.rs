@@ -1,0 +1,742 @@
+//! Chats synced between the user's devices through one private file in their Google Drive
+//! (the `drive.file` scope the app already has: it only sees files it created itself).
+//! Merge rule: per chat, the most recently updated copy wins; deleted chats leave a tombstone
+//! so they don't come back from another device.
+
+use crate::AppController;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tauri::State;
+
+const FILE_NAME: &str = "colab-ai-chats.json";
+
+fn http() -> reqwest::Client {
+    crate::http_client_builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .unwrap_or_default()
+}
+
+fn tombstones_path(ctrl: &AppController) -> std::path::PathBuf {
+    ctrl.data_dir.join("chats_deleted.json")
+}
+
+pub fn read_tombstones(ctrl: &AppController) -> HashMap<String, i64> {
+    std::fs::read_to_string(tombstones_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn write_tombstones(ctrl: &AppController, t: &HashMap<String, i64>) {
+    let _ = crate::storage::atomic_write_str(&tombstones_path(ctrl), &serde_json::to_string(t).unwrap_or_default(), false);
+}
+
+/// Called when the app saves its chats: chats that disappeared were deleted by the user.
+pub fn note_deletions(ctrl: &AppController, old_json: &str, new_json: &str) {
+    let ids = |s: &str| -> Vec<String> {
+        serde_json::from_str::<Vec<Value>>(s)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    };
+    let new_ids = ids(new_json);
+    let gone: Vec<String> = ids(old_json).into_iter().filter(|i| !new_ids.contains(i)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut t = read_tombstones(ctrl);
+    let now = chrono::Utc::now().timestamp_millis();
+    for g in gone {
+        t.insert(g, now);
+    }
+    write_tombstones(ctrl, &t);
+}
+
+fn updated(c: &Value) -> i64 {
+    c.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// Pure merge, unit tested
+pub fn merge(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>) -> Vec<Value> {
+    let mut out = merge_by_id(local, remote, tomb);
+    out.truncate(60);
+    out
+}
+
+/// Newest copy of each `id` wins (no size limit). Used for chats and for the LoRA library.
+pub fn merge_by_id(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>) -> Vec<Value> {
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+    for c in local.iter().chain(remote.iter()) {
+        let Some(id) = c.get("id").and_then(|v| v.as_str()) else { continue };
+        match by_id.get(id) {
+            Some(prev) if updated(prev) >= updated(c) => {}
+            _ => {
+                by_id.insert(id.to_string(), c.clone());
+            }
+        }
+    }
+    let mut out: Vec<Value> = by_id
+        .into_iter()
+        .filter(|(id, c)| tomb.get(id).map(|t| *t < updated(c)).unwrap_or(true))
+        .map(|(_, c)| c)
+        .collect();
+    out.sort_by_key(|c| -updated(c));
+    out
+}
+
+// ---------------------------------------------------------------- LoRA library
+// Entries: { id: "<family>|<url>", url, file, family, updatedAt, deleted? }. A removed LoRA stays
+// as `deleted: true` so the removal reaches the other devices too.
+
+fn lora_path(ctrl: &AppController) -> std::path::PathBuf {
+    ctrl.data_dir.join("lora_library.json")
+}
+
+fn read_loras(ctrl: &AppController) -> Vec<Value> {
+    std::fs::read_to_string(lora_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn lora_library_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    Ok(read_loras(&ctrl))
+}
+
+/// Adds/updates (or with `deleted: true` removes) one entry; newest wins.
+#[tauri::command]
+pub async fn lora_library_put(entry: Value, ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    if entry.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        return Err("LoRA senza id".into());
+    }
+    let mut e = entry;
+    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    let merged = merge_by_id(&read_loras(&ctrl), &[e], &HashMap::new());
+    crate::storage::atomic_write_str(&lora_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())?;
+    Ok(merged)
+}
+
+pub fn lora_library_list(ctrl: &AppController) -> Vec<Value> {
+    read_loras(ctrl)
+}
+
+/// Adds a LoRA to the library from Rust (used when a LoRA had been added as if it were a model).
+pub fn lora_library_add(ctrl: &AppController, mut e: Value) {
+    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    let merged = merge_by_id(&read_loras(ctrl), &[e], &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&lora_path(ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true);
+}
+
+// ---------------------------------------------------------------- per-model launch settings
+// Entries: { id: "<model id>", quant?, ctx?, kvK?, kvV?, slots?, vision?, spec?, batch?, ubatch?, fallback?,
+// updatedAt, deleted? }. Saved per model and synced like the LoRA library.
+
+fn settings_path(ctrl: &AppController) -> std::path::PathBuf {
+    ctrl.data_dir.join("model_settings.json")
+}
+
+fn read_settings(ctrl: &AppController) -> Vec<Value> {
+    std::fs::read_to_string(settings_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The saved manual settings of `model_id` (None = automatic).
+pub fn model_settings_for(ctrl: &AppController, model_id: &str) -> Option<Value> {
+    read_settings(ctrl)
+        .into_iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(model_id) && !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn model_settings_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    Ok(read_settings(&ctrl).into_iter().filter(|e| !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false)).collect())
+}
+
+/// Saves one model's settings (or with `deleted: true` goes back to automatic); newest wins across devices.
+#[tauri::command]
+pub async fn model_settings_put(entry: Value, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    if entry.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        return Err("Impostazioni senza modello".into());
+    }
+    let mut e = entry;
+    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    let merged = merge_by_id(&read_settings(&ctrl), &[e], &HashMap::new());
+    crate::storage::atomic_write_str(&settings_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- app preferences shared by all devices
+// Entries: { id: "hidden:<model id>", hidden, updatedAt } (models taken out of "I miei modelli").
+
+fn prefs_path(ctrl: &AppController) -> std::path::PathBuf {
+    ctrl.data_dir.join("prefs.json")
+}
+
+fn read_prefs(ctrl: &AppController) -> Vec<Value> {
+    std::fs::read_to_string(prefs_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn prefs_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    Ok(read_prefs(&ctrl))
+}
+
+#[tauri::command]
+pub async fn prefs_put(entry: Value, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    if entry.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        return Err("Preferenza senza id".into());
+    }
+    let mut e = entry;
+    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    let merged = merge_by_id(&read_prefs(&ctrl), &[e], &HashMap::new());
+    crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- persistent agent memory (synced via Drive)
+// Entries: { id, text, category?, updatedAt, deleted? }. Injected concisely in every chat prompt.
+
+fn memory_path_for(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("agent_memory.json")
+}
+
+pub fn read_memories_dir(data_dir: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(memory_path_for(data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn active_memories_dir(data_dir: &std::path::Path) -> Vec<Value> {
+    read_memories_dir(data_dir)
+        .into_iter()
+        .filter(|e| !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false))
+        .filter(|e| !e.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().is_empty())
+        .collect()
+}
+
+pub fn memory_prompt_block_dir(data_dir: &std::path::Path) -> String {
+    let mems = active_memories_dir(data_dir);
+    if mems.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for m in mems.iter().take(25) {
+        let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let cat = m.get("category").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !text.is_empty() {
+            if cat.is_empty() {
+                lines.push(format!("- {text}"));
+            } else {
+                lines.push(format!("- [{cat}] {text}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Memoria persistente dell'utente (fatti e preferenze salvati tra le chat):\n{}",
+        lines.join("\n")
+    )
+}
+
+pub fn memory_save_dir(data_dir: &std::path::Path, text: &str, category: &str) -> Result<Value, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Testo memoria vuoto.".into());
+    }
+    let clipped: String = clean.chars().take(400).collect();
+    let cat: String = category.trim().chars().take(40).collect();
+    let now = chrono::Utc::now().timestamp_millis();
+    let existing = read_memories_dir(data_dir);
+    // Avoid exact duplicates (case-insensitive)
+    if let Some(dup) = existing.iter().find(|e| {
+        !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false)
+            && e.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().eq_ignore_ascii_case(&clipped)
+    }) {
+        return Ok(dup.clone());
+    }
+    let entry = json!({
+        "id": format!("mem_{}", uuid::Uuid::new_v4().simple()),
+        "text": clipped,
+        "category": if cat.is_empty() { "generale" } else { cat.as_str() },
+        "updatedAt": now,
+    });
+    let merged = merge_by_id(&existing, &[entry.clone()], &HashMap::new());
+    crate::storage::atomic_write_str(
+        &memory_path_for(data_dir),
+        &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(entry)
+}
+
+pub fn memory_delete_dir(data_dir: &std::path::Path, id_or_query: &str) -> Result<usize, String> {
+    let q = id_or_query.trim();
+    if q.is_empty() {
+        return Err("Specifica id o testo da rimuovere.".into());
+    }
+    let ql = q.to_lowercase();
+    let now = chrono::Utc::now().timestamp_millis();
+    let existing = read_memories_dir(data_dir);
+    let mut updates = Vec::new();
+    for e in &existing {
+        if e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let txt = e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        if id == q || (!ql.is_empty() && txt.contains(&ql)) {
+            let mut del = e.clone();
+            let prev_ts = updated(e);
+            del["deleted"] = json!(true);
+            del["updatedAt"] = json!(now.max(prev_ts + 1));
+            updates.push(del);
+        }
+    }
+    let n = updates.len();
+    if n > 0 {
+        let merged = merge_by_id(&existing, &updates, &HashMap::new());
+        crate::storage::atomic_write_str(
+            &memory_path_for(data_dir),
+            &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub async fn memory_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    Ok(active_memories_dir(&ctrl.data_dir))
+}
+
+#[tauri::command]
+pub async fn memory_put(text: String, category: Option<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    memory_save_dir(&ctrl.data_dir, &text, category.as_deref().unwrap_or("generale"))?;
+    Ok(active_memories_dir(&ctrl.data_dir))
+}
+
+#[tauri::command]
+pub async fn memory_delete(id: String, ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    memory_delete_dir(&ctrl.data_dir, &id)?;
+    Ok(active_memories_dir(&ctrl.data_dir))
+}
+
+/// A removed custom model must stay removed on the other devices too.
+pub fn add_tombstone(ctrl: &AppController, id: &str) {
+    let mut t = read_tombstones(ctrl);
+    t.insert(id.to_string(), chrono::Utc::now().timestamp_millis());
+    write_tombstones(ctrl, &t);
+}
+
+/// launch_hints.json: per "<GPU>|<model>" key the newest hint wins.
+fn merge_hints(local: &Value, remote: &Value) -> Value {
+    let mut out = local.as_object().cloned().unwrap_or_default();
+    if let Some(r) = remote.as_object() {
+        for (k, v) in r {
+            let newer = out.get(k).map(|l| updated(v) > updated(l)).unwrap_or(true);
+            if newer {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn quota_project_path(ctrl: &AppController) -> std::path::PathBuf {
+    ctrl.data_dir.join("drive_quota_project.txt")
+}
+
+fn read_quota_project(ctrl: &AppController) -> Option<String> {
+    std::fs::read_to_string(quota_project_path(ctrl))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_quota_project(ctrl: &AppController, project: &str) {
+    let _ = std::fs::write(quota_project_path(ctrl), project.trim());
+}
+
+fn clear_quota_project(ctrl: &AppController) {
+    let _ = std::fs::remove_file(quota_project_path(ctrl));
+}
+
+fn apply_drive_auth(req: reqwest::RequestBuilder, token: &str, quota_project: Option<&str>) -> reqwest::RequestBuilder {
+    let r = req.bearer_auth(token);
+    match quota_project {
+        Some(p) if !p.is_empty() => r.header("x-goog-user-project", p),
+        _ => r,
+    }
+}
+
+/// Checks whether `drive.googleapis.com` accepts requests billed/attributed to `project`.
+async fn probe_drive_with_project(token: &str, project: &str) -> bool {
+    let r = apply_drive_auth(
+        http()
+            .get("https://www.googleapis.com/drive/v3/files")
+            .query(&[("pageSize", "1"), ("spaces", "drive"), ("fields", "files(id)")]),
+        token,
+        Some(project),
+    )
+    .send()
+    .await;
+    matches!(r, Ok(resp) if resp.status().is_success())
+}
+
+/// Lists active Google Cloud projects accessible with the signed-in OAuth token.
+async fn list_active_gcp_projects(token: &str) -> Vec<String> {
+    let Ok(r) = http()
+        .get("https://cloudresourcemanager.googleapis.com/v1/projects")
+        .bearer_auth(token)
+        .query(&[("filter", "lifecycleState:ACTIVE")])
+        .send()
+        .await
+    else {
+        return vec![];
+    };
+    if !r.status().is_success() {
+        return vec![];
+    }
+    let Ok(v) = r.json::<Value>().await else {
+        return vec![];
+    };
+    let mut ids: Vec<String> = v
+        .get("projects")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("projectId").and_then(|x| x.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Prefer standard/default projects before gen-lang-client projects (which often lack Service Usage API).
+    ids.sort_by_key(|id| if id.starts_with("gen-lang-client-") { 1 } else { 0 });
+    ids
+}
+
+/// Enables the free Google Drive API on a GCP project via Service Usage and waits briefly for propagation.
+async fn enable_drive_api_on_project(token: &str, project: &str) -> bool {
+    let url = format!(
+        "https://serviceusage.googleapis.com/v1/projects/{project}/services/drive.googleapis.com:enable"
+    );
+    let Ok(r) = http()
+        .post(&url)
+        .bearer_auth(token)
+        .header("x-goog-user-project", project)
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .body("")
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !r.status().is_success() {
+        return false;
+    }
+    for _ in 0..8 {
+        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        if probe_drive_with_project(token, project).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a GCP quota project for `drive.googleapis.com` (required when authenticating with the
+/// Google Cloud ADC OAuth client used by Colab). Cached in `drive_quota_project.txt` across runs.
+async fn resolve_drive_quota_project(ctrl: &AppController, token: &str, allow_enable: bool) -> Option<String> {
+    if let Some(cached) = read_quota_project(ctrl) {
+        return Some(cached);
+    }
+    let projects = list_active_gcp_projects(token).await;
+    if projects.is_empty() {
+        return None;
+    }
+    // 1. Fast read-only scan: pick any project that already has Drive API enabled.
+    for pid in projects.iter().take(8) {
+        if probe_drive_with_project(token, pid).await {
+            write_quota_project(ctrl, pid);
+            return Some(pid.clone());
+        }
+    }
+    // 2. If allowed (full sync, never the 8s background stamp probe), enable the free Drive API automatically.
+    if allow_enable {
+        for pid in projects.iter().take(4) {
+            if enable_drive_api_on_project(token, pid).await {
+                write_quota_project(ctrl, pid);
+                return Some(pid.clone());
+            }
+        }
+    }
+    None
+}
+
+async fn find_file_meta(token: &str, quota_project: Option<&str>) -> Result<Option<(String, String)>, (u16, String)> {
+    let r = apply_drive_auth(
+        http()
+            .get("https://www.googleapis.com/drive/v3/files")
+            .query(&[
+                ("q", format!("name='{FILE_NAME}' and trashed=false")),
+                ("spaces", "drive".into()),
+                ("fields", "files(id,modifiedTime)".into()),
+                ("orderBy", "modifiedTime desc".into()),
+            ]),
+        token,
+        quota_project,
+    )
+    .send()
+    .await
+    .map_err(|e| (0, format!("Drive non raggiungibile: {e}")))?;
+    let status = r.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let body = r.text().await.unwrap_or_default();
+        let msg = if code == 403 && (body.contains("quota project") || body.contains("has not been used") || body.contains("disabled")) {
+            "Google Drive API non abilitata sul progetto Google Cloud (403)".into()
+        } else {
+            format!("Drive ha risposto {status}")
+        };
+        return Err((code, msg));
+    }
+    let v: Value = r.json().await.map_err(|e| (0, e.to_string()))?;
+    let id = v.pointer("/files/0/id").and_then(|x| x.as_str());
+    let t = v.pointer("/files/0/modifiedTime").and_then(|x| x.as_str()).unwrap_or("");
+    Ok(id.map(|i| (i.to_string(), t.to_string())))
+}
+
+/// Cheap change probe (one tiny Drive query, no download): the modification time of the shared file.
+#[tauri::command]
+pub async fn sync_remote_stamp(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    if !ctrl.auth.is_signed_in().await {
+        return Ok(String::new());
+    }
+    let Some(qp) = read_quota_project(&ctrl) else {
+        // Wait for `sync_chats` to initialize the quota project rather than hitting 403 every 8s.
+        return Ok(String::new());
+    };
+    let token = ctrl.auth.get_valid_access_token().await?;
+    Ok(find_file_meta(&token, Some(&qp))
+        .await
+        .map_err(|(_, m)| m)?
+        .map(|(_, t)| t)
+        .unwrap_or_default())
+}
+
+async fn download(token: &str, quota_project: Option<&str>, id: &str) -> Result<Value, String> {
+    let r = apply_drive_auth(
+        http()
+            .get(format!("https://www.googleapis.com/drive/v3/files/{id}"))
+            .query(&[("alt", "media")]),
+        token,
+        quota_project,
+    )
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("Drive ha risposto {}", r.status()));
+    }
+    r.json().await.map_err(|_| "File di sincronizzazione non leggibile".into())
+}
+
+async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, body: &Value) -> Result<(), String> {
+    let data = serde_json::to_vec(body).unwrap_or_default();
+    let r = match id {
+        Some(id) => apply_drive_auth(
+            http()
+                .patch(format!("https://www.googleapis.com/upload/drive/v3/files/{id}"))
+                .query(&[("uploadType", "media")])
+                .header("Content-Type", "application/json")
+                .body(data),
+            token,
+            quota_project,
+        )
+        .send()
+        .await,
+        None => {
+            let boundary = "colabaisync7f3a";
+            let meta = json!({ "name": FILE_NAME, "mimeType": "application/json" }).to_string();
+            let mut b = Vec::new();
+            b.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n").as_bytes());
+            b.extend_from_slice(&data);
+            b.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
+            apply_drive_auth(
+                http()
+                    .post("https://www.googleapis.com/upload/drive/v3/files")
+                    .query(&[("uploadType", "multipart")])
+                    .header("Content-Type", format!("multipart/related; boundary={boundary}"))
+                    .body(b),
+                token,
+                quota_project,
+            )
+            .send()
+            .await
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("Caricamento su Drive non riuscito ({})", r.status()));
+    }
+    Ok(())
+}
+
+/// Downloads the chats of the other devices, merges, saves locally and uploads the result.
+/// Returns the merged chat list (JSON) for the UI.
+#[tauri::command]
+pub async fn sync_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    sync_core(&ctrl).await
+}
+
+/// The whole sync round (also used by the live test tool).
+pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
+    if !ctrl.auth.is_signed_in().await {
+        return Err("Accedi con Google per sincronizzare le chat.".into());
+    }
+    let mut token = ctrl.auth.get_valid_access_token().await?;
+    let mut quota_project = resolve_drive_quota_project(&ctrl, &token, true).await;
+    let path = ctrl.data_dir.join("chats_store.json");
+    let local: Vec<Value> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut tomb = read_tombstones(&ctrl);
+    let id = match find_file_meta(&token, quota_project.as_deref()).await {
+        Ok(meta) => meta.map(|(i, _)| i),
+        Err((401, _)) => {
+            token = ctrl.auth.force_refresh_access_token().await?;
+            find_file_meta(&token, quota_project.as_deref())
+                .await
+                .map_err(|(_, m)| m)?
+                .map(|(i, _)| i)
+        }
+        Err((403, _)) => {
+            // Cached project may have lost Drive API access: clear and re-discover once.
+            clear_quota_project(&ctrl);
+            quota_project = resolve_drive_quota_project(&ctrl, &token, true).await;
+            find_file_meta(&token, quota_project.as_deref())
+                .await
+                .map_err(|(_, m)| m)?
+                .map(|(i, _)| i)
+        }
+        Err((_, msg)) => return Err(msg),
+    };
+    let mut remote: Vec<Value> = vec![];
+    let mut remote_loras: Vec<Value> = vec![];
+    let mut remote_settings: Vec<Value> = vec![];
+    let mut remote_custom: Vec<Value> = vec![];
+    let mut remote_prefs: Vec<Value> = vec![];
+    let mut remote_memories: Vec<Value> = vec![];
+    let mut remote_hints = json!({});
+    if let Some(fid) = &id {
+        let v = download(&token, quota_project.as_deref(), fid).await?;
+        remote = v.get("chats").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_loras = v.get("loras").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_settings = v.get("modelSettings").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_custom = v.get("customModels").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_prefs = v.get("prefs").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_memories = v.get("memories").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+        remote_hints = v.get("launchHints").cloned().unwrap_or(json!({}));
+        if let Some(rt) = v.get("deleted").and_then(|d| d.as_object()) {
+            for (k, t) in rt {
+                let t = t.as_i64().unwrap_or(0);
+                let e = tomb.entry(k.clone()).or_insert(t);
+                *e = (*e).max(t);
+            }
+        }
+    }
+    let merged = merge(&local, &remote, &tomb);
+    let loras = merge_by_id(&read_loras(&ctrl), &remote_loras, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&lora_path(&ctrl), &serde_json::to_string(&loras).unwrap_or_else(|_| "[]".into()), true);
+    let msettings = merge_by_id(&read_settings(&ctrl), &remote_settings, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&settings_path(&ctrl), &serde_json::to_string(&msettings).unwrap_or_else(|_| "[]".into()), true);
+    let custom = merge_by_id(&crate::hub::sync_values(), &remote_custom, &tomb);
+    crate::hub::sync_apply(&custom);
+    let prefs = merge_by_id(&read_prefs(&ctrl), &remote_prefs, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
+    let memories = merge_by_id(&read_memories_dir(&ctrl.data_dir), &remote_memories, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&memory_path_for(&ctrl.data_dir), &serde_json::to_string(&memories).unwrap_or_else(|_| "[]".into()), true);
+    let hints_path = ctrl.data_dir.join("launch_hints.json");
+    let local_hints: Value = crate::storage::read_json_with_backup(&hints_path).unwrap_or(json!({}));
+    let hints = merge_hints(&local_hints, &remote_hints);
+    let _ = crate::storage::atomic_write_str(&hints_path, &hints.to_string(), false);
+    // tombstones older than 60 days are forgotten
+    let cutoff = chrono::Utc::now().timestamp_millis() - 60 * 24 * 3600 * 1000;
+    tomb.retain(|_, t| *t > cutoff);
+    write_tombstones(&ctrl, &tomb);
+    let merged_json = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
+    let _ = crate::storage::atomic_write_str(&path, &merged_json, true);
+    let changed_remote = serde_json::to_string(&remote).unwrap_or_default() != merged_json
+        || serde_json::to_string(&remote_loras).unwrap_or_default() != serde_json::to_string(&loras).unwrap_or_default()
+        || serde_json::to_string(&remote_settings).unwrap_or_default() != serde_json::to_string(&msettings).unwrap_or_default()
+        || serde_json::to_string(&remote_custom).unwrap_or_default() != serde_json::to_string(&custom).unwrap_or_default()
+        || serde_json::to_string(&remote_prefs).unwrap_or_default() != serde_json::to_string(&prefs).unwrap_or_default()
+        || serde_json::to_string(&remote_memories).unwrap_or_default() != serde_json::to_string(&memories).unwrap_or_default()
+        || remote_hints != hints;
+    if id.is_none() || changed_remote {
+        upload(&token, quota_project.as_deref(), id.as_deref(), &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints })).await?;
+    }
+    Ok(merged_json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_newest_wins_per_gpu_model() {
+        let l = json!({"L4|qwen4": {"ctx": 1, "updatedAt": 5}, "T4|qwen4": {"ctx": 2, "updatedAt": 9}});
+        let r = json!({"L4|qwen4": {"ctx": 3, "updatedAt": 7}, "A100|x": {"ctx": 4, "updatedAt": 1}});
+        let m = merge_hints(&l, &r);
+        assert_eq!(m["L4|qwen4"]["ctx"], 3);
+        assert_eq!(m["T4|qwen4"]["ctx"], 2);
+        assert_eq!(m["A100|x"]["ctx"], 4);
+    }
+
+    #[test]
+    fn removed_custom_model_stays_removed() {
+        let local = vec![json!({"id": "custom_a", "updatedAt": 100})];
+        let remote = vec![json!({"id": "custom_a", "updatedAt": 100}), json!({"id": "custom_b", "updatedAt": 50})];
+        let mut tomb = HashMap::new();
+        tomb.insert("custom_a".to_string(), 200);
+        let m = merge_by_id(&local, &remote, &tomb);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["id"], "custom_b");
+    }
+    #[test]
+    fn newest_copy_wins_and_deletions_stick() {
+        let a = json!({"id": "a", "updatedAt": 10, "title": "old"});
+        let a2 = json!({"id": "a", "updatedAt": 20, "title": "new"});
+        let b = json!({"id": "b", "updatedAt": 5});
+        let c = json!({"id": "c", "updatedAt": 50});
+        let mut tomb = HashMap::new();
+        tomb.insert("b".to_string(), 7);
+        tomb.insert("c".to_string(), 40); // edited again after deletion on another device: kept
+        let m = merge(&[a, b], &[a2, c], &tomb);
+        let ids: Vec<&str> = m.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["c", "a"]);
+        assert_eq!(m[1]["title"], "new");
+    }
+
+    #[test]
+    fn lora_removal_wins_when_newer() {
+        let here = json!({"id": "ltx2|https://x/1", "file": "a.safetensors", "updatedAt": 10});
+        let there = json!({"id": "ltx2|https://x/1", "deleted": true, "updatedAt": 20});
+        let other = json!({"id": "wan14|https://x/2", "updatedAt": 5});
+        let m = merge_by_id(&[here, other], &[there], &HashMap::new());
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["deleted"], true);
+    }
+
+    #[test]
+    fn persistent_memory_save_prompt_and_delete() {
+        let dir = std::env::temp_dir().join(format!("colab_ai_mem_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        memory_save_dir(&dir, "Preferisco risposte concise in italiano", "stile").unwrap();
+        memory_save_dir(&dir, "Preferisco risposte concise in italiano", "stile").unwrap(); // dedup
+        assert_eq!(active_memories_dir(&dir).len(), 1);
+        let blk = memory_prompt_block_dir(&dir);
+        assert!(blk.contains("[stile]") && blk.contains("concise"), "{blk}");
+        let n = memory_delete_dir(&dir, "concise").unwrap();
+        assert_eq!(n, 1);
+        assert!(active_memories_dir(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

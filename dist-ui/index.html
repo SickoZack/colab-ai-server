@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Colab AI Server</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" aria-hidden="true"><svg viewBox="0 0 1024 1024"><path fill="#D06F4D" d="M512 40c330 0 472 142 472 472S842 984 512 984 40 842 40 512 182 40 512 40z"/><path d="M702 330A250 250 0 1 0 762 512" fill="none" stroke="#FBF6EF" stroke-width="74" stroke-linecap="round"/><path fill="#FBF6EF" d="M748 178c10 62 38 90 100 100-62 10-90 38-100 100-10-62-38-90-100-100 62-10 90-38 100-100z"/><circle cx="512" cy="512" r="70" fill="#FBF6EF"/></svg></div>
+        <div>
+          <div class="brand-title">Colab AI Server</div>
+          <div class="brand-sub" id="platformBadge">Linux</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btnThemeToggle" aria-label="Cambia tema" title="Tema chiaro / scuro"><span class="theme-sun"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></span><span class="theme-moon"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></span></button>
+        <button class="btn-chip accent" id="btnAuth">Login Google</button>
+        <div class="dd-wrap">
+          <button class="icon-btn" id="btnMoreMenu" aria-label="Altre impostazioni" aria-haspopup="menu" aria-expanded="false"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></button>
+          <div class="dd-menu dd-right" id="moreMenu" role="menu">
+            <button class="dd-item" id="btnRefresh" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg><span>Aggiorna stato</span></button>
+            <button class="dd-item" id="btnSoundToggle" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><span id="soundLabel">Suoni attivi</span></button>
+            <button class="dd-item" id="btnCivitai" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13l9-9M16 7l2 2M14 9l2 2"/></svg><span>CivitAI</span></button>
+            <button class="dd-item" id="btnHf" role="menuitem" title="Token Hugging Face: avvio LLM molto più veloce su T4 e A100"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13l9-9M16 7l2 2M14 9l2 2"/></svg><span>Hugging Face</span></button>
+            <button class="dd-item" id="btnSearchKey" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><span>Ricerca web</span></button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Tab Content -->
+    <main class="main-area">
+      <!-- TAB 1: SERVER GPU -->
+      <section class="tab-panel active" id="tab-server">
+        <div class="card status-card">
+          <div class="status-row">
+            <span class="badge idle" id="statusBadge">● CONTROLLO IN CORSO...</span>
+            <span class="usage-text" id="usageText">N/D</span>
+          </div>
+          <div class="session-row" id="sessionRow" style="display:none">
+            <span id="sessionCostText"></span>
+            <span id="activeHwText" class="mono"></span>
+          </div>
+          <div class="url-row" id="urlRow" style="display:none">
+            <code id="activeUrlText"></code>
+            <div class="url-actions">
+              <button class="btn-mini" id="btnCopyUrl">Copia</button>
+              <button class="btn-mini" id="btnOpenUrl">Apri</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card controls-card">
+          <div class="field">
+            <span class="field-label" id="lblModel">Modello</span>
+            <select id="selectModel" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
+            <div class="dd-wrap full">
+              <button class="select-btn" id="ddModelBtn" aria-labelledby="lblModel" aria-haspopup="listbox" aria-expanded="false"><span class="tag" id="ddModelTag">LLM</span><span class="select-txt" id="ddModelTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+              <div class="dd-menu dd-full" id="ddModelMenu" role="listbox"></div>
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label" id="lblGpu">GPU</span>
+            <select id="selectGpu" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
+            <div class="dd-wrap full">
+              <button class="select-btn" id="ddGpuBtn" aria-labelledby="lblGpu" aria-haspopup="listbox" aria-expanded="false"><span class="select-txt" id="ddGpuTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+              <div class="dd-menu dd-full" id="ddGpuMenu" role="listbox"></div>
+            </div>
+          </div>
+          <div class="mset-row">
+            <button class="btn-chip" id="btnModelSettings" title="Versione, contesto e memoria del modello">⚙ Impostazioni del modello</button>
+            <small id="msetState">Automatiche</small>
+            <div class="idle-wrap" title="Spegne automaticamente la GPU Colab dopo questo tempo senza richieste, azzerando il consumo di crediti">
+              <label for="selectIdleShutdown" class="idle-label">⏱ Inattività</label>
+              <select id="selectIdleShutdown" class="idle-select" aria-label="Spegnimento automatico per inattività">
+                <option value="0">Spento</option>
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+                <option value="60">60 min</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary" id="btnStart">Avvia server</button>
+            <button class="btn-danger" id="btnStop">Spegni</button>
+          </div>
+          <div class="btn-row" id="dshInstallRow" style="display:none; margin-top:8px">
+            <button class="btn-chip full-w" id="btnInstallDsh" title="Scarica e configura DeepSeek Harness (serve Node.js)">Installa DeepSeek Harness</button>
+          </div>
+          <div class="btn-row" id="dshRowServer" style="display:none; margin-top:8px">
+            <button class="btn-chip accent full-w" id="btnOpenDshServer">Apri DeepSeek Harness</button>
+          </div>
+        </div>
+
+        <div class="card ts-card" id="tsCard">
+          <div class="ms-head">
+            <div><div class="card-title">Collegamento Tailscale</div><div class="ms-sub">Rete privata tra la GPU e i tuoi dispositivi: più veloce e stabile di Cloudflare, che resta di riserva.</div></div>
+            <div class="ts-head-right">
+              <span class="ms-badge" id="tsState">Spento</span>
+              <input type="checkbox" id="chkTailscale" aria-label="Usa Tailscale" />
+            </div>
+          </div>
+          <div class="ts-steps" id="tsSteps" hidden>
+            <div class="ts-step" id="tsStepDevice">
+              <span class="ts-num">1</span>
+              <div class="ts-step-txt"><b>Tailscale su questo dispositivo</b><small id="tsDeviceInfo">Controllo…</small></div>
+              <button class="btn-mini" id="btnTsDevice" hidden>Scarica</button>
+            </div>
+            <div class="ts-step" id="tsStepKey">
+              <span class="ts-num">2</span>
+              <div class="ts-step-txt"><b>Chiave (facoltativa)</b><small id="tsKeyInfo">Apri la pagina, accedi, premi “Generate auth key”, attiva <b>Reusable</b> ed <b>Ephemeral</b>, poi copia la chiave e incollala qui sotto.</small></div>
+              <button class="btn-mini" id="btnTsKeys">Apri pagina chiavi</button>
+            </div>
+            <div class="ts-key-row" id="tsKeyField">
+              <input type="password" id="tsKeyInput" placeholder="tskey-auth-…" autocomplete="off" spellcheck="false" aria-label="Chiave Tailscale" />
+              <button class="btn-mini" id="btnTsPaste">Incolla</button>
+              <button class="btn-chip accent" id="btnTsKeySave">Salva</button>
+            </div>
+            <div class="ts-step" id="tsStepReady">
+              <span class="ts-num">3</span>
+              <div class="ts-step-txt"><b>Collegamento</b><small id="tsReadyInfo">—</small></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card media-session" id="mediaSession">
+          <div class="ms-head">
+            <div><div class="card-title">Seconda sessione</div><div class="ms-sub">Un'altra GPU in parallelo, es. immagini o video mentre l'LLM resta in chat. La chat la usa da sola.</div></div>
+            <span class="ms-badge" id="msBadge">Spenta</span>
+          </div>
+          <div class="ms-row">
+            <select id="msModel" aria-label="Modello della seconda sessione"></select>
+            <select id="msGpu" aria-label="GPU della seconda sessione"></select>
+            <button class="btn-chip accent" id="msStart">Avvia</button>
+            <button class="btn-chip st-danger" id="msStop" hidden>Spegni</button>
+          </div>
+        </div>
+
+        <div class="card telemetry-card">
+          <div class="card-title">Risorse in tempo reale</div>
+          <div class="metrics-grid">
+            <div class="metric-item">
+              <div class="metric-head"><span>VRAM</span><span id="mVramText">—</span></div>
+              <div class="bar"><div class="bar-fill cyan" id="mVramBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-head"><span>GPU · temperatura</span><span id="mGpuText">—</span></div>
+              <div class="bar"><div class="bar-fill indigo" id="mGpuBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-head"><span>CPU</span><span id="mCpuText">—</span></div>
+              <div class="bar"><div class="bar-fill emerald" id="mCpuBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-head"><span>RAM</span><span id="mRamText">—</span></div>
+              <div class="bar"><div class="bar-fill emerald" id="mRamBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-head"><span>Disco · attività</span><span id="mIoText">—</span></div>
+              <div class="bar"><div class="bar-fill amber" id="mIoBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-head"><span>Disco · spazio</span><span id="mSsdText">—</span></div>
+              <div class="bar"><div class="bar-fill amber" id="mSsdBar" style="width:0%"></div></div>
+            </div>
+            <div class="metric-item full">
+              <div class="metric-head"><span>Generazione</span><span id="mGenText">In attesa</span></div>
+              <div class="bar"><div class="bar-fill pink" id="mGenBar" style="width:0%"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card log-card">
+          <div class="log-head">
+            <span class="card-title">Registro</span>
+            <div class="log-head-actions">
+              <button class="btn-mini" id="btnCopyDiagLogs" title="Copia il log diagnostico completo (app.log)">Copia log</button>
+              <button class="btn-mini" id="btnClearLogs">Pulisci</button>
+            </div>
+          </div>
+          <pre class="log-box" id="logBox"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 2: CHAT LLM (ChatGPT / Claude / Harness Style) -->
+      <section class="tab-panel" id="tab-chat">
+        <div class="chat-header">
+          <div class="chat-header-left">
+            <button class="icon-btn" id="btnToggleDrawer" aria-label="Conversazioni salvate" title="Conversazioni salvate"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+            <div class="chat-model-info" id="chatModelInfo">Nessun LLM attivo</div>
+          </div>
+          <div class="chat-header-actions">
+            <button class="icon-btn" id="btnBrowser" aria-label="Browser integrato" title="Browser integrato (l'agente lo usa per siti dinamici e per provare le app)"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></button>
+            <div class="dd-wrap">
+              <button class="ctx-pill" id="ctxPill" aria-haspopup="dialog" aria-expanded="false" title="Contesto usato">
+                <svg class="ctx-ring" width="18" height="18" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9155" class="ctx-ring-bg"/><circle cx="18" cy="18" r="15.9155" class="ctx-ring-fg" id="ctxRingFg" stroke-dasharray="0 100"/></svg>
+                <span id="ctxPillTxt">0%</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="dd-menu dd-right ctx-pop" id="ctxPop" role="dialog" aria-label="Contesto">
+                <div class="dd-title">Contesto della conversazione</div>
+                <div class="ctx-strip" id="ctxStrip">
+                  <div class="ctx-strip-top"><span id="ctxLabel">Contesto: 0 / — token (0%)</span></div>
+                  <div class="ctx-bar" style="display:none"><div class="ctx-bar-fill" id="ctxBarFill" style="width:0%"></div></div>
+                  <div class="ctx-seg" id="ctxSeg"></div>
+                  <div class="ctx-breakdown" id="ctxBreakdown"></div>
+                  <span id="ctxHint" class="ctx-hint"></span>
+                </div>
+                <button class="btn-chip full-w" id="btnCompactChat" title="Compatta il contesto con riassunto AI senza perdere il filo"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg> Compatta con riassunto</button>
+              </div>
+            </div>
+            <button class="icon-btn" id="btnChatSettings" aria-label="Profilo e impostazioni chat" title="Profilo, system prompt e temperatura"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
+            <button class="btn-chip accent" id="btnOpenDshChat" style="display:none">DSH</button>
+            <button class="icon-btn accent" id="btnClearChat" aria-label="Nuova conversazione" title="Nuova conversazione"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+          </div>
+        </div>
+
+        <!-- Slide-over Multi-Chat Sidebar -->
+        <div class="drawer-backdrop" id="chatDrawerBackdrop" style="display:none">
+          <aside class="chat-drawer">
+            <div class="drawer-head">
+              <strong>Chat salvate</strong>
+              <button class="btn-mini" id="btnCloseDrawer">✕</button>
+            </div>
+            <button class="drawer-new" id="btnDrawerNewChat"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Nuova chat</button>
+            <div class="drawer-list" id="chatDrawerList"></div>
+          </aside>
+        </div>
+
+        <div class="chat-scroll" id="chatScroll">
+          <div class="chat-messages" id="chatMessages"></div>
+        </div>
+        <button class="chat-jump" id="btnChatJump" title="Vai in fondo" style="display:none">↓</button>
+        <div class="composer-wrap">
+          <div class="goal-bar" id="goalBar" hidden><span class="steer-tag">Obiettivo</span><span id="goalText"></span><button class="steer-x" id="goalClear" title="Rimuovi obiettivo">×</button></div>
+          <div class="todo-pinned" id="todoPinned" hidden></div>
+          <div class="steer-queue" id="steerQueue" style="display:none"></div>
+          <div class="slash-menu" id="slashMenu" hidden></div>
+          <div class="composer-card">
+            <div class="attach-preview" id="attachPreview" style="display:none"></div>
+            <input type="file" id="fileAttach" multiple style="display:none" />
+            <textarea id="chatInput" rows="2" placeholder="Scrivi un messaggio…" aria-label="Messaggio"></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-left">
+                <button class="icon-btn sm" id="btnAttach" aria-label="Allega file" title="Allega immagini, PDF, Word, Excel, ZIP o file"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11l-8.6 8.6a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.6 8.6a2 2 0 0 1-3-3L15 7"/></svg></button>
+                <button class="tool-pill agent-on" id="btnAgentMode" aria-pressed="true" title="Agente: apre e modifica file e documenti in locale">Agente</button>
+                <button class="tool-pill web-on" id="btnWebSearch" aria-pressed="true" title="Ricerca siti web e lettura pagine">Web</button>
+                <button class="tool-pill" id="btnDeepResearch" aria-pressed="false" title="Deep Research iterativa multi-step con verifica fonti e report">Deep</button>
+                <div class="dd-wrap" id="focusWrap">
+                  <button class="tool-pill" id="focusBtn" aria-haspopup="listbox" aria-expanded="false" title="Focus della ricerca web (Tutti, Accademico, Coding, Social, News)"><span id="focusTxt">Tutti</span><svg class="ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+                  <div class="dd-menu dd-up" id="focusMenu" role="listbox" aria-label="Focus ricerca">
+                    <div class="dd-title">Focus ricerca web</div>
+                    <button class="dd-item" data-focus="all" role="option"><span>Tutti</span><small>Brave, DuckDuckGo, News, HN, Wikipedia</small></button>
+                    <button class="dd-item" data-focus="academic" role="option"><span>Accademico</span><small>arXiv, OpenAlex, paper scientifici</small></button>
+                    <button class="dd-item" data-focus="coding" role="option"><span>Coding</span><small>GitHub, documentazione, Hacker News</small></button>
+                    <button class="dd-item" data-focus="social" role="option"><span>Social</span><small>Reddit, Hacker News, discussioni reali</small></button>
+                    <button class="dd-item" data-focus="news" role="option"><span>News</span><small>notizie aggiornate IT/EN</small></button>
+                  </div>
+                </div>
+                <div class="dd-wrap">
+                  <button class="tool-pill perm-btn" id="permBtn" aria-haspopup="listbox" aria-expanded="false" title="Permessi dell'agente: quando chiede conferma"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/></svg><span id="permTxt">Auto</span></button>
+                  <div class="dd-menu dd-up" id="permMenu" role="listbox" aria-label="Permessi dell'agente">
+                    <div class="dd-title">Permessi dell'agente</div>
+                    <button class="dd-item" data-perm="plan" role="option"><span>Plan (Solo lettura)</span><small>esplora, cerca e progetta un piano senza modificare file</small></button>
+                    <button class="dd-item" data-perm="ask" role="option"><span>Chiedi</span><small>conferma prima di scrivere file o eseguire comandi</small></button>
+                    <button class="dd-item" data-perm="auto" role="option"><span>Auto</span><small>lavora da solo nella cartella di lavoro, chiede per il resto</small></button>
+                    <button class="dd-item" data-perm="full" role="option"><span>Accesso completo</span><small>nessuna conferma: fa tutto da solo</small></button>
+                  </div>
+                </div>
+                <button class="tool-pill undo-btn" id="btnUndoEdit" hidden title="Annulla l'ultima modifica ai file fatta dall'agente">↶ Annulla edit</button>
+                <div class="dd-wrap">
+                  <button class="tool-pill effort-btn" id="effortBtn" aria-haspopup="listbox" aria-expanded="false" title="Livello di ragionamento"><span id="effortTxt">Medio</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+                  <div class="dd-menu dd-up" id="effortMenu" role="listbox" aria-label="Ragionamento">
+                    <div class="dd-title">Ragionamento</div>
+                    <button class="dd-item" data-effort="off" role="option"><span>Spento</span><small>risposta diretta</small></button>
+                    <button class="dd-item" data-effort="low" role="option"><span>Basso</span><small>veloce</small></button>
+                    <button class="dd-item" data-effort="medium" role="option"><span>Medio</span><small>bilanciato</small></button>
+                    <button class="dd-item" data-effort="high" role="option"><span>Alto</span><small>più accurato</small></button>
+                    <button class="dd-item" data-effort="xhigh" role="option"><span>Massimo</span><small>lento</small></button>
+                  </div>
+                </div>
+              </div>
+              <button class="send-circle" id="btnSendChat" aria-label="Invia" title="Invia"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: IMMAGINI / VIDEO -->
+      <section class="tab-panel" id="tab-media">
+        <div class="media-header">
+          <span class="media-status" id="mediaStatus">Nessun generatore Immagini/Video attivo</span>
+          <div class="url-actions">
+            <button class="btn-mini" id="btnMediaWeb" hidden>Versione web</button>
+            <button class="btn-mini" id="btnReloadMedia">Ricarica</button>
+            <button class="btn-mini" id="btnOpenMediaExt">Browser</button>
+          </div>
+        </div>
+        <div class="media-body" id="mediaBody">
+          <div class="empty-state" id="mediaEmpty">
+            Aggiungi un modello <strong>Immagini</strong> o <strong>Video</strong> dalla scheda <strong>Modelli</strong> e avvialo nella tab <strong>Server GPU</strong>.<br><br>
+            L'interfaccia Gradio si aprirà automaticamente qui dentro.
+          </div>
+          <iframe id="mediaFrame" style="display:none" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+          <div class="studio" id="imgStudio" hidden>
+            <div class="studio-grid">
+              <div class="studio-form card">
+                <div class="seg" id="stMode" role="tablist">
+                  <button data-mode="t2i" class="on">Crea</button>
+                  <button data-mode="i2i" id="stModeI2i">Da immagine</button>
+                </div>
+                <div class="st-start" id="stStart" hidden>
+                  <div class="st-start-img" id="stStartImg" tabindex="0">
+                    <span class="st-start-empty"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>Trascina qui un'immagine o sceglila</span>
+                  </div>
+                  <div class="st-row">
+                    <button class="btn-chip" id="stPickFile">Dal dispositivo</button>
+                    <button class="btn-chip" id="stPickGallery">Dalla galleria</button>
+                  </div>
+                  <input type="file" id="stFile" accept="image/png,image/jpeg,image/webp" hidden>
+                </div>
+                <div class="field">
+                  <label for="stPrompt" data-tip="prompt"><span id="stPromptLabel">Prompt</span></label>
+                  <textarea id="stPrompt" class="st-text" rows="4" placeholder="Descrivi l'immagine: soggetto, luce, stile, inquadratura… (anche in italiano)"></textarea>
+                </div>
+                <div class="field">
+                  <span class="field-label" data-tip="format">Formato</span>
+                  <div class="st-chips" id="stRatio"></div>
+                  <div class="st-custom" id="stCustom" hidden>
+                    <label>L <input type="number" id="stW" min="256" step="16" inputmode="numeric"></label>
+                    <span>×</span>
+                    <label>A <input type="number" id="stH" min="256" step="16" inputmode="numeric"></label>
+                    <small id="stCustomHint"></small>
+                  </div>
+                </div>
+                <div class="field" id="stDurWrap" hidden>
+                  <div class="st-slider"><label data-tip="seconds">Durata <small id="stDurHint"></small></label><div><input type="range" id="stDur" step="1"><output id="stDurV"></output></div></div>
+                </div>
+                <div class="field" id="stPresetWrap" hidden>
+                  <span class="field-label" data-tip="preset">Velocità / qualità</span>
+                  <div class="seg small" id="stPreset"></div>
+                </div>
+                <div id="stToggles"></div>
+                <div class="field" id="stBatchWrap">
+                  <span class="field-label" data-tip="batch">Quante immagini</span>
+                  <div class="seg small" id="stBatch"></div>
+                </div>
+                <button class="st-adv-toggle" id="stAdvToggle" aria-expanded="false"><span>Impostazioni avanzate</span><small id="stAdvSummary"></small><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+                <div class="st-adv" id="stAdv" hidden>
+                  <div class="field" id="stNegWrap">
+                    <label for="stNeg" data-tip="negative">Prompt negativo <small>cosa evitare</small></label>
+                    <textarea id="stNeg" class="st-text" rows="2"></textarea>
+                  </div>
+                  <div class="st-slider" id="stStepsWrap"><label data-tip="steps">Step <small>più step = più dettaglio, più tempo</small></label><div><input type="range" id="stSteps"><output id="stStepsV"></output></div></div>
+                  <div class="st-slider" id="stCfgWrap"><label data-tip="cfg">CFG <small>quanto seguire il prompt</small></label><div><input type="range" id="stCfg" step="0.5"><output id="stCfgV"></output></div></div>
+                  <div class="st-slider" id="stDenoiseWrap" hidden><label data-tip="denoise">Forza modifica <small>bassa = resta simile all'originale</small></label><div><input type="range" id="stDenoise" step="0.05"><output id="stDenoiseV"></output></div></div>
+                  <div class="st-slider" id="stImgStrWrap" hidden><label data-tip="img_strength">Fedeltà all'immagine <small>alta = più fedele, meno movimento</small></label><div><input type="range" id="stImgStr" step="0.05"><output id="stImgStrV"></output></div></div>
+                  <div class="st-two">
+                    <div class="field" id="stSamplerWrap">
+                      <span class="field-label" data-tip="sampler">Campionatore</span>
+                      <div class="dd-wrap full"><button class="select-btn" id="stSamplerBtn"><span class="select-txt" id="stSamplerTxt"></span><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="dd-menu dd-full" id="stSamplerMenu"></div></div>
+                    </div>
+                    <div class="field" id="stSchedWrap">
+                      <span class="field-label" data-tip="scheduler">Scheduler</span>
+                      <div class="dd-wrap full"><button class="select-btn" id="stSchedBtn"><span class="select-txt" id="stSchedTxt"></span><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="dd-menu dd-full" id="stSchedMenu"></div></div>
+                    </div>
+                  </div>
+                  <div class="st-slider" id="stShiftWrap"><label data-tip="shift">Shift <small>sposta il dettaglio verso la composizione</small></label><div><input type="range" id="stShift" step="0.1"><output id="stShiftV"></output></div></div>
+                  <div class="field">
+                    <span class="field-label" data-tip="seed">Seed</span>
+                    <div class="st-seed">
+                      <input type="number" id="stSeed" placeholder="Casuale" inputmode="numeric">
+                      <button class="btn-chip" id="stSeedRandom" title="Seed casuale">Casuale</button>
+                      <button class="btn-chip" id="stSeedLast" title="Riusa il seed dell'ultima immagine">Ultimo</button>
+                    </div>
+                  </div>
+                  <div class="field" id="stHiresWrap">
+                    <span class="field-label" data-tip="hires">Rifinitura HD <small>ingrandisce e ripassa i dettagli (più lento)</small></span>
+                    <div class="seg small" id="stHires"></div>
+                    <div class="st-slider" id="stHiresDenWrap" hidden><label data-tip="hires_denoise">Forza rifinitura</label><div><input type="range" id="stHiresDen" min="0.15" max="0.7" step="0.05"><output id="stHiresDenV"></output></div></div>
+                  </div>
+                  <div class="field" id="stLoraWrap">
+                    <span class="field-label" data-tip="lora">LoRA</span>
+                    <div class="dd-wrap full"><button class="select-btn" id="stLoraBtn"><span class="select-txt" id="stLoraTxt">Nessuno</span><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="dd-menu dd-full" id="stLoraMenu"></div></div>
+                    <div class="st-slider" id="stLoraStrWrap" hidden><label data-tip="lora_strength">Forza LoRA</label><div><input type="range" id="stLoraStr" min="-1" max="2" step="0.05"><output id="stLoraStrV"></output></div></div>
+                    <div class="st-seed">
+                      <input type="text" id="stLoraUrl" placeholder="Link CivitAI / Hugging Face o ID versione (resta salvato)">
+                      <button class="btn-chip" id="stLoraAdd">Aggiungi</button>
+                    </div>
+                  </div>
+                  <button class="st-link" id="stReset">Ripristina valori consigliati</button>
+                </div>
+                <div class="st-actions">
+                  <button class="btn-primary" id="stGo">Genera</button>
+                  <button class="btn-chip st-stop" id="stStop" hidden>Ferma</button>
+                </div>
+              </div>
+              <div class="studio-out">
+                <div class="card st-prog" id="stProg">
+                  <div class="st-prog-top"><span class="st-prog-title" id="stProgTitle">Pronto</span><span class="st-prog-pct" id="stProgPct"></span></div>
+                  <div class="st-bar"><div class="st-bar-fill" id="stBarFill"></div></div>
+                  <div class="st-phases" id="stPhases"></div>
+                  <div class="st-prog-meta" id="stProgMeta"></div>
+                </div>
+                <div class="card st-result" id="stResult" hidden>
+                  <div class="st-result-grid" id="stResultGrid"></div>
+                </div>
+                <div class="card st-gallery-card">
+                  <div class="st-gal-head"><span class="card-title">Galleria</span><small id="stGalCount"></small></div>
+                  <div class="st-gallery" id="stGallery"></div>
+                  <div class="st-gal-empty" id="stGalEmpty">Immagini e video che generi restano qui, sul dispositivo, anche dopo aver spento la GPU.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="st-viewer" id="stViewer" hidden>
+          <div class="st-viewer-img"><img id="stViewerImg" alt=""><video id="stViewerVid" controls playsinline loop hidden></video></div>
+          <div class="st-viewer-info" id="stViewerInfo"></div>
+          <div class="st-viewer-actions">
+            <button class="btn-chip" id="stVReuse">Riusa impostazioni</button>
+            <button class="btn-chip" id="stVVariant">Variante</button>
+            <button class="btn-chip" id="stVStart">Usa come partenza</button>
+            <button class="btn-chip" id="stVExport">Salva sul dispositivo</button>
+            <button class="btn-chip st-danger" id="stVDelete">Elimina</button>
+            <button class="btn-chip accent" id="stVClose">Chiudi</button>
+          </div>
+        </div>
+        <div class="st-picker" id="stPicker" hidden>
+          <div class="card st-picker-card">
+            <div class="st-gal-head"><span class="card-title">Scegli l'immagine di partenza</span><button class="btn-mini" id="stPickerClose">Chiudi</button></div>
+            <div class="st-gallery" id="stPickerGrid"></div>
+          </div>
+        </div>
+      </section>
+      <!-- TAB: ESPLORA MODELLI (Hugging Face GGUF -> I miei modelli) -->
+      <section class="tab-panel" id="tab-hub">
+        <div class="hub">
+          <div class="card">
+            <div class="st-gal-head"><span class="card-title">I miei modelli</span><small id="hubMineCount"></small></div>
+            <div class="hub-list" id="hubMine"></div>
+            <div class="st-gal-empty" id="hubMineEmpty">Cerca un modello qui sotto e premi <b>Aggiungi</b>: comparirà nel menu dei modelli della tab Server, pronto da avviare. L'app sceglie da sola la versione giusta per la GPU e calcola il contesto massimo.</div>
+          </div>
+          <div class="card">
+            <div class="st-gal-head"><span class="card-title">Esplora · Hugging Face e CivitAI</span></div>
+            <div class="seg" id="hubKind">
+              <button data-kind="llm" class="on">Chat (LLM)</button>
+              <button data-kind="vision">LLM che vedono</button>
+              <button data-kind="image">Immagini</button>
+              <button data-kind="video">Video</button>
+            </div>
+            <div class="seg small hub-source" id="hubSource" hidden>
+              <button data-source="hf" class="on">Hugging Face</button>
+              <button data-source="civitai">CivitAI</button>
+            </div>
+            <div class="hub-searchbar">
+              <input type="search" id="hubQuery" placeholder="Cerca o incolla un link Hugging Face / CivitAI (es. flux, wan, sdxl, qwen)" autocomplete="off">
+              <button class="btn-primary" id="hubGo">Cerca</button>
+            </div>
+            <div class="seg small" id="hubSort">
+              <button data-sort="trending" class="on">Di tendenza</button>
+              <button data-sort="downloads">Più scaricati</button>
+              <button data-sort="likes">Più apprezzati</button>
+              <button data-sort="recent">Più recenti</button>
+            </div>
+            <div class="hub-filters" id="hubFilters">
+              <div class="hub-gpu-bar">
+                <span class="hub-gpu-lbl">Entra su:</span>
+                <div class="hub-gpu-chips" id="hubGpuChips">
+                  <button class="btn-chip on" data-gpu="">Tutte</button>
+                  <button class="btn-chip" data-gpu="SELECTED" title="Filtra in base alla GPU attualmente scelta nella tab Server">GPU scelta</button>
+                  <button class="btn-chip" data-gpu="T4">T4 · 16 GB</button>
+                  <button class="btn-chip" data-gpu="L4">L4 · 24 GB</button>
+                  <button class="btn-chip" data-gpu="A100">A100 · 40 GB</button>
+                  <button class="btn-chip" data-gpu="A100 80">A100 · 80 GB</button>
+                  <button class="btn-chip" data-gpu="H100">H100 · 80 GB</button>
+                  <button class="btn-chip" data-gpu="G4">G4 · 96 GB</button>
+                </div>
+              </div>
+              <div class="hub-filters-row">
+                <label title="Mostra solo modelli che entrano comodi (esclude versioni molto compresse)"><input type="checkbox" id="hubFitComfort"> solo comodi</label>
+                <label id="hubVisionWrap"><input type="checkbox" id="hubVisionOnly"> solo con vision</label>
+                <small id="hubCount"></small>
+              </div>
+            </div>
+            <div class="hub-list" id="hubResults"></div>
+            <div class="st-gal-empty" id="hubResultsMsg" hidden></div>
+            <button class="btn-chip hub-more" id="hubMore" hidden>Carica altri modelli</button>
+          </div>
+        </div>
+      </section>
+      <!-- TAB 4: DEEPSEEK HARNESS INTEGRATO (solo Linux con dsh) -->
+      <section class="tab-panel" id="tab-dsh">
+        <div class="media-header">
+          <span class="media-status" id="dshStatus">DeepSeek Harness · http://127.0.0.1:3080/</span>
+          <div class="url-actions">
+            <button class="btn-mini" id="btnRestartDsh">Riavvia DSH</button>
+            <button class="btn-mini" id="btnOpenDshExt">Browser</button>
+          </div>
+        </div>
+        <div class="media-body">
+          <div class="empty-state" id="dshLoading">
+            Avvio di <strong>DeepSeek Harness</strong> in locale...<br><br>
+            Usa automaticamente la versione di <code>dsh</code> installata sul PC (quando aggiorni con <code>yay</code> si aggiorna da solo).
+          </div>
+          <iframe id="dshFrame" style="display:none" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+        </div>
+      </section>
+    </main>
+
+    <!-- In-app browser docked beside the content (Linux): the page itself is a native webview laid over #bpSlot -->
+    <aside class="browser-panel" id="browserPanel" hidden>
+      <div class="bp-resize" id="bpResize" title="Trascina per cambiare la larghezza"></div>
+      <div class="bp-head">
+        <svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+        <span class="bp-url" id="bpUrl">Browser</span>
+        <button class="btn-chip" id="bpDetach" title="Apri il browser in una finestra separata">Scollega</button>
+        <button class="icon-btn bp-close" id="bpClose" title="Chiudi il browser" aria-label="Chiudi il browser">×</button>
+      </div>
+      <div class="bp-slot" id="bpSlot"><div class="bp-hint">Caricamento della pagina…</div></div>
+    </aside>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="server"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span>Server</span></button>
+      <button class="nav-btn" data-tab="chat"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span><span>Chat</span></button>
+      <button class="nav-btn" id="navDsh" data-tab="dsh" style="display:none"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3a3 3 0 0 0-3 3v.5A3.5 3.5 0 0 0 4 13a3.5 3.5 0 0 0 3 5.5A3 3 0 0 0 12 20V5a2 2 0 0 0-3-2z"/><path d="M15 3a3 3 0 0 1 3 3v.5a3.5 3.5 0 0 1 2 6.5 3.5 3.5 0 0 1-3 5.5A3 3 0 0 1 12 20"/></svg></span><span>DeepSeek</span></button>
+      <button class="nav-btn" data-tab="hub"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6M11 8v6"/></svg></span><span>Modelli</span></button>
+      <button class="nav-btn" data-tab="media"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Immagini e video</span></button>
+    </nav>
+  </div>
+
+  <!-- Modal: Google OAuth -->
+  <div class="modal-backdrop" id="modalOauth" style="display:none">
+    <div class="modal">
+      <h3>Login Google Colab (OAuth2 + PKCE)</h3>
+      <p class="modal-desc">1. Apri la pagina Google, accedi e copia il codice di autorizzazione.</p>
+      <button class="btn-primary full-w" id="btnOpenOauthUrl">Apri Pagina Login Google</button>
+      <div class="field" style="margin-top:10px">
+        <label>Link diretto (se non si apre automaticamente)</label>
+        <input type="text" id="oauthUrlReadonly" readonly />
+      </div>
+      <div class="field" style="margin-top:10px">
+        <label for="oauthCodeInput">2. Incolla qui il codice Google</label>
+        <input type="text" id="oauthCodeInput" placeholder="4/0A..." autocomplete="off" />
+      </div>
+      <div class="modal-error" id="oauthError"></div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnCloseOauth">Chiudi</button>
+        <button class="btn-primary" id="btnConfirmOauth">Conferma Login</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: CivitAI Token -->
+  <div class="modal-backdrop" id="modalCivitai" style="display:none">
+    <div class="modal">
+      <h3>Token API CivitAI</h3>
+      <p class="modal-desc">Serve per scaricare modelli e LoRA da CivitAI.</p>
+      <div class="field">
+        <label for="civitaiInput">CivitAI API Key</label>
+        <input type="password" id="civitaiInput" placeholder="Incolla la tua API Key CivitAI" />
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnCloseCivitai">Annulla</button>
+        <button class="btn-primary" id="btnSaveCivitai">Salva</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Hugging Face Token -->
+  <div class="modal-backdrop" id="modalHf" style="display:none">
+    <div class="modal">
+      <h3>Token Hugging Face</h3>
+      <p class="modal-desc">Serve per scaricare llama.cpp già compilato per T4 e A100 dal tuo repository privato: l'avvio degli LLM su queste GPU passa da ~7 min a ~1 min. Basta un token di sola lettura (tipo "Read").</p>
+      <div class="field">
+        <label for="hfInput">Token Hugging Face</label>
+        <input type="password" id="hfInput" placeholder="hf_..." />
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnCloseHf">Annulla</button>
+        <button class="btn-primary" id="btnSaveHf">Salva</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: web search key (optional) -->
+  <div class="modal-backdrop" id="modalSearchKey" style="display:none">
+    <div class="modal">
+      <h3>Ricerca web della chat</h3>
+      <p class="modal-desc">Senza chiave la chat cerca con fonti gratuite (Google News, Wikipedia, Hacker News, Brave quando risponde). Con una chiave <b>Brave Search API</b> la ricerca è completa e affidabile: Brave dà 5 $ di credito al mese (circa 1.000 ricerche) e chiede una carta. Lascia vuoto e salva per toglierla.</p>
+      <p class="modal-desc" id="searchKeyState"></p>
+      <div class="field">
+        <label for="searchKeyInput">Chiave Brave Search API</label>
+        <input type="password" id="searchKeyInput" placeholder="Incolla la chiave (facoltativa)" autocomplete="off" />
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnOpenBraveApi">Ottieni una chiave</button>
+        <button class="btn-chip" id="btnCloseSearchKey">Annulla</button>
+        <button class="btn-primary" id="btnSaveSearchKey">Salva</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Chat Profile / System Prompt / Temperature -->
+  <div class="modal-backdrop" id="modalChatSettings" style="display:none">
+    <div class="modal">
+      <h3>Profilo e impostazioni chat</h3>
+      <div class="field">
+        <span class="field-label" id="lblProfile">Profilo dell'assistente</span>
+        <div class="dd-wrap full">
+          <button class="select-btn" id="ddProfileBtn" aria-labelledby="lblProfile" aria-haspopup="listbox" aria-expanded="false"><span class="select-txt" id="ddProfileTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+          <div class="dd-menu dd-full" id="ddProfileMenu" role="listbox"></div>
+        </div>
+        <select id="selectProfile" class="native-hidden" aria-hidden="true" tabindex="-1">
+          <option value="assistant">Assistente (bilanciato · stile ChatGPT/Claude)</option>
+          <option value="coder">Coder / Sviluppatore (codice rigoroso & debug)</option>
+          <option value="researcher">Ricercatore Web (approfondito · fonti & tabelle)</option>
+          <option value="creative">Creativo / Libero (zero formalismi)</option>
+          <option value="custom">Personalizzato</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="systemPromptInput">System Prompt</label>
+        <textarea id="systemPromptInput" rows="4" placeholder="Istruzioni personalizzate per il modello..."></textarea>
+      </div>
+      <label class="check-row"><input type="checkbox" id="chkSyncChats"/> <span><b>Sincronizza le chat tra i dispositivi</b><br><small>Tramite un file privato nel tuo Google Drive (solo l'app lo vede). <span id="syncState"></span></small></span></label>
+      <label class="check-row"><input type="checkbox" id="chkSubagents"/> <span><b>Sotto-agenti</b><br><small>L'agente può affidare sotto-compiti a copie di sé con contesto pulito (più lento, ma non riempie la chat).</small></span></label>
+      <div class="field">
+        <label for="tempRange">Temperatura: <strong id="tempValue">0.7</strong></label>
+        <input type="range" id="tempRange" min="0.1" max="1.5" step="0.1" value="0.7" />
+      </div>
+      <div class="field">
+        <label for="workspaceDirInput">Cartella di lavoro dell'agente (dove crea e modifica i file)</label>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="workspaceDirInput" placeholder="/home/..." />
+          <button class="btn-mini" id="btnOpenWorkspace" title="Apri cartella Workspace">Apri</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="memoryInput">Memoria persistente dell'agente <small style="color:var(--muted)">(sincronizzata su Drive tra PC e Android)</small></label>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="memoryInput" placeholder="Es. Preferisco codice Rust idiomatico e risposte concise…" />
+          <button class="btn-mini" id="btnAddMemory">Aggiungi</button>
+        </div>
+        <div class="memory-list" id="memoryList"></div>
+      </div>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="btn-chip" id="btnExportChat">Esporta chat (.md)</button>
+        <button class="btn-primary" id="btnSaveChatSettings">Salva & Chiudi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: File Preview (Android + Linux) -->
+  <div class="modal-backdrop" id="modalFilePreview" style="display:none">
+    <div class="modal modal-wide">
+      <h3 id="filePreviewTitle">Anteprima documento</h3>
+      <div class="modal-desc mono" id="filePreviewPath" style="font-size:11px;word-break:break-all;margin-bottom:8px"></div>
+      <pre class="file-preview-box" id="filePreviewBody"></pre>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="btn-chip" id="btnCopyPreview">Copia testo</button>
+        <button class="btn-primary" id="btnOpenPreviewExt">Apri con app</button>
+        <button class="btn-chip" id="btnClosePreview">Chiudi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Close while GPU active -->
+  <div class="modal-backdrop" id="modalCloseConfirm" style="display:none">
+    <div class="modal">
+      <h3>GPU Colab ancora attiva</h3>
+      <p class="modal-desc">
+        Se chiudi senza spegnere, la GPU continua a consumare crediti Colab in background (puoi comunque usarla da Android o riaprendo l'app).
+      </p>
+      <div class="btn-row" style="flex-direction:column; gap:8px; margin-top:12px">
+        <button class="btn-danger full-w" id="btnCloseStopGpu">Spegni GPU ed esci (0 crediti)</button>
+        <button class="btn-chip full-w" id="btnCloseKeepGpu">Lascia accesa ed esci</button>
+        <button class="btn-chip full-w" id="btnCloseCancel">Annulla</button>
+      </div>
+    </div>
+  </div>
+
+
+        <div class="hub-sheet" id="msetSheet" hidden>
+          <div class="card hub-sheet-card mset-card">
+            <div class="hub-sheet-head">
+              <div><div class="hub-sheet-name" id="msetName"></div><div class="hub-sheet-repo" id="msetVersion"></div></div>
+              <div class="mset-head-btns"><button class="btn-mini" id="msGuide">Guida</button><button class="btn-mini" id="msetClose">Chiudi</button></div>
+            </div>
+
+            <div class="mset-lab"><b>Calcola per la GPU</b><button class="mset-q" data-help="gpu" aria-label="Spiegazione">?</button></div>
+            <div class="mset-help" data-for="gpu" hidden>Scegli su quale GPU vuoi far girare il modello: il calcolo qui sotto mostra quanta memoria serve su quella. Le impostazioni che salvi valgono per qualsiasi GPU; se su una GPU non entrano te lo dice prima dell'avvio.</div>
+            <div class="seg small" id="msetGpu"></div>
+
+            <div class="mset-mem" id="msMem">
+              <div class="mset-mem-bar" id="msMemBar"><i class="w"></i><i class="c"></i><i class="s"></i></div>
+              <div class="mset-mem-legend" id="msMemLegend"></div>
+              <div class="mset-mem-auto" id="msAutoLine"></div>
+              <div class="mset-mem-status" id="msMemStatus">Leggo la struttura del modello…</div>
+              <div class="mset-mem-other" id="msMemOther"></div>
+            </div>
+
+            <div id="msetLlmBody">
+            <div class="mset-lab"><b>Consigli rapidi</b><button class="mset-q" data-help="presets" aria-label="Spiegazione">?</button></div>
+            <div class="mset-help" data-for="presets" hidden>Un clic imposta tutto per te. <b>Automatico</b>: decide l'app (consigliato). <b>Più contesto</b>: il contesto più lungo che entra, con la cache compressa. <b>Più qualità</b>: cache alla massima precisione, contesto un po' più corto. <b>Più veloce</b>: una sola chat e 32k di contesto, per risposte rapide.</div>
+            <div class="mset-presets" id="msPresets">
+              <button class="btn-chip" data-preset="auto"><b>Automatico</b><small>consigliato</small></button>
+              <button class="btn-chip" data-preset="ctx"><b>Più contesto</b><small>il massimo che entra</small></button>
+              <button class="btn-chip" data-preset="quality"><b>Più qualità</b><small>cache f16</small></button>
+              <button class="btn-chip" data-preset="fast"><b>Più veloce</b><small>1 chat · 32k</small></button>
+            </div>
+
+            <div class="mset-sec">
+              <div class="mset-lab"><b>Contesto</b><button class="mset-q" data-help="ctx" aria-label="Spiegazione">?</button><span class="mset-val" id="msCtxVal"></span></div>
+              <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta nella parte verde entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div>
+              <div class="mset-slide"><button class="seg-pill" id="msCtxAuto">Auto</button><input type="range" id="msCtx" min="0" max="1000" step="1" value="0"><label class="mset-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric">k</label></div>
+              <div class="mset-scale"><span>4k</span><span id="msCtxFit"></span><span id="msCtxMax"></span></div>
+            </div>
+
+            <div class="mset-sec">
+              <div class="mset-lab"><b>Versione del modello</b><button class="mset-q" data-help="quant" aria-label="Spiegazione">?</button><span class="mset-val" id="msQuantVal"></span></div>
+              <div class="mset-help" data-for="quant" hidden>La stessa IA in versioni più o meno compresse (quantizzazione). Più grande = risposte più precise ma più memoria. Q8 è quasi identica all'originale, Q4/Q5 sono un ottimo compromesso, Q3 e Q2/IQ2 sono molto compresse e sbagliano di più. <b>Consigliato:</b> Auto, che sceglie la più precisa adatta alla GPU. Le versioni barrate non entrano nella GPU scelta.</div>
+              <div class="mset-chips" id="msQuant"></div>
+            </div>
+
+            <div class="mset-sec" id="msMoeSec" hidden>
+              <div class="mset-lab"><b>Esperti sulla CPU</b><button class="mset-q" data-help="moe" aria-label="Spiegazione">?</button><span class="mset-val" id="msMoeVal"></span></div>
+              <div class="mset-help" data-for="moe" hidden>Questo modello è fatto di tanti «esperti» e ne usa pochi per volta. Puoi spostarne una parte nella RAM della macchina: libera VRAM per una versione più precisa o per più contesto, ma la generazione diventa più lenta. <b>Consigliato:</b> 0 (tutto sulla GPU) se entra; alzalo solo se ti serve spazio.</div>
+              <div class="mset-slide"><span class="mset-min">0</span><input type="range" id="msMoe" min="0" max="40" step="1" value="0"><span class="mset-min" id="msMoeMax"></span></div>
+            </div>
+
+            <div class="mset-sec">
+              <div class="mset-lab"><b>Precisione della memoria del contesto</b><button class="mset-q" data-help="kv" aria-label="Spiegazione">?</button></div>
+              <div class="mset-help" data-for="kv" hidden>È la «cache KV», dove il modello salva il testo già letto. <b>f16</b> è la massima qualità, <b>q8_0</b> è praticamente uguale e occupa la metà, <b>q4_0</b> occupa ancora meno ma può confondere dettagli in conversazioni lunghissime. K e V sono le due metà della cache: V sopporta meglio la compressione. <b>Consigliato:</b> Auto.</div>
+              <div class="mset-two"><span>Chiavi (K)</span><div class="seg small" data-key="kvK"><button data-v="">Auto</button><button data-v="f16">f16</button><button data-v="q8_0">q8_0</button><button data-v="q4_0">q4_0</button></div></div>
+              <div class="mset-two"><span>Valori (V)</span><div class="seg small" data-key="kvV"><button data-v="">Auto</button><button data-v="f16">f16</button><button data-v="q8_0">q8_0</button><button data-v="q4_0">q4_0</button></div></div>
+            </div>
+
+            <div class="mset-sec">
+              <div class="mset-lab"><b>Chat in contemporanea</b><button class="mset-q" data-help="slots" aria-label="Spiegazione">?</button></div>
+              <div class="mset-help" data-for="slots" hidden>Quante conversazioni possono ricevere risposta nello stesso momento (per esempio telefono e computer insieme). Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre sono attive. <b>Consigliato:</b> 1 se usi un solo dispositivo alla volta.</div>
+              <div class="seg small" data-key="slots"><button data-v="">Auto</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
+            </div>
+
+            <div class="mset-sec" id="msVisSec">
+              <div class="mset-lab"><b>Lettura delle immagini</b><button class="mset-q" data-help="vision" aria-label="Spiegazione">?</button></div>
+              <div class="mset-help" data-for="vision" hidden>Il modulo che permette di allegare immagini e documenti fotografati in chat. Sulla GPU è più veloce (circa 0,9 GB di VRAM), sulla CPU risparmia quella memoria ma impiega qualche secondo in più per immagine. Spento se non ti serve. <b>Consigliato:</b> Auto.</div>
+              <div class="seg small" data-key="vision"><button data-v="auto">Auto</button><button data-v="gpu">GPU</button><button data-v="cpu">CPU</button><button data-v="off">Spenta</button></div>
+            </div>
+
+            <div class="mset-sec" id="msEngramSec" hidden>
+              <div class="mset-lab"><b>Memoria Engram</b><button class="mset-q" data-help="engram" aria-label="Spiegazione">?</button></div>
+              <div class="mset-help" data-for="engram" hidden>Qwen4 ha una grande tabella extra (circa 10,7 GB) che non sta mai in VRAM. <b>RAM</b>: viene caricata tutta all'avvio, poi ogni risposta è veloce (serve una macchina con molta RAM). <b>Disco</b>: si legge dall'SSD solo quando serve, avvio più rapido ma i primi messaggi sono più lenti. <b>Consigliato:</b> Auto (RAM se la macchina ne ha abbastanza, altrimenti disco).</div>
+              <div class="seg small" data-key="engram"><button data-v="">Auto</button><button data-v="ram">RAM</button><button data-v="disk">Disco (SSD)</button></div>
+            </div>
+
+            <details class="mset-adv">
+              <summary>Impostazioni avanzate</summary>
+              <div class="mset-sec">
+                <div class="mset-lab"><b>Generazione veloce (speculativa)</b><button class="mset-q" data-help="spec" aria-label="Spiegazione">?</button></div>
+                <div class="mset-help" data-for="spec" hidden>Il modello prova a indovinare più parole alla volta e poi le controlla: scrive più in fretta senza cambiare le risposte. Usa un po' di memoria in più. <b>Consigliato:</b> Auto.</div>
+                <div class="seg small" data-key="spec"><button data-v="">Auto</button><button data-v="off">Spenta</button></div>
+              </div>
+              <div class="mset-sec">
+                <div class="mset-lab"><b>Lettura del prompt</b><button class="mset-q" data-help="batch" aria-label="Spiegazione">?</button></div>
+                <div class="mset-help" data-for="batch" hidden>Quanti pezzi di testo elabora alla volta quando legge un messaggio lungo o un file. Valori più alti leggono più in fretta ma usano più memoria temporanea. <b>Consigliato:</b> Auto.</div>
+                <div class="mset-two"><span>Batch</span><div class="seg small" data-key="batch"><button data-v="">Auto</button><button data-v="512">512</button><button data-v="1024">1024</button><button data-v="2048">2048</button><button data-v="4096">4096</button></div></div>
+                <div class="mset-two"><span>Micro</span><div class="seg small" data-key="ubatch"><button data-v="">Auto</button><button data-v="256">256</button><button data-v="512">512</button><button data-v="1024">1024</button></div></div>
+              </div>
+              <label class="mset-check"><input type="checkbox" id="msFallback"> Se il contesto scelto non entra, riducilo da solo invece di fermare l'avvio</label>
+            </details>
+            </div>
+
+            <div id="msetMediaBody" hidden>
+              <div class="mset-lab"><b>Consigli rapidi</b></div>
+              <div class="mset-presets" id="msMediaPresets">
+                <button class="btn-chip" data-mpreset="auto"><b>Automatico</b><small>consigliato</small></button>
+                <button class="btn-chip" data-mpreset="quality"><b>Qualità max</b><small>BF16 / FP16</small></button>
+                <button class="btn-chip" data-mpreset="vram"><b>Risparmio VRAM</b><small>FP8 + Offload</small></button>
+                <button class="btn-chip" data-mpreset="safe"><b>Sicuro T4/L4</b><small>Tiling + No cache</small></button>
+              </div>
+
+              <div class="mset-sec" id="msMediaVarSec" hidden>
+                <div class="mset-lab"><b>File / Variante pesi</b><span class="mset-val" id="msMediaVarVal"></span></div>
+                <div class="mset-chips" id="msMediaVars"></div>
+              </div>
+
+              <div class="mset-sec" id="msMediaArchSec" hidden>
+                <div class="mset-lab"><b>Architettura e motore</b></div>
+                <div class="mset-grid-2">
+                  <select class="mset-select" id="msMediaArch"></select>
+                  <div class="seg small" data-mkey="backend"><button data-v="">Auto</button><button data-v="comfyui">ComfyUI</button><button data-v="diffusers">Diffusers</button></div>
+                </div>
+              </div>
+
+              <div class="mset-sec">
+                <div class="mset-lab"><b>Memoria e precisione</b></div>
+                <div class="mset-two"><span>Precisione pesi</span><div class="seg small" data-mkey="precision"><button data-v="">Auto</button><button data-v="bf16">BF16/FP16</button><button data-v="fp8">FP8</button></div></div>
+                <div class="mset-two"><span>Encoder / Offload</span><div class="seg small" data-mkey="cpuOffload"><button data-v="">Auto</button><button data-v="cpu">Offload CPU</button><button data-v="gpu">In GPU</button></div></div>
+                <div class="mset-two"><span>VAE Tiling</span><div class="seg small" data-mkey="vaeTiling"><button data-v="">Auto</button><button data-v="true">Attivo</button><button data-v="false">Spento</button></div></div>
+                <div class="mset-two"><span>Cache RAM</span><div class="seg small" data-mkey="cacheNone"><button data-v="">Auto</button><button data-v="true">Senza cache</button></div></div>
+              </div>
+
+              <details class="mset-adv" id="msMediaCompSec" hidden>
+                <summary>Componenti esterni (Text Encoder e VAE)</summary>
+                <div class="hub-note" id="msMediaCompInfo"></div>
+                <div class="mset-sec">
+                  <div class="mset-lab"><b>Text Encoder personalizzato</b></div>
+                  <input class="mset-input" type="text" id="msMediaEnc" placeholder="Auto (oppure autore/repo/file.safetensors)" autocomplete="off">
+                </div>
+                <div class="mset-sec">
+                  <div class="mset-lab"><b>VAE personalizzato</b></div>
+                  <input class="mset-input" type="text" id="msMediaVae" placeholder="Auto (oppure autore/repo/vae.safetensors)" autocomplete="off">
+                </div>
+              </details>
+
+              <details class="mset-adv">
+                <summary>Parametri predefiniti nello Studio</summary>
+                <div class="mset-grid-2">
+                  <label class="mset-field"><span>Step default</span><input class="mset-input" type="number" id="msDefSteps" min="1" max="80" placeholder="Auto"></label>
+                  <label class="mset-field"><span>CFG / Guidance</span><input class="mset-input" type="number" id="msDefCfg" min="1" max="20" step="0.5" placeholder="Auto"></label>
+                  <label class="mset-field"><span>Sampler</span><input class="mset-input" type="text" id="msDefSampler" placeholder="Auto (es. euler, dpmpp_2m)"></label>
+                  <label class="mset-field"><span>Scheduler</span><input class="mset-input" type="text" id="msDefSched" placeholder="Auto (es. simple, karras, beta)"></label>
+                  <label class="mset-field"><span>Shift</span><input class="mset-input" type="number" id="msDefShift" min="0.5" max="12" step="0.1" placeholder="Auto"></label>
+                  <label class="mset-field" id="msDefFpsWrap"><span>FPS Video</span><input class="mset-input" type="number" id="msDefFps" min="8" max="60" placeholder="Auto"></label>
+                </div>
+                <div class="mset-sec">
+                  <div class="mset-lab"><b>Trigger words automatiche</b></div>
+                  <input class="mset-input" type="text" id="msDefTriggers" placeholder="Separate da virgola (vuoto = nessuna)" autocomplete="off">
+                </div>
+              </details>
+            </div>
+
+            <div class="st-actions">
+              <button class="btn-chip" id="msetReset">Torna ad automatico</button>
+              <button class="btn-primary" id="msetSave">Salva</button>
+            </div>
+          </div>
+        </div>
+        <div class="hub-sheet" id="hubSheet" hidden>
+          <div class="card hub-sheet-card">
+            <div class="hub-sheet-head">
+              <div><div class="hub-sheet-name" id="hubSheetName"></div><div class="hub-sheet-repo" id="hubSheetRepo"></div></div>
+              <button class="btn-mini" id="hubSheetClose">Chiudi</button>
+            </div>
+            <div class="hub-sheet-body" id="hubSheetBody"></div>
+            <div class="st-actions">
+              <button class="btn-chip" id="hubSheetOpen">Pagina Hugging Face</button>
+              <button class="btn-primary" id="hubSheetAdd">Aggiungi ai miei modelli</button>
+            </div>
+          </div>
+        </div>
+  <script src="app.js"></script>
+  <script src="chat-extra.js"></script>
+  <script src="studio.js"></script>
+  <script src="hub.js"></script>
+  <script src="model-settings.js"></script>
+</body>
+</html>

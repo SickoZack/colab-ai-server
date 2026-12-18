@@ -1,0 +1,3688 @@
+pub mod auth;
+pub mod catalog;
+pub mod chat;
+pub mod colab_api;
+pub mod desktop_hooks;
+pub mod harness;
+pub mod gguf;
+pub mod hub;
+pub mod sync;
+pub mod agent_tools;
+pub mod jupyter;
+pub mod media;
+pub mod media_meta;
+pub mod permissions;
+pub mod web_guidance;
+pub mod tailscale;
+pub mod storage;
+
+use crate::auth::ColabAuth;
+use crate::catalog::{
+    all_gpus, all_models, gpu_rank, model_by_id, AiModelOption, BadgeStyle, ColabAssignment,
+    GpuOption, HardwareMetrics, ServerSnapshot, UsageInfo, api_key,
+};
+use crate::chat::{LlmChatClient, WireMessage};
+use crate::colab_api::{parse_metrics_json, ColabApiClient};
+use crate::jupyter::ColabJupyterClient;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{watch, Mutex};
+
+// remote_tailscale.py (optional Tailscale link) is injected in front of every VM script.
+const SCRIPT_REMOTE_START: &str = concat!(include_str!("../scripts/remote_tailscale.py"), include_str!("../scripts/remote_start.py"));
+// The Gradio web UI is kept in its own file and injected in front of the launcher script
+// (gradio_ui.py must never contain a triple single quote).
+const SCRIPT_REMOTE_COMFYUI: &str = concat!(
+    include_str!("../scripts/remote_tailscale.py"),
+    "GRADIO_UI_CODE = r\'\'\'",
+    include_str!("../scripts/gradio_ui.py"),
+    "\'\'\'\n",
+    include_str!("../scripts/remote_comfyui.py")
+);
+const SCRIPT_REMOTE_HEARTBEAT: &str = concat!(include_str!("../scripts/remote_tailscale.py"), include_str!("../scripts/remote_heartbeat.py"));
+
+const SCRIPT_REMOTE_DISCOVER: &str = concat!(include_str!("../scripts/remote_tailscale.py"), r#"
+import json, os, re, shutil, subprocess, time, urllib.request
+
+def _disk_io(metrics):
+    """Disk activity since the previous sample (state kept in /tmp so one-shot scripts work too)."""
+    try:
+        import json as _j, re as _r, time as _t
+        rd = wr = busy = 0
+        with open("/proc/diskstats", encoding="utf-8") as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) > 12 and _r.match(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)$", p[2]):
+                    rd += int(p[5]); wr += int(p[9]); busy = max(busy, int(p[12]))
+        now = _t.time()
+        prev = None
+        try:
+            with open("/tmp/.colab_io_prev", encoding="utf-8") as f:
+                prev = _j.load(f)
+        except Exception:
+            pass
+        with open("/tmp/.colab_io_prev", "w", encoding="utf-8") as f:
+            _j.dump({"t": now, "rd": rd, "wr": wr, "busy": busy}, f)
+        if prev and 0.3 < now - prev["t"] < 120:
+            dt = now - prev["t"]
+            metrics["disk_read_mbs"] = round(max(0, rd - prev["rd"]) * 512 / dt / 1e6, 1)
+            metrics["disk_write_mbs"] = round(max(0, wr - prev["wr"]) * 512 / dt / 1e6, 1)
+            metrics["disk_busy_pct"] = round(min(100.0, max(0, busy - prev["busy"]) / (dt * 10.0)), 1)
+    except Exception:
+        pass
+
+
+def hw():
+    m = {}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=3
+        ).splitlines()[0]
+        g, vu, vt, gt = [int(float(x.strip())) for x in out.split(",")]
+        m.update({"gpu_util": g, "vram_used_mb": vu, "vram_total_mb": vt, "gpu_temp_c": gt})
+    except Exception:
+        pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            mem = {}
+            for ln in f:
+                k, v = ln.split(":", 1)
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = int(v.strip().split()[0])
+        if "MemTotal" in mem and "MemAvailable" in mem:
+            m["ram_total_gb"] = round(mem["MemTotal"] / (1024 * 1024), 1)
+            m["ram_used_gb"] = round((mem["MemTotal"] - mem["MemAvailable"]) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/content")
+        m["disk_total_gb"] = round(du.total / (1024 ** 3), 1)
+        m["disk_used_gb"] = round(du.used / (1024 ** 3), 1)
+        m["disk_pct"] = round(100.0 * du.used / max(1, du.total), 1)
+        _disk_io(m)
+    except Exception:
+        pass
+    return m
+
+def probe(url, headers=None):
+    try:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status, r.read().decode("utf-8", errors="replace")
+    except Exception:
+        return 0, ""
+
+url = ""
+cf_alive = subprocess.run(["pgrep", "-f", "cloudflared"], capture_output=True).returncode == 0
+if cf_alive and os.path.exists("/content/cf.log"):
+    txt = open("/content/cf.log", encoding="utf-8", errors="replace").read()
+    ms = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
+    if ms:
+        url = ms[-1]
+
+api_key = os.environ.get("COLAB_API_KEY", "")
+mode = ""
+ctx = 0
+alive = False
+
+st_llm, _ = probe("http://127.0.0.1:11435/health")
+if st_llm == 200:
+    alive = True
+    mode = "qwen4"
+    st_m, body_m = probe("http://127.0.0.1:11435/v1/models", {"Authorization": f"Bearer {api_key}"})
+    if st_m == 200:
+        try:
+            jm = json.loads(body_m)
+            mid = (jm.get("data") or [{}])[0].get("id", "")
+            alias_map = {
+                "qwen4-35b-a3b": "qwen4",
+            }
+            if mid in alias_map:
+                mode = alias_map[mid]
+            elif mid.startswith("custom_"):
+                mode = mid
+        except Exception:
+            pass
+    try:
+        ps_out = subprocess.check_output(["pgrep", "-af", "llama-server"], text=True, timeout=2)
+        cm = re.search(r"(?:--ctx-size|-c)\s+(\d+)", ps_out)
+        if cm:
+            ctx = int(cm.group(1))
+    except Exception:
+        pass
+else:
+    st_ui, _ = probe("http://127.0.0.1:7860/")
+    if st_ui == 200:
+        alive = True
+        mode = "comfyui"
+        if os.path.exists("/content/comfy_runtime.json"):
+            try:
+                rt = json.load(open("/content/comfy_runtime.json", encoding="utf-8"))
+                fam = rt.get("model_family") or rt.get("mode") or ""
+                if fam in ("checkpoint", "custom_media") and rt.get("custom_id"):
+                    mode = rt["custom_id"]
+            except Exception:
+                pass
+
+print("METRICS_JSON=" + json.dumps(hw()), flush=True)
+launcher = {}
+try:
+    with open("/content/launcher_state.json", encoding="utf-8") as lf:
+        launcher = json.load(lf)
+    pid = int(launcher.get("pid") or 0)
+    launcher["pid_alive"] = bool(pid) and os.path.exists(f"/proc/{pid}")
+except Exception:
+    launcher = {}
+starting = False
+if launcher.get("status") == "running" and launcher.get("pid_alive"):
+    starting = True
+if not alive and not starting:
+    try:
+        ps = subprocess.check_output(["pgrep", "-af", "llama-server|ComfyUI/main\\.py|gradio_qwen_ui\\.py"], text=True, timeout=2)
+        lines = [ln for ln in ps.splitlines() if ln.strip() and "pgrep" not in ln]
+        if lines:
+            starting = True
+    except Exception:
+        pass
+# A launcher still running means whatever answers on the ports belongs to the PREVIOUS model
+if starting and launcher.get("status") == "running":
+    alive = False
+print("DISCOVER_JSON=" + json.dumps({"alive": alive, "starting": starting, "mode": mode, "url": url, "ctx": ctx,
+    "ts_url": ts_url("11435" if st_llm == 200 else "7860") if alive else "",
+    "launcher": {k: launcher.get(k) for k in ("status", "model", "msg", "pid_alive")}}), flush=True)
+"#);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogResponse {
+    pub models: Vec<AiModelOption>,
+    pub gpus: Vec<GpuOption>,
+    pub api_key: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialStateResponse {
+    pub snapshot: ServerSnapshot,
+    pub logs: Vec<String>,
+}
+
+struct RuntimeInternals {
+    snapshot: ServerSnapshot,
+    logs: Vec<String>,
+    active_assignment: Option<ColabAssignment>,
+    session_start_ms: Option<i64>,
+    session_start_balance: Option<f64>,
+    last_usage: UsageInfo,
+    cancel_start_tx: Option<watch::Sender<bool>>,
+    cancel_bg_tx: Option<watch::Sender<bool>>,
+}
+
+pub struct AppController {
+    data_dir: std::path::PathBuf,
+    workspace_dir: Mutex<std::path::PathBuf>,
+    auth: Arc<ColabAuth>,
+    api: Arc<ColabApiClient>,
+    jupyter: Arc<ColabJupyterClient>,
+    chat: Arc<LlmChatClient>,
+    inner: Arc<Mutex<RuntimeInternals>>,
+    gpu_active_flag: Arc<AtomicBool>,
+    allow_close_flag: Arc<AtomicBool>,
+    chat_state: Arc<std::sync::Mutex<crate::chat::ChatStreamState>>,
+    /// Second GPU session (e.g. images/video while the LLM keeps running): same code, own Colab runtime
+    is_media: bool,
+    peer: std::sync::OnceLock<std::sync::Weak<AppController>>,
+    media: std::sync::OnceLock<Arc<AppController>>,
+}
+
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder();
+    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
+        if let Ok(pem) = std::fs::read(ca_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    builder
+}
+
+pub fn compute_session_spent(
+    start_balance: Option<f64>,
+    current_balance: Option<f64>,
+    hourly_rate: Option<f64>,
+    elapsed_sec: i64,
+) -> f64 {
+    let measured = match (start_balance, current_balance) {
+        (Some(s), Some(cur)) => (s - cur).max(0.0),
+        _ => 0.0,
+    };
+    let estimated = hourly_rate.unwrap_or(0.0).max(0.0) * (elapsed_sec.max(0) as f64 / 3600.0);
+    measured.max(estimated)
+}
+
+impl AppController {
+    pub fn new(data_dir: std::path::PathBuf) -> Self {
+        storage::init_logging(&data_dir);
+        web_guidance::set_dir(&data_dir);
+        tailscale::set_dir(&data_dir);
+        catalog::init_api_key(&data_dir);
+        Self::new_slot(data_dir, None)
+    }
+
+    /// `shared` = the main controller: the media slot reuses its login, API client and chat engine
+    pub fn new_slot(data_dir: std::path::PathBuf, shared: Option<&AppController>) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let saved_ws = std::fs::read_to_string(data_dir.join("workspace_path.txt"))
+            .ok()
+            .map(|s| std::path::PathBuf::from(s.trim()))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| harness::default_workspace_dir(&data_dir));
+        let (auth, api, chat) = match shared {
+            Some(m) => (Arc::clone(&m.auth), Arc::clone(&m.api), Arc::clone(&m.chat)),
+            None => {
+                hub::init(&data_dir);
+                let auth = Arc::new(ColabAuth::new(data_dir.clone()));
+                let api = Arc::new(ColabApiClient::new(Arc::clone(&auth)));
+                (auth, api, Arc::new(LlmChatClient::new()))
+            }
+        };
+        let jupyter = Arc::new(ColabJupyterClient::new());
+        Self {
+            data_dir,
+            workspace_dir: Mutex::new(saved_ws),
+            auth,
+            api,
+            jupyter,
+            chat,
+            inner: Arc::new(Mutex::new(RuntimeInternals {
+                snapshot: ServerSnapshot::default(),
+                logs: Vec::new(),
+                active_assignment: None,
+                session_start_ms: None,
+                session_start_balance: None,
+                last_usage: UsageInfo::default(),
+                cancel_start_tx: None,
+                cancel_bg_tx: None,
+            })),
+            gpu_active_flag: Arc::new(AtomicBool::new(false)),
+            allow_close_flag: Arc::new(AtomicBool::new(false)),
+            chat_state: Arc::new(std::sync::Mutex::new(Default::default())),
+            is_media: shared.is_some(),
+            peer: std::sync::OnceLock::new(),
+            media: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The controller for a UI slot ("media" = second session)
+    pub fn slot(self: &Arc<Self>, slot: Option<&str>) -> Arc<AppController> {
+        match (slot, self.media.get()) {
+            (Some("media"), Some(m)) => Arc::clone(m),
+            _ => Arc::clone(self),
+        }
+    }
+
+    pub fn media_slot(&self) -> Option<Arc<AppController>> {
+        self.media.get().cloned()
+    }
+
+    fn media_ep_path(&self) -> std::path::PathBuf {
+        self.data_dir.join("media_session_endpoint.txt")
+    }
+
+    fn media_endpoint(&self) -> Option<String> {
+        std::fs::read_to_string(self.media_ep_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    fn set_media_endpoint(&self, ep: Option<&str>) {
+        match ep {
+            Some(e) => { let _ = std::fs::write(self.media_ep_path(), e); }
+            None => { let _ = std::fs::remove_file(self.media_ep_path()); }
+        }
+    }
+
+    async fn peer_active_endpoint(&self) -> Option<String> {
+        let peer = if self.is_media {
+            self.peer.get().and_then(|w| w.upgrade())
+        } else {
+            self.media_slot()
+        };
+        match peer {
+            Some(p) => p.inner.lock().await.active_assignment.as_ref().map(|a| a.endpoint.clone()),
+            None => None,
+        }
+    }
+
+    /// Colab runtimes that belong to THIS slot: the main session never sees (or stops) the media
+    /// session's runtime and vice versa.
+    async fn my_list(&self) -> Result<Vec<ColabAssignment>, String> {
+        let list = self.api.list_assignments().await.map_err(|e| e.to_string())?;
+        let media_ep = self.media_endpoint();
+        let own_ep = self.inner.lock().await.active_assignment.as_ref().map(|a| a.endpoint.clone());
+        let peer_ep = self.peer_active_endpoint().await;
+        if self.is_media {
+            Ok(list
+                .into_iter()
+                .filter(|a| {
+                    Some(&a.endpoint) != peer_ep.as_ref()
+                        && (media_ep.as_deref() == Some(a.endpoint.as_str())
+                            || own_ep.as_deref() == Some(a.endpoint.as_str()))
+                })
+                .collect())
+        } else {
+            Ok(list
+                .into_iter()
+                .filter(|a| Some(&a.endpoint) != media_ep.as_ref() && Some(&a.endpoint) != peer_ep.as_ref())
+                .collect())
+        }
+    }
+
+    async fn append_log(&self, app: &AppHandle, msg: impl Into<String>) {
+        let raw = msg.into();
+        let lvl = if raw.contains("Errore") || raw.contains("⚠") || raw.contains("fallito") || raw.contains("TERMINATO") {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        storage::log_event(lvl, if self.is_media { "media" } else { "server" }, &raw);
+        let now = chrono::Local::now().format("%H:%M:%S");
+        let line = format!("[{now}] {raw}");
+        {
+            let mut st = self.inner.lock().await;
+            st.logs.push(line.clone());
+            if st.logs.len() > 400 {
+                let excess = st.logs.len() - 400;
+                st.logs.drain(0..excess);
+            }
+        }
+        let _ = app.emit("log", if self.is_media { format!("[2ª sessione] {line}") } else { line });
+    }
+
+    async fn emit_snapshot(&self, app: &AppHandle) {
+        let snap = {
+            let st = self.inner.lock().await;
+            let active = st.snapshot.is_running || st.snapshot.is_starting || st.active_assignment.is_some();
+            self.gpu_active_flag.store(active, Ordering::SeqCst);
+            st.snapshot.clone()
+        };
+        let _ = app.emit(if self.is_media { "media-state-update" } else { "state-update" }, snap);
+    }
+
+    async fn stop_background_loops(&self) {
+        let mut st = self.inner.lock().await;
+        if let Some(tx) = st.cancel_bg_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Runs the lightweight discovery script on the GPU VM and returns its DISCOVER_JSON payload
+    /// (also stores fresh hardware metrics in the snapshot).
+    async fn discover_once(&self, asg: &ColabAssignment) -> Option<Value> {
+        let mut env = HashMap::new();
+        env.insert("COLAB_API_KEY".into(), api_key());
+        let found: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>> =
+            Arc::new(std::sync::Mutex::new((None, None)));
+        let found_cb = Arc::clone(&found);
+        let _ = self
+            .jupyter
+            .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_DISCOVER, &env, 20, move |line| {
+                for (marker, slot) in [("METRICS_JSON=", 0usize), ("DISCOVER_JSON=", 1usize)] {
+                    if let Some(pos) = line.find(marker) {
+                        if let Ok(j) = serde_json::from_str::<Value>(line[pos + marker.len()..].trim()) {
+                            let mut g = found_cb.lock().unwrap();
+                            if slot == 0 {
+                                g.0 = Some(j);
+                            } else {
+                                g.1 = Some(j);
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        let (metrics, disc) = found.lock().unwrap().clone();
+        if let Some(m) = metrics {
+            let mut st = self.inner.lock().await;
+            st.snapshot.metrics = parse_metrics_json(&m);
+        }
+        disc
+    }
+
+    async fn run_heartbeat(
+        &self,
+        app: &AppHandle,
+        asg: &ColabAssignment,
+        model: &AiModelOption,
+        down_streak: &std::sync::atomic::AtomicU32,
+        tunnel_fail_streak: &std::sync::atomic::AtomicU32,
+        force_cf: bool,
+    ) {
+        let (cur_url_pre, is_streaming) = {
+            let st = self.inner.lock().await;
+            (st.snapshot.active_url.clone(), st.snapshot.is_chat_streaming)
+        };
+        let mut need_cf_restart = force_cf || cur_url_pre.is_empty();
+        // a working Tailscale link must never be swapped for a Cloudflare one (nor mid-answer)
+        let mut cur_ok = is_streaming;
+        if !need_cf_restart && !is_streaming {
+            let reachable = if model.is_llm() {
+                self.api.probe_llm_models(&cur_url_pre).await
+            } else {
+                self.api.fetch_comfy_metrics(&cur_url_pre).await.is_some()
+            };
+            if reachable {
+                cur_ok = true;
+                tunnel_fail_streak.store(0, Ordering::SeqCst);
+            } else {
+                let fails = tunnel_fail_streak.fetch_add(1, Ordering::SeqCst) + 1;
+                // Wait for 3 consecutive failures (~75s > Cloudflare's 60s SOA negative-cache TTL)
+                // before rotating the tunnel so a transient spike never kills an active tunnel.
+                if fails >= 3 {
+                    need_cf_restart = true;
+                    tunnel_fail_streak.store(0, Ordering::SeqCst);
+                    self.append_log(
+                        app,
+                        format!("Tunnel Cloudflare non raggiungibile ({cur_url_pre}): riavvio automatico del tunnel in corso..."),
+                    )
+                    .await;
+                }
+            }
+        }
+        let mut env = heartbeat_env(model);
+        tailscale::add_env(&mut env, &asg.accelerator);
+        if need_cf_restart {
+            env.insert("FORCE_CF_RESTART".into(), "1".into());
+        }
+        let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines_cb = Arc::clone(&lines);
+        let res = self
+            .jupyter
+            .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &env, 75, move |l| {
+                lines_cb.lock().unwrap().push(l);
+            })
+            .await;
+        let lines = lines.lock().unwrap().clone();
+        if res.is_err() || !lines.iter().any(|l| l.trim() == "HEARTBEAT_OK") {
+            return; // transient Jupyter/WebSocket problem: never change state on partial output
+        }
+        // Results are only valid if nothing was switched/stopped meanwhile
+        let (still_same, cur_url) = {
+            let st = self.inner.lock().await;
+            (
+                st.snapshot.is_running
+                    && !st.snapshot.is_starting
+                    && st.snapshot.active_model_id == model.id
+                    && st.active_assignment.as_ref().map(|a| a.endpoint == asg.endpoint).unwrap_or(false),
+                st.snapshot.active_url.clone(),
+            )
+        };
+        if !still_same {
+            return;
+        }
+        for l in &lines {
+            if let Some(pos) = l.find("METRICS_JSON=") {
+                if !model.is_llm() {
+                    continue; // image/video metrics come from /colab-stats with live generation progress
+                }
+                if let Ok(j) = serde_json::from_str::<Value>(l[pos + "METRICS_JSON=".len()..].trim()) {
+                    self.inner.lock().await.snapshot.metrics = parse_metrics_json(&j);
+                }
+            }
+        }
+        for l in &lines {
+            if let Some(svc) = l.trim().strip_prefix("WATCHDOG_RESTARTED=") {
+                self.append_log(app, format!("♻ Watchdog: {} riavviato automaticamente su Colab dopo crash.", svc.trim())).await;
+            }
+        }
+        let backend_down = lines.iter().any(|l| l.trim() == "BACKEND_DOWN");
+        if backend_down {
+            let n = down_streak.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 2 {
+                {
+                    let mut st = self.inner.lock().await;
+                    st.snapshot.is_running = false;
+                    st.snapshot.badge_text = "● MODELLO TERMINATO SU GPU · PREMI AVVIA SERVER".into();
+                    st.snapshot.badge_style = BadgeStyle::Warn;
+                }
+                let what = if model.is_llm() { "Il server LLM (llama-server)" } else { "Il generatore ComfyUI/Gradio" };
+                self.append_log(
+                    app,
+                    format!("⚠ {what} si è arrestato sulla GPU Colab (possibile OOM). Premi AVVIA SERVER per riavviarlo senza perdere la GPU."),
+                )
+                .await;
+            }
+        } else {
+            down_streak.store(0, Ordering::SeqCst);
+        }
+        let cf_new = lines.iter().find_map(|l| {
+            let t = l.trim();
+            t.strip_prefix("NEW_URL=").or_else(|| t.strip_prefix("ALIVE_URL=")).map(|u| u.trim().to_string())
+        });
+        let ts_new = lines.iter().find_map(|l| l.trim().strip_prefix("TS_URL=").map(|u| u.trim().to_string()));
+        for l in &lines {
+            if let Some(m) = l.trim().strip_prefix("TS_LOG=") {
+                if let Some(u) = m.trim().strip_prefix("TS_LOGIN_URL=") {
+                    if tailscale::open_login(app, u) {
+                        self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                    }
+                } else {
+                    self.append_log(app, m.to_string()).await;
+                }
+            }
+            if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
+                if tailscale::open_login(app, u) {
+                    self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                }
+            }
+        }
+        let new_url = if tailscale::is_ts(&cur_url) && cur_ok {
+            None // Tailscale works: keep it
+        } else if let Some(t) = ts_new.filter(|t| *t != cur_url && !t.is_empty()) {
+            // Tailscale (re)connected and reachable from here: switch to it, else Cloudflare
+            let picked = tailscale::pick("", &t, model.is_llm()).await;
+            if picked.is_empty() { cf_new } else { Some(picked) }
+        } else {
+            cf_new
+        };
+        if let Some(u) = new_url.filter(|u| !u.is_empty() && *u != cur_url) {
+            {
+                let mut st = self.inner.lock().await;
+                st.snapshot.active_url = u.clone();
+                // keep the badge in step with the link in use
+                let base = st.snapshot.badge_text.trim_end_matches(" · Tailscale").to_string();
+                if base.contains(" ATTIVO · ") {
+                    st.snapshot.badge_text = format!("{base}{}", tailscale::label(&u));
+                }
+            }
+            if model.is_llm() {
+                let ctx = self.inner.lock().await.snapshot.active_ctx;
+                let mut hook_logs = Vec::new();
+                desktop_hooks::sync_local_desktop_harness(&u, &model, ctx, &mut |m| hook_logs.push(m));
+                for hl in hook_logs {
+                    self.append_log(app, hl).await;
+                }
+            }
+            self.append_log(
+                app,
+                if tailscale::is_ts(&u) {
+                    format!("Collegamento via Tailscale: {u}")
+                } else {
+                    format!("Tunnel Cloudflare aggiornato automaticamente: {u}")
+                },
+            )
+            .await;
+        }
+        self.emit_snapshot(app).await;
+    }
+
+    async fn refresh_usage_internal(&self, app: &AppHandle) -> Option<UsageInfo> {
+        if let Ok(usage) = self.api.get_usage().await {
+            let mut st = self.inner.lock().await;
+            st.last_usage = usage.clone();
+            st.snapshot.usage_summary = usage.summary_text();
+            st.snapshot.eligible_gpus = usage.eligible_gpus.clone();
+            st.snapshot.ineligible_gpus = usage.ineligible_gpus.clone();
+            if st.session_start_balance.is_none() && st.snapshot.is_running {
+                st.session_start_balance = usage.balance;
+            }
+            drop(st);
+            self.emit_snapshot(app).await;
+            return Some(usage);
+        }
+        None
+    }
+
+    pub fn spawn_idle_sync_watcher(self: &Arc<Self>, app: AppHandle) {
+        let ctrl = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6));
+            // Skip immediate tick 0 because init() calls refresh_status right away
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if !ctrl.auth.is_signed_in().await {
+                    continue;
+                }
+                let busy = {
+                    let st = ctrl.inner.lock().await;
+                    st.snapshot.is_running || st.snapshot.is_starting || st.snapshot.is_stopping
+                };
+                if busy {
+                    continue;
+                }
+                ctrl.sync_from_colab_once(&app, true).await;
+            }
+        });
+    }
+
+    async fn sync_from_colab_once(self: &Arc<Self>, app: &AppHandle, silent: bool) {
+        if !self.auth.is_signed_in().await {
+            if !silent {
+                let mut st = self.inner.lock().await;
+                st.snapshot.is_signed_in = false;
+                st.snapshot.badge_text = "● LOGIN GOOGLE RICHIESTO".into();
+                st.snapshot.badge_style = BadgeStyle::Warn;
+                drop(st);
+                self.emit_snapshot(app).await;
+            }
+            return;
+        }
+
+        if self.is_media && self.media_endpoint().is_none() {
+            return; // no second session started from this app
+        }
+        if !silent {
+            self.refresh_usage_internal(app).await;
+        }
+
+        match self.my_list().await {
+            Ok(list) => {
+                if let Some(asg) = list.first().cloned() {
+                    let hw = format!("{} ({})", asg.accelerator, asg.shape);
+                    let (should_discover, was_known) = {
+                        let mut st = self.inner.lock().await;
+                        let known = st
+                            .active_assignment
+                            .as_ref()
+                            .map(|a| a.endpoint == asg.endpoint)
+                            .unwrap_or(false);
+                        st.active_assignment = Some(asg.clone());
+                        st.snapshot.active_endpoint = asg.endpoint.clone();
+                        st.snapshot.active_hardware = hw.clone();
+                        if !st.snapshot.is_running && !st.snapshot.is_starting {
+                            if !known {
+                                st.snapshot.badge_text = format!("● GPU ATTIVA: {hw} · RILEVAMENTO SERVIZIO...");
+                                st.snapshot.badge_style = BadgeStyle::Warn;
+                            }
+                            st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                            (true, known)
+                        } else {
+                            (false, known)
+                        }
+                    };
+                    if !was_known {
+                        self.refresh_usage_internal(app).await;
+                        self.emit_snapshot(app).await;
+                    }
+
+                    if should_discover {
+                        if !was_known {
+                            self.append_log(
+                                app,
+                                format!("Rilevata GPU attiva su Colab ({hw}): sincronizzazione automatica..."),
+                            )
+                            .await;
+                        }
+                        let discovered = self.discover_once(&asg).await;
+                        self.emit_snapshot(app).await;
+                        // The user may have pressed AVVIA/SPEGNI while the remote discovery was running:
+                        // in that case its result describes the OLD state and must be discarded.
+                        let still_idle = {
+                            let st = self.inner.lock().await;
+                            !st.snapshot.is_running
+                                && !st.snapshot.is_starting
+                                && !st.snapshot.is_stopping
+                                && st.active_assignment.as_ref().map(|a| a.endpoint == asg.endpoint).unwrap_or(false)
+                        };
+                        if !still_idle {
+                            return;
+                        }
+                        if let Some(j) = discovered {
+                            let (alive, starting, mut url, mode_str, ctx) = parse_discover(&j);
+                            if alive {
+                                let ts = j.get("ts_url").and_then(|v| v.as_str()).unwrap_or("");
+                                url = tailscale::pick(&url, ts, model_by_id(&mode_str).is_llm()).await;
+                            }
+
+                            if alive && url.is_empty() {
+                                // Model is already loaded in VRAM, only cloudflared stopped (e.g. temporary 429):
+                                // reopen ONLY the tunnel without reloading the model or saying "nessun modello".
+                                let model = model_by_id(&mode_str);
+                                {
+                                    let mut st = self.inner.lock().await;
+                                    if st.snapshot.is_running || st.snapshot.is_starting || st.snapshot.is_stopping {
+                                        return;
+                                    }
+                                    st.snapshot.active_model_id = model.id.clone();
+                                    st.snapshot.selected_model_id = model.id.clone();
+                                    st.snapshot.active_ctx = ctx;
+                                    st.snapshot.badge_text = format!(
+                                        "● {} ATTIVO SU {} · RIAPERTURA TUNNEL...",
+                                        model.badge_tag, asg.accelerator
+                                    );
+                                    st.snapshot.badge_style = BadgeStyle::Warn;
+                                }
+                                if !silent || !was_known {
+                                    self.append_log(
+                                        app,
+                                        format!(
+                                            "Modello già caricato in VRAM ({}) su {hw}, ma il tunnel Cloudflare è chiuso: riapro solo il tunnel senza ricaricare il modello...",
+                                            model.badge_tag
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                self.emit_snapshot(app).await;
+
+                                let mut env = heartbeat_env(&model);
+                                tailscale::add_env(&mut env, &asg.accelerator);
+                                env.insert("FORCE_CF_RESTART".into(), "1".into());
+                                let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+                                let lines_cb = Arc::clone(&lines);
+                                let _ = self
+                                    .jupyter
+                                    .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &env, 75, move |l| {
+                                        lines_cb.lock().unwrap().push(l);
+                                    })
+                                    .await;
+                                let out_lines = lines.lock().unwrap().clone();
+                                for l in &out_lines {
+                                    if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
+                                        if tailscale::open_login(app, u) {
+                                            self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                                        }
+                                    }
+                                }
+                                let ts_new = out_lines.iter().find_map(|l| l.trim().strip_prefix("TS_URL=").map(|u| u.trim().to_string()));
+                                let ts_pick = match ts_new {
+                                    Some(t) => tailscale::pick("", &t, model.is_llm()).await,
+                                    None => String::new(),
+                                };
+                                if !ts_pick.is_empty() {
+                                    url = ts_pick;
+                                } else if let Some(new_u) = out_lines.iter().find_map(|l| {
+                                    let t = l.trim();
+                                    t.strip_prefix("NEW_URL=")
+                                        .or_else(|| t.strip_prefix("ALIVE_URL="))
+                                        .map(|u| u.trim().to_string())
+                                        .filter(|u| !u.is_empty())
+                                }) {
+                                    url = new_u;
+                                } else {
+                                    let is_429 = out_lines.iter().any(|l| l.contains("CF_RATE_LIMIT=429"));
+                                    let retry_in = out_lines
+                                        .iter()
+                                        .find_map(|l| l.trim().strip_prefix("CF_RETRY_IN=").and_then(|v| v.trim().parse::<u64>().ok()))
+                                        .unwrap_or(30);
+                                    {
+                                        let mut st = self.inner.lock().await;
+                                        if !st.snapshot.is_running && !st.snapshot.is_starting {
+                                            st.snapshot.badge_text = if is_429 {
+                                                format!(
+                                                    "● {} ATTIVO SU {} · CLOUDFLARE LIMITA I TUNNEL, RIPROVO TRA {}S...",
+                                                    model.badge_tag, asg.accelerator, retry_in
+                                                )
+                                            } else {
+                                                format!(
+                                                    "● {} ATTIVO SU {} · TUNNEL IN RIPRISTINO...",
+                                                    model.badge_tag, asg.accelerator
+                                                )
+                                            };
+                                            st.snapshot.badge_style = BadgeStyle::Warn;
+                                        }
+                                    }
+                                    if !silent || !was_known {
+                                        self.append_log(
+                                            app,
+                                            if is_429 {
+                                                format!("Modello {} ancora carico in VRAM, ma Cloudflare sta limitando temporaneamente i nuovi tunnel (HTTP 429): aspetto {retry_in}s prima di riprovare (ogni tentativo anticipato allunga il blocco). Il modello resta caricato.", model.badge_tag)
+                                            } else {
+                                                format!("Modello {} ancora carico in VRAM, in attesa che il tunnel Cloudflare si riapra...", model.badge_tag)
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    self.emit_snapshot(app).await;
+                                    return;
+                                }
+                            }
+
+                            if alive && !url.is_empty() {
+                                let model = model_by_id(&mode_str);
+                                {
+                                    let mut st = self.inner.lock().await;
+                                    if st.snapshot.is_running || st.snapshot.is_starting || st.snapshot.is_stopping {
+                                        return;
+                                    }
+                                    st.snapshot.is_running = true;
+                                    st.snapshot.active_model_id = model.id.clone();
+                                    st.snapshot.selected_model_id = model.id.clone();
+                                    st.snapshot.active_url = url.clone();
+                                    st.snapshot.active_ctx = ctx;
+                                    if st.session_start_ms.is_none() {
+                                        st.session_start_ms = Some(chrono::Utc::now().timestamp_millis());
+                                    }
+                                    let ctx_str = if ctx > 0 {
+                                        format!(" · {}k ctx", ctx / 1024)
+                                    } else {
+                                        String::new()
+                                    };
+                                    st.snapshot.badge_text = format!(
+                                        "● {} ATTIVO · {}{}{}",
+                                        model.badge_tag, asg.accelerator, ctx_str, tailscale::label(&url)
+                                    );
+                                    st.snapshot.badge_style = BadgeStyle::Running;
+                                }
+                                self.append_log(
+                                    app,
+                                    format!("Sessione agganciata automaticamente: {} su {url}", model.badge_tag),
+                                )
+                                .await;
+                                if model.is_llm() {
+                                    let mut hook_logs = Vec::new();
+                                    desktop_hooks::sync_local_desktop_harness(&url, &model, ctx, &mut |m| hook_logs.push(m));
+                                    for hl in hook_logs {
+                                        self.append_log(app, hl).await;
+                                    }
+                                }
+                                self.refresh_usage_internal(app).await;
+                                self.emit_snapshot(app).await;
+                                self.spawn_background_monitors(app.clone());
+                                return;
+                            }
+
+                            if starting {
+                                let launching = j
+                                    .get("launcher")
+                                    .and_then(|l| l.get("model"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!(" ({})", s.to_uppercase()))
+                                    .unwrap_or_default();
+                                {
+                                    let mut st = self.inner.lock().await;
+                                    if !st.snapshot.is_running && !st.snapshot.is_starting {
+                                        st.snapshot.badge_text = format!(
+                                            "● AVVIO MODELLO{launching} IN CORSO SU {}...",
+                                            asg.accelerator
+                                        );
+                                        st.snapshot.badge_style = BadgeStyle::Warn;
+                                    }
+                                }
+                                if !silent {
+                                    self.append_log(
+                                        app,
+                                        format!("Caricamento modello già in corso su {hw}: sincronizzazione automatica attiva..."),
+                                    )
+                                    .await;
+                                }
+                                self.emit_snapshot(app).await;
+                                return;
+                            }
+                        } else {
+                            // Transient discovery timeout: never misreport "no model loaded" when we couldn't inspect the VM.
+                            {
+                                let mut st = self.inner.lock().await;
+                                if !st.snapshot.is_running && !st.snapshot.is_starting {
+                                    st.snapshot.badge_text = format!("● GPU ATTIVA: {hw} · RILEVAMENTO SERVIZIO...");
+                                    st.snapshot.badge_style = BadgeStyle::Warn;
+                                }
+                            }
+                            if !silent {
+                                self.append_log(
+                                    app,
+                                    format!("GPU {hw} attiva ma controllo remoto temporaneamente occupato: riprovo automaticamente..."),
+                                )
+                                .await;
+                            }
+                            self.emit_snapshot(app).await;
+                            return;
+                        }
+
+                        {
+                            let mut st = self.inner.lock().await;
+                            if !st.snapshot.is_running && !st.snapshot.is_starting {
+                                st.snapshot.badge_text = format!("● GPU ATTIVA: {hw} · PREMI AVVIA SERVER");
+                                st.snapshot.badge_style = BadgeStyle::Warn;
+                            }
+                        }
+                        if !silent {
+                            self.append_log(
+                                app,
+                                format!("GPU {hw} attiva ma nessun modello è caricato: premi AVVIA SERVER per avviarlo."),
+                            )
+                            .await;
+                        }
+                        self.emit_snapshot(app).await;
+                    }
+                } else {
+                    let changed = {
+                        let mut st = self.inner.lock().await;
+                        if !st.snapshot.is_starting
+                            && (st.active_assignment.is_some() || st.snapshot.is_running || !silent)
+                        {
+                            st.active_assignment = None;
+                            if self.is_media {
+                                self.set_media_endpoint(None);
+                            }
+                            st.session_start_ms = None;
+                            st.session_start_balance = None;
+                            st.snapshot.is_running = false;
+                            st.snapshot.active_endpoint.clear();
+                            st.snapshot.active_hardware.clear();
+                            st.snapshot.active_url.clear();
+                            st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+                            st.snapshot.badge_style = BadgeStyle::Idle;
+                            st.snapshot.session_cost_text.clear();
+                            st.snapshot.metrics = HardwareMetrics {
+                                gen_stage: "In attesa".into(),
+                                ..Default::default()
+                            };
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.emit_snapshot(app).await;
+                    }
+                }
+            }
+            Err(e) => {
+                if !silent {
+                    self.append_log(app, format!("Controllo stato Colab fallito: {e}")).await;
+                }
+            }
+        }
+    }
+
+    async fn update_session_cost_internal(&self, app: &AppHandle) {
+        let mut changed = false;
+        {
+            let mut st = self.inner.lock().await;
+            if let Some(start_ms) = st.session_start_ms {
+                let elapsed_sec = ((chrono::Utc::now().timestamp_millis() - start_ms) / 1000).max(0);
+                let mins = elapsed_sec / 60;
+                let secs = elapsed_sec % 60;
+                let spent = compute_session_spent(
+                    st.session_start_balance,
+                    st.last_usage.balance,
+                    st.last_usage.rate,
+                    elapsed_sec,
+                );
+                st.snapshot.session_cost_text = format!("Sessione: {mins:02}m {secs:02}s · ~{spent:.3} unità");
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit_snapshot(app).await;
+        }
+    }
+
+    fn spawn_background_monitors(self: &Arc<Self>, app: AppHandle) {
+        let ctrl = Arc::clone(self);
+        tokio::spawn(async move {
+            let (tx, mut rx) = watch::channel(false);
+            {
+                let mut st = ctrl.inner.lock().await;
+                if let Some(old) = st.cancel_bg_tx.take() {
+                    let _ = old.send(true);
+                }
+                st.cancel_bg_tx = Some(tx);
+            }
+
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let hb_in_flight = Arc::new(AtomicBool::new(false));
+            let hb_down_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let hb_tunnel_fails = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut idle_secs: u64 = 0;
+            let mut idle_warned = false;
+
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        tick_count += 1;
+                        let (is_running, is_image, is_streaming, gpu_util, gen_active, url, assignment, model_id) = {
+                            let st = ctrl.inner.lock().await;
+                            let m = model_by_id(&st.snapshot.active_model_id);
+                            (
+                                st.snapshot.is_running,
+                                m.is_image_or_video(),
+                                st.snapshot.is_chat_streaming,
+                                st.snapshot.metrics.gpu_util,
+                                st.snapshot.metrics.gen_active,
+                                st.snapshot.active_url.clone(),
+                                st.active_assignment.clone(),
+                                st.snapshot.active_model_id.clone(),
+                            )
+                        };
+
+                        if !is_running {
+                            break;
+                        }
+
+                        // Track real GPU/chat/media activity for optional idle credit-saver auto-shutdown
+                        let active_now = is_streaming
+                            || gen_active
+                            || gpu_util.unwrap_or(0) >= 8;
+                        if active_now {
+                            idle_secs = 0;
+                            idle_warned = false;
+                        } else {
+                            idle_secs += 1;
+                        }
+                        if tick_count % 15 == 0 {
+                            let limit_min = read_idle_shutdown_minutes(&ctrl.data_dir);
+                            if limit_min > 0 {
+                                let limit_s = limit_min * 60;
+                                if !idle_warned && limit_s > 120 && idle_secs >= limit_s - 120 && idle_secs < limit_s {
+                                    idle_warned = true;
+                                    let msg = format!("Inattività GPU: spegnimento automatico tra 2 minuti (limite {limit_min} min) per risparmiare crediti Colab.");
+                                    ctrl.append_log(&app, msg.clone()).await;
+                                    storage::notify_desktop("Colab AI Server · Inattività", &msg);
+                                } else if idle_secs >= limit_s {
+                                    if let Some(ref asg) = assignment {
+                                        let msg = format!("GPU inattiva da {limit_min} minuti: spegnimento automatico per risparmiare crediti Colab.");
+                                        ctrl.append_log(&app, msg.clone()).await;
+                                        storage::notify_desktop("Colab AI Server · GPU spenta", &msg);
+                                        let _ = ctrl.api.unassign(&asg.endpoint).await;
+                                        {
+                                            let mut st = ctrl.inner.lock().await;
+                                            st.active_assignment = None;
+                                            if ctrl.is_media { ctrl.set_media_endpoint(None); }
+                                            st.session_start_ms = None;
+                                            st.session_start_balance = None;
+                                            st.snapshot.is_running = false;
+                                            st.snapshot.active_url.clear();
+                                            st.snapshot.active_endpoint.clear();
+                                            st.snapshot.active_hardware.clear();
+                                            st.snapshot.active_ctx = 0;
+                                            st.snapshot.session_cost_text.clear();
+                                            st.snapshot.badge_text = "● SERVER SPENTO (inattività · 0 crediti/hr)".into();
+                                            st.snapshot.badge_style = BadgeStyle::Idle;
+                                            st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                                            st.snapshot.metrics = HardwareMetrics { gen_stage: "In attesa".into(), ..Default::default() };
+                                        }
+                                        ctrl.refresh_usage_internal(&app).await;
+                                        ctrl.emit_snapshot(&app).await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Every 1s: session cost timer
+                        ctrl.update_session_cost_internal(&app).await;
+
+                        // Every 1s for Image/Video: live /colab-stats HTTP telemetry
+                        if is_image && !url.is_empty() {
+                            if let Some(metrics) = ctrl.api.fetch_comfy_metrics(&url).await {
+                                {
+                                    let mut st = ctrl.inner.lock().await;
+                                    st.snapshot.metrics = metrics;
+                                }
+                                ctrl.emit_snapshot(&app).await;
+                            }
+                        }
+
+                        // Every 25s: Colab usage + detect remote shutdown + LLM heartbeat
+                        if tick_count % 25 == 0 {
+                            let mut slot_gone = false;
+                            if let Some(u) = ctrl.refresh_usage_internal(&app).await {
+                                if u.active_assignments == Some(0) {
+                                    slot_gone = true;
+                                }
+                            }
+                            if !slot_gone {
+                                if let Some(ref asg) = assignment {
+                                    if let Ok(list) = ctrl.api.list_assignments().await {
+                                        if !list.iter().any(|a| a.endpoint == asg.endpoint) {
+                                            slot_gone = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if slot_gone {
+                                // GPU was shut down from another device (PC/Android)
+                                {
+                                    let mut st = ctrl.inner.lock().await;
+                                    st.active_assignment = None;
+                                    if ctrl.is_media {
+                                        ctrl.set_media_endpoint(None);
+                                    }
+                                    st.session_start_ms = None;
+                                    st.session_start_balance = None;
+                                    st.snapshot.is_running = false;
+                                    st.snapshot.active_url.clear();
+                                    st.snapshot.active_endpoint.clear();
+                                    st.snapshot.active_hardware.clear();
+                                    st.snapshot.active_ctx = 0;
+                                    st.snapshot.session_cost_text.clear();
+                                    st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+                                    st.snapshot.badge_style = BadgeStyle::Idle;
+                                    st.snapshot.metrics = HardwareMetrics {
+                                        gen_stage: "In attesa".into(),
+                                        ..Default::default()
+                                    };
+                                }
+                                ctrl.append_log(&app, "GPU spenta da un altro dispositivo. Stato aggiornato.").await;
+                                ctrl.emit_snapshot(&app).await;
+                                break;
+                            }
+                            // Heartbeat on the VM (LLM and image/video): detects a crashed backend and a dead
+                            // Cloudflare tunnel (and restarts it). Runs in its own task so the 1 s loop
+                            // (session cost, live generation metrics) never stalls behind Jupyter.
+                            if let Some(asg) = assignment {
+                                if !hb_in_flight.swap(true, Ordering::SeqCst) {
+                                    let ctrl_hb = Arc::clone(&ctrl);
+                                    let app_hb = app.clone();
+                                    let flag = Arc::clone(&hb_in_flight);
+                                    let down_streak = Arc::clone(&hb_down_streak);
+                                    let tunnel_fails = Arc::clone(&hb_tunnel_fails);
+                                    let model_hb = model_by_id(&model_id);
+                                    tokio::spawn(async move {
+                                        ctrl_hb.run_heartbeat(&app_hb, &asg, &model_hb, &down_streak, &tunnel_fails, false).await;
+                                        flag.store(false, Ordering::SeqCst);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn get_catalog() -> CatalogResponse {
+    CatalogResponse {
+        models: all_models(),
+        gpus: all_gpus(),
+        api_key: api_key(),
+    }
+}
+
+#[tauri::command]
+async fn get_initial_state(ctrl: State<'_, Arc<AppController>>) -> Result<InitialStateResponse, String> {
+    let signed_in = ctrl.auth.is_signed_in().await;
+    let has_civitai = !ctrl.auth.get_civitai_token().await.is_empty();
+    let has_hf = !ctrl.auth.get_hf_token().await.is_empty();
+    let has_dsh = desktop_hooks::has_dsh_installed();
+    let mut st = ctrl.inner.lock().await;
+    st.snapshot.is_signed_in = signed_in;
+    st.snapshot.has_civitai_token = has_civitai;
+    st.snapshot.has_hf_token = has_hf;
+    st.snapshot.has_dsh = has_dsh;
+    if !signed_in && !st.snapshot.is_running && !st.snapshot.is_starting {
+        st.snapshot.badge_text = "● LOGIN GOOGLE RICHIESTO".into();
+        st.snapshot.badge_style = BadgeStyle::Warn;
+    }
+    Ok(InitialStateResponse {
+        snapshot: st.snapshot.clone(),
+        logs: st.logs.clone(),
+    })
+}
+
+#[tauri::command]
+async fn set_selected_model(
+    model_id: String,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.selected_model_id = model_id;
+    }
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_selected_gpu(
+    index: usize,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.selected_gpu_index = index.min(all_gpus().len().saturating_sub(1));
+    }
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_reasoning_effort(
+    effort: String,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.reasoning_effort = effort;
+    }
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_hf_token(token: String, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.auth.set_hf_token(token).await;
+    let has = !ctrl.auth.get_hf_token().await.is_empty();
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.has_hf_token = has;
+    }
+    ctrl.append_log(&app, if has { "Token Hugging Face salvato." } else { "Token Hugging Face rimosso." }).await;
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_search_api_key(key: String, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<bool, String> {
+    ctrl.auth.set_search_api_key(key).await;
+    let has = !ctrl.auth.get_search_api_key().await.is_empty();
+    ctrl.append_log(&app, if has { "Chiave Brave Search salvata: la chat usa la ricerca ufficiale." } else { "Chiave Brave Search rimossa: la chat usa le fonti gratuite." }).await;
+    Ok(has)
+}
+
+#[tauri::command]
+async fn has_search_api_key(ctrl: State<'_, Arc<AppController>>) -> Result<bool, String> {
+    Ok(!ctrl.auth.get_search_api_key().await.is_empty())
+}
+
+#[tauri::command]
+async fn set_civitai_token(
+    token: String,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    ctrl.auth.set_civitai_token(token).await;
+    let has = !ctrl.auth.get_civitai_token().await.is_empty();
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.has_civitai_token = has;
+    }
+    ctrl.append_log(&app, if has { "Token CivitAI salvato." } else { "Token CivitAI rimosso." }).await;
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_oauth(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    Ok(ctrl.auth.build_auth_url().await)
+}
+
+#[tauri::command]
+async fn finish_oauth(
+    code: String,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    ctrl.auth.exchange_auth_code(&code).await?;
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.is_signed_in = true;
+    }
+    ctrl.append_log(&app, "Accesso Google Colab completato!").await;
+    refresh_status(app, ctrl).await
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.auth.sign_out().await;
+    ctrl.stop_background_loops().await;
+    ctrl.jupyter.cancel_active().await;
+    if let Some(m) = ctrl.media_slot() {
+        m.stop_background_loops().await;
+        m.jupyter.cancel_active().await;
+        m.set_media_endpoint(None);
+        {
+            let mut st = m.inner.lock().await;
+            if let Some(tx) = st.cancel_start_tx.take() {
+                let _ = tx.send(true);
+            }
+            st.snapshot.is_signed_in = false;
+            st.snapshot.is_running = false;
+            st.snapshot.is_starting = false;
+            st.snapshot.is_stopping = false;
+            st.snapshot.active_url.clear();
+            st.snapshot.active_endpoint.clear();
+            st.snapshot.active_hardware.clear();
+            st.snapshot.session_cost_text.clear();
+            st.snapshot.badge_text = "Spenta".into();
+            st.snapshot.badge_style = BadgeStyle::Idle;
+            st.active_assignment = None;
+        }
+        m.emit_snapshot(&app).await;
+    }
+    {
+        let mut st = ctrl.inner.lock().await;
+        if let Some(tx) = st.cancel_start_tx.take() {
+            let _ = tx.send(true);
+        }
+        st.snapshot.is_starting = false;
+        st.snapshot.is_stopping = false;
+        st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+        st.snapshot.session_cost_text.clear();
+        st.session_start_ms = None;
+        st.session_start_balance = None;
+        st.snapshot.is_signed_in = false;
+        st.snapshot.is_running = false;
+        st.snapshot.active_url.clear();
+        st.snapshot.active_endpoint.clear();
+        st.snapshot.active_hardware.clear();
+        st.snapshot.badge_text = "● LOGIN GOOGLE RICHIESTO".into();
+        st.snapshot.badge_style = BadgeStyle::Warn;
+        st.snapshot.usage_summary = "N/D".into();
+        st.active_assignment = None;
+    }
+    ctrl.append_log(&app, "Disconnesso dall'account Google.").await;
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+/// Release channel shown in the app and in the file names ("alpha 1.0.0"); the number is the Cargo version.
+pub const RELEASE_CHANNEL: &str = "alpha";
+
+#[tauri::command]
+fn app_version() -> String {
+    format!("{RELEASE_CHANNEL} {}", env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command]
+async fn refresh_status(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.sync_from_colab_once(&app, false).await;
+    Ok(())
+}
+
+/// Environment variables + script for the remote Colab launcher of `model`.
+/// Shared by the app and by the live test tool so both run exactly the same remote code.
+/// Private Hugging Face repo holding llama.cpp builds with native kernels for T4 (sm_75) and A100 (sm_80):
+/// the official release only ships PTX for them, which the driver recompiles on every new VM (~6 min on T4).
+/// Last configuration that started fine, per "<GPU>|<model>" (launch_hints.json in the app data dir).
+fn launch_hint_get(dir: &std::path::Path, key: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("launch_hints.json")).ok()?).ok()?;
+    v.get(key).cloned()
+}
+
+fn launch_hint_put(dir: &std::path::Path, key: &str, mut hint: Value) {
+    hint["updatedAt"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
+    let p = dir.join("launch_hints.json");
+    let mut v: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Object(Default::default()));
+    if let Some(o) = v.as_object_mut() {
+        o.insert(key.to_string(), hint);
+    }
+    let _ = std::fs::write(p, v.to_string());
+}
+
+pub const PREBUILT_LLAMA_REPO: &str = "SickoZack/colab-ai-llamacpp";
+
+pub fn remote_launch_spec(
+    model: &AiModelOption,
+    civitai_tok: &str,
+    hf_tok: &str,
+) -> (HashMap<String, String>, &'static str) {
+    let mut env_vars = HashMap::new();
+    env_vars.insert("COLAB_API_KEY".into(), api_key());
+    if model.is_llm() {
+        env_vars.insert("PREBUILT_LLAMA_REPO".into(), PREBUILT_LLAMA_REPO.into());
+        env_vars.insert("HF_TOKEN".into(), hf_tok.to_string());
+        env_vars.insert("LLM_MODEL".into(), model.id.clone());
+        env_vars.insert("COLAB_LLM_MODE".into(), model.id.clone());
+        // models added from the model browser: repo + quantizations, the VM picks and tunes by itself
+        env_vars.insert(
+            "CUSTOM_LLM".into(),
+            hub::custom_spec(&model.id).map(|m| hub::launch_json(&m)).unwrap_or_default(),
+        );
+        // Never let a stale image-model selection from a previous run leak into this kernel
+        env_vars.insert("COLAB_IMAGE_MODEL".into(), String::new());
+        (env_vars, SCRIPT_REMOTE_START)
+    } else {
+        env_vars.insert("COLAB_IMAGE_MODEL".into(), model.image_model_env.clone());
+        env_vars.insert("CIVITAI_TOKEN".into(), civitai_tok.to_string());
+        env_vars.insert("HF_TOKEN".into(), hf_tok.to_string());
+        // legacy single-file checkpoint image models
+        env_vars.insert(
+            "CHECKPOINT_SPEC".into(),
+            hub::custom_spec(&model.id)
+                .filter(|m| m.kind == "image" && model.image_model_env == "checkpoint")
+                .map(|m| hub::checkpoint_json(&m))
+                .unwrap_or_default(),
+        );
+        // universal image & video models (HF safetensors / GGUF / Diffusers / CivitAI)
+        env_vars.insert(
+            "CUSTOM_MEDIA_SPEC".into(),
+            hub::custom_spec(&model.id)
+                .filter(|m| m.kind == "image" || m.kind == "video")
+                .map(|m| hub::custom_media_json(&m))
+                .unwrap_or_default(),
+        );
+        (env_vars, SCRIPT_REMOTE_COMFYUI)
+    }
+}
+
+/// Remote scripts, exposed for the live test tool (examples/live_probe.rs).
+pub fn remote_scripts() -> (&'static str, &'static str) {
+    (SCRIPT_REMOTE_DISCOVER, SCRIPT_REMOTE_HEARTBEAT)
+}
+
+pub fn heartbeat_env(model: &AiModelOption) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("COLAB_API_KEY".into(), api_key());
+    env.insert(
+        "SERVICE_MODE".into(),
+        if model.is_llm() { "llm".into() } else { "ui".into() },
+    );
+    env.insert("FORCE_CF_RESTART".into(), "0".into());
+    env
+}
+
+/// Parses the `DISCOVER_JSON=` payload printed by SCRIPT_REMOTE_DISCOVER.
+pub fn parse_discover(j: &Value) -> (bool, bool, String, String, i64) {
+    (
+        j.get("alive").and_then(|v| v.as_bool()).unwrap_or(false),
+        j.get("starting").and_then(|v| v.as_bool()).unwrap_or(false),
+        j.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        j.get("mode").and_then(|v| v.as_str()).unwrap_or("qwen4").to_string(),
+        j.get("ctx").and_then(|v| v.as_i64()).unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+async fn start_or_switch_server(
+    model_id: Option<String>,
+    gpu_index: Option<usize>,
+    slot: Option<String>,
+    app: AppHandle,
+    ctrl_main: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    let ctrl_state: Arc<AppController> = ctrl_main.slot(slot.as_deref());
+    if !ctrl_state.auth.is_signed_in().await {
+        return Err("Effettua prima il login con Google.".into());
+    }
+
+    let (selected_model_id, selected_gpu_idx, already_starting, existing_asg) = {
+        let mut st = ctrl_state.inner.lock().await;
+        // The UI sends what the user actually sees in the selectors: it always wins over the
+        // snapshot, which can be stale (1 Hz metric snapshots raced the dropdown change).
+        if let Some(mid) = model_id.filter(|m| all_models().iter().any(|x| &x.id == m)) {
+            st.snapshot.selected_model_id = mid;
+        }
+        if let Some(gi) = gpu_index {
+            st.snapshot.selected_gpu_index = gi.min(all_gpus().len().saturating_sub(1));
+        }
+        (
+            st.snapshot.selected_model_id.clone(),
+            st.snapshot.selected_gpu_index,
+            st.snapshot.is_starting || st.snapshot.is_stopping,
+            st.active_assignment.clone(),
+        )
+    };
+    if already_starting {
+        return Err("Avvio o spegnimento già in corso.".into());
+    }
+
+    let model = model_by_id(&selected_model_id);
+    // A LoRA / Mac-only file added as an image/video model would only fail on the GPU: say it before paying for one
+    if model.id.starts_with(hub::IMAGE_ID_PREFIX) || model.id.starts_with(hub::VIDEO_ID_PREFIX) {
+        hub::check_media_models(&ctrl_state).await;
+        if let Some(p) = hub::media_problem(&model.id) {
+            return Err(format!("{p} (scheda Modelli → I miei modelli)"));
+        }
+    }
+    let civitai_tok = ctrl_state.auth.get_civitai_token().await;
+    if model.requires_civitai && civitai_tok.is_empty() {
+        return Err("Questo modello richiede un token CivitAI. Impostalo dal pulsante CivitAI.".into());
+    }
+
+    // Stop any running background monitors / heartbeats BEFORE switching or starting,
+    // so they never race or block the Jupyter kernel while the new model boots!
+    ctrl_state.stop_background_loops().await;
+    ctrl_state.jupyter.cancel_active().await;
+
+    let ctrl = Arc::clone(&ctrl_state);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.cancel_start_tx = Some(cancel_tx);
+        st.snapshot.is_starting = true;
+        st.snapshot.is_running = false;
+        st.snapshot.is_stopping = false;
+        st.snapshot.active_url.clear();
+        st.snapshot.badge_text = if existing_asg.is_some() {
+            format!("● CAMBIO MODELLO → {}...", model.badge_tag)
+        } else {
+            "● RICHIESTA GPU COLAB...".into()
+        };
+        st.snapshot.badge_style = BadgeStyle::Warn;
+        st.snapshot.stop_btn_label = "ANNULLA AVVIO".into();
+    }
+    ctrl.emit_snapshot(&app).await;
+
+    tokio::spawn(async move {
+        let result: Result<(), String> = async {
+            // 1. Obtain or reuse GPU assignment (always refreshing proxy_token from Colab!)
+            let mut reused_existing_gpu = false;
+            let assignment = if let Some(asg) = existing_asg {
+                // Refresh from list_assignments so proxy_token is NEVER stale/expired
+                let refreshed = ctrl
+                    .api
+                    .list_assignments()
+                    .await
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|a| a.endpoint == asg.endpoint)
+                    });
+                let active_asg = match refreshed {
+                    Some(fresh) => fresh,
+                    None => {
+                        ctrl.append_log(
+                            &app,
+                            "La sessione GPU precedente non risulta più attiva su Colab: uso quella esistente o ne richiedo una nuova...",
+                        )
+                        .await;
+                        asg
+                    }
+                };
+                if model.gpu_incompatible(&active_asg.accelerator) {
+                    return Err(format!(
+                        "{} non entra nella GPU {} attuale. Spegni il server e richiedi una GPU più grande.",
+                        model.badge_tag,
+                        active_asg.accelerator
+                    ));
+                }
+                ctrl.append_log(
+                    &app,
+                    format!(
+                        "Riutilizzo GPU attiva {} ({}) per cambio modello in-place → {}...",
+                        active_asg.accelerator, active_asg.shape, model.badge_tag
+                    ),
+                )
+                .await;
+                reused_existing_gpu = true;
+                active_asg
+            } else {
+                // Check if Colab already has an active assignment
+                let current_list = if ctrl.is_media { vec![] } else { ctrl.my_list().await.unwrap_or_default() };
+                if let Some(first) = current_list.first().cloned() {
+                    if model.gpu_incompatible(&first.accelerator) {
+                        return Err(format!("È già attiva una {} su Colab, incompatibile con questo modello. Spegni prima il server.", first.accelerator));
+                    }
+                    ctrl.append_log(
+                        &app,
+                        format!("Trovata GPU già attiva su Colab: {} ({})", first.accelerator, first.shape),
+                    )
+                    .await;
+                    reused_existing_gpu = true;
+                    first
+                } else {
+                    let gpus_list = all_gpus();
+                    let gpu_opt = gpus_list.get(selected_gpu_idx).cloned().unwrap_or_else(|| gpus_list[0].clone());
+                    let mut candidates: Vec<String> = gpu_opt.gpus;
+                    if model.no_t4 || !model.excluded_gpus.is_empty() {
+                        candidates.retain(|g| !model.gpu_incompatible(g));
+                        if candidates.is_empty() {
+                            return Err("Questo modello non entra nella GPU scelta. Seleziona Auto o una GPU più grande.".into());
+                        }
+                    }
+
+                    // Check plan eligibility via ccu-info: block single unavailable GPU, filter Auto modes
+                    let eligible = ctrl
+                        .refresh_usage_internal(&app)
+                        .await
+                        .map(|u| u.eligible_gpus)
+                        .unwrap_or_default();
+                    if !eligible.is_empty() {
+                        let filtered: Vec<String> = candidates
+                            .iter()
+                            .filter(|g| eligible.iter().any(|e| e.eq_ignore_ascii_case(g)))
+                            .cloned()
+                            .collect();
+                        if filtered.is_empty() {
+                            return Err(format!(
+                                "La GPU {} non è disponibile nel tuo piano Colab attuale (abilitate: {}).",
+                                candidates.join("/"),
+                                eligible.join(", ")
+                            ));
+                        }
+                        if candidates.len() > 1 && filtered.len() < candidates.len() {
+                            ctrl.append_log(
+                                &app,
+                                format!("GPU abilitate sul tuo account: {}", filtered.join(" → ")),
+                            )
+                            .await;
+                        }
+                        candidates = filtered;
+                    }
+
+                    let is_parallel = gpu_opt.parallel;
+                    let preexisting_eps: std::collections::HashSet<String> = ctrl
+                        .api
+                        .list_assignments()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| a.endpoint)
+                        .collect();
+                    let mut attempt: u32 = 0;
+
+                    let (assignment, used_parallel) = loop {
+                        if *cancel_rx.borrow() {
+                            return Err("Avvio annullato dall'utente.".into());
+                        }
+                        attempt += 1;
+
+                        // Reconcile on retries: check if a slow-booting GPU from a previous attempt (or another device) is now active!
+                        if attempt > 1 {
+                            let candidates_now = if ctrl.is_media {
+                                let peer_ep = ctrl.peer_active_endpoint().await;
+                                ctrl.api
+                                    .list_assignments()
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|a| !preexisting_eps.contains(&a.endpoint) && Some(&a.endpoint) != peer_ep.as_ref())
+                                    .collect()
+                            } else {
+                                ctrl.my_list().await.unwrap_or_default()
+                            };
+                            if let Some(first) = candidates_now.into_iter().next() {
+                                if !model.gpu_incompatible(&first.accelerator) {
+                                    ctrl.append_log(
+                                        &app,
+                                        format!(
+                                            "GPU {} ({}) ora attiva su Colab! Aggancio immediato.",
+                                            first.accelerator, first.shape
+                                        ),
+                                    )
+                                    .await;
+                                    break (first, is_parallel);
+                                }
+                            }
+                        }
+
+                        let mut acquired: Option<ColabAssignment> = None;
+
+                        if is_parallel {
+                            ctrl.append_log(
+                                &app,
+                                format!(
+                                    "Richiesta parallela ({}) [tentativo #{attempt}]...",
+                                    candidates.join(", ")
+                                ),
+                            )
+                            .await;
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (idx, gpu) in candidates.clone().into_iter().enumerate() {
+                                let api_c = Arc::clone(&ctrl.api);
+                                join_set.spawn(async move {
+                                    // Tiny 250ms stagger avoids Colab per-user mutex collision while still running in parallel
+                                    if idx > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 250)).await;
+                                    }
+                                    match api_c.assign_gpu(&gpu, true).await {
+                                        Ok(asg) => Ok(asg),
+                                        Err(e) => {
+                                            if colab_api::should_send_high_mem_param(&gpu, true) && e.code != 412 {
+                                                api_c.assign_gpu(&gpu, false).await.map_err(|e2| (gpu, e2.to_string()))
+                                            } else {
+                                                Err((gpu, e.to_string()))
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            let mut winners: Vec<ColabAssignment> = Vec::new();
+                            let mut errs: Vec<String> = Vec::new();
+                            let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+                            loop {
+                                if let Some(dl) = grace_deadline {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep_until(dl) => {
+                                            // Already have a working GPU; stop waiting for slow 503s (e.g. G4)
+                                            join_set.abort_all();
+                                            break;
+                                        }
+                                        maybe = join_set.join_next() => {
+                                            match maybe {
+                                                None => break,
+                                                Some(Ok(Ok(asg))) => {
+                                                    winners.push(asg);
+                                                    // If we already got the top-ranked GPU, no need to wait
+                                                    if winners.iter().any(|w| gpu_rank(&w.accelerator) == 0) {
+                                                        join_set.abort_all();
+                                                        break;
+                                                    }
+                                                }
+                                                Some(Ok(Err((g, e)))) => errs.push(format!("{g}: {e}")),
+                                                Some(Err(_)) => {}
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    match join_set.join_next().await {
+                                        None => break,
+                                        Some(Ok(Ok(asg))) => {
+                                            let is_top = gpu_rank(&asg.accelerator) == 0;
+                                            winners.push(asg);
+                                            if is_top {
+                                                join_set.abort_all();
+                                                break;
+                                            }
+                                            // Wait up to 3s for any stronger GPU to also finish, then go!
+                                            grace_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+                                        }
+                                        Some(Ok(Err((g, e)))) => errs.push(format!("{g}: {e}")),
+                                        Some(Err(_)) => {}
+                                    }
+                                }
+                            }
+                            if winners.is_empty() {
+                                // Check if one actually succeeded right as 412 triggered
+                                let recovered = if ctrl.is_media {
+                                    let peer_ep = ctrl.peer_active_endpoint().await;
+                                    ctrl.api
+                                        .list_assignments()
+                                        .await
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|a| !preexisting_eps.contains(&a.endpoint) && Some(&a.endpoint) != peer_ep.as_ref())
+                                        .collect()
+                                } else {
+                                    ctrl.my_list().await.unwrap_or_default()
+                                };
+                                for a in recovered {
+                                    if !model.gpu_incompatible(&a.accelerator) {
+                                        winners.push(a);
+                                    }
+                                }
+                            }
+                            if winners.is_empty() && !errs.is_empty() {
+                                ctrl.append_log(&app, format!("Tentativo #{attempt}: {}", errs.join(" | "))).await;
+                            }
+
+                            if !winners.is_empty() {
+                                winners.sort_by_key(|a| gpu_rank(&a.accelerator));
+                                let best = winners.remove(0);
+                                if !winners.is_empty() {
+                                    for extra in winners {
+                                        ctrl.append_log(
+                                            &app,
+                                            format!(
+                                                "Rilascio immediato GPU extra {} ({}) — tengo solo {}.",
+                                                extra.accelerator, extra.endpoint, best.accelerator
+                                            ),
+                                        )
+                                        .await;
+                                        let _ = ctrl.api.unassign(&extra.endpoint).await;
+                                    }
+                                }
+                                acquired = Some(best);
+                            }
+                        } else {
+                            for gpu in &candidates {
+                                if *cancel_rx.borrow() {
+                                    return Err("Avvio annullato dall'utente.".into());
+                                }
+                                let req_hm = gpu_opt.high_mem.unwrap_or(true);
+                                let allow_std_fallback = gpu_opt.high_mem.is_none();
+                                let shape_hint = match gpu_opt.high_mem {
+                                    Some(true) => " (High-RAM / 80 GB)",
+                                    Some(false) => " (Standard / 40 GB)",
+                                    None => "",
+                                };
+                                ctrl.append_log(&app, format!("Richiesta GPU {gpu}{shape_hint}...")).await;
+                                match ctrl.api.assign_gpu(gpu, req_hm).await {
+                                    Ok(asg) => {
+                                        acquired = Some(asg);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        if e.code == 412 {
+                                            // Session limit hit -> check if a GPU is already active!
+                                            let recovered = if ctrl.is_media {
+                                                let peer_ep = ctrl.peer_active_endpoint().await;
+                                                ctrl.api
+                                                    .list_assignments()
+                                                    .await
+                                                    .unwrap_or_default()
+                                                    .into_iter()
+                                                    .filter(|a| !preexisting_eps.contains(&a.endpoint) && Some(&a.endpoint) != peer_ep.as_ref())
+                                                    .collect()
+                                            } else {
+                                                ctrl.my_list().await.unwrap_or_default()
+                                            };
+                                            if let Some(first) = recovered.into_iter().next() {
+                                                if !model.gpu_incompatible(&first.accelerator) {
+                                                    acquired = Some(first);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        // Fallback to Standard RAM only when high_mem was not explicitly forced
+                                        if allow_std_fallback && colab_api::should_send_high_mem_param(gpu, true) && e.code != 412 {
+                                            match ctrl.api.assign_gpu(gpu, false).await {
+                                                Ok(asg) => {
+                                                    acquired = Some(asg);
+                                                    break;
+                                                }
+                                                Err(e2) => {
+                                                    ctrl.append_log(&app, format!("{gpu} non disponibile ({e2}).")).await;
+                                                }
+                                            }
+                                        } else {
+                                            ctrl.append_log(&app, format!("{gpu}{shape_hint} non disponibile ({e}).")).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(asg) = acquired {
+                            break (asg, is_parallel);
+                        }
+
+                        // Always queue & retry every 15s (Auto, Auto veloce, Auto parallelo, or single GPU)
+                        let label = if is_parallel {
+                            "AUTO PARALLELO".to_string()
+                        } else if candidates.len() == 1 {
+                            candidates[0].clone()
+                        } else {
+                            candidates.join("/")
+                        };
+                        ctrl.append_log(
+                            &app,
+                            format!("In coda per {label} (tentativo #{attempt}): riprovo tra 15s..."),
+                        )
+                        .await;
+                        {
+                            let mut st = ctrl.inner.lock().await;
+                            st.snapshot.badge_text = format!("● IN CODA {label} (#{attempt})...");
+                        }
+                        ctrl.emit_snapshot(&app).await;
+
+                        tokio::select! {
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow() {
+                                    return Err("Coda GPU annullata dall'utente.".into());
+                                }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                        }
+                    };
+                    // Parallel requests that were aborted client-side may still complete on Colab's side a few
+                    // seconds later: sweep and release any extra GPU so only one keeps consuming credits.
+                    if used_parallel {
+                        let api_sweep = Arc::clone(&ctrl.api);
+                        let keep = assignment.endpoint.clone();
+                        let ctrl_sweep = Arc::clone(&ctrl);
+                        let app_sweep = app.clone();
+                        let preexisting_sweep = preexisting_eps.clone();
+                        tokio::spawn(async move {
+                            for delay in [8u64, 25, 60] {
+                                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                                let still_ours = {
+                                    let st = ctrl_sweep.inner.lock().await;
+                                    st.active_assignment.as_ref().map(|a| a.endpoint == keep).unwrap_or(false)
+                                };
+                                if !still_ours {
+                                    return;
+                                }
+                                let peer_ep = ctrl_sweep.peer_active_endpoint().await;
+                                if let Ok(list) = ctrl_sweep.api.list_assignments().await {
+                                    for extra in list.into_iter().filter(|a| {
+                                        a.endpoint != keep
+                                            && !preexisting_sweep.contains(&a.endpoint)
+                                            && Some(&a.endpoint) != peer_ep.as_ref()
+                                    }) {
+                                        ctrl_sweep
+                                            .append_log(&app_sweep, format!("Rilascio GPU extra rimasta attiva: {} ({})", extra.accelerator, extra.endpoint))
+                                            .await;
+                                        let _ = api_sweep.unassign(&extra.endpoint).await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    assignment
+                }
+            };
+
+            // The user may have pressed "ANNULLA" while the assign request was in flight: never keep
+            // (and pay for) a GPU nobody wants anymore.
+            if *cancel_rx.borrow() {
+                if !reused_existing_gpu {
+                    ctrl.append_log(&app, format!("Avvio annullato: rilascio GPU {} appena assegnata...", assignment.accelerator)).await;
+                    let _ = ctrl.api.unassign(&assignment.endpoint).await;
+                }
+                return Err("Avvio annullato dall'utente.".into());
+            }
+
+            let hw_label = format!("{} ({})", assignment.accelerator, assignment.shape);
+            {
+                let mut st = ctrl.inner.lock().await;
+                st.active_assignment = Some(assignment.clone());
+                if ctrl.is_media {
+                    ctrl.set_media_endpoint(Some(&assignment.endpoint));
+                }
+                st.snapshot.active_endpoint = assignment.endpoint.clone();
+                st.snapshot.active_hardware = hw_label.clone();
+                st.snapshot.badge_text = format!("● AVVIO {} SU {}...", model.badge_tag, assignment.accelerator);
+                if st.session_start_ms.is_none() {
+                    st.session_start_ms = Some(chrono::Utc::now().timestamp_millis());
+                }
+            }
+            ctrl.emit_snapshot(&app).await;
+            if reused_existing_gpu {
+                ctrl.append_log(&app, "Sblocco kernel Jupyter Colab prima del cambio modello...").await;
+                ctrl.jupyter
+                    .interrupt_kernel(&assignment.proxy_url, &assignment.proxy_token)
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            ctrl.append_log(&app, format!("GPU pronta: {hw_label} · Avvio script remoto...")).await;
+
+            // 2. Build environment variables & choose script
+            let hf_tok = ctrl.auth.get_hf_token().await;
+            let (mut env_vars, script) = remote_launch_spec(&model, &civitai_tok, &hf_tok);
+            tailscale::add_env(&mut env_vars, &assignment.accelerator);
+            if tailscale::enabled() {
+                ctrl.append_log(&app, "Tailscale attivo: collego la GPU anche alla tua rete privata (Cloudflare resta di riserva).").await;
+            }
+            // Configuration that worked last time on this GPU type + model (slots, vision placement, context)
+            let hint_key = format!("{}|{}", assignment.accelerator, model.id);
+            if let Some(ms) = sync::model_settings_for(&ctrl, &model.id) {
+                env_vars.insert("MODEL_SETTINGS".into(), ms.to_string());
+                ctrl.append_log(&app, "Uso le tue impostazioni manuali per questo modello.").await;
+            } else if model.is_llm() {
+                if let Some(h) = launch_hint_get(&ctrl.data_dir, &hint_key) {
+                    env_vars.insert("LAUNCH_HINT".into(), h.to_string());
+                }
+            }
+            ctrl.append_log(
+                &app,
+                format!(
+                    "Modello richiesto: {} ({})",
+                    model.label,
+                    if model.is_llm() { model.alias.clone() } else { model.image_model_env.clone() }
+                ),
+            )
+            .await;
+
+            let ready: Arc<std::sync::Mutex<(String, i64, String)>> =
+                Arc::new(std::sync::Mutex::new((String::new(), 0, String::new())));
+            let ready_cb = Arc::clone(&ready);
+            let hint_dir_cb = ctrl.data_dir.clone();
+            let hint_key_cb = hint_key.clone();
+            let remote_failed = Arc::new(AtomicBool::new(false));
+            let remote_failed_cb = Arc::clone(&remote_failed);
+            let ctrl_cb = Arc::clone(&ctrl);
+            let app_cb = app.clone();
+            // One ordered consumer for remote log lines (spawning a task per line shuffled the log)
+            let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let log_ctrl = Arc::clone(&ctrl);
+            let log_app = app.clone();
+            let log_task = tokio::spawn(async move {
+                while let Some(l) = log_rx.recv().await {
+                    if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
+                        if tailscale::open_login(&log_app, u) {
+                            log_ctrl.append_log(&log_app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}). Intanto il modello continua a caricarsi.", u.trim())).await;
+                        }
+                        continue;
+                    }
+                    log_ctrl.append_log(&log_app, l).await;
+                }
+            });
+
+            let ok = ctrl
+                .jupyter
+                .execute_python(
+                    &assignment.proxy_url,
+                    &assignment.proxy_token,
+                    script,
+                    &env_vars,
+                    model.timeout_sec,
+                    move |line| {
+                        if let Some(pos) = line.find("METRICS_JSON=") {
+                            let rest = &line[pos + "METRICS_JSON=".len()..];
+                            if let Ok(j) = serde_json::from_str::<Value>(rest.trim()) {
+                                let m = parse_metrics_json(&j);
+                                let c2 = Arc::clone(&ctrl_cb);
+                                let a2 = app_cb.clone();
+                                tokio::spawn(async move {
+                                    {
+                                        let mut st = c2.inner.lock().await;
+                                        st.snapshot.metrics = m;
+                                    }
+                                    c2.emit_snapshot(&a2).await;
+                                });
+                            }
+                            return;
+                        }
+                        if let Some(pos) = line.find("READY_JSON=") {
+                            let rest = &line[pos + "READY_JSON=".len()..];
+                            if let Ok(j) = serde_json::from_str::<Value>(rest.trim()) {
+                                let url = j.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let ctx = j.get("ctx").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if ctx > 0 && j.get("slots").is_some() {
+                                    launch_hint_put(&hint_dir_cb, &hint_key_cb, serde_json::json!({
+                                        "ctx": ctx,
+                                        "slots": j.get("slots").cloned().unwrap_or(Value::Null),
+                                        "mm_cpu": j.get("mm_cpu").cloned().unwrap_or(Value::Bool(false)),
+                                    }));
+                                }
+                                let ts = j.get("ts_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                *ready_cb.lock().unwrap() = (url, ctx, ts);
+                            }
+                            return;
+                        }
+                        if line.starts_with("ERRORE REMOTO:") || line.starts_with("Kernel Colab terminato") {
+                            remote_failed_cb.store(true, Ordering::SeqCst);
+                        }
+                        if !line.trim().is_empty() {
+                            let _ = log_tx.send(line);
+                        }
+                    },
+                )
+                .await;
+            let _ = log_task.await;
+            let ok = ok?;
+
+            if *cancel_rx.borrow() {
+                return Err("Avvio annullato.".into());
+            }
+
+            let (mut final_url, mut final_ctx, ready_ts) = ready.lock().unwrap().clone();
+            if !ready_ts.is_empty() {
+                let picked = tailscale::pick(&final_url, &ready_ts, model.is_llm()).await;
+                if picked != final_url {
+                    ctrl.append_log(&app, format!("Collegamento via Tailscale: {picked}")).await;
+                    final_url = picked;
+                } else if final_url.is_empty() {
+                    return Err("La GPU è raggiungibile solo via Tailscale (Cloudflare non disponibile), ma da questo dispositivo Tailscale non risponde: accendi l'app Tailscale e riprova. Il modello resta caricato.".into());
+                } else {
+                    ctrl.append_log(&app, "Tailscale non raggiungibile da questo dispositivo: uso Cloudflare.").await;
+                }
+            }
+
+            if final_url.is_empty() && !remote_failed.load(Ordering::SeqCst) {
+                // The WebSocket to Colab dropped (or our wait timed out) but the launcher keeps running
+                // inside the Jupyter kernel: follow it with lightweight discovery instead of failing.
+                ctrl.append_log(
+                    &app,
+                    "Connessione allo script remoto interrotta: continuo a seguire l'avvio direttamente sulla GPU...",
+                )
+                .await;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(model.timeout_sec.max(600));
+                let mut idle_checks = 0u32;
+                while tokio::time::Instant::now() < deadline {
+                    if *cancel_rx.borrow() {
+                        return Err("Avvio annullato.".into());
+                    }
+                    let fresh = ctrl
+                        .api
+                        .list_assignments()
+                        .await
+                        .ok()
+                        .and_then(|l| l.into_iter().find(|a| a.endpoint == assignment.endpoint));
+                    let Some(fresh) = fresh else {
+                        return Err("La GPU Colab non risulta più assegnata.".into());
+                    };
+                    if let Some(j) = ctrl.discover_once(&fresh).await {
+                        ctrl.emit_snapshot(&app).await;
+                        let (alive, starting, url, mode, ctx) = parse_discover(&j);
+                        let ts = j.get("ts_url").and_then(|v| v.as_str()).unwrap_or("");
+                        let url = if alive { tailscale::pick(&url, ts, model.is_llm()).await } else { url };
+                        let launcher = j.get("launcher").cloned().unwrap_or(Value::Null);
+                        if launcher.get("status").and_then(|v| v.as_str()) == Some("error") {
+                            let msg = launcher.get("msg").and_then(|v| v.as_str()).unwrap_or("errore sconosciuto");
+                            return Err(format!("Lo script remoto è fallito: {msg}"));
+                        }
+                        if alive && !url.is_empty() && model_by_id(&mode).id == model.id {
+                            final_url = url;
+                            final_ctx = ctx;
+                            break;
+                        }
+                        if alive && !url.is_empty() {
+                            return Err(format!(
+                                "Sulla GPU risulta attivo un modello diverso ({mode}) da quello richiesto ({}).",
+                                model.id
+                            ));
+                        }
+                        if !starting {
+                            idle_checks += 1;
+                            // The launcher may be between steps (downloads run as children of the kernel
+                            // and are not matched by `starting`): give it a few minutes before giving up.
+                            if idle_checks >= 30 {
+                                return Err("Lo script remoto si è fermato senza avviare il modello (controlla i log sopra).".into());
+                            }
+                        } else {
+                            idle_checks = 0;
+                        }
+                    }
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                    }
+                }
+            }
+
+            if final_url.is_empty() {
+                return Err(if remote_failed.load(Ordering::SeqCst) || !ok {
+                    "Lo script remoto è fallito: leggi l'errore nelle righe di log qui sopra.".into()
+                } else {
+                    "Lo script remoto non ha restituito un URL Cloudflare valido.".into()
+                });
+            }
+
+            // 3. For LLM: wait for Cloudflare DNS propagation; if Cloudflare hands out a dead quick-tunnel
+            // subdomain (NXDOMAIN), automatically rotate cloudflared without losing the loaded model.
+            if model.is_llm() {
+                let mut dns_ok = false;
+                for cf_rot in 0..3 {
+                    ctrl.append_log(
+                        &app,
+                        if tailscale::is_ts(&final_url) {
+                            format!("Collegamento Tailscale pronto ({final_url}). Verifica del server...")
+                        } else {
+                            format!("Tunnel pronto ({final_url}). Verifica DNS Cloudflare...")
+                        },
+                    )
+                    .await;
+                    for _ in 0..7 {
+                        if *cancel_rx.borrow() {
+                            return Err("Avvio annullato.".into());
+                        }
+                        if ctrl.api.probe_llm_models(&final_url).await {
+                            dns_ok = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    if dns_ok || cf_rot == 2 || tailscale::is_ts(&final_url) {
+                        break;
+                    }
+                    ctrl.append_log(
+                        &app,
+                        format!("DNS Cloudflare non propagato per {final_url}: richiedo un nuovo tunnel..."),
+                    )
+                    .await;
+                    let mut rot_env = heartbeat_env(&model);
+                    tailscale::add_env(&mut rot_env, &assignment.accelerator);
+                    rot_env.insert("FORCE_CF_RESTART".into(), "1".into());
+                    let rot_lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let rot_cb = Arc::clone(&rot_lines);
+                    let _ = ctrl
+                        .jupyter
+                        .execute_python_side(&assignment.proxy_url, &assignment.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &rot_env, 75, move |l| {
+                            rot_cb.lock().unwrap().push(l);
+                        })
+                        .await;
+                    let new_u = rot_lines.lock().unwrap().iter().find_map(|l| {
+                        let t = l.trim();
+                        t.strip_prefix("NEW_URL=").map(|u| u.trim().to_string())
+                    });
+                    if let Some(u) = new_u.filter(|u| !u.is_empty()) {
+                        final_url = u;
+                    }
+                }
+                if dns_ok {
+                    ctrl.append_log(&app, "Endpoint OpenAI /v1/models verificato e raggiungibile!").await;
+                } else {
+                    ctrl.append_log(&app, "Avviso: DNS Cloudflare ancora in propagazione, l'heartbeat continuerà a verificarlo automaticamente.").await;
+                }
+
+                // Optional Linux desktop DeepSeek Harness sync
+                let mut hook_logs = Vec::new();
+                desktop_hooks::sync_local_desktop_harness(&final_url, &model, final_ctx, &mut |m| {
+                    hook_logs.push(m);
+                });
+                for hl in hook_logs {
+                    ctrl.append_log(&app, hl).await;
+                }
+            } else {
+                ctrl.append_log(&app, format!("Interfaccia pronta su: {final_url}")).await;
+            }
+
+            // 4. Mark running & start background monitor
+            {
+                let mut st = ctrl.inner.lock().await;
+                st.snapshot.is_starting = false;
+                st.snapshot.is_running = true;
+                st.snapshot.active_model_id = model.id.clone();
+                st.snapshot.active_url = final_url.clone();
+                st.snapshot.active_ctx = final_ctx;
+                let ctx_str = if final_ctx > 0 {
+                    format!(" · {}k ctx", final_ctx / 1024)
+                } else {
+                    String::new()
+                };
+                st.snapshot.badge_text = format!(
+                    "● {} ATTIVO · {}{}{}",
+                    model.badge_tag, assignment.accelerator, ctx_str, tailscale::label(&final_url)
+                );
+                st.snapshot.badge_style = BadgeStyle::Running;
+                st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                st.cancel_start_tx = None;
+            }
+            ctrl.emit_snapshot(&app).await;
+            ctrl.refresh_usage_internal(&app).await;
+            ctrl.spawn_background_monitors(app.clone());
+            storage::notify_desktop(
+                "Colab AI Server pronto",
+                &format!("{} attivo su {}", model.badge_tag, assignment.accelerator),
+            );
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            ctrl.append_log(&app, format!("Errore avvio: {err}")).await;
+            {
+                let mut st = ctrl.inner.lock().await;
+                st.snapshot.is_starting = false;
+                st.cancel_start_tx = None;
+                if st.snapshot.is_running {
+                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                } else if st.active_assignment.is_some() {
+                    st.snapshot.badge_text = format!("● GPU ATTIVA: {} · ERRORE AVVIO", st.snapshot.active_hardware);
+                    st.snapshot.badge_style = BadgeStyle::Warn;
+                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                } else {
+                    st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+                    st.snapshot.badge_style = BadgeStyle::Idle;
+                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+                }
+            }
+            ctrl.emit_snapshot(&app).await;
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_server(slot: Option<String>, app: AppHandle, ctrl_main: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let ctrl: Arc<AppController> = ctrl_main.slot(slot.as_deref());
+    ctrl.stop_background_loops().await;
+    ctrl.jupyter.cancel_active().await;
+
+    let had_active = ctrl.inner.lock().await.active_assignment.is_some();
+    let (was_starting, cancelled_ep) = {
+        let mut st = ctrl.inner.lock().await;
+        if let Some(tx) = st.cancel_start_tx.take() {
+            let _ = tx.send(true);
+        }
+        let ws = st.snapshot.is_starting;
+        st.snapshot.is_starting = false;
+        st.snapshot.is_stopping = true;
+        st.snapshot.badge_text = "● SPEGNIMENTO GPU IN CORSO...".into();
+        st.snapshot.badge_style = BadgeStyle::Warn;
+        (ws, st.active_assignment.as_ref().map(|a| a.endpoint.clone()))
+    };
+    ctrl.emit_snapshot(&app).await;
+
+    if was_starting {
+        ctrl.append_log(&app, "Annullamento avvio in corso...").await;
+    }
+
+    // Unassign this session's Colab endpoints to guarantee 0 credits burned
+    let nothing_to_stop = ctrl.is_media && ctrl.media_endpoint().is_none() && cancelled_ep.is_none() && !had_active;
+    if !nothing_to_stop {
+        if let Ok(list) = ctrl.my_list().await {
+            for asg in list {
+                ctrl.append_log(&app, format!("Rilascio GPU {} ({})...", asg.accelerator, asg.endpoint)).await;
+                if let Err(e) = ctrl.api.unassign(&asg.endpoint).await {
+                    ctrl.append_log(&app, format!("Avviso unassign {}: {e}", asg.endpoint)).await;
+                }
+            }
+        }
+    }
+
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.active_assignment = None;
+        if ctrl.is_media {
+            ctrl.set_media_endpoint(None);
+        }
+        st.session_start_ms = None;
+        st.session_start_balance = None;
+        st.snapshot.is_running = false;
+        st.snapshot.is_stopping = false;
+        st.snapshot.active_url.clear();
+        st.snapshot.active_endpoint.clear();
+        st.snapshot.active_hardware.clear();
+        st.snapshot.active_ctx = 0;
+        st.snapshot.session_cost_text.clear();
+        st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+        st.snapshot.badge_style = BadgeStyle::Idle;
+        st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+        st.snapshot.metrics = HardwareMetrics {
+            gen_stage: "In attesa".into(),
+            ..Default::default()
+        };
+    }
+    ctrl.append_log(&app, "Server spento. Consumo crediti Colab = 0.").await;
+    ctrl.refresh_usage_internal(&app).await;
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+/// Which session runs the chat LLM: the main one, else the second one. Returns (url, model id).
+async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
+    let mut slots: Vec<&AppController> = vec![ctrl];
+    let ms = ctrl.media_slot();
+    if let Some(m) = ms.as_deref() {
+        slots.push(m);
+    }
+    for c in slots {
+        let st = c.inner.lock().await;
+        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model_by_id(&st.snapshot.active_model_id).is_llm() {
+            return Some((st.snapshot.active_url.clone(), st.snapshot.active_model_id.clone()));
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn send_chat_message(
+    history: Vec<WireMessage>,
+    message_id: String,
+    web_search: Option<bool>,
+    agent_mode: Option<bool>,
+    system_prompt: Option<String>,
+    temperature: Option<f64>,
+    goal: Option<String>,
+    subagents: Option<bool>,
+    deep_research: Option<bool>,
+    search_focus: Option<String>,
+    app: AppHandle,
+    ctrl_state: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
+    let Some((url, active_model_id)) = chat_endpoint(&ctrl_state).await else {
+        return Err("Avvia prima un modello LLM nella tab Server GPU.".into());
+    };
+    let model = model_by_id(&active_model_id);
+
+    {
+        let mut st = ctrl_state.inner.lock().await;
+        st.snapshot.is_chat_streaming = true;
+    }
+    ctrl_state.emit_snapshot(&app).await;
+
+    *ctrl_state.chat_state.lock().unwrap() = crate::chat::ChatStreamState::start(&message_id);
+    let chat_state = Arc::clone(&ctrl_state.chat_state);
+    let ctrl = Arc::clone(&ctrl_state);
+    let use_deep = deep_research.unwrap_or(false);
+    let use_web = web_search.unwrap_or(false) || use_deep;
+    let use_agent = agent_mode.unwrap_or(true);
+    let ws_dir = ctrl_state.workspace_dir.lock().await.clone();
+    let temp = temperature.unwrap_or(0.7);
+    ctrl_state.chat.set_search_key(&ctrl_state.auth.get_search_api_key().await);
+    let host = agent_tools::build_host(&app, &ctrl_state, ws_dir.clone(), use_agent, use_web).await;
+    ctrl_state.chat.set_options(crate::chat::ChatOptions {
+        subagents: subagents.unwrap_or(false),
+        goal: goal.unwrap_or_default(),
+        deep_research: use_deep,
+        search_focus: search_focus.unwrap_or_else(|| "all".into()),
+        data_dir: Some(ctrl_state.data_dir.clone()),
+        host,
+    });
+    let chat_state_after = Arc::clone(&chat_state);
+    tokio::spawn(async move {
+        let app_ev = app.clone();
+        ctrl.chat
+            .stream_chat(
+                &url,
+                &model.alias,
+                history,
+                &effort,
+                use_web,
+                use_agent,
+                ws_dir,
+                system_prompt,
+                temp,
+                message_id,
+                move |ev| {
+                    chat_state.lock().unwrap().apply(&ev);
+                    let _ = app_ev.emit("chat-delta", ev);
+                },
+            )
+            .await;
+        let last_err = chat_state_after.lock().unwrap().error.clone().unwrap_or_default();
+        {
+            let mut st = ctrl.inner.lock().await;
+            st.snapshot.is_chat_streaming = false;
+        }
+        ctrl.emit_snapshot(&app).await;
+        let err_l = last_err.to_ascii_lowercase();
+        if !last_err.is_empty()
+            && (err_l.contains("errore rete")
+                || err_l.contains("dns")
+                || err_l.contains("lookup")
+                || err_l.contains("502")
+                || err_l.contains("503")
+                || err_l.contains("530")
+                || err_l.contains("1033")
+                || err_l.contains("timeout"))
+            && !ctrl.api.probe_llm_models(&url).await
+        {
+            let asg_opt = ctrl.inner.lock().await.active_assignment.clone();
+            if let Some(asg) = asg_opt {
+                ctrl.append_log(
+                    &app,
+                    "Errore di connessione in chat verso il tunnel Cloudflare: provo a ruotare subito il tunnel senza ricaricare il modello...",
+                )
+                .await;
+                let ds = std::sync::atomic::AtomicU32::new(0);
+                let tf = std::sync::atomic::AtomicU32::new(0);
+                ctrl.run_heartbeat(&app, &asg, &model, &ds, &tf, true).await;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// The full state of the current/last chat answer, used by the UI to resync after the app was
+/// in the background (Android screen off) and missed streaming events.
+#[tauri::command]
+async fn get_chat_stream_state(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<crate::chat::ChatStreamState, String> {
+    let mut st = ctrl.chat_state.lock().unwrap().clone();
+    // If the stream task already ended (e.g. stopped) make sure the UI never waits forever
+    if !st.done && !ctrl.inner.lock().await.snapshot.is_chat_streaming && !st.message_id.is_empty() {
+        st.done = true;
+    }
+    Ok(st)
+}
+
+#[tauri::command]
+async fn compact_chat_context(
+    transcript: String,
+    ctrl_state: State<'_, Arc<AppController>>,
+) -> Result<String, String> {
+    let Some((url, active_model_id)) = chat_endpoint(&ctrl_state).await else {
+        return Err("Avvia prima un modello LLM nella tab Server GPU.".into());
+    };
+    let model = model_by_id(&active_model_id);
+    ctrl_state
+        .chat
+        .compact_conversation(&url, &model.alias, &transcript)
+        .await
+}
+
+#[tauri::command]
+async fn load_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    let path = ctrl.data_dir.join("chats_store.json");
+    if let Some(v) = storage::read_json_with_backup::<Value>(&path) {
+        return Ok(serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()));
+    }
+    Ok("[]".into())
+}
+
+#[tauri::command]
+async fn save_chats(json_data: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let path = ctrl.data_dir.join("chats_store.json");
+    if let Ok(old) = tokio::fs::read_to_string(&path).await {
+        crate::sync::note_deletions(&ctrl, &old, &json_data);
+    }
+    storage::atomic_write_str(&path, &json_data, true)
+        .map_err(|e| format!("Errore salvataggio chat: {e}"))
+}
+
+#[tauri::command]
+fn read_diagnostic_logs(max_lines: Option<usize>) -> String {
+    let raw = storage::read_recent_logs(96 * 1024);
+    let Some(limit) = max_lines.filter(|&n| n > 0) else {
+        return raw;
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].join("\n")
+}
+
+#[tauri::command]
+fn notify_native(title: String, body: String) {
+    storage::notify_desktop(&title, &body);
+}
+
+fn read_idle_shutdown_minutes(data_dir: &std::path::Path) -> u64 {
+    let prefs: Vec<Value> = storage::read_json_with_backup(&data_dir.join("prefs.json")).unwrap_or_default();
+    prefs
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("idle_shutdown"))
+        .and_then(|p| p.get("minutes").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+async fn force_close_app(
+    stop_gpu: bool,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    if stop_gpu {
+        let _ = stop_server(Some("media".into()), app.clone(), ctrl.clone()).await;
+        let _ = stop_server(None, app.clone(), ctrl.clone()).await;
+    }
+    ctrl.allow_close_flag.store(true, Ordering::SeqCst);
+    app.exit(0);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalAttachment {
+    kind: String,
+    name: String,
+    path: Option<String>,
+    data_url: Option<String>,
+    text_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractedDocResponse {
+    text_content: String,
+    saved_path: String,
+    /// Pictures inside the document/archive (base64), for vision models
+    images: Vec<EmbeddedImageDto>,
+    /// Pictures that could not be sent (vector EMF/WMF/SVG, TIFF, or over the limits)
+    skipped_images: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedImageDto {
+    name: String,
+    mime: String,
+    data_base64: String,
+}
+
+#[tauri::command]
+async fn get_workspace_dir(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    Ok(ctrl.workspace_dir.lock().await.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn set_workspace_dir(
+    path: String,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<String, String> {
+    let cur = ctrl.workspace_dir.lock().await.clone();
+    let target = harness::resolve_path(&cur, &path);
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("Cartella workspace non valida ({}): {e}", target.display()))?;
+    let norm = target.to_string_lossy().to_string();
+    let _ = tokio::fs::write(ctrl.data_dir.join("workspace_path.txt"), &norm).await;
+    *ctrl.workspace_dir.lock().await = target;
+    Ok(norm)
+}
+
+#[tauri::command]
+async fn open_local_file(path: String, app: AppHandle) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.exists() {
+        return Err(format!("File non trovato: {path}"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        std::process::Command::new("xdg-open")
+            .arg(&p)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Impossibile aprire {path}: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On Android the UI opens files through the native FileProvider bridge (MainActivity.kt);
+        // a raw file path can't be handed to other apps, so tell the UI to show the preview instead.
+        let _ = app;
+        Err(format!("Apertura esterna non disponibile per {path}"))
+    }
+}
+
+#[tauri::command]
+async fn read_file_preview(path: String) -> Result<String, String> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.is_file() {
+        return Err(format!("File non trovato: {path}"));
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let data = tokio::fs::read(&p)
+        .await
+        .map_err(|e| format!("Errore lettura {path}: {e}"))?;
+    harness::extract_any_bytes(name, &data)
+}
+
+#[tauri::command]
+async fn extract_zip_attachment(
+    name: String,
+    data_base64: String,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<ExtractedDocResponse, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bytes = STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| format!("Decodifica base64 fallita: {e}"))?;
+    let text_content = harness::extract_any_bytes(&name, &bytes)?;
+    let (imgs, skipped_images) = harness::extract_embedded_images(&name, &bytes);
+    let images = imgs
+        .into_iter()
+        .map(|i| EmbeddedImageDto { name: i.name, mime: i.mime.to_string(), data_base64: STANDARD.encode(&i.data) })
+        .collect();
+
+    // Save a working copy inside workspace/allegati/<safe_name> so the integrated agent
+    // can immediately edit/extract/modify this document on disk!
+    let ws = ctrl.workspace_dir.lock().await.clone();
+    let safe_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("allegato.bin");
+    let allegati_dir = ws.join("allegati");
+    let _ = std::fs::create_dir_all(&allegati_dir);
+    let saved = allegati_dir.join(safe_name);
+    let _ = tokio::fs::write(&saved, &bytes).await;
+    Ok(ExtractedDocResponse {
+        text_content,
+        saved_path: saved.to_string_lossy().to_string(),
+        images,
+        skipped_images,
+    })
+}
+
+/// Keeps a working copy of an attachment in <workspace>/allegati (for the agent) without extracting it:
+/// PDFs are read by pdf.js in the UI, which also works on Android.
+#[tauri::command]
+async fn save_attachment_copy(
+    name: String,
+    data_base64: String,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bytes = STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| format!("Decodifica base64 fallita: {e}"))?;
+    let ws = ctrl.workspace_dir.lock().await.clone();
+    let safe_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("allegato.bin")
+        .to_string();
+    let dir = ws.join("allegati");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cartella allegati non creabile: {e}"))?;
+    let saved = dir.join(safe_name);
+    tokio::fs::write(&saved, &bytes)
+        .await
+        .map_err(|e| format!("Copia dell'allegato non salvata: {e}"))?;
+    Ok(saved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn read_local_files(paths: Vec<String>) -> Result<Vec<LocalAttachment>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut out = Vec::new();
+    for raw in paths {
+        let p = std::path::PathBuf::from(&raw);
+        if !p.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let img_mime = match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            "gif" => Some("image/gif"),
+            "bmp" => Some("image/bmp"),
+            _ => None,
+        };
+
+        if let Some(mime) = img_mime {
+            if let Ok(bytes) = tokio::fs::read(&p).await {
+                if bytes.len() <= 25 * 1024 * 1024 {
+                    let b64 = STANDARD.encode(&bytes);
+                    out.push(LocalAttachment {
+                        kind: "image".into(),
+                        name,
+                        path: Some(raw),
+                        data_url: Some(format!("data:{mime};base64,{b64}")),
+                        text_content: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if let Ok(bytes) = tokio::fs::read(&p).await {
+            match harness::extract_any_bytes(&name, &bytes) {
+                Ok(extracted) => out.push(LocalAttachment {
+                    kind: "text".into(),
+                    name,
+                    path: Some(raw),
+                    data_url: None,
+                    text_content: Some(extracted),
+                }),
+                Err(err_m) => {
+                    if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "zip" | "pdf" | "doc") {
+                        out.push(LocalAttachment {
+                            kind: "text".into(),
+                            name,
+                            path: Some(raw),
+                            data_url: None,
+                            text_content: Some(format!("[Avviso apertura file: {err_m}]")),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn open_deepseek_harness(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<String, String> {
+    ctrl.append_log(&app, "Avvio DeepSeek Harness integrato (--no-open + proxy locale)...").await;
+    let url = desktop_hooks::launch_dsh_web().await?;
+    ctrl.append_log(&app, format!("DeepSeek Harness integrato pronto su {url}")).await;
+    Ok(url)
+}
+
+#[tauri::command]
+async fn get_media_state(ctrl: State<'_, Arc<AppController>>) -> Result<Option<ServerSnapshot>, String> {
+    match ctrl.media_slot() {
+        Some(m) => Ok(Some(m.inner.lock().await.snapshot.clone())),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn queue_chat_message(text: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let t = text.trim().to_string();
+    if !t.is_empty() {
+        ctrl.chat.push_steer(t);
+    }
+    Ok(())
+}
+
+/// The permission mode chosen in the chat (ask / auto / full), synced with the other devices by the UI.
+#[tauri::command]
+fn permission_set(mode: String) {
+    permissions::set_mode(&mode);
+}
+
+#[tauri::command]
+fn tool_approval_answer(id: String, allow: bool) {
+    permissions::answer(&id, allow);
+}
+
+#[tauri::command]
+fn undo_last_agent_edit() -> Result<String, String> {
+    crate::harness::tool_undo_last()
+}
+
+#[tauri::command]
+fn get_undo_count() -> usize {
+    crate::harness::undo_count()
+}
+
+#[tauri::command]
+async fn stop_chat_stream(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    permissions::deny_all();
+    ctrl.chat.cancel().await;
+    {
+        let mut st = ctrl.inner.lock().await;
+        st.snapshot.is_chat_streaming = false;
+    }
+    ctrl.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let selftest = std::env::var("COLAB_AB_SELFTEST").ok().map(std::path::PathBuf::from);
+            let data_dir = if selftest.is_some() {
+                // isolated, signed-out data dir: the self-test never sees the user's GPUs or chats
+                std::env::temp_dir().join("colab-ai-selftest")
+            } else {
+                app.path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("colab-ai-server-rust"))
+            };
+            let controller = Arc::new(AppController::new(data_dir.clone()));
+            let media = Arc::new(AppController::new_slot(data_dir, Some(&controller)));
+            let _ = media.peer.set(Arc::downgrade(&controller));
+            let _ = controller.media.set(Arc::clone(&media));
+            if let Some(out) = selftest {
+                agent_tools::spawn_selftest(app.handle().clone(), Arc::clone(&controller), out);
+            } else {
+                controller.spawn_idle_sync_watcher(app.handle().clone());
+                media.spawn_idle_sync_watcher(app.handle().clone());
+            }
+            app.manage(controller);
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                let ctrl = window.state::<Arc<AppController>>();
+                let media_on = ctrl.media_slot().map(|m| m.gpu_active_flag.load(Ordering::SeqCst)).unwrap_or(false);
+                // A second click on X within 8 s always closes (GPUs stay on): if the page is stuck
+                // and cannot show the confirmation, the app must still be closable.
+                static LAST_CLOSE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+                let now = chrono::Utc::now().timestamp_millis();
+                let second_click = now - LAST_CLOSE.swap(now, Ordering::SeqCst) < 8000;
+                if (ctrl.gpu_active_flag.load(Ordering::SeqCst) || media_on)
+                    && !ctrl.allow_close_flag.load(Ordering::SeqCst)
+                    && !second_click
+                {
+                    api.prevent_close();
+                    let _ = window.emit("confirm-close", ());
+                }
+            }
+            tauri::WindowEvent::DragDrop(drop_ev) => match drop_ev {
+                tauri::DragDropEvent::Enter { .. } => {
+                    let _ = window.emit("native-file-hover", true);
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = window.emit("native-file-hover", false);
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = window.emit("native-file-hover", false);
+                    let list: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    if !list.is_empty() {
+                        let _ = window.emit("native-file-drop", list);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_catalog,
+            get_initial_state,
+            set_selected_model,
+            set_selected_gpu,
+            set_reasoning_effort,
+            set_civitai_token,
+            set_search_api_key,
+            has_search_api_key,
+            set_hf_token,
+            save_attachment_copy,
+            start_oauth,
+            finish_oauth,
+            sign_out,
+            refresh_status,
+            start_or_switch_server,
+            stop_server,
+            send_chat_message,
+            stop_chat_stream,
+            queue_chat_message,
+            get_media_state,
+            sync::sync_chats,
+            sync::lora_library_get,
+            sync::lora_library_put,
+            sync::sync_remote_stamp,
+            sync::memory_get,
+            sync::memory_put,
+            sync::memory_delete,
+            undo_last_agent_edit,
+            get_undo_count,
+            read_diagnostic_logs,
+            notify_native,
+            app_version,
+            gguf::model_arch,
+            gguf::model_quants,
+            sync::model_settings_get,
+            sync::model_settings_put,
+            permission_set,
+            tool_approval_answer,
+            hub::hub_inspect_image,
+            hub::hub_add_image,
+            hub::hub_inspect_media,
+            hub::hub_add_media,
+            hub::media_model_profile,
+            sync::prefs_get,
+            tailscale::tailscale_local_status,
+            tailscale::tailscale_local_setup,
+            sync::prefs_put,
+            desktop_hooks::install_deepseek_harness,
+            agent_tools::agent_browser_reply,
+            agent_tools::open_agent_browser,
+            agent_tools::agent_browser_bounds,
+            agent_tools::agent_browser_dock,
+            get_chat_stream_state,
+            compact_chat_context,
+            load_chats,
+            save_chats,
+            read_local_files,
+            extract_zip_attachment,
+            get_workspace_dir,
+            set_workspace_dir,
+            open_local_file,
+            read_file_preview,
+            open_deepseek_harness,
+            force_close_app,
+            media::media_api,
+            media::media_remote_file,
+            media::media_save_result,
+            media::media_local_list,
+            media::media_local_read,
+            media::media_local_delete,
+            media::media_export,
+            media::media_gallery_path,
+            hub::hub_search,
+            hub::hub_inspect,
+            hub::hub_add,
+            hub::hub_list,
+            hub::hub_check_media,
+            hub::lora_inspect,
+            hub::hub_remove,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::pkce_s256_challenge;
+    use crate::colab_api::{strip_xssi, uuid_to_web_safe_base64};
+    use crate::desktop_hooks::update_dsh_patch_text;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_pkce_s256_rfc7636() {
+        // RFC 7636 Appendix B test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn test_xssi_strip_and_uuid_nbh() {
+        assert_eq!(strip_xssi(")]}'\n{\"ok\":true}"), "{\"ok\":true}");
+        assert_eq!(strip_xssi("{\"ok\":true}"), "{\"ok\":true}");
+        let nbh = uuid_to_web_safe_base64(Uuid::new_v4());
+        assert_eq!(nbh.len(), 44);
+        assert!(!nbh.contains('-'));
+        assert!(nbh.ends_with("........"));
+    }
+
+    #[test]
+    fn test_catalog_models_and_gpus() {
+        let models = crate::catalog::builtin_models();
+        assert_eq!(models.len(), 1);
+        let gpus = all_gpus();
+        assert_eq!(gpus.len(), 11);
+        assert!(gpus.iter().any(|g| g.parallel));
+        assert!(gpu_rank("B200") < gpu_rank("G4"));
+        assert!(gpu_rank("G4") < gpu_rank("H100"));
+        assert!(gpu_rank("H100") < gpu_rank("A100"));
+        assert!(gpu_rank("A100") < gpu_rank("L4"));
+        assert!(gpu_rank("L4") < gpu_rank("V100"));
+        assert!(gpu_rank("V100") < gpu_rank("T4"));
+        assert!(model_by_id("qwen4").is_llm());
+        assert!(model_by_id("customvid_test").is_image_or_video());
+    }
+
+    #[test]
+    fn test_dsh_colab_lists_only_running_model() {
+        let sample = "\
+    providers:
+      local-llama:
+        baseURL: http://127.0.0.1:8080/v1
+        models:
+          - id: other-model
+            contextWindow: 32768
+      colab-llama:
+        displayName: Google Colab (GPU)
+        baseURL: https://old.trycloudflare.com/v1
+        models:
+          - id: qwen4-35b-a3b
+            name: Qwen4 (Colab)
+            contextWindow: 131072
+            maxTokens: 16384
+            compat:
+              thinkingFormat: openai
+          - id: other-model
+            contextWindow: 262144
+      unsloth:
+        baseURL: http://127.0.0.1:8888/v1
+";
+        use crate::desktop_hooks::DshColabModel;
+        // known model: one entry, its hand-written settings kept, real context
+        let up = update_dsh_patch_text(sample, "https://new.trycloudflare.com/v1",
+            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 524288, vision: false, remembered: None });
+        assert!(up.contains("baseURL: https://new.trycloudflare.com/v1"));
+        let colab = &up[up.find("colab-llama:").unwrap()..up.find("unsloth:").unwrap()];
+        assert_eq!(colab.matches("- id:").count(), 1, "{colab}");
+        assert!(colab.contains("- id: qwen4-35b-a3b\n            name: \"Qwen4 35B (Colab)\"\n            contextWindow: 524288\n            maxTokens: 16384\n            compat:\n              thinkingFormat: openai"));
+        // other providers untouched
+        assert!(up.contains("local-llama:\n        baseURL: http://127.0.0.1:8080/v1\n        models:\n          - id: other-model\n            contextWindow: 32768"));
+        assert!(up.contains("unsloth:\n        baseURL: http://127.0.0.1:8888/v1"));
+        // model added from "I miei modelli": generated entry, with images when it has a vision projector
+        let up2 = update_dsh_patch_text(&up, "https://new.trycloudflare.com/v1",
+            &DshColabModel { id: "custom_gemma", name: "gemma-3-27b-it", ctx_window: 131072, vision: true, remembered: None });
+        let colab2 = &up2[up2.find("colab-llama:").unwrap()..up2.find("unsloth:").unwrap()];
+        assert_eq!(colab2.matches("- id:").count(), 1, "{colab2}");
+        assert!(colab2.contains("- id: custom_gemma\n            name: \"gemma-3-27b-it (Colab)\"\n            contextWindow: 131072\n            maxTokens: 16384\n            input:\n              - text\n              - image"));
+        // back to Qwen4: its hand-written settings come back from the memory
+        let mem = crate::desktop_hooks::colab_model_blocks(sample);
+        let up3 = update_dsh_patch_text(&up2, "https://new.trycloudflare.com/v1",
+            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 262144, vision: false, remembered: mem.get("qwen4-35b-a3b") });
+        assert!(up3.contains("- id: qwen4-35b-a3b\n            name: \"Qwen4 35B (Colab)\"\n            contextWindow: 262144\n            maxTokens: 16384\n            compat:\n              thinkingFormat: openai"), "{up3}");
+    }
+
+    #[test]
+    fn test_every_model_launches_its_own_remote_family() {
+        // Built-in models are LLMs; image/video models come from "I miei modelli" and use the universal pipeline
+        let families = ["checkpoint", "custom_media"];
+        let mut models = all_models();
+        models.push(model_by_id("customvid_test"));
+        models.push(model_by_id("customimg_test"));
+        for m in models {
+            let (env, script) = remote_launch_spec(&m, "tok", "");
+            if m.is_llm() {
+                assert!(script == SCRIPT_REMOTE_START, "{}", m.id);
+                assert_eq!(env["LLM_MODEL"], m.id);
+                assert_eq!(env["COLAB_IMAGE_MODEL"], "");
+            } else {
+                assert!(script == SCRIPT_REMOTE_COMFYUI, "{}", m.id);
+                let fam = &env["COLAB_IMAGE_MODEL"];
+                assert!(families.contains(&fam.as_str()), "{} -> {fam}", m.id);
+                assert!(SCRIPT_REMOTE_COMFYUI.contains(&format!("\"{fam}\"")), "family {fam} unknown to remote script");
+            }
+        }
+        assert_eq!(heartbeat_env(&model_by_id("customvid_test"))["SERVICE_MODE"], "ui");
+        assert_eq!(heartbeat_env(&model_by_id("qwen4"))["SERVICE_MODE"], "llm");
+    }
+
+    #[test]
+    fn test_parse_discover_and_oauth_code() {
+        let j = serde_json::json!({"alive": true, "starting": false, "mode": "customvid_test", "url": "https://a.trycloudflare.com", "ctx": 0});
+        let (alive, starting, url, mode, ctx) = parse_discover(&j);
+        assert!(alive && !starting);
+        assert_eq!(url, "https://a.trycloudflare.com");
+        assert_eq!(model_by_id(&mode).id, "customvid_test");
+        assert_eq!(model_by_id(&mode).category, crate::catalog::ModelCategory::Video);
+        assert_eq!(ctx, 0);
+        assert_eq!(crate::auth::extract_auth_code("  4/0AbCd-ef  "), "4/0AbCd-ef");
+        assert_eq!(
+            crate::auth::extract_auth_code(
+                "https://sdk.cloud.google.com/applicationdefaultauthcode.html?state=x&code=4%2F0AbCd-ef&scope=openid"
+            ),
+            "4/0AbCd-ef"
+        );
+    }
+
+    #[test]
+    fn test_remote_python_scripts_compile() {
+        let dir = std::env::temp_dir().join(format!("colab_py_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gradio = SCRIPT_REMOTE_COMFYUI
+            .split("GRADIO_UI_CODE = r'''")
+            .nth(1)
+            .and_then(|r| r.split("'''").next())
+            .unwrap();
+        for (name, code) in [
+            ("start.py", SCRIPT_REMOTE_START),
+            ("comfy.py", SCRIPT_REMOTE_COMFYUI),
+            ("hb.py", SCRIPT_REMOTE_HEARTBEAT),
+            ("discover.py", SCRIPT_REMOTE_DISCOVER),
+            ("gradio_ui.py", gradio),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, code).unwrap();
+            let out = std::process::Command::new("python3")
+                .args(["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"])
+                .arg(&p)
+                .output();
+            if let Ok(out) = out {
+                assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_embedded_scripts_present() {
+        assert!(SCRIPT_REMOTE_START.contains("READY_JSON="));
+        assert!(SCRIPT_REMOTE_COMFYUI.contains("READY_JSON="));
+        assert!(SCRIPT_REMOTE_HEARTBEAT.contains("METRICS_JSON="));
+    }
+
+    #[test]
+    fn test_reasoning_params_mapping() {
+        let mut off = serde_json::json!({});
+        crate::chat::apply_reasoning_params(&mut off, "off");
+        assert_eq!(off["reasoning_budget"], 0);
+        assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
+
+        let mut low = serde_json::json!({});
+        crate::chat::apply_reasoning_params(&mut low, "low");
+        assert_eq!(low["reasoning_budget"], 1024);
+        assert_eq!(low["chat_template_kwargs"]["enable_thinking"], true);
+
+        let mut xhigh = serde_json::json!({});
+        crate::chat::apply_reasoning_params(&mut xhigh, "xhigh");
+        assert_eq!(xhigh["reasoning_budget"], -1);
+        assert_eq!(xhigh["reasoning_effort"], "xhigh");
+    }
+
+    #[test]
+    fn test_session_spent_uses_rate_when_balance_not_yet_updated() {
+        // Balance unchanged after 60s at 3.60/hr => should estimate 0.060, not 0.0
+        let spent = compute_session_spent(Some(600.0), Some(600.0), Some(3.6), 60);
+        assert!((spent - 0.06).abs() < 1e-6);
+        // When real balance drops more than estimate, use real drop
+        let spent_real = compute_session_spent(Some(600.0), Some(599.5), Some(3.6), 60);
+        assert!((spent_real - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_g4_and_l4_omit_shape_hm_and_outcome_messages() {
+        assert!(!colab_api::should_send_high_mem_param("G4", true));
+        assert!(!colab_api::should_send_high_mem_param("L4", true));
+        assert!(colab_api::should_send_high_mem_param("A100", true));
+        assert!(colab_api::should_send_high_mem_param("T4", true));
+        assert!(!colab_api::should_send_high_mem_param("A100", false));
+
+        let msg = colab_api::explain_assign_failure(&serde_json::json!({"outcome": 2}));
+        assert!(msg.contains("momentaneamente esaurita"));
+
+        let fb = crate::chat::pick_fallback_reasoning_effort(
+            "high",
+            r#"{"error":{"message":"reasoning_effort \"high\" is not supported by the chat template, supported levels: low, medium, xhigh"}}"#,
+        );
+        assert_eq!(fb.as_deref(), Some("xhigh"));
+
+        let rss = r#"<rss><channel><item><title>Notizia &amp; Test</title><link>https://example.com/art</link><pubDate>Thu, 10 Dec 2026 19:00:00 GMT</pubDate></item></channel></rss>"#;
+        let news = crate::chat::parse_google_news_rss(rss, 5);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].0, "Notizia & Test");
+
+        let xml_sample = r#"Cerco notizie.<tool_use>{"name":"web_search","arguments":{"query":"X news"}}</tool_use>"#;
+        let (clean_t, calls) = crate::chat::extract_xml_tool_calls(xml_sample);
+        assert_eq!(clean_t, "Cerco notizie.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments["query"], "X news");
+
+        let wiki = r#"{"query":{"search":[{"title":"Roma","snippet":"Capitale <span>d'Italia</span>."}]}}"#;
+        let wres = crate::chat::parse_wikipedia_json(wiki, 3);
+        assert_eq!(wres.len(), 1);
+        assert_eq!(wres[0].0, "Wikipedia: Roma");
+        assert_eq!(wres[0].1, "Capitale d'Italia.");
+
+        let dsh_log = "dsh web: http://127.0.0.1:3080/?token=abc123XYZ\ndsh web: --no-open\n";
+        assert_eq!(
+            desktop_hooks::extract_dsh_token_url(dsh_log).as_deref(),
+            Some("http://127.0.0.1:3080/?token=abc123XYZ")
+        );
+        let raw_req = "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:3081\r\nOrigin: http://127.0.0.1:3081\r\nConnection: keep-alive\r\nSec-Fetch-Site: cross-site";
+        let (rewritten, is_ws) =
+            desktop_hooks::rewrite_dsh_proxy_headers(raw_req, 3081, 3080, "dsh-auth-x=tok");
+        assert!(!is_ws);
+        assert!(rewritten.contains("Host: 127.0.0.1:3080\r\n"));
+        assert!(rewritten.contains("Origin: http://127.0.0.1:3080\r\n"));
+        assert!(rewritten.contains("Sec-Fetch-Site: same-origin\r\n"));
+        assert!(rewritten.contains("Cookie: dsh-auth-x=tok\r\n"));
+        assert!(rewritten.contains("Connection: close\r\n"));
+
+        let brave_sample = r#"
+          <div data-type="web">
+            <a href="/go/v1/TOKEN123"><cite class="snippet-url">https://x.com › user › status</cite>
+            <div class="title search-snippet-title" title="Quote > test / X">Post reale su X</div></a>
+            <div class="content desktop-default-regular">2 hours ago - Novità GPT-6.3 Astra su X.</div>
+          </div>
+        "#;
+        let bres = crate::chat::parse_brave_search_html(brave_sample, 5);
+        assert_eq!(bres.len(), 1);
+        assert_eq!(bres[0].domain, "x.com");
+        assert_eq!(bres[0].title, "Post reale su X");
+        // Brave hides the target behind /go/: the real address is rebuilt from the displayed URL
+        assert_eq!(bres[0].url, "https://x.com/user/status");
+        assert!(bres[0].snippet.contains("GPT-6.3 Astra"));
+
+        assert_eq!(
+            crate::chat::strip_tool_xml_for_display(
+                "Intro <tool_call>{\"name\":\"web_search\"}</tool_call> Risposta finale"
+            ),
+            "Intro  Risposta finale"
+        );
+        assert_eq!(
+            crate::chat::strip_tool_xml_for_display("Testo prima <tool_use>{\"name\":\"web"),
+            "Testo prima"
+        );
+
+        let hn_json = r#"{"hits":[{"objectID":"123","title":"Qwen4 35B MoE Benchmarks","url":"https://example.org/qwen4","points":240,"num_comments":88,"created_at":"2026-12-10T18:00:00Z"}]}"#;
+        let hn_res = crate::chat::parse_hn_algolia_sources(hn_json, 3);
+        assert_eq!(hn_res.len(), 1);
+        assert_eq!(hn_res[0].domain, "example.org");
+        assert!(hn_res[0].snippet.contains("240 punti"));
+    }
+
+    #[tokio::test]
+    async fn test_e2e_chat_loop_and_empty_reasoning_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32768];
+                let mut total = 0usize;
+                loop {
+                    let nread = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        sock.read(&mut buf[total..]),
+                    )
+                    .await
+                    .unwrap_or(Ok(0))
+                    .unwrap_or(0);
+                    if nread == 0 {
+                        break;
+                    }
+                    total += nread;
+                    let head_body = String::from_utf8_lossy(&buf[..total]);
+                    if let Some(sep) = head_body.find("\r\n\r\n") {
+                        let cl: usize = head_body[..sep]
+                            .lines()
+                            .find_map(|l| {
+                                let lo = l.to_ascii_lowercase();
+                                lo.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if total >= sep + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&buf[..total]);
+                if body_str.starts_with("GET /page") {
+                    let html = "<html><title>Post X</title><body>Novità GPT-6.3 Astra confermate su X.</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+
+                let n = req_count_srv.fetch_add(1, AtOrd::SeqCst);
+                let sse = match n {
+                    // Turn 0 (with tools): emits native fetch_url call
+                    0 => format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"fetch_url\",\"arguments\":\"{{\\\"url\\\":\\\"http://127.0.0.1:{port}/page\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
+                    ),
+                    // Turns 1..7 (with tools): the model keeps looping until the safety cap (8 rounds with web search)
+                    1..=7 => format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c2\",\"function\":{{\"name\":\"fetch_url\",\"arguments\":\"{{\\\"url\\\":\\\"http://127.0.0.1:{port}/page\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
+                    ),
+                    // Turn 8 (clean synthesis, thinking still on): burns ONLY reasoning_content, 0 visible content!
+                    8 => {
+                        assert!(!body_str.contains("\"tool_choice\""), "Synthesis turn must NOT pass tools");
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Sto riflettendo...\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ).to_string()
+                    }
+                    // Turn 9 (automatic recovery with thinking OFF): emits real visible Markdown!
+                    _ => {
+                        assert!(body_str.contains("\"enable_thinking\":false"), "Fallback recovery must turn thinking off");
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Ecco la **risposta finale** completa!\"}}],\"timings\":{\"predicted_per_second\":85.5,\"predicted_n\":12}}\n\n",
+                            "data: [DONE]\n\n"
+                        ).to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if n >= 9 {
+                    break;
+                }
+            }
+        });
+
+        let client = crate::chat::LlmChatClient::new_no_proxy();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<crate::chat::ChatDeltaEvent>::new()));
+        let ev_cb = events.clone();
+
+        client
+            .stream_chat(
+                &format!("http://127.0.0.1:{port}"),
+                "qwen4-35b-a3b",
+                vec![crate::chat::WireMessage {
+                    role: "user".into(),
+                    content: serde_json::json!("Cerca novità"),
+                }],
+                "low",
+                true,
+                false,
+                std::env::temp_dir(),
+                None,
+                0.7,
+                "m-test-1".into(),
+                move |ev| {
+                    ev_cb.lock().unwrap().push(ev);
+                },
+            )
+            .await;
+
+        let _ = srv.await;
+        let evs = events.lock().unwrap();
+        let last = evs.last().expect("must emit final event");
+        assert!(last.done, "final event must have done=true");
+        assert!(last.error.is_none(), "must have no error: {:?}", last.error);
+        let final_text = last.replace_content.clone().unwrap_or_default();
+        assert!(
+            final_text.contains("risposta finale"),
+            "Expected non-empty recovered Markdown answer, got: {final_text:?}"
+        );
+        assert_eq!(req_count.load(AtOrd::SeqCst), 10); // 8 tool rounds + synthesis + recovery
+    }
+
+    /// Phone screen off / network switch: (1) the first request dies before any answer and must be
+    /// retried, (2) the answer is cut mid-way and must be RESUMED with an assistant prefill, ending
+    /// with the complete text and a backend state the UI can resync from.
+    #[tokio::test]
+    async fn test_chat_survives_connection_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let n_req = Arc::new(AtomicUsize::new(0));
+        let n_srv = n_req.clone();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_srv = bodies.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 65536];
+                let mut total = 0usize;
+                loop {
+                    let n = tokio::time::timeout(std::time::Duration::from_millis(300), sock.read(&mut buf[total..]))
+                        .await
+                        .unwrap_or(Ok(0))
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    let t = String::from_utf8_lossy(&buf[..total]).to_string();
+                    if let Some(sep) = t.find("\r\n\r\n") {
+                        let cl: usize = t[..sep]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                            .unwrap_or(0);
+                        if total >= sep + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]).to_string();
+                bodies_srv.lock().unwrap().push(req);
+                let k = n_srv.fetch_add(1, AtOrd::SeqCst);
+                match k {
+                    // 1st: connection dropped before any byte of answer
+                    0 => drop(sock),
+                    // 2nd: half answer, then the link dies (no finish_reason, no [DONE])
+                    1 => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Parte uno, \"}}]}\n\n")
+                            .await;
+                        drop(sock);
+                    }
+                    // 3rd: continuation of the prefilled assistant message
+                    _ => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"parte due.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = crate::chat::LlmChatClient::new_no_proxy();
+        let mut state = crate::chat::ChatStreamState::start("m-net");
+        let mut last: Option<crate::chat::ChatDeltaEvent> = None;
+        client
+            .stream_chat(
+                &format!("http://127.0.0.1:{port}"),
+                "qwen4-35b-a3b",
+                vec![crate::chat::WireMessage { role: "user".into(), content: serde_json::json!("Scrivi due parti") }],
+                "low",
+                false,
+                false,
+                std::env::temp_dir(),
+                None,
+                0.7,
+                "m-net".into(),
+                |ev| {
+                    state.apply(&ev);
+                    if ev.done {
+                        last = Some(ev);
+                    }
+                },
+            )
+            .await;
+        let _ = srv.await;
+        let last = last.expect("final event");
+        assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+        assert_eq!(last.replace_content.as_deref(), Some("Parte uno, parte due."));
+        assert_eq!(n_req.load(AtOrd::SeqCst), 3);
+        let reqs = bodies.lock().unwrap();
+        let cont_body: serde_json::Value =
+            serde_json::from_str(&reqs[2][reqs[2].find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let last_msg = cont_body["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last_msg["role"], "assistant", "continuation must prefill the partial answer");
+        assert_eq!(last_msg["content"], "Parte uno, ");
+        assert!(cont_body.get("tools").is_none());
+        // backend state (what the UI resyncs from after screen-off) is complete too
+        assert!(state.done);
+        assert_eq!(state.content, "Parte uno, parte due.");
+        assert!(state.tool_steps.iter().any(|s| s.kind == "net" && s.done));
+    }
+
+    #[tokio::test]
+    async fn test_read_local_files_image_and_text() {
+        let dir = std::env::temp_dir().join(format!("colab_att_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("sample.png");
+        let txt_path = dir.join("hello.rs");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(&txt_path, "fn main() { println!(\"ok\"); }").unwrap();
+
+        let res = read_local_files(vec![
+            png_path.to_string_lossy().to_string(),
+            txt_path.to_string_lossy().to_string(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].kind, "image");
+        assert!(res[0].data_url.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(res[1].kind, "text");
+        assert!(res[1].text_content.as_deref().unwrap().contains("fn main()"));
+
+        // Verify real ZIP extraction (both tree listing and file contents)
+        let mut zip_buf = Vec::new();
+        {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("progetto/hello.py", opts).unwrap();
+            zw.write_all(b"print('ciao dal file zip!')").unwrap();
+            zw.start_file("progetto/bin.dat", opts).unwrap();
+            zw.write_all(&[0u8, 1, 2, 3]).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_path = dir.join("demo.zip");
+        std::fs::write(&zip_path, &zip_buf).unwrap();
+        let zres = read_local_files(vec![zip_path.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        assert_eq!(zres.len(), 1);
+        let ztxt = zres[0].text_content.as_deref().unwrap();
+        assert!(ztxt.contains("progetto/hello.py"));
+        assert!(ztxt.contains("print('ciao dal file zip!')"));
+        assert!(!ztxt.contains('\0'));
+
+        // Verify real Word .docx extraction
+        let mut docx_buf = Vec::new();
+        {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<w:document><w:body><w:p><w:r><w:t>Titolo documento Word</w:t></w:r></w:p><w:p><w:r><w:t>Secondo paragrafo &amp; dettagli.</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_path = dir.join("relazione.docx");
+        std::fs::write(&docx_path, &docx_buf).unwrap();
+        let dres = read_local_files(vec![docx_path.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        assert_eq!(dres.len(), 1);
+        let dtxt = dres[0].text_content.as_deref().unwrap();
+        assert!(dtxt.contains("Titolo documento Word"));
+        assert!(dtxt.contains("Secondo paragrafo & dettagli."));
+
+        // Verify integrated harness: create real Word .docx -> read -> edit -> verify!
+        let created_docx = harness::tool_write_file(
+            &dir,
+            "nuovo_report.docx",
+            "# Piano 2026\n\n- **Obiettivo**: creare documenti Word reali\n- Stato: bozza",
+        )
+        .unwrap();
+        assert!(created_docx.is_file());
+        let read_back = harness::tool_read_file(&dir, "nuovo_report.docx").unwrap();
+        assert!(read_back.contains("Piano 2026"));
+        assert!(read_back.contains("bozza"));
+
+        let (_, count) = harness::tool_edit_file(&dir, "nuovo_report.docx", "bozza", "approvato").unwrap();
+        assert_eq!(count, 1);
+        let read_edited = harness::tool_read_file(&dir, "nuovo_report.docx").unwrap();
+        assert!(read_edited.contains("approvato"));
+        assert!(!read_edited.contains("bozza"));
+
+        // Verify real ZIP extraction into workspace folder
+        let ext_msg = harness::tool_extract_zip(&dir, "demo.zip", "estratto").unwrap();
+        assert!(ext_msg.contains("Estratti"));
+        assert!(dir.join("estratto/progetto/hello.py").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_catalog_vision_and_grouping() {
+        assert!(model_by_id("qwen4").supports_vision);
+        let models = all_models();
+        let mut seen_cats = Vec::new();
+        for m in models {
+            if seen_cats.last() != Some(&m.category) {
+                assert!(!seen_cats.contains(&m.category), "categories in all_models() must stay contiguous: {seen_cats:?}");
+                seen_cats.push(m.category);
+            }
+        }
+    }
+
+    #[test]
+    fn test_dsh_patch_builtin_vision() {
+        let base = "      colab-llama:\n        baseURL: https://old/v1\n        models:\n          - id: old\n";
+        let m = desktop_hooks::DshColabModel {
+            id: "qwen4-35b-a3b",
+            name: "Qwen4-35B",
+            ctx_window: 131_072,
+            vision: true,
+            remembered: None,
+        };
+        let patched = desktop_hooks::update_dsh_patch_text(base, "https://new/v1", &m);
+        assert!(patched.contains("input:\n              - text\n              - image"), "{patched}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_web_search() {
+        let chat = crate::chat::LlmChatClient::new();
+        let x_res = chat.exec_web_search("site:x.com GPT-6.3 Astra").await;
+        println!("LIVE X SEARCH ({} sources):", x_res.len());
+        for s in &x_res {
+            println!("  [{}] {} -> {}", s.domain, s.title, s.snippet);
+        }
+        assert!(!x_res.is_empty(), "Live X search should return real results");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_dsh_embedded_proxy() {
+        #[cfg(target_os = "linux")]
+        if crate::desktop_hooks::has_dsh_installed() {
+            let proxy_url = crate::desktop_hooks::launch_dsh_web().await.expect("launch_dsh_web");
+            println!("LIVE DSH PROXY URL: {proxy_url}");
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let resp = http.get(&proxy_url).send().await.expect("GET DSH proxy");
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            println!("LIVE DSH PROXY HTTP {status}, body_len={}", body.len());
+            assert_eq!(status, 200, "DSH embedded proxy must return HTTP 200 OK (no 401!)");
+            assert!(body.contains("<html") || body.contains("<!doctype"), "Must return real DSH HTML");
+            // Clean up test dsh instance
+            let _ = std::process::Command::new("pkill")
+                .args(["-f", "[n]ode.*/dsh web"])
+                .status();
+        }
+    }
+}
+

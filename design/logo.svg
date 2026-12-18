@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#DE825F"/>
+      <stop offset="1" stop-color="#C4613F"/>
+    </linearGradient>
+  </defs>
+  <!-- squircle -->
+  <path fill="url(#bg)" d="M512 40c330 0 472 142 472 472S842 984 512 984 40 842 40 512 182 40 512 40z"/>
+  <!-- open orbit: the GPU you rent, always running -->
+  <path d="M702 330A250 250 0 1 0 762 512" fill="none" stroke="#FBF6EF" stroke-width="74" stroke-linecap="round"/>
+  <!-- spark: the model thinking -->
+  <path fill="#FBF6EF" d="M748 178c10 62 38 90 100 100-62 10-90 38-100 100-10-62-38-90-100-100 62-10 90-38 100-100z"/>
+  <circle cx="512" cy="512" r="70" fill="#FBF6EF"/>
+</svg>

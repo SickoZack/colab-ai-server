@@ -1,0 +1,251 @@
+//! Optional Tailscale link to the Colab VM, alternative to the Cloudflare quick tunnel.
+//! The switch and the auth key live in the synced preferences (`prefs.json`, id "tailscale"),
+//! so they follow the user on every PC and Android. Cloudflare always stays as the fallback:
+//! a device without Tailscale running simply keeps using the Cloudflare address.
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn set_dir(data_dir: &std::path::Path) {
+    let _ = DIR.set(data_dir.to_path_buf());
+}
+
+/// (switched on, auth key)
+pub fn settings() -> (bool, String) {
+    let Some(dir) = DIR.get() else { return (false, String::new()) };
+    let prefs: Vec<Value> = std::fs::read_to_string(dir.join("prefs.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let Some(p) = prefs.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some("tailscale")) else {
+        return (false, String::new());
+    };
+    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let on = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    (on, key) // the key is optional: without it the user approves each GPU with one click
+}
+
+pub fn enabled() -> bool {
+    settings().0
+}
+
+/// Adds TS_AUTHKEY / TS_HOSTNAME for the VM scripts when Tailscale is switched on.
+pub fn add_env(env: &mut HashMap<String, String>, accelerator: &str) {
+    let (on, key) = settings();
+    if !on {
+        return;
+    }
+    env.insert("TS_ENABLED".into(), "1".into());
+    if !key.is_empty() {
+        env.insert("TS_AUTHKEY".into(), key);
+    }
+    let acc: String = accelerator
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    env.insert("TS_HOSTNAME".into(), if acc.is_empty() { "colab-gpu".into() } else { format!("colab-{acc}") });
+}
+
+/// Tailscale addresses are in 100.64.0.0/10 (CGNAT range).
+pub fn is_ts(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split([':', '/']).next().unwrap_or("");
+    let oct: Vec<u8> = host.split('.').filter_map(|o| o.parse().ok()).collect();
+    oct.len() == 4 && oct[0] == 100 && (64..128).contains(&oct[1])
+}
+
+/// Can THIS device reach the address? (false when Tailscale is off/not installed here)
+pub async fn reachable(url: &str, is_llm: bool) -> bool {
+    let probe = format!("{}{}", url.trim_end_matches('/'), if is_llm { "/health" } else { "/" });
+    let Ok(client) = crate::http_client_builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    matches!(client.get(&probe).send().await, Ok(r) if r.status().as_u16() < 500)
+}
+
+/// Picks the address this device should use: Tailscale when switched on and reachable from
+/// here, otherwise the Cloudflare one (which may be empty).
+pub async fn pick(cf_url: &str, ts_url: &str, is_llm: bool) -> String {
+    if enabled() && !ts_url.is_empty() && reachable(ts_url, is_llm).await {
+        return ts_url.to_string();
+    }
+    cf_url.to_string()
+}
+
+/// The VM (without an auth key) asks the user to approve it: open the Tailscale page once per URL.
+/// Returns true the first time a URL is seen.
+pub fn open_login(app: &tauri::AppHandle, url: &str) -> bool {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let url = url.trim();
+    if !url.starts_with("https://login.tailscale.com/") {
+        return false;
+    }
+    {
+        let mut seen = SEEN.lock().unwrap();
+        if seen.iter().any(|u| u == url) {
+            return false;
+        }
+        seen.push(url.to_string());
+    }
+    use tauri_plugin_opener::OpenerExt;
+    let _ = app.opener().open_url(url, None::<&str>);
+    true
+}
+
+pub fn label(url: &str) -> &'static str {
+    if is_ts(url) {
+        " · Tailscale"
+    } else {
+        ""
+    }
+}
+
+/// Tailscale on THIS device (Linux: `tailscale status --json`; Android: the official app is a VPN
+/// the app cannot inspect, the UI just explains what to do).
+#[tauri::command]
+pub async fn tailscale_local_status() -> Value {
+    if cfg!(target_os = "android") {
+        return serde_json::json!({ "platform": "android" });
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for d in ["/usr/bin", "/usr/local/bin", "/usr/sbin", "/bin", "/snap/bin", "/opt/tailscale"] {
+        dirs.push(d.into());
+    }
+    dirs.push(std::path::Path::new(&home).join(".local/bin"));
+    let Some(bin) = dirs.iter().map(|d| d.join("tailscale")).find(|p| p.is_file()) else {
+        return serde_json::json!({ "platform": "linux", "installed": false });
+    };
+    let out = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new(&bin).args(["status", "--json"]).output(),
+    )
+    .await;
+    let j: Value = match out {
+        Ok(Ok(o)) => serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let state = j.get("BackendState").and_then(|v| v.as_str()).unwrap_or("Stopped");
+    let me = j.get("Self").cloned().unwrap_or(Value::Null);
+    let ip = me
+        .get("TailscaleIPs")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.iter().filter_map(|x| x.as_str()).find(|x| x.contains('.')))
+        .unwrap_or("")
+        .to_string();
+    let online = state == "Running" && !ip.is_empty();
+    let peers = j.get("Peer").and_then(|p| p.as_object()).map(|p| p.len()).unwrap_or(0);
+    serde_json::json!({ "platform": "linux", "installed": true, "state": state, "online": online, "ip": ip, "peers": peers })
+}
+
+/// The Server-tab button on Linux: installs Tailscale if missing (system password asked by the
+/// desktop's own pkexec window), starts it and connects this PC (the login page opens in the browser).
+#[tauri::command]
+pub async fn tailscale_local_setup(app: tauri::AppHandle) -> Result<Value, String> {
+    use tauri::Emitter;
+    use tokio::io::AsyncBufReadExt;
+    if cfg!(target_os = "android") {
+        return Err("Su Android installa l'app Tailscale dal Play Store e accedi.".into());
+    }
+    let say = |m: &str| {
+        let _ = app.emit("ts-setup", m.to_string());
+    };
+    let st = tailscale_local_status().await;
+    if st.get("online").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(st);
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let user = if user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') { user } else { String::new() };
+    let installed = st.get("installed").and_then(|v| v.as_bool()) == Some(true);
+    let install = if installed {
+        String::new()
+    } else if std::path::Path::new("/usr/bin/pacman").exists() {
+        "pacman -S --noconfirm --needed tailscale && ".into()
+    } else {
+        // official installer: picks the right package for apt/dnf/zypper/...
+        "curl -fsSL https://tailscale.com/install.sh | sh && ".into()
+    };
+    let operator = if user.is_empty() { String::new() } else { format!("tailscale set --operator={user} >/dev/null 2>&1; ") };
+    let script = format!("{install}systemctl enable --now tailscaled && sleep 2 && {operator}tailscale up 2>&1");
+    say(if installed {
+        "Collego questo PC a Tailscale: inserisci la password nella finestra di sistema, poi accedi nella pagina che si apre."
+    } else {
+        "Installo Tailscale: inserisci la password nella finestra di sistema (1-2 minuti), poi accedi nella pagina che si apre."
+    });
+    let mut child = tokio::process::Command::new("pkexec")
+        .args(["sh", "-c", &script])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Non riesco ad avviare pkexec ({e}). Installa Tailscale a mano: sudo pacman -S tailscale"))?;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut err_lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut tail: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let mut out_open = true;
+    let mut err_open = true;
+    while out_open || err_open {
+        let line = tokio::select! {
+            l = lines.next_line(), if out_open => match l { Ok(Some(l)) => l, _ => { out_open = false; continue; } },
+            l = err_lines.next_line(), if err_open => match l { Ok(Some(l)) => l, _ => { err_open = false; continue; } },
+            _ = tokio::time::sleep_until(deadline) => { let _ = child.kill().await; return Err("Tempo scaduto: l'accesso a Tailscale non è stato completato.".into()); }
+        };
+        if let Some(pos) = line.find("https://login.tailscale.com/") {
+            let url: String = line[pos..].split_whitespace().next().unwrap_or("").to_string();
+            if open_login(&app, &url) {
+                say("Accedi a Tailscale nella pagina appena aperta nel browser.");
+            }
+        }
+        tail.push(line);
+        if tail.len() > 6 {
+            tail.remove(0);
+        }
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let st = tailscale_local_status().await;
+    if st.get("online").and_then(|v| v.as_bool()) == Some(true) {
+        say("Tailscale collegato su questo PC.");
+        return Ok(st);
+    }
+    Err(match status.code() {
+        Some(126) | Some(127) => "Operazione annullata: password non inserita.".into(),
+        _ => format!("Tailscale non si è collegato. {}", tail.join(" ").chars().take(300).collect::<String>()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_tailscale_addresses() {
+        assert!(is_ts("http://100.101.102.103:11435"));
+        assert!(is_ts("http://100.64.0.1:7860/"));
+        assert!(!is_ts("http://100.200.0.1:7860")); // outside 100.64/10
+        assert!(!is_ts("https://abc.trycloudflare.com"));
+        assert!(!is_ts("http://192.168.1.2:11435"));
+        assert!(!is_ts(""));
+    }
+
+    #[test]
+    fn hostname_is_safe() {
+        let dir = std::env::temp_dir().join(format!("ts_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("prefs.json"), r#"[{"id":"tailscale","enabled":true,"key":"tskey-auth-x"}]"#).unwrap();
+        set_dir(&dir);
+        let mut env = HashMap::new();
+        add_env(&mut env, "A100 40GB");
+        assert_eq!(env.get("TS_HOSTNAME").map(|s| s.as_str()), Some("colab-a100-40gb"));
+        assert!(env.contains_key("TS_AUTHKEY"));
+    }
+}

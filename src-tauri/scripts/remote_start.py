@@ -1,0 +1,1190 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+API_KEY = os.environ.get("COLAB_API_KEY", "")  # per-user key, sent by the app at launch
+if len(API_KEY) < 24:
+    raise RuntimeError("Chiave del server mancante: aggiorna l'app e riavvia il server.")
+PORT = "11435"
+
+
+def _disk_io(metrics):
+    """Disk activity since the previous sample (state kept in /tmp so one-shot scripts work too)."""
+    try:
+        import json as _j, re as _r, time as _t
+        rd = wr = busy = 0
+        with open("/proc/diskstats", encoding="utf-8") as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) > 12 and _r.match(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)$", p[2]):
+                    rd += int(p[5]); wr += int(p[9]); busy = max(busy, int(p[12]))
+        now = _t.time()
+        prev = None
+        try:
+            with open("/tmp/.colab_io_prev", encoding="utf-8") as f:
+                prev = _j.load(f)
+        except Exception:
+            pass
+        with open("/tmp/.colab_io_prev", "w", encoding="utf-8") as f:
+            _j.dump({"t": now, "rd": rd, "wr": wr, "busy": busy}, f)
+        if prev and 0.3 < now - prev["t"] < 120:
+            dt = now - prev["t"]
+            metrics["disk_read_mbs"] = round(max(0, rd - prev["rd"]) * 512 / dt / 1e6, 1)
+            metrics["disk_write_mbs"] = round(max(0, wr - prev["wr"]) * 512 / dt / 1e6, 1)
+            metrics["disk_busy_pct"] = round(min(100.0, max(0, busy - prev["busy"]) / (dt * 10.0)), 1)
+    except Exception:
+        pass
+
+
+def collect_hw_metrics() -> dict:
+    metrics: dict = {}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        ).splitlines()[0]
+        gpu_u, v_used, v_tot, gpu_t = [int(float(x.strip())) for x in out.split(",")]
+        metrics.update({"gpu_util": gpu_u, "vram_used_mb": v_used, "vram_total_mb": v_tot, "gpu_temp_c": gpu_t})
+    except Exception:
+        pass
+    try:
+        def _cpu_times():
+            with open("/proc/stat", encoding="utf-8") as f:
+                vals = [int(x) for x in f.readline().split()[1:8]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return sum(vals), idle
+
+        t1, i1 = _cpu_times()
+        time.sleep(0.12)
+        t2, i2 = _cpu_times()
+        dt = max(1, t2 - t1)
+        metrics["cpu_pct"] = round(100.0 * (dt - (i2 - i1)) / dt, 1)
+    except Exception:
+        pass
+    try:
+        mem = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for ln in f:
+                k, v = ln.split(":", 1)
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = int(v.strip().split()[0])
+        if "MemTotal" in mem and "MemAvailable" in mem:
+            metrics["ram_total_gb"] = round(mem["MemTotal"] / (1024 * 1024), 1)
+            metrics["ram_used_gb"] = round((mem["MemTotal"] - mem["MemAvailable"]) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/content")
+        d_tot = du.total / (1024 ** 3)
+        d_used = du.used / (1024 ** 3)
+        metrics["disk_total_gb"] = round(d_tot, 1)
+        metrics["disk_used_gb"] = round(d_used, 1)
+        metrics["disk_pct"] = round(100.0 * d_used / max(0.1, d_tot), 1)
+        _disk_io(metrics)
+    except Exception:
+        pass
+    return metrics
+
+
+def start_metrics_streamer(interval_s: float = 1.5) -> threading.Event:
+    stop_evt = threading.Event()
+
+    def _loop() -> None:
+        while not stop_evt.is_set():
+            try:
+                hw = collect_hw_metrics()
+                if hw:
+                    print("METRICS_JSON=" + json.dumps(hw), flush=True)
+            except Exception:
+                pass
+            stop_evt.wait(interval_s)
+
+    threading.Thread(target=_loop, daemon=True).start()
+    return stop_evt
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+_HF_DL_CODE = (
+    "import sys\n"
+    "from huggingface_hub import hf_hub_download\n"
+    "print(hf_hub_download(repo_id=sys.argv[1], filename=sys.argv[2], local_dir=sys.argv[3]))\n"
+)
+
+
+def hf_download(repo_id: str, filename: str, local_dir: str) -> str:
+    """Downloads in a FRESH interpreter: the Jupyter kernel is persistent and may hold an older
+    huggingface_hub already imported, which breaks `import` after `pip install -U` (ImportError)."""
+    env = {**os.environ, "HF_XET_HIGH_PERFORMANCE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+    last_err = ""
+    for attempt in range(1, 4):
+        res = subprocess.run(
+            [sys.executable, "-c", _HF_DL_CODE, repo_id, filename, local_dir],
+            capture_output=True, text=True, env=env,
+        )
+        lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+        if res.returncode == 0 and lines and os.path.exists(lines[-1]):
+            log(f"✓ Pronto {os.path.basename(lines[-1])} ({os.path.getsize(lines[-1]) / (1024 ** 3):.2f} GiB)")
+            return lines[-1]
+        last_err = (res.stderr or res.stdout)[-1200:]
+        if attempt < 3:
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"Download {filename} da {repo_id} fallito:\n{last_err}")
+
+
+
+def try_prebuilt_llama(official_dir: str) -> str | None:
+    """T4 (sm_75) / A100 (sm_80): the official llama.cpp release has no native kernels for them, only PTX that
+    the driver JIT-compiles on every new VM (~6.5 min on a T4). Uses our build from the private HF repo instead.
+    Returns the directory to use, or None to keep the official build (any problem = safe fallback)."""
+    repo = os.environ.get("PREBUILT_LLAMA_REPO", "")
+    if not repo or not official_dir.endswith("llama-b13045"):  # the repo is public: no token needed
+        return None
+    try:
+        cc = run_checked(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]).splitlines()[0].strip()
+    except Exception:
+        return None
+    if cc not in ("7.5", "8.0"):
+        return None
+    dst = "/content/llama-b13045-native"
+    try:
+        if not os.path.exists(f"{dst}/llama-server"):
+            log("Scarico llama.cpp con kernel nativi per questa GPU (evita ~6 min di compilazione CUDA)...")
+            tgz = hf_download(repo, f"llama-b13045-sm{cc.replace('.', '')}.tar.gz", "/content/prebuilt")
+            os.makedirs(dst, exist_ok=True)
+            subprocess.run(["tar", "-xzf", tgz, "-C", dst, "--strip-components=1"], check=True)
+            os.chmod(f"{dst}/llama-server", 0o755)
+        env = {**os.environ, "LD_LIBRARY_PATH": f"{dst}:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")}
+        if "not found" in subprocess.check_output(["ldd", f"{dst}/llama-server"], env=env, text=True):
+            raise RuntimeError("librerie mancanti")
+        subprocess.run([f"{dst}/llama-server", "--version"], env=env, capture_output=True, timeout=60, check=True)
+        return dst
+    except Exception as exc:
+        log(f"llama.cpp nativo non utilizzabile ({str(exc)[:120]}): uso la build ufficiale.")
+        return None
+
+
+def run_checked(cmd: list[str]) -> str:
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def force_kill_pattern(pat: str, wait_s: float = 1.5) -> None:
+    subprocess.run(["pkill", "-f", pat], check=False)
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.25)
+    subprocess.run(["pkill", "-9", "-f", pat], check=False)
+    time.sleep(0.6)
+
+
+def parallel_slots_for(vram_mb: int) -> int:
+    """How many devices may generate at once. Each extra slot only costs speed while it is really used:
+    measured on a T4 (small MoE): 1 chat 19.8 tok/s, 2 together ~11.4 each, 3 together ~9.5 each. Slower GPUs
+    get fewer slots so every user keeps a usable speed; the shared KV pool keeps the full context per chat."""
+    override = os.environ.get("LLM_PARALLEL", "")
+    if override.isdigit() and int(override) > 0:
+        return int(override)
+    if vram_mb < 20000:   # T4
+        return 2
+    if vram_mb < 30000:   # L4
+        return 3
+    return 4              # A100 / H100 / G4
+
+
+PARALLEL_SLOTS = 1  # set in main() from the GPU's VRAM
+
+
+def _lru_evict_models(min_free_gb: float, keep_basenames: set[str] | None = None) -> None:
+    """Frees oldest cached weights in /content/models and /content/ComfyUI/models (LRU by mtime)
+    whenever free disk space drops below `min_free_gb`."""
+    keep = {k.lower() for k in (keep_basenames or set())}
+    try:
+        free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
+        if free_gb >= min_free_gb:
+            return
+        candidates = []
+        for root_dir in ("/content/models", "/content/ComfyUI/models"):
+            if not os.path.isdir(root_dir):
+                continue
+            for r, _, files in os.walk(root_dir):
+                for fn in files:
+                    if fn.lower().endswith((".gguf", ".safetensors", ".ckpt", ".bin")):
+                        if fn.lower() in keep:
+                            continue
+                        fp = os.path.join(r, fn)
+                        try:
+                            st = os.stat(fp)
+                            if st.st_size >= 50 * 1024 * 1024:
+                                candidates.append((st.st_mtime, st.st_size, fp))
+                        except OSError:
+                            pass
+        candidates.sort(key=lambda x: x[0])  # oldest first (LRU)
+        freed = 0
+        for _, sz, fp in candidates:
+            if shutil.disk_usage("/content").free / (1024 ** 3) >= min_free_gb:
+                break
+            try:
+                os.remove(fp)
+                freed += sz
+            except OSError:
+                pass
+        if freed > 0:
+            new_free = shutil.disk_usage("/content").free / (1024 ** 3)
+            log(f"Pulizia LRU disco: liberati {freed / (1024**3):.1f} GB (ora {new_free:.1f} GB liberi).")
+    except Exception:
+        pass
+
+
+def try_launch_llama(
+    model_path: str,
+    ldd_env: dict[str, str],
+    ctx: int,
+    cache_k: str,
+    cache_v: str,
+    batch: int,
+    ubatch: int,
+    alias: str = "model",
+    extra_args: list[str] | None = None,
+    llama_bin: str = "/content/llama/llama-server",
+    parallel: int = 1,
+    auto_fit: bool = False,
+) -> tuple[bool, str]:
+    force_kill_pattern("llama-server", wait_s=2.0)
+
+    cmd = [
+        llama_bin,
+        "-m",
+        model_path,
+        "--alias",
+        alias,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        PORT,
+    ]
+    if auto_fit:
+        # Unlock llama.cpp's native VRAM/RAM auto-fitter (requires omitting explicit -ngl 99)
+        cmd.extend(["--fit", "on", "--fit-target", "512"])
+    else:
+        cmd.extend(["-ngl", "99"])
+    cmd.extend([
+        "-np",
+        str(parallel),
+        "-b",
+        str(batch),
+        "-ub",
+        str(ubatch),
+        "-fa",
+        "on",
+        "-ctk",
+        cache_k,
+        "-ctv",
+        cache_v,
+        "-c",
+        str(ctx),
+        "--jinja",
+        "--api-key",
+        API_KEY,
+    ])
+    if parallel > 1:
+        # One shared KV pool: every conversation can still grow to the full context, several devices can
+        # generate at the same time instead of queueing behind each other.
+        cmd.append("--kv-unified")
+    if extra_args:
+        cmd.extend(extra_args)
+
+    with open("/content/llama.log", "w", encoding="utf-8") as llama_log_f:
+        llama_proc = subprocess.Popen(
+            cmd,
+            env=ldd_env,
+            stdin=subprocess.DEVNULL,
+            stdout=llama_log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    log(f"Caricamento in VRAM: contesto={ctx} token, kv={cache_k}/{cache_v}...")
+    healthy = False
+    for i in range(90):
+        if llama_proc.poll() is not None:
+            with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-2000:]
+            return False, tail
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    healthy = True
+                    break
+        except Exception:
+            pass
+        if i % 5 == 0 and i > 0:
+            log(f"Attendere caricamento in VRAM... ({i * 2}s)")
+        time.sleep(2)
+
+    if not healthy:
+        force_kill_pattern("llama-server", wait_s=2.0)
+        return False, "Timeout attesa /health"
+
+    # Real inference smoke test: verify llama-server actually generates tokens without CUDA OOM / segfault!
+    try:
+        smoke_payload = json.dumps(
+            {
+                "model": alias,
+                "messages": [{"role": "user", "content": "Say OK"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "stream": False,
+            }
+        ).encode("utf-8")
+        smoke_req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/v1/chat/completions",
+            data=smoke_payload,
+            headers={
+                "Authorization": f"Bearer {API_KEY}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        # Run the request in a thread so a slow first inference (CUDA kernel JIT, minutes on a cold T4) is
+        # reported as progress instead of being killed after a fixed 45 s and retried forever.
+        smoke_res: dict = {}
+
+        def _smoke() -> None:
+            try:
+                with urllib.request.urlopen(smoke_req, timeout=600) as sresp:
+                    smoke_res["status"] = sresp.status
+                    smoke_res["body"] = sresp.read().decode("utf-8", errors="replace")
+            except Exception as exc:  # noqa: BLE001
+                smoke_res["error"] = exc
+
+        th = threading.Thread(target=_smoke, daemon=True)
+        t_smoke = time.time()
+        th.start()
+        warned = False
+        while th.is_alive() and time.time() - t_smoke < 600:
+            th.join(timeout=10)
+            if llama_proc.poll() is not None:
+                raise RuntimeError("llama-server terminato durante il primo test di inferenza")
+            waited = time.time() - t_smoke
+            if th.is_alive() and waited >= 20:
+                if not warned:
+                    log("Prima esecuzione su questa GPU: compilazione dei kernel CUDA (1–3 min, solo la prima volta)...")
+                    warned = True
+                elif int(waited) % 30 < 10:
+                    log(f"Compilazione kernel CUDA in corso... ({int(waited)}s)")
+        if th.is_alive():
+            raise RuntimeError("timeout (10 min) del primo test di inferenza")
+        if "error" in smoke_res:
+            raise smoke_res["error"]
+        if smoke_res.get("status") != 200 or '"choices"' not in smoke_res.get("body", ""):
+            raise RuntimeError(f"Smoke test HTTP {smoke_res.get('status')}: {smoke_res.get('body', '')[:200]}")
+        if warned:
+            log(f"Kernel CUDA pronti in {int(time.time() - t_smoke)}s (in cache per i prossimi avvii).")
+        if llama_proc.poll() is not None:
+            raise RuntimeError("llama-server terminato subito dopo il test di inferenza")
+        try:
+            with open("/content/llama_cmd.json", "w", encoding="utf-8") as cf:
+                json.dump({"cmd": cmd, "ld_library_path": ldd_env.get("LD_LIBRARY_PATH", "")}, cf)
+        except Exception:
+            pass
+        return True, ""
+    except Exception as smoke_exc:
+        with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-2000:]
+        force_kill_pattern("llama-server", wait_s=2.0)
+        return False, f"Smoke test inferenza fallito ({smoke_exc})\n{tail}"
+
+
+def _wait_cf_dns_authoritative(tunnel_url: str, max_wait: float = 25.0) -> bool:
+    """Wait until Cloudflare's authoritative NS publishes the quick-tunnel A record (RD=0).
+    Avoids querying recursive resolvers too early and poisoning them with a 60s NXDOMAIN cache."""
+    try:
+        import random
+        import socket
+        import struct
+
+        host = tunnel_url.replace("https://", "").replace("http://", "").split("/", 1)[0].strip()
+        if not host:
+            return False
+        ns_ips = []
+        for ns_name in ("kevin.ns.cloudflare.com", "dana.ns.cloudflare.com"):
+            try:
+                ns_ips.append(socket.gethostbyname(ns_name))
+            except Exception:
+                pass
+        if not ns_ips:
+            time.sleep(10.0)
+            return False
+        qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split(".")) + b"\x00"
+        deadline = time.time() + max_wait
+        udp_any_reply = False
+        while time.time() < deadline:
+            for ip in ns_ips:
+                try:
+                    tid = random.randint(0, 65535)
+                    pkt = struct.pack("!HHHHHH", tid, 0x0000, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s.settimeout(2.5)
+                    try:
+                        s.sendto(pkt, (ip, 53))
+                        resp, _ = s.recvfrom(512)
+                    finally:
+                        s.close()
+                    if len(resp) >= 12 and struct.unpack("!H", resp[:2])[0] == tid:
+                        udp_any_reply = True
+                        rcode = resp[3] & 0x0F
+                        ancount = struct.unpack("!H", resp[6:8])[0]
+                        if rcode == 0 and ancount > 0:
+                            time.sleep(1.5)
+                            return True
+                except Exception:
+                    pass
+            if not udp_any_reply:
+                time.sleep(10.0)
+                return False
+            time.sleep(1.5)
+    except Exception:
+        time.sleep(10.0)
+    return False
+
+
+def main() -> None:
+    ts_start_bg(log)  # Tailscale (if on) joins while the model loads
+    try:
+        smi = run_checked(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]).splitlines()[0]
+    except Exception as exc:
+        raise RuntimeError("Nessuna GPU rilevata sulla VM Colab.") from exc
+
+    gpu_name, vram_str = [x.strip() for x in smi.split(",")]
+    vram_mb = int(vram_str.split()[0])
+    host_ram_gb = 12.7
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as mf:
+            for ln in mf:
+                if ln.startswith("MemTotal:"):
+                    host_ram_gb = int(ln.split()[1]) / (1024 * 1024)
+                    break
+    except Exception:
+        pass
+    log(f"GPU rilevata: {gpu_name} ({vram_mb} MB VRAM · {host_ram_gb:.1f} GB RAM)")
+    global PARALLEL_SLOTS
+    PARALLEL_SLOTS = parallel_slots_for(vram_mb)
+    _stop_metrics = start_metrics_streamer(1.0)
+
+    for pat in ("ComfyUI/main.py", "gradio_qwen_ui.py", "llama-server", "cloudflared"):
+        force_kill_pattern(pat, wait_s=2.0)
+    for stale_file in ("/content/comfy_runtime.json", "/content/comfy_cmd.json", "/content/llama_cmd.json", "/content/cf.log"):
+        try:
+            if os.path.exists(stale_file):
+                os.remove(stale_file)
+        except OSError:
+            pass
+    time.sleep(1.0)
+
+    llm_model = (os.environ.get("LLM_MODEL") or os.environ.get("COLAB_LLM_MODE") or "qwen4").strip().lower()
+    try:
+        MS = json.loads(os.environ.get("MODEL_SETTINGS", "") or "{}")  # manual settings saved in the app (like LM Studio)
+    except Exception:
+        MS = {}
+    if MS.get("slots"):
+        PARALLEL_SLOTS = max(1, int(MS["slots"]))
+    if MS:
+        log("Impostazioni manuali: " + ", ".join(f"{k}={v}" for k, v in MS.items() if k not in ("id", "updatedAt", "deleted")))
+    extra_args: list[str] = []
+    spec_args: list[str] = []
+    files_to_download: list[str] = []
+    draft_filename: str = ""
+    mmproj_filename: str = ""
+
+    if llm_model == "qwen4":
+        model_alias = "qwen4-35b-a3b"
+        repo_id = "unsloth/Qwen4-35B-A3B-GGUF"
+        mmproj_filename = "mmproj-F16.gguf" if vram_mb < 20000 else "mmproj-BF16.gguf"
+        llama_dir = "/content/llama-b13045"
+        llama_label = "llama.cpp b13045 (CUDA 12.8 · Qwen4 MoE + Engram + MTP)"
+        llama_url = "https://github.com/ggml-org/llama.cpp/releases/download/b13045/llama-b13045-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        cudart_url = "https://github.com/ggml-org/llama.cpp/releases/download/b13045/cudart-llama-b13045-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        extra_args = ["--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--reasoning-preserve"]
+        spec_args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
+        engram_offload_args = ["-ot", "per_layer_token_embd=CPU"]
+        if host_ram_gb < 30.0:
+            # Solo su T4 Standard (12.7 GB RAM) usa lazy mmap da disco per evitare OOM;
+            # su A100 (83 GB), L4 (53 GB) e T4 High-RAM (51 GB) precarica sequenzialmente in RAM per zero lag al 1° prompt.
+            engram_offload_args = ["--load-mode", "mmap", "--lazy-mode", "on", *engram_offload_args]
+        if vram_mb >= 70000:
+            files_to_download = [
+                "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+                "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+            ]
+            candidates = [
+                (524288, "q8_0", "q8_0", 2048, 512),
+                (262144, "q8_0", "q8_0", 2048, 512),
+                (131072, "q8_0", "q8_0", 2048, 512),
+            ]
+        elif vram_mb >= 38000:
+            files_to_download = [
+                "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            ]
+            extra_args.extend(engram_offload_args)
+            candidates = [
+                (524288, "q8_0", "q8_0", 2048, 512),
+                (262144, "q8_0", "q8_0", 2048, 512),
+                (196608, "q8_0", "q8_0", 2048, 512),
+                (131072, "q8_0", "q8_0", 2048, 512),
+                (65536, "q8_0", "q4_0", 2048, 512),
+            ]
+        elif vram_mb >= 20000:
+            files_to_download = [
+                "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+            ]
+            extra_args.extend(engram_offload_args)
+            candidates = [
+                (196608, "q8_0", "q4_0", 1024, 512),
+                (131072, "q8_0", "q4_0", 1024, 512),
+                (98304, "q8_0", "q4_0", 1024, 512),
+                (65536, "q8_0", "q4_0", 1024, 512),
+                (32768, "q8_0", "q4_0", 1024, 512),
+            ]
+        elif vram_mb >= 14000:
+            files_to_download = [
+                "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+                "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+            ]
+            extra_args.extend(engram_offload_args)
+            candidates = [
+                (131072, "q8_0", "q4_0", 1024, 512),
+                (98304, "q8_0", "q4_0", 1024, 512),
+                (65536, "q8_0", "q4_0", 1024, 512),
+                (32768, "q8_0", "q4_0", 1024, 512),
+                (16384, "q4_0", "q4_0", 512, 256),
+            ]
+        else:
+            raise RuntimeError(f"VRAM insufficiente ({vram_mb} MB).")
+        filename = files_to_download[0]
+    elif llm_model.startswith("custom_"):
+        spec = json.loads(os.environ.get("CUSTOM_LLM") or "{}")
+        if not spec.get("repo"):
+            raise RuntimeError("Modello personale non trovato nell'app: aggiungilo di nuovo da Esplora modelli.")
+        model_alias = spec.get("alias") or llm_model
+        repo_id = spec["repo"]
+        quant = custom_pick_quant(spec.get("quants") or [], vram_mb)
+        if MS.get("quant"):
+            forced = next((q for q in (spec.get("quants") or []) if q.get("name") == MS["quant"]), None)
+            if forced:
+                quant = forced
+                log(f"Quantizzazione scelta da te: {forced['name']} ({forced['size'] / 1024 ** 3:.1f} GB)")
+        if not quant:
+            raise RuntimeError(f"{spec.get('name', repo_id)} non entra in questa GPU ({vram_mb} MB VRAM): scegline una più grande.")
+        files_to_download = list(quant["files"])
+        filename = files_to_download[0]
+        custom_quant = quant
+        mmproj_filename = spec.get("mmproj") or ""
+        llama_dir = "/content/llama-b13045"
+        llama_label = f"llama.cpp b13045 (CUDA 12.8 · {spec.get('name', repo_id)} {quant['name']})"
+        llama_url = "https://github.com/ggml-org/llama.cpp/releases/download/b13045/llama-b13045-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        cudart_url = "https://github.com/ggml-org/llama.cpp/releases/download/b13045/cudart-llama-b13045-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        # placeholder: the real list is computed from the GGUF header once the file is on disk
+        candidates = [(32768, "q8_0", "q8_0", 1024, 512)]
+        log(f"Quantizzazione scelta per {vram_mb} MB di VRAM: {quant['name']} ({quant['size'] / 1024 ** 3:.1f} GB)")
+    else:
+        raise RuntimeError(f"Modello sconosciuto: {llm_model}. Aggiungilo da Esplora modelli.")
+    log(f"Modello selezionato: {filename} (target contesto max: {candidates[0][0]} token)")
+
+    log(f"Verifica {llama_label} e cloudflared...")
+    install_script = f"""
+set -euo pipefail
+mkdir -p "{llama_dir}" /content/models
+if [ ! -x "{llama_dir}/llama-server" ]; then
+  curl -fsSL -o /tmp/l.tar.gz '{llama_url}'
+  curl -fsSL -o /tmp/c.tar.gz '{cudart_url}'
+  tar -xzf /tmp/l.tar.gz -C "{llama_dir}" --strip-components=1
+  tar -xzf /tmp/c.tar.gz -C "{llama_dir}" --strip-components=1
+  find "{llama_dir}" -mindepth 2 -name '*.so*' -exec mv -f {{}} "{llama_dir}/" \\;
+  find "{llama_dir}" -mindepth 2 -name 'llama-server' -exec mv -f {{}} "{llama_dir}/" \\;
+  chmod +x "{llama_dir}/llama-server"
+  rm -f /tmp/l.tar.gz /tmp/c.tar.gz
+fi
+if [ ! -x /usr/local/bin/cloudflared ]; then
+  curl -fsSL -o /usr/local/bin/cloudflared 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
+  chmod +x /usr/local/bin/cloudflared
+fi
+"""
+    native_dir = try_prebuilt_llama(llama_dir)
+    if native_dir:
+        llama_dir = native_dir
+        llama_label += " · kernel nativi"
+    else:
+        subprocess.run(["bash", "-lc", install_script], check=True)
+    if not os.path.exists("/usr/local/bin/cloudflared"):
+        subprocess.run(["bash", "-lc", install_script.split("fi\n", 1)[1]], check=True)  # cloudflared part only
+
+    ld_path = f"{llama_dir}:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")
+    ldd_env = os.environ.copy()
+    ldd_env["LD_LIBRARY_PATH"] = ld_path
+    # The first inference on a GPU JIT-compiles CUDA kernels (T4: ~2.5 min at 100% CPU, GPU idle). The result is
+    # cached in ~/.nv/ComputeCache, whose default 256 MB cap is too small for llama.cpp: raise it so every later
+    # launch (other context sizes, other models) starts in seconds instead of recompiling.
+    ldd_env.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
+    cuda_so = f"{llama_dir}/libggml-cuda.so"
+    ldd_target = cuda_so if os.path.exists(cuda_so) else f"{llama_dir}/llama-server"
+    ldd_out = subprocess.check_output(["ldd", ldd_target], env=ldd_env, text=True)
+    if "not found" in ldd_out:
+        log("Installazione librerie CUDA 12 mancanti via pip...")
+        subprocess.run(["pip", "install", "--no-cache-dir", "-q", "nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12"], check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import pathlib, shutil, site; [shutil.copy2(f, {llama_dir!r}) for sp in site.getsitepackages() for f in pathlib.Path(sp, 'nvidia').rglob('*.so.12*')]",
+            ],
+            check=True,
+        )
+        ldd_out = subprocess.check_output(["ldd", ldd_target], env=ldd_env, text=True)
+        if "not found" in ldd_out:
+            raise RuntimeError(f"Dipendenze CUDA mancanti:\n{ldd_out}")
+
+    subprocess.run(["pip", "install", "--no-cache-dir", "-q", "-U", "huggingface_hub"], check=True)
+
+    if MS.get("quantFiles") and not llm_model.startswith("custom_"):
+        qf = [str(f) for f in MS["quantFiles"] if str(f).endswith(".gguf")]
+        if qf:
+            files_to_download = qf + ([draft_filename] if draft_filename else [])
+            filename = qf[0]
+            log(f"Versione scelta da te: {os.path.basename(filename)}")
+    if not files_to_download:
+        files_to_download = [filename]
+    keep_names = {os.path.basename(f) for f in files_to_download}
+    if MS.get("customMmproj"):
+        mmproj_filename = str(MS["customMmproj"]).strip()
+    if mmproj_filename:
+        keep_names.add(os.path.basename(mmproj_filename.split("|")[-1]))
+    min_free_gb = 62.0 if llm_model == "qwen4" else 35.0
+    if llm_model.startswith("custom_"):
+        min_free_gb = max(min_free_gb, custom_quant["size"] / 1024 ** 3 + 12.0)
+    free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
+    if free_gb < min_free_gb:
+        freed_bytes = 0
+        for old_llama in ("/content/llama", "/content/llama-b12870", "/content/llama-prism", "/content/llama-prism-b12335", "/content/llama-b13045"):
+            if old_llama != llama_dir and os.path.isdir(old_llama):
+                try:
+                    for rd, _, fls in os.walk(old_llama):
+                        for fn in fls:
+                            freed_bytes += os.path.getsize(os.path.join(rd, fn))
+                    shutil.rmtree(old_llama, ignore_errors=True)
+                except OSError:
+                    pass
+        for d in (
+            "/content/ComfyUI/models/diffusion_models",
+            "/content/ComfyUI/models/text_encoders",
+            "/content/ComfyUI/models/vae",
+            "/content/ComfyUI/models/clip_vision",
+            "/content/models",
+        ):
+            if not os.path.isdir(d):
+                continue
+            for root_d, _, files in os.walk(d):
+                for fn in files:
+                    if fn in keep_names:
+                        continue
+                    if fn.lower().endswith((".safetensors", ".gguf", ".gguf_file")):
+                        fp = os.path.join(root_d, fn)
+                        try:
+                            freed_bytes += os.path.getsize(fp)
+                            os.remove(fp)
+                        except OSError:
+                            pass
+        if freed_bytes > 0:
+            log(f"Spazio disco liberato per LLM ({free_gb:.1f} GB liberi → +{freed_bytes / (1024**3):.1f} GB)")
+
+    keep_names = {os.path.basename(f) for f in files_to_download}
+    if mmproj_filename:
+        keep_names.add(os.path.basename(mmproj_filename.split("|")[-1]))
+    _lru_evict_models(min_free_gb=26.0, keep_basenames=keep_names)
+    log(f"Download/verifica modello {', '.join(files_to_download)}...")
+
+    downloaded_paths = []
+    for f_part in files_to_download:
+        downloaded_paths.append(hf_download(repo_id, f_part, "/content/models"))
+    model_path = downloaded_paths[0]
+    if draft_filename and len(downloaded_paths) > 1 and os.path.basename(downloaded_paths[-1]) == os.path.basename(draft_filename):
+        spec_args = [
+            "-md", downloaded_paths[-1],
+            "-ngld", "99",
+            "--spec-type", "draft-dspark",
+            "--spec-draft-n-max", "2",
+        ]
+    mmproj_args: list[str] = []
+    if mmproj_filename:
+        try:
+            mm_repo, mm_file = repo_id, mmproj_filename
+            if "|" in mmproj_filename:
+                mm_repo, mm_file = [x.strip() for x in mmproj_filename.split("|", 1)]
+            else:
+                mm_parts = [p for p in mmproj_filename.split("/") if p]
+                if len(mm_parts) >= 3 and f"{mm_parts[0]}/{mm_parts[1]}" != repo_id and any(k in mm_parts[1].lower() for k in ("gguf", "vl", "vision", "mmproj")):
+                    mm_repo = f"{mm_parts[0]}/{mm_parts[1]}"
+                    mm_file = "/".join(mm_parts[2:])
+            log(f"Download/verifica vision encoder {mm_file} ({mm_repo})...")
+            mmproj_path = hf_download(mm_repo, mm_file, "/content/models")
+            mmproj_args = ["--mmproj", mmproj_path]
+            if vram_mb < 30000:
+                # Su T4 (15 GB) e L4 (22.5 GB) lascia il proiettore vision su CPU per risparmiare ~0.9 GB di VRAM preziosa!
+                mmproj_args.append("--no-mmproj-offload")
+        except Exception as mm_exc:
+            log(f"Avviso: vision encoder {mmproj_filename} non scaricato ({mm_exc}), continuo in modalità solo testo.")
+    shutil.rmtree("/content/models/.cache", ignore_errors=True)
+    log(f"Modello pronto: {model_path}")
+    if llm_model.startswith("custom_"):
+        try:
+            meta = read_gguf_meta(model_path)
+        except Exception as meta_exc:
+            meta = {}
+            log(f"Intestazione GGUF non leggibile ({meta_exc}): uso stime prudenti.")
+        mm_gib = 0.0
+        if mmproj_args:
+            try:
+                mm_gib = os.path.getsize(mmproj_args[1]) / 1024 ** 3
+            except OSError:
+                mm_gib = 1.0
+        candidates, ctx_info = custom_ctx_candidates(meta, custom_quant["size"] / 1024 ** 3, mm_gib, vram_mb)
+        log(f"Impostazioni calcolate: {ctx_info}")
+
+    try:
+        hint = {} if MS else json.loads(os.environ.get("LAUNCH_HINT", "") or "{}")
+    except Exception:
+        hint = {}
+    if MS:
+        # Manual mode: exactly what was asked, no silent step-down (context is only reduced if "fallback" is on).
+        def _i(k):
+            try:
+                return int(MS.get(k) or 0)
+            except Exception:
+                return 0
+        base = candidates[0] if candidates else (65536, "q8_0", "q8_0", 1024, 512)
+        ck, cv = MS.get("kvK") or base[1], MS.get("kvV") or base[2]
+        b_sz, ub_sz = _i("batch") or base[3], _i("ubatch") or base[4]
+        if _i("ctx"):
+            want = _i("ctx")
+            candidates = [(want, ck, cv, b_sz, ub_sz)]
+            if MS.get("fallback"):
+                candidates += [(c[0], ck, cv, b_sz, ub_sz) for c in candidates_orig_below(want, base, ck, cv, b_sz, ub_sz)]
+        elif MS.get("kvK") or MS.get("kvV") or _i("batch") or _i("ubatch"):
+            candidates = [(c[0], ck, cv, b_sz, ub_sz) for c in candidates]
+        if MS.get("spec") == "off":
+            spec_args = []
+        if _i("cpuMoe"):
+            extra_args = [*extra_args, "--n-cpu-moe", str(_i("cpuMoe"))]
+        lazy = ["--load-mode", "mmap", "--lazy-mode", "on"]
+        if MS.get("engram") == "ram":
+            for a in lazy:
+                if a in extra_args:
+                    extra_args.remove(a)
+        elif MS.get("engram") == "disk" and "-ot" in extra_args and "--lazy-mode" not in extra_args:
+            i = extra_args.index("-ot")
+            extra_args = extra_args[:i] + lazy + extra_args[i:]
+        gpu_mm = [a for a in mmproj_args if a != "--no-mmproj-offload"]
+        vis = MS.get("vision", "auto")
+        if vis == "off":
+            mmproj_args = []
+        elif vis == "cpu" and gpu_mm:
+            mmproj_args = gpu_mm + ["--no-mmproj-offload"]
+        elif vis == "gpu":
+            mmproj_args = gpu_mm
+    if hint.get("ctx"):
+        # Start from the context that worked last time: a context step down is never needed again on the same GPU.
+        hc = [c for c in candidates if c[0] == hint["ctx"]]
+        if hc:
+            candidates = hc + [c for c in candidates if c[0] < hint["ctx"]]
+            log(f"Riuso la configurazione che ha funzionato l'ultima volta su questa GPU (contesto {hint['ctx']}, {hint.get('slots', 1)} slot).")
+    chosen_ctx = None
+    chosen_slots = 1
+    chosen_mm_cpu = False
+    last_err = ""
+    llama_bin = f"{llama_dir}/llama-server"
+    mmproj_gpu_only = [a for a in mmproj_args if a != "--no-mmproj-offload"]
+    combo_attempts: list[tuple[list[str], list[str]]] = []
+    # The vision encoder is tried on the GPU first (T4: a scanned page takes ~2 s instead of ~13 s on the CPU);
+    # the CPU placement is retried at the SAME context inside the loop below before anything is reduced.
+    if mmproj_args and spec_args:
+        combo_attempts.append((mmproj_gpu_only, spec_args))
+        combo_attempts.extend([(mmproj_gpu_only, []), ([], spec_args), ([], [])])
+    elif mmproj_args:
+        combo_attempts.append((mmproj_gpu_only, []))
+        combo_attempts.append(([], []))
+    elif spec_args:
+        combo_attempts.extend([([], spec_args), ([], [])])
+    else:
+        combo_attempts.append(([], []))
+
+    if MS and MS.get("vision", "auto") in ("off", "cpu", "gpu"):
+        combo_attempts = [(mmproj_args, spec_args)]
+    for active_mmproj, active_spec in combo_attempts:
+        for ctx, ck, cv, b_sz, ub_sz in candidates:
+            # Several parallel slots first (multi-device chat); if that config fails, retry the SAME context with
+            # a single slot before ever stepping the context down: context always wins over parallelism.
+            # Same context, decreasing extras: vision on GPU -> vision on CPU (low-VRAM GPUs) -> one slot only
+            variants: list[tuple[int, list[str]]] = [(PARALLEL_SLOTS, active_mmproj)]
+            if active_mmproj and mmproj_args != active_mmproj:
+                variants.append((PARALLEL_SLOTS, mmproj_args))
+            if PARALLEL_SLOTS > 1:
+                variants.append((1, mmproj_args if active_mmproj else []))
+            if MS:
+                variants = [v for v in variants if v[0] == PARALLEL_SLOTS]  # manual: exactly the slots asked for
+            if hint and ctx == hint.get("ctx") and active_mmproj:
+                # Same GPU + model worked last time with this variant: try it first, skip the failed loads.
+                want = (int(hint.get("slots", PARALLEL_SLOTS)), bool(hint.get("mm_cpu")))
+                variants.sort(key=lambda v: 0 if (v[0], "--no-mmproj-offload" in v[1]) == want else 1)
+            for slots, mm in variants:
+                run_extra = [*extra_args, *mm, *active_spec]
+                ok, err_tail = try_launch_llama(
+                    model_path,
+                    ldd_env,
+                    ctx,
+                    ck,
+                    cv,
+                    b_sz,
+                    ub_sz,
+                    alias=model_alias,
+                    extra_args=run_extra,
+                    llama_bin=llama_bin,
+                    parallel=slots,
+                )
+                if ok:
+                    chosen_slots = slots
+                    chosen_mm_cpu = "--no-mmproj-offload" in mm
+                    break
+                log(f"Variante (slot={slots}, vision {'CPU' if '--no-mmproj-offload' in mm else 'GPU'}) non avviabile, provo la successiva allo stesso contesto...")
+            if ok:
+                chosen_ctx = ctx
+                spec_tag = " + speculative ON" if active_spec else ""
+                vis_tag = (" + vision ON (CPU)" if chosen_mm_cpu else " + vision ON (GPU)") if active_mmproj else ""
+                par_tag = f" · {chosen_slots} conversazioni in parallelo" if chosen_slots > 1 else ""
+                log(f"Avviato con successo a contesto={ctx} token (kv={ck}/{cv}{vis_tag}{spec_tag}{par_tag})!")
+                break
+            last_err = err_tail
+            err_lines = [ln.strip() for ln in err_tail.splitlines() if ln.strip()]
+            brief_err = err_lines[-1][:180] if err_lines else "errore sconosciuto"
+            low_err = err_tail.lower()
+            is_oom = any(k in low_err for k in ("out of memory", "cuda_error_out_of_memory", "failed to allocate", "not enough", "vram"))
+            if not is_oom and any(k in low_err for k in ("invalid argument", "unknown argument", "error while handling argument", "failed to load", "mtmd", "mmproj", "spec-type", "draft")):
+                log(f"Config non supportata ({brief_err}), passo subito alla configurazione alternativa...")
+                break
+            log(f"Profilo ctx={ctx} ({ck}/{cv}) fallito ({brief_err}), provo lo step successivo...")
+        if chosen_ctx is not None:
+            break
+        if active_spec or active_mmproj:
+            log("Riprovo configurazione alternativa (senza speculative o senza vision encoder)...")
+
+    if chosen_ctx is None:
+        # Final automatic rescue: unlock llama.cpp's native `--fit on` (omitting `-ngl 99`) so models/MoEs
+        # slightly larger than VRAM (e.g. Qwen4-35B on T4) split layers/experts surgically between GPU & RAM!
+        log("Attivo auto-fit nativo llama.cpp (--fit on) per adattare automaticamente layer/expert alla VRAM...")
+        fit_extra: list[str] = []
+        _idx = 0
+        while _idx < len(extra_args):
+            if extra_args[_idx] == "--n-cpu-moe":
+                _idx += 2
+                continue
+            fit_extra.append(extra_args[_idx])
+            _idx += 1
+        fit_mm = mmproj_args if mmproj_args else []
+        for fit_ctx in (65536, 32768, 16384, 8192):
+            ok, err_tail = try_launch_llama(
+                model_path,
+                ldd_env,
+                fit_ctx,
+                "q8_0",
+                "q4_0",
+                1024,
+                512,
+                alias=model_alias,
+                extra_args=[*fit_extra, *fit_mm],
+                llama_bin=llama_bin,
+                parallel=1,
+                auto_fit=True,
+            )
+            if ok:
+                chosen_ctx = fit_ctx
+                chosen_slots = 1
+                chosen_mm_cpu = "--no-mmproj-offload" in fit_mm
+                log(f"Avviato con successo tramite --fit on a contesto={fit_ctx} token (offload GPU/RAM automatico)!")
+                break
+            last_err = err_tail
+            if fit_mm:
+                # Retry once without mmproj if vision pushed it over
+                ok2, err_tail2 = try_launch_llama(
+                    model_path,
+                    ldd_env,
+                    fit_ctx,
+                    "q8_0",
+                    "q4_0",
+                    1024,
+                    512,
+                    alias=model_alias,
+                    extra_args=fit_extra,
+                    llama_bin=llama_bin,
+                    parallel=1,
+                    auto_fit=True,
+                )
+                if ok2:
+                    chosen_ctx = fit_ctx
+                    chosen_slots = 1
+                    chosen_mm_cpu = False
+                    log(f"Avviato con successo tramite --fit on a contesto={fit_ctx} token (solo testo)!")
+                    break
+                last_err = err_tail2
+
+    if chosen_ctx is None:
+        raise RuntimeError(f"Impossibile avviare llama-server:\n{last_err}")
+
+    mem_line = run_checked(
+        ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]
+    ).splitlines()[0]
+    vram_used_mb, vram_total_mb = [int(x.strip()) for x in mem_line.split(",")]
+    log(f"VRAM occupata: {vram_used_mb} / {vram_total_mb} MiB")
+    if vram_used_mb < 1000:
+        raise RuntimeError("Il modello non risulta caricato in VRAM (possibile fallback CPU).")
+
+    ts_u = ts_ensure(PORT, log, wait=(45 if os.environ.get("TS_AUTHKEY") else 120))  # optional private link (Tailscale)
+    tunnel_url = None
+    if os.path.exists("/content/cf.log"):
+        chk_cf = subprocess.run(["pgrep", "-f", f"cloudflared.*{PORT}"], capture_output=True)
+        if chk_cf.returncode == 0:
+            with open("/content/cf.log", encoding="utf-8", errors="replace") as f:
+                matches = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", f.read())
+            if matches:
+                cand_url = matches[-1]
+                try:
+                    with urllib.request.urlopen(f"{cand_url}/health", timeout=6) as r:
+                        if r.status == 200:
+                            tunnel_url = cand_url
+                except Exception:
+                    log(f"Vecchio tunnel Cloudflare ({cand_url}) non più raggiungibile: ne apro uno nuovo...")
+
+    if not tunnel_url:
+        last_cf_err = ""
+        for cf_attempt in range(1, (2 if ts_u else 6)):
+            subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+            time.sleep(0.5)
+            with open("/content/cf.log", "w", encoding="utf-8") as cf_log_f:
+                cf_proc = subprocess.Popen(
+                    ["cloudflared", "tunnel", "--protocol", "http2", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=cf_log_f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            for _ in range(60):
+                time.sleep(1)
+                with open("/content/cf.log", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                if cf_proc.poll() is not None:
+                    last_cf_err = txt[-2000:]
+                    break
+                if not tunnel_url:
+                    matches = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
+                    if matches:
+                        tunnel_url = matches[-1]
+                if tunnel_url and "Registered tunnel connection" in txt:
+                    break
+            if tunnel_url:
+                if not ts_u:  # with Tailscale up, Cloudflare is only the fallback: no DNS wait
+                    log("Attesa propagazione DNS autoritativo Cloudflare...")
+                    _wait_cf_dns_authoritative(tunnel_url, max_wait=25.0)
+                break
+            if cf_attempt < (1 if ts_u else 5):
+                # 429 = Cloudflare limits new quick tunnels from this VM: retrying fast only extends the block
+                wait_s = min(120, 30 * cf_attempt) if "429" in last_cf_err else cf_attempt * 5
+                log(f"Cloudflare Tunnel {'limita i nuovi tunnel (429)' if '429' in last_cf_err else 'errore'} (tentativo {cf_attempt}/5), riprovo tra {wait_s}s...")
+                time.sleep(wait_s)
+
+    if not tunnel_url and ts_u:
+        log("Cloudflare non disponibile: la GPU è raggiungibile solo via Tailscale.")
+    elif not tunnel_url:
+        if "429" in last_cf_err:
+            try:
+                with open("/content/cf_backoff.json", "w", encoding="utf-8") as bf:
+                    json.dump({"n": 3, "until": time.time() + 120}, bf)
+            except Exception:
+                pass
+            raise RuntimeError("Cloudflare sta limitando i nuovi tunnel da questa VM (HTTP 429). Il modello resta caricato: l'app riapre il tunnel da sola appena il blocco finisce.")
+        raise RuntimeError(last_cf_err or "Impossibile ottenere URL Cloudflare.")
+
+    _stop_metrics.set()
+    hw = collect_hw_metrics()
+    payload = {
+        "mode": llm_model,
+        "url": tunnel_url or "",
+        "ts_url": ts_u,
+        "gpu": gpu_name,
+        "vram_used_mb": vram_used_mb,
+        "vram_total_mb": vram_total_mb,
+        "ctx": chosen_ctx,
+        "model_file": filename,
+        "slots": chosen_slots,
+        "mm_cpu": chosen_mm_cpu,
+    }
+    for k in ("gpu_util", "gpu_temp_c", "cpu_pct", "ram_used_gb", "ram_total_gb", "disk_used_gb", "disk_total_gb", "disk_pct", "disk_read_mbs", "disk_write_mbs", "disk_busy_pct"):
+        if k in hw:
+            payload[k] = hw[k]
+    log("READY_JSON=" + json.dumps(payload))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Models added by the user from the app's model browser (CUSTOM_LLM): no hand tuning, everything is derived
+# from the GGUF sizes and header, then the usual fallback loop steps down if memory runs out.
+# ---------------------------------------------------------------------------------------------------------
+def custom_weight_budget_gib(vram_gib: float) -> float:
+    return vram_gib * 0.8 - 1.0  # same formula as hub.rs (app side)
+
+
+def custom_pick_quant(quants: list, vram_mb: int):
+    budget = custom_weight_budget_gib(vram_mb / 1024.0) * 1024 ** 3
+    def unq(n):
+        u = n.upper()
+        return u in ("F16", "BF16", "F32") or u.endswith(("-F16", "-BF16", "-F32"))
+    has_q = any(not unq(q["name"]) for q in quants)
+    ok = [q for q in quants if 0 < q["size"] <= budget and (not has_q or not unq(q["name"]))]
+    def score(q):  # legacy Q4_0/Q4_1/Q5_0/Q5_1 lose to K/IQ quants of similar size (same rule as hub.rs)
+        u = q["name"].upper()
+        legacy = any(u == l or u.endswith("-" + l) for l in ("Q4_0", "Q4_1", "Q5_0", "Q5_1"))
+        return q["size"] * 0.85 if legacy else q["size"]
+    return max(ok, key=score) if ok else None
+
+
+def read_gguf_meta(path: str) -> dict:
+    """Scalar (and small integer array) metadata from a GGUF header, without loading the tensors."""
+    import struct
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    out: dict = {}
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            return out
+        struct.unpack("<I", f.read(4))
+        struct.unpack("<Q", f.read(8))
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+
+        def rstr():
+            n = struct.unpack("<Q", f.read(8))[0]
+            return f.read(n).decode("utf-8", "replace")
+
+        for _ in range(n_kv):
+            key = rstr()
+            t = struct.unpack("<I", f.read(4))[0]
+            if t == 8:
+                v = rstr()
+                if key == "general.architecture" or key.endswith(".name"):
+                    out[key] = v
+            elif t == 9:
+                at = struct.unpack("<I", f.read(4))[0]
+                n = struct.unpack("<Q", f.read(8))[0]
+                if at == 8:
+                    for _ in range(n):
+                        rstr()
+                elif at in sizes:
+                    raw = f.read(sizes[at] * n)
+                    if n <= 4096 and at != 6:
+                        out[key] = list(struct.unpack("<" + fmt[at][1] * n, raw))
+                else:
+                    return out
+            elif t in sizes:
+                out[key] = struct.unpack(fmt[t], f.read(sizes[t]))[0]
+            else:
+                return out
+    return out
+
+
+def candidates_orig_below(want, base, ck, cv, b, ub):
+    """Smaller contexts tried after the requested one when the user allowed the fallback."""
+    return [(c, ck, cv, b, ub) for c in (int(want * 0.75), int(want * 0.5), int(want * 0.25)) if c >= 4096]
+
+
+def custom_ctx_candidates(meta: dict, weights_gib: float, extra_gib: float, vram_mb: int) -> tuple[list, str]:
+    """Largest context the KV cache can hold next to the weights, then smaller steps for the fallback loop."""
+    arch = meta.get("general.architecture", "")
+    g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
+    n_layer = int(g("block_count", 32) or 32)
+    n_head = g("attention.head_count", 32)
+    n_head = (max(n_head) if isinstance(n_head, list) else n_head) or 32
+    hkv = g("attention.head_count_kv", n_head)
+    emb = int(g("embedding_length", 4096) or 4096)
+    k_len = int(g("attention.key_length", 0) or emb // int(n_head))
+    v_len = int(g("attention.value_length", 0) or k_len)
+    rec = g("attention.recurrent_layers")
+    interval = int(g("full_attention_interval", 0) or 0)
+    if isinstance(rec, list):
+        attn_layers = sum(1 for x in rec if not x)  # hybrid models: only full-attention layers keep a KV cache
+    elif interval > 1:
+        attn_layers = -(-n_layer // interval)
+    else:
+        attn_layers = n_layer
+    if isinstance(hkv, list):
+        kv_heads_total = sum(int(x) for x in hkv)  # hybrid models: SSM layers have 0 KV heads
+    else:
+        kv_heads_total = int(hkv or n_head) * attn_layers
+    kv_elems = max(1, kv_heads_total * (k_len + v_len))
+    idx_len = int(g("attention.indexer.key_length", 0) or 0)
+    if idx_len:
+        kv_elems += attn_layers * idx_len * 2  # sparse-attention indexer keys (f16), counted in q8 units
+    train_ctx = int(g("context_length", 32768) or 32768)
+    # Sliding-window attention: llama.cpp keeps only the window for local layers (swa-full off), so only the
+    # global layers grow with the context. Share of local layers per architecture (as llama.cpp sets it).
+    swa_share = {"gemma3": 5 / 6, "gemma3n": 4 / 5, "gemma2": 1 / 2, "cohere2": 3 / 4, "gpt-oss": 1 / 2,
+                 "llama4": 3 / 4, "exaone4": 3 / 4, "smallthinker": 3 / 4, "gemma-embedding": 5 / 6}.get(arch, 0.0)
+    window = int(g("attention.sliding_window", 0) or 0)
+    fixed_gib = 0.0
+    if swa_share and window:
+        fixed_gib = kv_elems * swa_share * (window + 1024) * 1.0625 / 1024 ** 3  # window + one ubatch
+        kv_elems = max(1, int(kv_elems * (1 - swa_share)))
+    vram_gib = vram_mb / 1024.0
+    free_gib = vram_gib - weights_gib - extra_gib - (1.0 + 0.06 * weights_gib) - fixed_gib  # compute buffers + CUDA context
+    max_ctx = int(free_gib * 1024 ** 3 / (kv_elems * 1.0625)) if free_gib > 0 else 0  # q8_0 K and V
+    cap = min(train_ctx, 524288 if vram_mb >= 70000 else 262144)
+    top = max(4096, min(cap, max_ctx) // 1024 * 1024)
+    b, ub = (2048, 512) if vram_mb >= 38000 else (1024, 512)
+    steps = []
+    for frac in (1.0, 0.75, 0.5, 0.25):
+        c = max(4096, int(top * frac) // 1024 * 1024)
+        if c not in [x[0] for x in steps]:
+            steps.append((c, "q8_0", "q8_0", b, ub))
+    steps += [(max(4096, top // 4 // 1024 * 1024), "q8_0", "q4_0", b, ub), (8192, "q4_0", "q4_0", 512, 256), (4096, "q4_0", "q4_0", 512, 256)]
+    seen, cands = set(), []
+    for c in steps:
+        if c[:3] not in seen:
+            seen.add(c[:3]); cands.append(c)
+    info = (f"{arch}: {n_layer} strati{' (attenzione a finestra)' if fixed_gib else ''}, KV {kv_elems * 1.0625 / 1024:.0f} KB/token (q8), "
+            f"contesto di addestramento {train_ctx}, stimato {top}")
+    return cands, info
+
+
+def _launcher_state(status: str, model: str, msg: str = "") -> None:
+    try:
+        with open("/content/launcher_state.json", "w", encoding="utf-8") as f:
+            json.dump({"status": status, "model": model, "pid": os.getpid(), "msg": msg[-1500:], "ts": time.time()}, f)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    _llm_for_state = (os.environ.get("LLM_MODEL") or os.environ.get("COLAB_LLM_MODE") or "qwen4").strip().lower()
+    _launcher_state("running", _llm_for_state)
+    try:
+        main()
+        _launcher_state("ready", _llm_for_state)
+    except BaseException as _exc:
+        _launcher_state("error", _llm_for_state, f"{type(_exc).__name__}: {_exc}")
+        raise

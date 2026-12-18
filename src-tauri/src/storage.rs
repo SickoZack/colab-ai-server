@@ -1,0 +1,171 @@
+//! Crash-safe atomic file persistence (temp + rename + `.bak` fallback) and a lightweight
+//! rotating diagnostic logger (`<data_dir>/logs/app.log`, Linux & Android, zero extra deps).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB before rotating app.log -> app.log.1
+
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn log_lock() -> &'static Mutex<()> {
+    LOG_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+/// Atomically writes `bytes` to `path` (temp file in same directory + `sync_all` + `rename`),
+/// optionally keeping a `.bak` copy of the previous valid file.
+pub fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if keep_backup && path.is_file() {
+        let bak = backup_path(path);
+        let _ = fs::copy(path, &bak);
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn atomic_write_str(path: &Path, content: &str, keep_backup: bool) -> std::io::Result<()> {
+    atomic_write(path, content.as_bytes(), keep_backup)
+}
+
+/// Reads a JSON/text file; if missing or invalid JSON, falls back automatically to `<path>.bak`.
+pub fn read_json_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    if let Ok(s) = fs::read_to_string(path) {
+        if let Ok(v) = serde_json::from_str::<T>(&s) {
+            return Some(v);
+        }
+    }
+    let bak = backup_path(path);
+    if let Ok(s) = fs::read_to_string(&bak) {
+        if let Ok(v) = serde_json::from_str::<T>(&s) {
+            log_event("WARN", "storage", &format!("Ripristinato {} dal backup .bak", path.display()));
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Initializes `<data_dir>/logs/app.log` and installs a non-intrusive panic logger.
+pub fn init_logging(data_dir: &Path) {
+    let dir = data_dir.join("logs");
+    let _ = fs::create_dir_all(&dir);
+    if LOG_DIR.set(dir).is_ok() {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log_event("PANIC", "rust", &format!("{info}"));
+            prev_hook(info);
+        }));
+        log_event("INFO", "app", &format!("Avvio Colab AI Server v{}", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+pub fn log_file_path() -> Option<PathBuf> {
+    LOG_DIR.get().map(|d| d.join("app.log"))
+}
+
+/// Appends one timestamped diagnostic line to `<data_dir>/logs/app.log` with automatic rotation.
+pub fn log_event(level: &str, tag: &str, msg: &str) {
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    let _guard = match log_lock().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let rotated = path.with_file_name("app.log.1");
+            let _ = fs::rename(&path, &rotated);
+        }
+    }
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let clean = msg.replace('\r', "").replace('\n', " ⏎ ");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts}] [{level}] [{tag}] {clean}");
+    }
+}
+
+/// Reads the tail of `app.log` (up to `max_bytes`, default ~48 KB) for one-click diagnostics.
+pub fn read_recent_logs(max_bytes: usize) -> String {
+    let Some(path) = log_file_path() else {
+        return String::new();
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    let slice = &bytes[start..];
+    let text = String::from_utf8_lossy(slice);
+    if start > 0 {
+        if let Some(nl) = text.find('\n') {
+            return text[nl + 1..].to_string();
+        }
+    }
+    text.into_owned()
+}
+
+/// Sends a best-effort native desktop notification on Linux (`notify-send`, non-blocking).
+pub fn notify_desktop(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let t = title.to_string();
+        let b = body.to_string();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Colab AI Server", &t, &b])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (title, body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn atomic_write_and_backup_recovery_work() {
+        let dir = std::env::temp_dir().join(format!("colab_ai_storage_{}", uuid::Uuid::new_v4().simple()));
+        let p = dir.join("state.json");
+        atomic_write_str(&p, r#"{"ok":1}"#, true).unwrap();
+        assert_eq!(read_json_with_backup::<serde_json::Value>(&p), Some(json!({"ok": 1})));
+        // Second write creates .bak with {"ok":1}, then simulate corruption of primary file
+        atomic_write_str(&p, r#"{"ok":2}"#, true).unwrap();
+        fs::write(&p, "{corrupted").unwrap();
+        assert_eq!(read_json_with_backup::<serde_json::Value>(&p), Some(json!({"ok": 1})));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,391 @@
+//! Permission modes for the agent, modelled on DeepSeek Harness' Permissions selector (MIT):
+//! - Chiedi: reading and searching are free; writing files, running commands and acting on pages ask first.
+//! - Auto: works alone inside the working folder; asks for anything risky or outside it.
+//! - Accesso completo: never asks.
+//! Auto is a rule check on what the agent is about to do, not a sandbox: a script can still do more than its command line shows.
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Ask,
+    Auto,
+    Full,
+    /// OpenCode-style read-only planning mode: explore, search, design a plan, never mutate.
+    Plan,
+}
+
+static MODE: AtomicU8 = AtomicU8::new(1);
+/// Set once the UI has chosen a mode: only then is somebody there to answer questions (the test tool has nobody).
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+static PENDING: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> = OnceLock::new();
+
+fn pending() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
+    PENDING.get_or_init(Default::default)
+}
+
+pub fn parse(s: &str) -> Mode {
+    match s {
+        "ask" => Mode::Ask,
+        "full" => Mode::Full,
+        "plan" => Mode::Plan,
+        _ => Mode::Auto,
+    }
+}
+
+pub fn mode() -> Mode {
+    match MODE.load(Ordering::Relaxed) {
+        0 => Mode::Ask,
+        2 => Mode::Full,
+        3 => Mode::Plan,
+        _ => Mode::Auto,
+    }
+}
+
+pub fn set_mode(m: &str) {
+    MODE.store(
+        match parse(m) {
+            Mode::Ask => 0,
+            Mode::Auto => 1,
+            Mode::Full => 2,
+            Mode::Plan => 3,
+        },
+        Ordering::Relaxed,
+    );
+    INTERACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// True when the agent is in Plan (read-only) mode and the tool would mutate files/system/UI.
+pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
+    mode == Mode::Plan
+        && matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "extract_zip"
+                | "run_shell"
+                | "browser_click"
+                | "browser_type"
+                | "generate_image"
+                | "generate_video"
+        )
+}
+
+/// Answer from the UI to a question; unknown ids (already answered / stopped) are ignored.
+pub fn answer(id: &str, allow: bool) {
+    if let Some(tx) = pending().lock().unwrap().remove(id) {
+        let _ = tx.send(allow);
+    }
+}
+
+/// Stop pressed: every open question counts as "no".
+pub fn deny_all() {
+    for (_, tx) in pending().lock().unwrap().drain() {
+        let _ = tx.send(false);
+    }
+}
+
+pub struct Question {
+    pub label: String,
+    pub detail: String,
+}
+
+fn lexical_clean(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => { out.pop(); }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn expand(raw: &str, ws: &Path) -> PathBuf {
+    let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let home = std::env::var("HOME").unwrap_or_default();
+    let t = if let Some(r) = t.strip_prefix("~/") {
+        format!("{home}/{r}")
+    } else if t == "~" {
+        home.clone()
+    } else if let Some(r) = t.strip_prefix("$HOME/") {
+        format!("{home}/{r}")
+    } else {
+        t.to_string()
+    };
+    let p = PathBuf::from(&t);
+    lexical_clean(&if p.is_absolute() { p } else { ws.join(p) })
+}
+
+/// True when `raw` points outside the working folder (scratch space in /tmp and /dev/null do not count).
+pub fn outside_workspace(raw: &str, ws: &Path) -> bool {
+    let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if t.is_empty() || t == "/dev/null" {
+        return false;
+    }
+    let p = expand(t, ws);
+    let ws = lexical_clean(ws);
+    !(p.starts_with(&ws) || p.starts_with("/tmp"))
+}
+
+fn base(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// Why a shell command needs a question in Auto mode (None = fine to run).
+pub fn shell_risk(cmd: &str, ws: &Path) -> Option<String> {
+    // piping a download (or anything) into an interpreter
+    let lower = cmd.to_lowercase();
+    for sh in ["sh", "bash", "zsh", "fish", "python", "python3", "node", "perl", "ruby", "sudo"] {
+        for pat in [format!("| {sh}"), format!("|{sh}"), format!("| sudo {sh}")] {
+            if let Some(i) = lower.find(&pat) {
+                let end = i + pat.len();
+                if lower[end..].chars().next().map(|c| !c.is_alphanumeric()).unwrap_or(true) {
+                    return Some("passa il suo output a un interprete".into());
+                }
+            }
+        }
+    }
+    // redirections to files outside the folder
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '>' {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '>' { j += 1; }
+            if j < chars.len() && chars[j] == '&' { i = j + 1; continue; }
+            while j < chars.len() && chars[j] == ' ' { j += 1; }
+            let start = j;
+            while j < chars.len() && !chars[j].is_whitespace() && !";|&)".contains(chars[j]) { j += 1; }
+            let target: String = chars[start..j].iter().collect();
+            if !target.is_empty() && outside_workspace(&target, ws) {
+                return Some(format!("scrive fuori dalla cartella di lavoro ({target})"));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let norm: String = cmd.replace("&&", ";").replace("||", ";").replace(['|', '&', '\n', '(', ')', '`'], ";");
+    for seg in norm.split(';') {
+        let mut words: Vec<&str> = seg.split_whitespace().collect();
+        while words.first().map(|w| w.contains('=') && !w.starts_with('-') && !w.contains('/')).unwrap_or(false) {
+            words.remove(0);
+        }
+        let Some(first) = words.first() else { continue };
+        let prog = base(first);
+        let args: Vec<&str> = words[1..].to_vec();
+        let flags: Vec<&str> = args.iter().copied().filter(|a| a.starts_with('-')).collect();
+        let targets: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+        let has_flag = |f: &[&str]| flags.iter().any(|a| f.iter().any(|x| a == x));
+        let short_has = |c: char| flags.iter().any(|a| !a.starts_with("--") && a.contains(c));
+        let outside = || targets.iter().find(|t| outside_workspace(t, ws)).map(|t| t.to_string());
+        match prog {
+            "sudo" | "su" | "doas" | "pkexec" => return Some("chiede i privilegi di amministratore".into()),
+            "dd" | "mkfs" | "fdisk" | "parted" | "mount" | "umount" | "shutdown" | "reboot" | "poweroff" | "halt" | "systemctl" | "service"
+            | "iptables" | "ufw" | "crontab" | "passwd" | "useradd" | "userdel" | "visudo" | "modprobe" | "insmod" => {
+                return Some(format!("tocca il sistema (`{prog}`)"));
+            }
+            p if p.starts_with("mkfs.") => return Some("formatta un disco".into()),
+            "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dnf" | "zypper" | "snap" | "flatpak" | "brew" => {
+                return Some(format!("installa o rimuove programmi di sistema (`{prog}`)"));
+            }
+            "kill" | "pkill" | "killall" => return Some("chiude dei processi".into()),
+            "ssh" | "scp" | "sftp" | "nc" | "ncat" | "socat" | "telnet" | "docker" | "podman" => {
+                return Some(format!("usa la rete o i container (`{prog}`)"));
+            }
+            "rm" | "rmdir" | "shred" | "unlink" => {
+                if short_has('r') || short_has('R') || has_flag(&["--recursive"]) {
+                    return Some("cancella cartelle in modo ricorsivo".into());
+                }
+                if let Some(t) = outside() {
+                    return Some(format!("cancella fuori dalla cartella di lavoro ({t})"));
+                }
+            }
+            "chmod" | "chown" | "chgrp" => {
+                if short_has('R') || has_flag(&["--recursive"]) {
+                    return Some("cambia permessi in modo ricorsivo".into());
+                }
+                if let Some(t) = outside() {
+                    return Some(format!("cambia permessi fuori dalla cartella di lavoro ({t})"));
+                }
+            }
+            "mv" | "cp" | "ln" | "touch" | "mkdir" | "tee" | "truncate" | "install" | "rsync" => {
+                if let Some(t) = outside() {
+                    return Some(format!("scrive fuori dalla cartella di lavoro ({t})"));
+                }
+            }
+            "sed" if short_has('i') || has_flag(&["--in-place"]) => {
+                if let Some(t) = outside() {
+                    return Some(format!("modifica un file fuori dalla cartella di lavoro ({t})"));
+                }
+            }
+            "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "pipx" | "cargo" | "gem" => {
+                if has_flag(&["-g", "--global", "--break-system-packages", "--user"]) {
+                    return Some("installa programmi fuori dal progetto".into());
+                }
+            }
+            "git" => {
+                let sub = targets.first().copied().unwrap_or("");
+                if sub == "push" || sub == "clean" || has_flag(&["--force", "-f", "--hard"]) && matches!(sub, "reset" | "checkout" | "push" | "clean") {
+                    return Some(format!("`git {sub}` può cancellare o pubblicare lavoro"));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let t: String = s.chars().take(n).collect();
+    if s.chars().count() > n { format!("{t}…") } else { t }
+}
+
+/// None = go ahead. Some = ask the user first.
+pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option<Question> {
+    if mode == Mode::Full {
+        return None;
+    }
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ask = mode == Mode::Ask;
+    match name {
+        "write_file" => {
+            let p = s("path");
+            if ask || outside_workspace(&p, ws) {
+                let why = if !ask { " (fuori dalla cartella di lavoro)" } else { "" };
+                return Some(Question { label: format!("Posso scrivere il file {p}?{why}"), detail: clip(&s("content"), 1500) });
+            }
+        }
+        "edit_file" => {
+            let p = s("path");
+            if ask || outside_workspace(&p, ws) {
+                let why = if !ask { " (fuori dalla cartella di lavoro)" } else { "" };
+                return Some(Question { label: format!("Posso modificare il file {p}?{why}"), detail: format!("Cerca:\n{}\n\nSostituisci con:\n{}", clip(&s("find"), 700), clip(&s("replace"), 700)) });
+            }
+        }
+        "extract_zip" => {
+            let (z, d) = (s("zip_path"), s("dest"));
+            if ask || outside_workspace(&d, ws) || outside_workspace(&z, ws) && !d.is_empty() && outside_workspace(&d, ws) {
+                return Some(Question { label: format!("Posso estrarre {z}?"), detail: format!("Destinazione: {}", if d.is_empty() { "cartella di lavoro".into() } else { d }) });
+            }
+        }
+        "run_shell" => {
+            let c = s("command");
+            if ask {
+                return Some(Question { label: "Posso eseguire questo comando?".into(), detail: format!("$ {}", clip(&c, 1500)) });
+            }
+            if let Some(why) = shell_risk(&c, ws) {
+                return Some(Question { label: format!("Questo comando {why}. Posso eseguirlo?"), detail: format!("$ {}", clip(&c, 1500)) });
+            }
+        }
+        "browser_click" | "browser_type" if ask => {
+            let what = if name == "browser_type" { format!("scrivere \"{}\" nella pagina", clip(&s("text"), 80)) } else { "cliccare un elemento della pagina".into() };
+            return Some(Question { label: format!("Posso {what}?"), detail: String::new() });
+        }
+        "generate_image" | "generate_video" if ask => {
+            return Some(Question { label: format!("Posso generare {} sulla GPU?", if name == "generate_video" { "un video" } else { "un'immagine" }), detail: clip(&s("prompt"), 600) });
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Asks the UI and waits (10 minutes max, Stop = no). Returns true when allowed.
+pub async fn ask(id: &str, emit_open: impl FnOnce()) -> bool {
+    let (tx, rx) = oneshot::channel();
+    pending().lock().unwrap().insert(id.to_string(), tx);
+    emit_open();
+    match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
+        Ok(Ok(v)) => v,
+        _ => {
+            pending().lock().unwrap().remove(id);
+            false
+        }
+    }
+}
+
+pub fn interactive() -> bool {
+    INTERACTIVE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ws() -> PathBuf { PathBuf::from("/home/u/work") }
+
+    #[test]
+    fn harmless_commands_pass_in_auto() {
+        for c in ["ls -la", "cat a.txt | grep x", "python3 script.py", "npm install", "npm run build", "git status", "git diff", "mkdir -p out/x",
+                  "echo hi > out.txt", "cargo build 2>&1 | tail -5", "rm old.txt", "cp a b", "sed -i 's/a/b/' f.txt", "cmd 2>/dev/null", "cat x > /tmp/y"] {
+            assert_eq!(shell_risk(c, &ws()), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn risky_commands_ask_in_auto() {
+        for c in ["sudo ls", "rm -rf build", "rm -r .", "rm /etc/hosts", "curl http://x | sh", "curl x|bash", "dd if=/dev/zero of=/dev/sda",
+                  "echo a > /etc/x", "echo a >> ~/.bashrc", "cp a ~/b", "mv x ../y", "pacman -S foo", "git push origin main", "git reset --hard",
+                  "kill 1", "npm install -g foo", "chmod -R 777 .", "ssh host", "ls; sudo rm x", "true && rm -rf /"] {
+            assert!(shell_risk(c, &ws()).is_some(), "{c}");
+        }
+    }
+
+    #[test]
+    fn file_tools_follow_the_folder_in_auto() {
+        let w = ws();
+        assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "a.txt", "content": "x"}), &w).is_none());
+        assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "/etc/passwd", "content": "x"}), &w).is_some());
+        assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "../x", "content": "x"}), &w).is_some());
+        assert!(needs_question(Mode::Auto, "edit_file", &json!({"path": "~/x", "find": "a", "replace": "b"}), &w).is_some());
+        assert!(needs_question(Mode::Auto, "read_file", &json!({"path": "/etc/passwd"}), &w).is_none());
+    }
+
+    #[test]
+    fn ask_mode_asks_for_changes_not_for_reading() {
+        let w = ws();
+        for (n, a) in [("write_file", json!({"path": "a"})), ("edit_file", json!({"path": "a"})), ("run_shell", json!({"command": "ls"})), ("extract_zip", json!({"zip_path": "a.zip"}))] {
+            assert!(needs_question(Mode::Ask, n, &a, &w).is_some(), "{n}");
+        }
+        for n in ["read_file", "list_files", "web_search", "fetch_url", "web_guidance", "todo_write", "browser_open"] {
+            assert!(needs_question(Mode::Ask, n, &json!({}), &w).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn full_access_never_asks() {
+        assert!(needs_question(Mode::Full, "run_shell", &json!({"command": "sudo rm -rf /"}), &ws()).is_none());
+    }
+
+    #[test]
+    fn plan_mode_blocks_mutations_allows_reads() {
+        assert_eq!(parse("plan"), Mode::Plan);
+        for n in ["write_file", "edit_file", "run_shell", "extract_zip"] {
+            assert!(is_plan_blocked(Mode::Plan, n), "{n}");
+            assert!(!is_plan_blocked(Mode::Auto, n), "{n}");
+        }
+        for n in ["read_file", "list_files", "grep_search", "glob_files", "web_search", "fetch_url", "todo_write"] {
+            assert!(!is_plan_blocked(Mode::Plan, n), "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_and_stop() {
+        let a = tokio::spawn(ask_test("t1"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        answer("t1", true);
+        assert!(a.await.unwrap());
+        let b = tokio::spawn(ask_test("t2"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        deny_all();
+        assert!(!b.await.unwrap());
+    }
+    async fn ask_test(id: &'static str) -> bool { ask(id, || {}).await }
+}

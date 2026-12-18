@@ -1,0 +1,857 @@
+#[cfg(target_os = "linux")]
+use crate::catalog::api_key;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, OnceLock};
+#[cfg(target_os = "linux")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+use tokio::sync::RwLock;
+
+#[cfg(target_os = "linux")]
+static DSH_COOKIE: OnceLock<Arc<RwLock<String>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static DSH_PROXY_PORT: OnceLock<u16> = OnceLock::new();
+
+/// Finds DeepSeek Harness however it was installed: our button (~/.local/bin), yay/AUR or a distro package
+/// (/usr/bin), `npm -g`, pnpm, bun, volta… The app may be started from the menu with a short PATH, so the
+/// usual folders are checked explicitly too.
+pub fn find_dsh() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(p) = std::env::var("DSH_BIN") {
+            let p = std::path::PathBuf::from(p);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut dirs: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(&home).join(".local/bin")];
+        if let Ok(path) = std::env::var("PATH") {
+            dirs.extend(std::env::split_paths(&path));
+        }
+        for d in [
+            "/usr/bin", "/usr/local/bin", "/opt/dsh/bin", "/opt/deepseek-harness/bin", "/opt/deepseek-harness",
+            ".npm-global/bin", ".local/share/pnpm", ".bun/bin", ".volta/bin", ".yarn/bin", ".local/share/dsh-cli/node_modules/.bin",
+        ] {
+            dirs.push(if d.starts_with('/') { d.into() } else { std::path::PathBuf::from(&home).join(d) });
+        }
+        // nvm / fnm installs: ~/.nvm/versions/node/*/bin
+        for base in [".nvm/versions/node", ".local/share/fnm/node-versions"] {
+            if let Ok(rd) = std::fs::read_dir(std::path::PathBuf::from(&home).join(base)) {
+                for e in rd.flatten() {
+                    dirs.push(e.path().join("bin"));
+                    dirs.push(e.path().join("installation/bin"));
+                }
+            }
+        }
+        for d in dirs {
+            for name in ["dsh", "deepseek-harness"] {
+                let p = d.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// DeepSeek Harness settings folder ($DSH_HOME, default ~/.dsh).
+pub fn dsh_home() -> Option<std::path::PathBuf> {
+    if let Ok(h) = std::env::var("DSH_HOME") {
+        if !h.is_empty() {
+            return Some(h.into());
+        }
+    }
+    std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".dsh"))
+}
+
+pub fn has_dsh_installed() -> bool {
+    find_dsh().is_some()
+}
+
+/// Makes sure a patch file that configures the model providers (row `llm-pi-ai`) has the "Google Colab"
+/// provider with the current address and the app's key. Files without that row are returned unchanged.
+pub fn ensure_colab_provider(content: &str, base_v1: &str, api_key: &str) -> String {
+    let ind = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = content.lines().collect();
+    let Some(row) = lines.iter().position(|l| l.trim() == "- id: llm-pi-ai") else {
+        return content.to_string();
+    };
+    let row_ind = ind(lines[row]);
+    let row_end = (row + 1..lines.len())
+        .find(|&i| { let t = lines[i].trim(); !t.is_empty() && !t.starts_with('#') && ind(lines[i]) <= row_ind })
+        .unwrap_or(lines.len());
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    let block = |pi: usize| -> Vec<String> {
+        let p = " ".repeat(pi);
+        vec![
+            format!("{p}colab-llama:"),
+            format!("{p}  displayName: Google Colab (GPU)"),
+            format!("{p}  api: openai-completions"),
+            format!("{p}  baseURL: {base_v1}"),
+            format!("{p}  headers:"),
+            format!("{p}    Authorization: Bearer {api_key}"),
+            format!("{p}  models:"),
+            format!("{p}    - id: colab"),
+            format!("{p}      name: \"Colab\""),
+            format!("{p}      contextWindow: 32768"),
+            format!("{p}      maxTokens: 8192"),
+        ]
+    };
+    if let Some(ci) = (row..row_end).find(|&i| lines[i].trim() == "colab-llama:") {
+        // provider present: refresh the key (or add the header when it is missing)
+        let c_ind = ind(lines[ci]);
+        let c_end = (ci + 1..row_end)
+            .find(|&i| { let t = lines[i].trim(); !t.is_empty() && !t.starts_with('#') && ind(lines[i]) <= c_ind })
+            .unwrap_or(row_end);
+        if let Some(a) = (ci..c_end).find(|&i| lines[i].trim_start().starts_with("Authorization:")) {
+            out[a] = format!("{}Authorization: Bearer {api_key}", " ".repeat(ind(lines[a])));
+        } else if let Some(h) = (ci..c_end).find(|&i| lines[i].trim() == "headers:") {
+            out.insert(h + 1, format!("{}Authorization: Bearer {api_key}", " ".repeat(ind(lines[h]) + 2)));
+        } else {
+            let p = " ".repeat(c_ind + 2);
+            out.insert(ci + 1, format!("{p}  Authorization: Bearer {api_key}"));
+            out.insert(ci + 1, format!("{p}headers:"));
+        }
+        if !(ci..c_end).any(|i| { let t = lines[i].trim(); t.starts_with("baseURL:") || t.starts_with("baseUrl:") }) {
+            out.insert(ci + 1, format!("{}baseURL: {base_v1}", " ".repeat(c_ind + 2)));
+        }
+    } else if let Some(pi) = (row..row_end).find(|&i| lines[i].trim() == "providers:") {
+        let first = (pi + 1..row_end).find(|&i| !lines[i].trim().is_empty() && !lines[i].trim().starts_with('#'));
+        let child_ind = first.filter(|&i| ind(lines[i]) > ind(lines[pi])).map(|i| ind(lines[i])).unwrap_or(ind(lines[pi]) + 2);
+        for (k, l) in block(child_ind).into_iter().enumerate() {
+            out.insert(pi + 1 + k, l);
+        }
+    } else if let Some(ci) = (row..row_end).find(|&i| lines[i].trim() == "config:") {
+        let p = ind(lines[ci]) + 2;
+        let mut add = vec![format!("{}providers:", " ".repeat(p))];
+        add.extend(block(p + 2));
+        for (k, l) in add.into_iter().enumerate() {
+            out.insert(ci + 1 + k, l);
+        }
+    } else {
+        let p = row_ind + 2;
+        let mut add = vec![format!("{}config:", " ".repeat(p)), format!("{}providers:", " ".repeat(p + 2))];
+        add.extend(block(p + 4));
+        let at = (row + 1..row_end).find(|&i| lines[i].trim_start().starts_with("name:")).map(|i| i + 1).unwrap_or(row + 1);
+        for (k, l) in add.into_iter().enumerate() {
+            out.insert(at + k, l);
+        }
+    }
+    let mut joined = out.join("\n");
+    if content.ends_with('\n') || content.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// The `llm-pi-ai` row as DeepSeek Harness composes it now (its own default providers included), so a new
+/// patch row does not throw away the providers it already had (a row replaces the whole config).
+#[cfg(target_os = "linux")]
+fn composed_llm_row(dsh: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new(dsh)
+        .args(["web", "--dump-config"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut row = Vec::new();
+    let mut inside = false;
+    for l in text.lines() {
+        if l.starts_with("- id: ") {
+            if inside {
+                break;
+            }
+            inside = l.trim() == "- id: llm-pi-ai";
+        }
+        if inside && !l.starts_with('#') {
+            row.push(l.to_string());
+        }
+    }
+    (!row.is_empty() && !row.iter().any(|l| l.contains("!!js"))).then(|| row.join("\n") + "\n")
+}
+
+/// Last model the app put on Colab: re-applied when DeepSeek Harness is opened or installed later.
+#[cfg(target_os = "linux")]
+static LAST_SYNC: std::sync::Mutex<Option<(String, crate::catalog::AiModelOption, i64)>> = std::sync::Mutex::new(None);
+
+pub fn resync_harness() {
+    #[cfg(target_os = "linux")]
+    {
+        let last = LAST_SYNC.lock().unwrap().clone();
+        if let Some((url, model, ctx)) = last {
+            sync_local_desktop_harness(&url, &model, ctx, &mut |_| {});
+        }
+    }
+}
+
+pub fn extract_dsh_token_url(log_text: &str) -> Option<String> {
+    for line in log_text.lines() {
+        if let Some(pos) = line.find("http://127.0.0.1:") {
+            let candidate = line[pos..].split_whitespace().next().unwrap_or("").trim();
+            if candidate.contains("?token=") {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn rewrite_dsh_proxy_headers(
+    raw_head: &str,
+    proxy_port: u16,
+    target_port: u16,
+    cookie: &str,
+) -> (String, bool) {
+    let mut lines = raw_head.split("\r\n");
+    let request_line = lines.next().unwrap_or("GET / HTTP/1.1");
+    let proxy_authority = format!("127.0.0.1:{proxy_port}");
+    let target_authority = format!("127.0.0.1:{target_port}");
+
+    let mut is_ws = false;
+    let mut raw_headers: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("upgrade:") && lower.contains("websocket") {
+            is_ws = true;
+        }
+        raw_headers.push(line);
+    }
+
+    let mut out = String::with_capacity(raw_head.len() + cookie.len() + 128);
+    out.push_str(request_line);
+    out.push_str("\r\n");
+
+    let mut saw_host = false;
+    let mut saw_cookie = false;
+    let mut saw_sec_fetch_site = false;
+
+    for line in raw_headers {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("host:") {
+            out.push_str(&format!("Host: {target_authority}\r\n"));
+            saw_host = true;
+        } else if lower.starts_with("origin:") {
+            let rewritten = line.replace(&proxy_authority, &target_authority);
+            out.push_str(&rewritten);
+            out.push_str("\r\n");
+        } else if lower.starts_with("referer:") {
+            let rewritten = line.replace(&proxy_authority, &target_authority);
+            out.push_str(&rewritten);
+            out.push_str("\r\n");
+        } else if lower.starts_with("sec-fetch-site:") {
+            out.push_str("Sec-Fetch-Site: same-origin\r\n");
+            saw_sec_fetch_site = true;
+        } else if lower.starts_with("cookie:") {
+            saw_cookie = true;
+            if cookie.is_empty() {
+                out.push_str(line);
+                out.push_str("\r\n");
+            } else {
+                let existing = line[7..].trim();
+                if existing.is_empty() {
+                    out.push_str(&format!("Cookie: {cookie}\r\n"));
+                } else {
+                    out.push_str(&format!("Cookie: {existing}; {cookie}\r\n"));
+                }
+            }
+        } else if !is_ws && lower.starts_with("connection:") {
+            // Strip keep-alive on non-WS HTTP requests so every response finishes cleanly
+        } else {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+
+    if !saw_host {
+        out.push_str(&format!("Host: {target_authority}\r\n"));
+    }
+    if !saw_sec_fetch_site {
+        out.push_str("Sec-Fetch-Site: same-origin\r\n");
+    }
+    if !saw_cookie && !cookie.is_empty() {
+        out.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if !is_ws {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
+    (out, is_ws)
+}
+
+#[cfg(target_os = "linux")]
+async fn ensure_dsh_proxy(target_port: u16) -> Result<u16, String> {
+    if let Some(&port) = DSH_PROXY_PORT.get() {
+        return Ok(port);
+    }
+    let listener = match TcpListener::bind("127.0.0.1:3081").await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Impossibile avviare proxy locale DSH: {e}"))?,
+    };
+    let proxy_port = listener
+        .local_addr()
+        .map_err(|e| format!("Errore local_addr proxy DSH: {e}"))?
+        .port();
+    let cookie_store = DSH_COOKIE
+        .get_or_init(|| Arc::new(RwLock::new(String::new())))
+        .clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let cookie_store = cookie_store.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    if buf.len() > 65_536 {
+                        return;
+                    }
+                    match client.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+
+                let head_str = String::from_utf8_lossy(&buf[..header_end]);
+                let trailing = &buf[header_end + 4..];
+                let cookie = cookie_store.read().await.clone();
+                let (rewritten, _is_ws) =
+                    rewrite_dsh_proxy_headers(&head_str, proxy_port, target_port, &cookie);
+
+                let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)).await else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nDSH offline")
+                        .await;
+                    return;
+                };
+                if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+                    return;
+                }
+                if !trailing.is_empty() && upstream.write_all(trailing).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    let _ = DSH_PROXY_PORT.set(proxy_port);
+    Ok(proxy_port)
+}
+
+pub async fn launch_dsh_web() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(dsh_bin) = find_dsh() else {
+            return Err("DeepSeek Harness non trovato su questo PC: installalo dal pulsante nelle impostazioni o con il gestore pacchetti.".into());
+        };
+        resync_harness();
+        let patch_path = dsh_home().unwrap_or_default().join("colab-default.patch.yml");
+
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "[n]ode.*/dsh web"])
+            .status();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        let log_path = "/tmp/dsh-web-colab.log";
+        let log_file = std::fs::File::create(log_path)
+            .map_err(|e| format!("Impossibile creare {log_path}: {e}"))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("Errore clone log file: {e}"))?;
+
+        let mut cmd = std::process::Command::new(&dsh_bin);
+        cmd.arg("web");
+        if patch_path.is_file() {
+            cmd.arg("--patch").arg(&patch_path);
+        }
+        // Launcher flags (--patch) MUST precede web app flags (--no-open, --host, --port)
+        cmd.args(["--no-open", "--host", "127.0.0.1", "--port", "3080"]);
+        // Never route local loopback or Tailscale 100.64.0.0/10 traffic through system HTTP proxies
+        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            cmd.env_remove(k);
+        }
+        cmd.env("NO_PROXY", "127.0.0.1,localhost,100.64.0.0/10");
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log_file))
+            .stderr(std::process::Stdio::from(log_err))
+            .spawn()
+            .map_err(|e| format!("Errore avvio dsh web: {e}"))?;
+
+        let mut token_url = None;
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(log_path) {
+                if let Some(u) = extract_dsh_token_url(&text) {
+                    if TcpStream::connect("127.0.0.1:3080").await.is_ok() {
+                        token_url = Some(u);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        let token_url = token_url.ok_or_else(|| {
+            let log_tail = std::fs::read_to_string(log_path).unwrap_or_default();
+            format!(
+                "DeepSeek Harness non ha risposto su 127.0.0.1:3080. Log: {}",
+                log_tail.chars().take(240).collect::<String>()
+            )
+        })?;
+
+        // Exchange one-time token for session cookie (no_proxy so loopback never hits system proxies)
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("Errore client HTTP DSH: {e}"))?;
+        let resp = http
+            .get(&token_url)
+            .send()
+            .await
+            .map_err(|e| format!("Errore autenticazione DSH: {e}"))?;
+        let mut auth_cookie = String::new();
+        for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = val.to_str() {
+                if let Some(pair) = s.split(';').next() {
+                    if pair.trim().starts_with("dsh-auth-") {
+                        auth_cookie = pair.trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if auth_cookie.is_empty() {
+            return Err("DeepSeek Harness non ha restituito il cookie di sessione.".into());
+        }
+
+        let cookie_store = DSH_COOKIE
+            .get_or_init(|| Arc::new(RwLock::new(String::new())))
+            .clone();
+        *cookie_store.write().await = auth_cookie;
+
+        let proxy_port = ensure_dsh_proxy(3080).await?;
+        Ok(format!("http://127.0.0.1:{proxy_port}/"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("DeepSeek Harness è disponibile solo su Linux desktop.".into())
+    }
+}
+
+/// Optional desktop integration for Linux PCs that have DeepSeek Harness (~/.dsh) installed.
+/// Safely no-ops on Android or on Linux PCs without ~/.dsh.
+pub fn sync_local_desktop_harness(
+    url: &str,
+    model: &crate::catalog::AiModelOption,
+    ctx_window: i64,
+    log: &mut dyn FnMut(String),
+) {
+    let model_alias = model.alias.as_str();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        *LAST_SYNC.lock().unwrap() = Some((url.to_string(), model.clone(), ctx_window));
+        let Some(dsh_bin) = find_dsh() else {
+            return;
+        };
+        let Some(dsh_dir) = dsh_home() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dsh_dir);
+        // Chrome's Modern Web Guidance as a DeepSeek Harness skill (copy shipped with the app, refreshed weekly)
+        tauri::async_runtime::spawn(crate::web_guidance::install_skills(dsh_dir.clone()));
+
+        let base_v1 = format!("{}/v1", url.trim_end_matches('/'));
+        // the "Google Colab" provider with the app's key, wherever the providers are configured
+        let layer_files = [
+            dsh_dir.join("cordis.patch.yml"),
+            dsh_dir.join("profiles/web/cordis.patch.yml"),
+            dsh_dir.join("profiles/headless/cordis.patch.yml"),
+        ];
+        let has_row = |p: &std::path::PathBuf| std::fs::read_to_string(p).map(|t| t.lines().any(|l| l.trim() == "- id: llm-pi-ai")).unwrap_or(false);
+        if !layer_files.iter().any(has_row) {
+            let home_patch = &layer_files[0];
+            let mut text = std::fs::read_to_string(home_patch).unwrap_or_default();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&composed_llm_row(&dsh_bin).unwrap_or_else(|| "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n".into()));
+            let _ = std::fs::write(home_patch, text);
+            log("DeepSeek Harness trovato: aggiunto il provider Google Colab con la chiave.".into());
+        }
+        for pf in &layer_files {
+            if let Ok(content) = std::fs::read_to_string(pf) {
+                let fixed = ensure_colab_provider(&content, &base_v1, &api_key());
+                if fixed != content {
+                    let _ = std::fs::write(pf, fixed);
+                }
+            }
+        }
+        let _ = std::fs::write(dsh_dir.join("colab-url.txt"), format!("{base_v1}\n"));
+
+        let default_patch = format!(
+            "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: colab-llama\n    model: {model_alias}\n"
+        );
+        let _ = std::fs::write(dsh_dir.join("colab-default.patch.yml"), default_patch);
+
+        let patch_files = [
+            dsh_dir.join("cordis.patch.yml"),
+            dsh_dir.join("profiles/web/cordis.patch.yml"),
+            dsh_dir.join("profiles/headless/cordis.patch.yml"),
+        ];
+
+        // Remember the settings of every Colab model ever listed, so switching models never loses them
+        let mem_path = dsh_dir.join("colab-models-memory.json");
+        let mut remembered: std::collections::HashMap<String, Vec<String>> = std::fs::read_to_string(&mem_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for pf in &patch_files {
+            if let Ok(content) = std::fs::read_to_string(pf) {
+                for (id, body) in colab_model_blocks(&content) {
+                    remembered.insert(id, body);
+                }
+            }
+        }
+        if let Ok(j) = serde_json::to_string_pretty(&remembered) {
+            let _ = std::fs::write(&mem_path, j);
+        }
+
+        let mut updated = 0usize;
+        for pf in &patch_files {
+            if let Ok(content) = std::fs::read_to_string(pf) {
+                let name = model.label.rsplit('·').next().unwrap_or(&model.label).trim().to_string();
+                let vision = model.supports_vision;
+                let entry = DshColabModel { id: model_alias, name: &name, ctx_window, vision, remembered: remembered.get(model_alias) };
+                let new_content = update_dsh_patch_text(&content, &base_v1, &entry);
+                if new_content != content && std::fs::write(pf, new_content).is_ok() {
+                    updated += 1;
+                }
+            }
+        }
+        if updated > 0 {
+            log(format!(
+                "DeepSeek Harness sincronizzato ({updated} file patch → colab/{model_alias})."
+            ));
+        }
+
+        let sync_bin = std::path::PathBuf::from(&home).join(".local/bin/sandbox-ai-sync-colab");
+        if sync_bin.is_file() {
+            if let Ok(mut child) = std::process::Command::new(&sync_bin)
+                .env("COLAB_API_URL", &base_v1)
+                .env("COLAB_API_KEY", api_key())
+                .env("COLAB_MODEL", model_alias)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                // Reap the helper so it never lingers as a zombie process
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (url, model_alias, ctx_window, log);
+    }
+}
+
+/// The model DeepSeek Harness should show for Colab: whatever is loaded on the GPU right now.
+pub struct DshColabModel<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub ctx_window: i64,
+    pub vision: bool,
+    /// Settings remembered from an earlier time this model was listed (reasoning, inputs, ...)
+    pub remembered: Option<&'a Vec<String>>,
+}
+
+/// Body lines of every model listed under `colab-llama: models:` (id -> lines after `- id:`).
+pub fn colab_model_blocks(content: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let ind = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = std::collections::HashMap::new();
+    let (mut in_colab, mut colab_indent, mut in_models, mut m_ind) = (false, 0usize, false, 0usize);
+    let mut cur: Option<(String, Vec<String>, usize)> = None;
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t == "colab-llama:" || t == "colab:" {
+            in_colab = true;
+            colab_indent = ind(line);
+            continue;
+        }
+        if in_colab && ind(line) <= colab_indent {
+            in_colab = false;
+            in_models = false;
+        }
+        if in_colab && t == "models:" {
+            in_models = true;
+            m_ind = ind(line);
+            continue;
+        }
+        if in_models && ind(line) <= m_ind {
+            in_models = false;
+        }
+        if !in_models {
+            if let Some((id, body, _)) = cur.take() {
+                out.insert(id, body);
+            }
+            continue;
+        }
+        if t.starts_with("- id:") {
+            if let Some((id, body, _)) = cur.take() {
+                out.insert(id, body);
+            }
+            let id = t.trim_start_matches("- id:").trim().trim_matches('"').trim_matches('\'').to_string();
+            cur = Some((id, vec![], ind(line)));
+        } else if let Some((_, body, _)) = cur.as_mut() {
+            body.push(line.to_string());
+        }
+    }
+    if let Some((id, body, _)) = cur.take() {
+        out.insert(id, body);
+    }
+    out
+}
+
+/// Rewrites the `colab-llama:` provider of a DSH patch file: new tunnel `baseURL` and a `models:` list with
+/// ONE entry, the model running on Colab (so the harness never lists models that are not loaded).
+/// Hand-written settings of that model (reasoning, input types) are kept when it was already listed;
+/// every other provider and line of the file stays untouched.
+pub fn update_dsh_patch_text(content: &str, base_v1: &str, m: &DshColabModel) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let ind = |l: &str| l.len() - l.trim_start().len();
+    let max_tokens = if m.ctx_window > 0 { (m.ctx_window / 2).clamp(2048, 16_384) } else { 16_384 };
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut in_colab = false;
+    let mut colab_indent = 0usize;
+    let mut in_default_model = false;
+    let mut def_indent = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        if t == "- id: agent-default-model" {
+            in_default_model = true;
+            def_indent = ind(line);
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_default_model && !t.is_empty() && !t.starts_with('#') && ind(line) <= def_indent && t.starts_with("- ") {
+            in_default_model = false;
+        }
+        if in_default_model && t.starts_with("provider:") {
+            out.push(format!("{}provider: colab-llama", &line[..ind(line)]));
+            i += 1;
+            continue;
+        }
+        if in_default_model && t.starts_with("model:") {
+            out.push(format!("{}model: {}", &line[..ind(line)], m.id));
+            i += 1;
+            continue;
+        }
+        if t == "colab-llama:" || t == "colab:" {
+            in_colab = true;
+            colab_indent = ind(line);
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_colab && !t.is_empty() && !t.starts_with('#') && ind(line) <= colab_indent {
+            in_colab = false;
+        }
+        if in_colab && (t.starts_with("baseURL:") || t.starts_with("baseUrl:")) {
+            let key = if t.starts_with("baseURL:") { "baseURL" } else { "baseUrl" };
+            out.push(format!("{}{key}: {base_v1}", &line[..ind(line)]));
+            i += 1;
+            continue;
+        }
+        if in_colab && t == "models:" {
+            let m_ind = ind(line);
+            out.push(line.to_string());
+            i += 1;
+            // collect the existing list
+            let start = i;
+            while i < lines.len() && (lines[i].trim().is_empty() || ind(lines[i]) > m_ind) {
+                i += 1;
+            }
+            let list = &lines[start..i];
+            let item_ind = list.iter().find(|l| l.trim().starts_with("- ")).map(|l| ind(l)).unwrap_or(m_ind + 2);
+            // the block of the running model, if it was already described
+            let mut existing: Vec<String> = Vec::new();
+            let mut k = 0;
+            while k < list.len() {
+                let lt = list[k].trim();
+                if ind(list[k]) == item_ind && lt.starts_with("- id:") {
+                    let id = lt.trim_start_matches("- id:").trim().trim_matches('"').trim_matches('\'');
+                    let mut j = k + 1;
+                    while j < list.len() && !(ind(list[j]) == item_ind && list[j].trim().starts_with("- ")) {
+                        j += 1;
+                    }
+                    if id == m.id {
+                        existing = list[k + 1..j].iter().map(|x| x.to_string()).collect();
+                    }
+                    k = j;
+                } else {
+                    k += 1;
+                }
+            }
+            let pad = " ".repeat(item_ind);
+            let fpad = " ".repeat(item_ind + 2);
+            out.push(format!("{pad}- id: {}", m.id));
+            out.push(format!("{fpad}name: \"{} (Colab)\"", m.name.replace('"', "'")));
+            out.push(format!("{fpad}contextWindow: {}", if m.ctx_window > 0 { m.ctx_window } else { 32_768 }));
+            out.push(format!("{fpad}maxTokens: {max_tokens}"));
+            let mut has_input = false;
+            if existing.is_empty() {
+                if let Some(r) = m.remembered {
+                    existing = r.clone();
+                }
+            }
+            for l in &existing {
+                let lt = l.trim();
+                if ind(l) == item_ind + 2 && (lt.starts_with("name:") || lt.starts_with("contextWindow:") || lt.starts_with("maxTokens:")) {
+                    continue;
+                }
+                if ind(l) == item_ind + 2 && lt.starts_with("input:") {
+                    has_input = true;
+                }
+                out.push(l.to_string());
+            }
+            if m.vision && !has_input {
+                out.push(format!("{fpad}input:"));
+                out.push(format!("{fpad}  - text"));
+                out.push(format!("{fpad}  - image"));
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    let mut joined = out.join("\n");
+    if content.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+
+/// One-click install of DeepSeek Harness on Linux (asked by the user from the app): npm package
+/// in ~/.local/share/dsh-cli, `dsh` link in ~/.local/bin and a first config that points at Colab.
+#[tauri::command]
+pub async fn install_deepseek_harness(current_url: Option<String>) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME non impostata".to_string())?;
+        let home = std::path::PathBuf::from(home);
+        if find_dsh().is_some() {
+            resync_harness();
+            return Ok("DeepSeek Harness è già installato su questo PC: l'ho collegato al modello su Colab.".into());
+        }
+        let npm_ok = tokio::process::Command::new("npm").arg("--version").output().await.map(|o| o.status.success()).unwrap_or(false);
+        if !npm_ok {
+            return Err("Serve Node.js (npm) per installare DeepSeek Harness: installalo dal gestore pacchetti (es. `sudo pacman -S nodejs npm`, `sudo apt install nodejs npm`) e riprova.".into());
+        }
+        let prefix = home.join(".local/share/dsh-cli");
+        std::fs::create_dir_all(&prefix).map_err(|e| e.to_string())?;
+        let pkg = prefix.join("package.json");
+        if !pkg.exists() {
+            let _ = std::fs::write(&pkg, "{\n  \"dependencies\": {}\n}\n");
+        }
+        let out = tokio::process::Command::new("npm")
+            .args(["install", "--no-fund", "--no-audit", "--prefix"])
+            .arg(&prefix)
+            .arg("@deepseek-ai/dsh@0.2.2-rc.5")
+            .output()
+            .await
+            .map_err(|e| format!("npm non avviato: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Installazione non riuscita:\n{}", err.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>()));
+        }
+        let bin_dir = home.join(".local/bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let link = bin_dir.join("dsh");
+        let target = prefix.join("node_modules/.bin/dsh");
+        if !target.exists() {
+            return Err("npm ha finito ma il comando dsh non c'è: riprova.".into());
+        }
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).map_err(|e| format!("Collegamento non creato: {e}"))?;
+        let _ = &current_url; // the provider is written by resync / the next launch, keeping DeepSeek's own providers
+        resync_harness();
+        Ok("DeepSeek Harness installato. Si collega da solo al modello su Colab.".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = current_url;
+        Err("DeepSeek Harness si installa solo sul PC Linux.".into())
+    }
+}
+
+#[cfg(test)]
+mod colab_provider_tests {
+    use super::ensure_colab_provider;
+    const URL: &str = "https://x.trycloudflare.com/v1";
+
+    #[test]
+    fn adds_provider_next_to_existing_ones() {
+        let src = "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      deepseek:\n        api: openai-completions\n- id: other\n  config: {}\n";
+        let out = ensure_colab_provider(src, URL, "K1");
+        assert!(out.contains("      colab-llama:\n        displayName: Google Colab (GPU)"));
+        assert!(out.contains("          Authorization: Bearer K1"));
+        assert!(out.contains("      deepseek:"));
+        assert!(out.contains("- id: other"));
+        assert_eq!(ensure_colab_provider(&out, URL, "K1"), out, "second pass changes nothing");
+    }
+
+    #[test]
+    fn refreshes_key_and_adds_missing_header() {
+        let src = "- id: llm-pi-ai\n  config:\n    providers:\n      colab-llama:\n        baseURL: http://old/v1\n        headers:\n          Authorization: Bearer OLD\n";
+        assert!(ensure_colab_provider(src, URL, "NEW").contains("Authorization: Bearer NEW"));
+        let src = "- id: llm-pi-ai\n  config:\n    providers:\n      colab-llama:\n        baseURL: http://old/v1\n        models: []\n";
+        let out = ensure_colab_provider(src, URL, "NEW");
+        assert!(out.contains("        headers:\n          Authorization: Bearer NEW"), "{out}");
+    }
+
+    #[test]
+    fn row_without_providers_and_other_files() {
+        let out = ensure_colab_provider("- id: llm-pi-ai\n  name: x\n", URL, "K");
+        assert!(out.contains("  config:\n    providers:\n      colab-llama:"), "{out}");
+        let other = "- id: agent-default-model\n  config:\n    model: a\n";
+        assert_eq!(ensure_colab_provider(other, URL, "K"), other);
+    }
+}

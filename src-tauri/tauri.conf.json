@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Colab AI Server",
+  "version": "1.0.36",
+  "identifier": "com.colabaiserver.rust",
+  "build": {
+    "frontendDist": "../dist-ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Colab AI Server",
+        "width": 980,
+        "height": 840,
+        "minWidth": 420,
+        "minHeight": 640,
+        "resizable": true,
+        "dragDropEnabled": false,
+        "backgroundColor": "#0f172a"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ]
+  }
+}
