@@ -1,17 +1,17 @@
 # Colab AI Server
 
-App per **Linux** e **Android** (Rust + Tauri v2) che usa le GPU di **Google Colab** con il tuo account
-per far girare modelli in locale sul cloud:
+A **Linux** and **Android** app (Rust + Tauri v2) that uses **Google Colab** GPUs with your own account
+to run AI models in the cloud:
 
-- **Chat (LLM)** con llama.cpp: modelli GGUF da Hugging Face, contesto e quantizzazione scelti in automatico per la GPU;
-- **Immagini e video** con ComfyUI, con i modelli che aggiungi tu da Hugging Face o CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX e altri);
-- **LoRA** riconosciuti in automatico e proposti solo con i modelli compatibili;
-- collegamento alla GPU via **Cloudflare** (predefinito) o **Tailscale** (rete privata, opzionale);
-- chat, preferenze, modelli e LoRA **sincronizzati** tra i tuoi dispositivi tramite il tuo Google Drive.
+- **Chat (LLM)** with llama.cpp: GGUF models from Hugging Face, with context size and quantization picked automatically for the GPU;
+- **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX and more);
+- **LoRAs** detected automatically and offered only with compatible models;
+- connection to the GPU through **Cloudflare** (default) or **Tailscale** (private network, optional);
+- chats, preferences, models and LoRAs **synced** across your devices through your Google Drive.
 
-## Compilare
+## Building
 
-Servono Rust, Node.js e (per Android) Android SDK + NDK 27 e Java 17.
+You need Rust, Node.js and (for Android) the Android SDK + NDK 27 and Java 17.
 
 ```bash
 npm install
@@ -19,14 +19,14 @@ npx tauri build --bundles deb                     # Linux
 npx tauri android build --apk --target aarch64    # Android
 ```
 
-`build-all.sh` fa entrambe le cose, alza la versione e copia i pacchetti in `~/Documents/Colab AI Server`
-(o nella cartella indicata da `OUT_DIR`).
+`build-all.sh` does both, bumps the version and copies the packages to `~/Documents/Colab AI Server`
+(or to the folder set in `OUT_DIR`).
 
-## Struttura
+## Layout
 
-| Cartella | Contenuto |
+| Folder | Contents |
 |---|---|
-| `src-tauri/src` | app in Rust (account Colab, GPU, chat, sincronizzazione, modelli) |
-| `src-tauri/scripts` | script Python eseguiti sulla GPU Colab (llama.cpp, ComfyUI, tunnel) |
-| `dist-ui` | interfaccia (HTML/JS/CSS) |
-| `src-tauri/examples/live_probe.rs` | strumento di prova da riga di comando |
+| `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models) |
+| `src-tauri/scripts` | Python scripts run on the Colab GPU (llama.cpp, ComfyUI, tunnel) |
+| `dist-ui` | user interface (HTML/JS/CSS) |
+| `src-tauri/examples/live_probe.rs` | command-line test tool |
