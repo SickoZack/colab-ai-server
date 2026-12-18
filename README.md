@@ -9,16 +9,6 @@ per far girare modelli in locale sul cloud:
 - collegamento alla GPU via **Cloudflare** (predefinito) o **Tailscale** (rete privata, opzionale);
 - chat, preferenze, modelli e LoRA **sincronizzati** tra i tuoi dispositivi tramite il tuo Google Drive.
 
-## Privacy
-
-L'app non contiene chiavi o account dello sviluppatore:
-
-- accedi con il **tuo** account Google; i token restano sul dispositivo;
-- la chiave che protegge i tuoi server GPU viene **generata al primo avvio** e condivisa solo tra i tuoi dispositivi
-  (tramite il tuo Google Drive);
-- token Hugging Face, CivitAI, Tailscale e chiave di ricerca li inserisci tu dall'app: non sono nel codice e si
-  condividono solo tra i tuoi dispositivi.
-
 ## Compilare
 
 Servono Rust, Node.js e (per Android) Android SDK + NDK 27 e Java 17.
