@@ -785,6 +785,12 @@
                 <div class="mset-two"><span>Batch</span><div class="seg small" data-key="batch"><button data-v="">Auto</button><button data-v="512">512</button><button data-v="1024">1024</button><button data-v="2048">2048</button><button data-v="4096">4096</button></div></div>
                 <div class="mset-two"><span>Micro</span><div class="seg small" data-key="ubatch"><button data-v="">Auto</button><button data-v="256">256</button><button data-v="512">512</button><button data-v="1024">1024</button></div></div>
               </div>
+              <div class="mset-sec" id="msRamSec">
+                <div class="mset-lab"><b>Usa anche la RAM della macchina</b><button class="mset-q" data-help="ram" aria-label="Spiegazione">?</button></div>
+                <div class="mset-help" data-for="ram" hidden>Per i modelli MoE (fatti di tanti «esperti»): la parte che non entra nella GPU va nella RAM della macchina Colab. Così entrano modelli e contesti più grandi anche su GPU piccole come la T4, ma la generazione è più lenta. Con questa opzione le versioni e le GPU tornano verdi se ci stanno usando la RAM. La stima conta una macchina High-RAM: con la T4 Standard la RAM è solo ~12,7 GB. Se imposti a mano «Esperti sulla CPU», vale quello.</div>
+                <label class="mset-check"><input type="checkbox" id="msUseRam"> Sposta in RAM gli esperti che non entrano nella GPU</label>
+                <div class="mset-note" id="msRamNote"></div>
+              </div>
               <label class="mset-check"><input type="checkbox" id="msFallback"> Se il contesto scelto non entra, riducilo da solo invece di fermare l'avvio</label>
             </details>
             </div>

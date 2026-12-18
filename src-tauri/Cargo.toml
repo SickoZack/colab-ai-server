@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.37"
+version = "1.0.38"
 description = "Colab AI Server — Unified Rust + Tauri v2 app for Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"

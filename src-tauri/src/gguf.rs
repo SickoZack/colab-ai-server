@@ -381,7 +381,7 @@ pub async fn model_quants(model_id: String, ctrl: State<'_, Arc<AppController>>)
 /// VRAM facts for `model_id` on a GPU with `vram_mb`. `quant` forces a version; otherwise the one the launcher
 /// would pick for that GPU.
 #[tauri::command]
-pub async fn model_arch(model_id: String, vram_mb: u64, quant: Option<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn model_arch(model_id: String, vram_mb: u64, quant: Option<String>, use_ram: Option<bool>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     let _ = CACHE_FILE.set(ctrl.data_dir.join("gguf_cache.json"));
     let token = ctrl.auth.get_hf_token().await;
     let (repo, quants, builtin) = quants_for(&model_id, &token).await?;
@@ -391,6 +391,12 @@ pub async fn model_arch(model_id: String, vram_mb: u64, quant: Option<String>, c
         None if builtin => {
             let pat = builtin_default_file(&model_id, vram_mb);
             quants.iter().find(|x| x.files.iter().any(|f| f.contains(pat)))
+        }
+        None if use_ram.unwrap_or(false) => {
+            // "use the RAM too": the biggest version that fits GPU + machine RAM (host RAM of that GPU's VM)
+            let vram = vram_mb as f64 / 1024.0;
+            let gpu = hub::GPUS.iter().min_by(|x, y| (x.1 - vram).abs().total_cmp(&(y.1 - vram).abs())).map(|g| g.0).unwrap_or("T4");
+            hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu))
         }
         None => hub::pick_quant(&quants, vram_mb as f64 / 1024.0),
     }

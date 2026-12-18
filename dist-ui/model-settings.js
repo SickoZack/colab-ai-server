@@ -27,6 +27,11 @@
   const isMedia = () => { const c = model()?.category; return c === "image" || c === "video"; };
   const current = () => saved.find((e) => e.id === modelId());
   const vramOf = (g) => (GPUS.find((x) => x[0] === g) || GPUS[1])[1];
+  const gpuOf = (vram) => (GPUS.find((x) => x[1] === vram) || GPUS[1])[0];
+  // Machine RAM of the Colab VM of each GPU (High-RAM, conservative; same table as hub.rs) and the part of it
+  // that can hold MoE experts with "use the RAM too" (same formula as hub.rs / remote_start.py).
+  const HOST_RAM = { T4: 51, L4: 53, A100: 83, "A100 80": 83, H100: 83, G4: 83 };
+  const ramBudget = (g) => Math.max(0, (HOST_RAM[g] || 12.7) * 0.75 - 6);
 
   // ------------------------------------------------------------------ storage + Server tab label
   async function reload() {
@@ -39,6 +44,7 @@
     if (s.file) p.push(s.file.split("/").pop().replace(/\.(safetensors|gguf)$/i, ""));
     if (s.ctx) p.push(`contesto ${kfmt(s.ctx)}`);
     if (s.cpuMoe) p.push(`${s.cpuMoe} esperti su CPU`);
+    else if (s.useRam) p.push("usa anche la RAM");
     if (s.kvK || s.kvV) p.push(`cache ${s.kvK || "auto"}/${s.kvV || "auto"}`);
     if (s.slots) p.push(`${s.slots} chat`);
     if (s.arch) p.push(s.arch);
@@ -71,9 +77,10 @@
 
   // ------------------------------------------------------------------ LLM model facts
   function factsFor(gpu, quant) {
-    const key = `${modelId()}|${quant || ""}|${quant ? "" : gpu}`;
+    const useRam = !!st.useRam;
+    const key = `${modelId()}|${quant || ""}|${quant ? "" : gpu}|${useRam && !quant ? "ram" : ""}`;
     if (!arch.has(key)) {
-      arch.set(key, invoke("model_arch", { modelId: modelId(), vramMb: Math.round(vramOf(gpu) * 1024), quant: quant || null })
+      arch.set(key, invoke("model_arch", { modelId: modelId(), vramMb: Math.round(vramOf(gpu) * 1024), quant: quant || null, useRam })
         .then((a) => a || { error: "nessun dato sul modello" })
         .catch((e) => ({ error: errText(e) })));
     }
@@ -96,6 +103,26 @@
     const ctx = s.ctx || autoCtx;
     const context = ctx * perTok;
     return { kK, kV, weights, context, system, used: weights + context + system, ctx, fit: Math.min(a.trainCtx, fit), ram: a.cpuGiB + a.tokEmbdGiB + moeOff, moeOff };
+  }
+
+  /** Like `estimate`, plus "use the RAM too": the fewest expert layers moved to the machine RAM so that the
+   *  model and the wanted context (yours, or 32k when automatic) fit the GPU. A manual "Esperti sulla CPU" wins. */
+  function full(a, vram, s) {
+    let moe = s.cpuMoe || 0, auto = 0;
+    if (s.useRam && !s.cpuMoe && a.moeLayers) {
+      const want = s.ctx || Math.min(a.trainCtx, 32768);
+      moe = a.moeLayers;
+      for (let n = 0; n <= a.moeLayers; n++) {
+        if (estimate(a, vram, { ...s, cpuMoe: n }).fit >= want) { moe = n; break; }
+      }
+      auto = moe;
+    }
+    const e = estimate(a, vram, { ...s, cpuMoe: moe });
+    e.autoMoe = auto;
+    e.ramMax = ramBudget(gpuOf(vram));
+    e.ramOk = !s.useRam || e.moeOff <= e.ramMax;
+    e.fits = e.used <= vram && e.ramOk;
+    return e;
   }
 
   // ------------------------------------------------------------------ Media VRAM estimator (matches media_meta.rs)
@@ -182,6 +209,7 @@
     document.querySelectorAll("#msQuant .mset-chip").forEach((c) => c.classList.toggle("on", (c.dataset.v || "") === (st.quant || "")));
     el("msMoe").value = String(st.cpuMoe || 0);
     el("msFallback").checked = !!st.fallback;
+    el("msUseRam").checked = !!st.useRam;
   }
 
   function renderMedia() {
@@ -265,7 +293,12 @@
     el("msMoe").max = String(a.moeLayers || 0);
     el("msMoeMax").textContent = String(a.moeLayers || 0);
     el("msEngramSec").hidden = !a.engram;
-    const e = estimate(a, vram, st);
+    el("msUseRam").disabled = !a.moeLayers;
+    el("msRamNote").textContent = a.moeLayers
+      ? (st.useRam ? `Su ${plan}: fino a ~${fmt(ramBudget(plan))} GB di esperti nella RAM della macchina.` : "")
+      : "Solo per modelli MoE: un modello normale nella RAM andrebbe a circa 1 token al secondo.";
+    const e = full(a, vram, st);
+    if (e.autoMoe && !st.cpuMoe) el("msMoe").value = String(e.autoMoe);
 
     const pct = e.fit >= MIN_CTX ? toSlider(e.fit) / 10 : 0;
     el("msCtx").style.background = `linear-gradient(90deg, var(--ok) 0%, var(--ok) ${pct}%, var(--danger) ${pct}%, var(--danger) 100%)`;
@@ -293,7 +326,8 @@
     ];
     if (a.engram) used.push(`Engram in ${(st.engram || pick.engram) === "disk" ? "disco" : "RAM"}`);
     el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
-    el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB` : "nessuno (tutto in GPU)";
+    el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB`
+      : e.autoMoe ? `Auto (RAM): ${e.autoMoe} di ${a.moeLayers} strati · ${fmt(e.moeOff)} GB in RAM` : "nessuno (tutto in GPU)";
 
     const total = Math.max(vram, e.used);
     const bar = el("msMemBar").children;
@@ -305,30 +339,47 @@
       `<span><i class="w"></i>Modello ${fmt(e.weights)} GB</span><span><i class="c"></i>Contesto ${fmt(e.context)} GB</span>` +
       `<span><i class="s"></i>Sistema ${fmt(e.system)} GB</span><span class="tot">${fmt(e.used)} di ${fmt(vram)} GB</span>`;
     const free = vram - e.used;
-    const ok = free >= 0;
-    let msg;
-    if (ok) {
-      msg = `✓ Entra su ${plan}: restano ${fmt(free)} GB liberi.`;
+    const ok = e.fits;
+    // one sentence per piece: each is translated on its own (i18n.js)
+    const parts = [];
+    if (!e.ramOk) {
+      parts.push(`✗ Su ${plan} non basta la RAM della macchina: servono ${fmt(e.moeOff)} GB di esperti in RAM, disponibili circa ${fmt(e.ramMax)} GB.`,
+        "Prova una versione più piccola o una GPU più grande.");
+    } else if (ok && e.autoMoe) {
+      parts.push(`✓ Entra su ${plan} usando anche la RAM: ${e.autoMoe} di ${a.moeLayers} strati di esperti in RAM (${fmt(e.moeOff)} GB).`, "Più lento che tutto in GPU.");
+    } else if (ok) {
+      parts.push(`✓ Entra su ${plan}: restano ${fmt(free)} GB liberi.`);
     } else {
+      parts.push(`✗ Non entra su ${plan}: mancano ${fmt(-free)} GB.`);
       const tips = [];
       if (e.fit >= MIN_CTX) tips.push(`contesto ${kfmt(floorK(e.fit))}`);
       if (e.kV !== "q4_0") tips.push("valori (V) in q4_0");
       const smaller = quants.find((q) => q.size < a.weightsGiB * GIB * 0.9);
       if (smaller) tips.push(`versione ${smaller.name}`);
-      if (a.moeLayers && (st.cpuMoe || 0) < a.moeLayers) tips.push("qualche esperto sulla CPU");
-      msg = `✗ Non entra su ${plan}: mancano ${fmt(-free)} GB.${tips.length ? ` Prova: ${tips.join(", oppure ")}.` : ""}`;
+      if (a.moeLayers && !st.useRam && !st.cpuMoe) tips.push("«Usa anche la RAM» nelle impostazioni avanzate");
+      else if (a.moeLayers && !st.useRam && (st.cpuMoe || 0) < a.moeLayers) tips.push("qualche esperto sulla CPU");
+      if (tips.length) parts.push(["Prova:", ...tips.flatMap((t, k) => (k ? [", oppure", t] : [t])), "."]);
     }
-    if (e.ram > 0.5) msg += ` In RAM della macchina: ${fmt(e.ram)} GB${a.engram ? " (memoria Engram)" : ""}.`;
+    if (e.ram > 0.5 && (!e.autoMoe || e.ram - e.moeOff > 0.5)) parts.push(`In RAM della macchina: ${fmt(e.ram)} GB${a.engram ? " (memoria Engram)" : ""}.`);
     if (a.estTps > 0 && a.fitLabel) {
       const gpuNote = a.gpuPct != null && a.gpuPct < 100 ? ` · ${a.gpuPct}% GPU` : "";
-      msg += ` · Stima ~${a.estTps} tok/s (${a.fitLabel}${gpuNote}).`;
+      const label = gpuNote ? `${a.fitLabel}${gpuNote}` : a.fitLabel;
+      parts.push(`· Stima ~${a.estTps} tok/s (${label}).`);
     }
-    el("msMemStatus").textContent = msg;
+    const span = (t) => { const x = document.createElement("span"); x.textContent = t; return x; };
+    el("msMemStatus").replaceChildren(...parts.flatMap((p, k) => [
+      ...(k ? [" "] : []),
+      ...(Array.isArray(p) ? p.flatMap((t, m) => (m && t !== "." && t !== ", oppure" ? [" ", span(t)] : [span(t)])) : [span(p)]),
+    ]));
     el("msMemStatus").className = `mset-mem-status ${ok ? "ok" : "no"}`;
 
     document.querySelectorAll("#msQuant .mset-chip").forEach((c) => {
       const q = quants.find((x) => x.name === c.dataset.v);
-      const onGpu = q ? q.size / GIB - a.cpuGiB - a.tokEmbdGiB : 0;
+      let onGpu = q ? q.size / GIB - a.cpuGiB - a.tokEmbdGiB : 0;
+      if (q && st.useRam && a.moeLayers && a.weightsGiB > 0) {
+        // experts of this version (scaled from the analysed one) may go to RAM, up to the machine's budget
+        onGpu -= Math.min(a.expertsGiB * (q.size / GIB) / a.weightsGiB, ramBudget(plan));
+      }
       c.classList.toggle("big", !!q && onGpu > vram * 0.92);
     });
 
@@ -336,9 +387,10 @@
     if (my !== seq) return;
     el("msMemOther").innerHTML = "Con queste impostazioni: " + others.map(([g, v, f]) => {
       if (f.error) return "";
-      const x = estimate(f, v, st);
-      const fits = x.used <= v;
-      return `<button class="fit-chip ${fits ? "ok" : "no"}${g === plan ? " sel" : ""}" data-gpu="${g}" title="${fmt(x.used)} di ${fmt(v)} GB">${g} ${fits ? "✓" : "✗"}</button>`;
+      const x = full(f, v, st);
+      const fits = x.fits;
+      const tip = `${fmt(x.used)} di ${fmt(v)} GB${x.autoMoe ? ` + ${fmt(x.moeOff)} GB in RAM` : ""}`;
+      return `<button class="fit-chip ${fits ? "ok" : "no"}${g === plan ? " sel" : ""}" data-gpu="${g}" title="${tip}">${g} ${fits ? (x.autoMoe ? "✓ RAM" : "✓") : "✗"}</button>`;
     }).join("");
     el("msMemOther").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { plan = b.dataset.gpu; render(); }));
   }
@@ -455,14 +507,14 @@
 
   async function applyPreset(p) {
     document.querySelectorAll("#msPresets .btn-chip").forEach((b) => b.classList.toggle("on", b.dataset.preset === p));
-    const keep = { quant: st.quant, engram: st.engram, cpuMoe: st.cpuMoe };
+    const keep = { quant: st.quant, engram: st.engram, cpuMoe: st.cpuMoe, useRam: st.useRam };
     if (p === "auto") st = {};
     else if (p === "fast") st = { ...keep, slots: 1, ctx: 32768 };
     else {
       st = p === "ctx" ? { ...keep, kvK: "q8_0", kvV: "q4_0", slots: 1 } : { ...keep, kvK: "f16", kvV: "f16", slots: 1 };
       const a = await factsFor(plan, st.quant);
       if (!a.error) {
-        const e = estimate(a, vramOf(plan), { ...st, ctx: 0 });
+        const e = full(a, vramOf(plan), { ...st, ctx: 0 });
         st.ctx = floorK(e.fit);
       }
     }
@@ -505,7 +557,7 @@
       };
       for (const k of Object.keys(e)) if (e[k] === undefined || e[k] === "") delete e[k];
     } else {
-      e = { id: modelId(), ...st, fallback: el("msFallback").checked || undefined };
+      e = { id: modelId(), ...st, fallback: el("msFallback").checked || undefined, useRam: el("msUseRam").checked || undefined };
       if (e.vision === "auto") delete e.vision;
       for (const k of Object.keys(e)) if (e[k] === undefined || e[k] === "" || e[k] === 0) delete e[k];
       if (e.quant && isBuiltin) e.quantFiles = (quants.find((q) => q.name === e.quant) || {}).files;
@@ -529,6 +581,7 @@
     el("msetSave")?.addEventListener("click", save);
     el("msetReset")?.addEventListener("click", reset);
     el("msFallback")?.addEventListener("change", () => { st.fallback = el("msFallback").checked || undefined; });
+    el("msUseRam")?.addEventListener("change", () => { st.useRam = el("msUseRam").checked || undefined; render(); });
     el("msGuide")?.addEventListener("click", () => {
       const hs = [...document.querySelectorAll("#msetSheet .mset-help")];
       const show = hs.some((h) => h.hidden);

@@ -140,6 +140,38 @@ pub fn pick_quant(quants: &[Quant], vram_gib: f64) -> Option<&Quant> {
         .max_by_key(|q| quant_score(q))
 }
 
+/// Machine RAM of the Colab VM that comes with each GPU (GiB). The app asks for High-RAM machines; these are
+/// conservative figures, the VM checks its real RAM at launch (a T4 that only gets Standard has ~12.7 GB).
+pub fn host_ram_gib(gpu: &str) -> f64 {
+    match gpu.to_ascii_uppercase().as_str() {
+        "T4" => 51.0,
+        "L4" => 53.0,
+        "A100" | "H100" | "G4" => 83.0,
+        _ => 12.7,
+    }
+}
+
+/// Part of the machine RAM that can hold MoE experts ("use the RAM too"): the system, llama.cpp buffers and
+/// the page cache keep the rest. Same formula as remote_start.py.
+pub fn ram_offload_budget_gib(host_ram_gib: f64) -> f64 {
+    (host_ram_gib * 0.75 - 6.0).max(0.0)
+}
+
+/// Like `pick_quant`, but with "use the RAM too": the weights may also fill the RAM budget (MoE experts).
+pub fn pick_quant_ram<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> Option<&'a Quant> {
+    let extra = ram_offload_budget_gib(ram_gib);
+    // pick_quant's budget is vram*0.8-1: express the extra room in the same units
+    pick_quant(quants, vram_gib + extra / 0.8)
+}
+
+/// GPUs a custom LLM can't run on, with or without "use the RAM too".
+pub fn excluded_gpus(quants: &[Quant], use_ram: bool) -> Vec<String> {
+    GPUS.iter()
+        .filter(|(g, v)| if use_ram { pick_quant_ram(quants, *v, host_ram_gib(g)).is_none() } else { pick_quant(quants, *v).is_none() })
+        .map(|(g, _)| g.to_string())
+        .collect()
+}
+
 /// For each Colab GPU: the quantization that would be used (None = does not fit).
 pub fn per_gpu(quants: &[Quant]) -> Vec<Value> {
     GPUS.iter()
@@ -217,11 +249,7 @@ pub fn to_option(m: &CustomModel) -> AiModelOption {
             lora_base: media_meta::model_lora_base("", &m.arch, &format!("{} {} {}", m.name, m.repo, m.file)).to_string(),
         };
     }
-    let excluded = GPUS
-        .iter()
-        .filter(|(_, v)| pick_quant(&m.quants, *v).is_none())
-        .map(|(g, _)| g.to_string())
-        .collect();
+    let excluded = excluded_gpus(&m.quants, false);
     AiModelOption {
         id: m.id.clone(),
         label: format!("LLM · {} (Hub)", m.name),
@@ -2077,6 +2105,25 @@ pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_ram_lets_big_moe_fit_small_gpus() {
+        let gib = 1024u64.pow(3);
+        let qs: Vec<Quant> = [("Q2_K", 28u64), ("Q4_K_M", 46), ("Q8_0", 80)]
+            .iter()
+            .map(|(n, g)| Quant { name: n.to_string(), files: vec![format!("{n}.gguf")], size: g * gib })
+            .collect();
+        // GPU only: nothing fits a T4 or an L4
+        assert!(pick_quant(&qs, 15.0).is_none());
+        let only_gpu = excluded_gpus(&qs, false);
+        assert!(only_gpu.contains(&"T4".to_string()) && only_gpu.contains(&"L4".to_string()));
+        // GPU + High-RAM machine: the T4 takes Q2_K (11 GB GPU budget + ~32 GB RAM), the L4 takes Q4_K_M
+        assert_eq!(pick_quant_ram(&qs, 15.0, host_ram_gib("T4")).map(|q| q.name.as_str()), Some("Q2_K"));
+        assert_eq!(pick_quant_ram(&qs, 22.5, host_ram_gib("L4")).map(|q| q.name.as_str()), Some("Q4_K_M"));
+        assert!(excluded_gpus(&qs, true).is_empty());
+        // a Standard T4 (12.7 GB RAM) has almost no room for experts
+        assert!(pick_quant_ram(&qs, 15.0, 12.7).is_none());
+    }
 
     fn f(path: &str, gib: f64) -> Value {
         json!({"type": "file", "path": path, "size": 100, "lfs": {"size": (gib * 1024f64.powi(3)) as u64}})

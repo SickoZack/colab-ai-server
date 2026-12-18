@@ -1526,7 +1526,18 @@ async fn start_or_switch_server(
         return Err("Avvio o spegnimento già in corso.".into());
     }
 
-    let model = model_by_id(&selected_model_id);
+    let mut model = model_by_id(&selected_model_id);
+    // "Use the RAM too" (model settings): MoE experts may go to the machine RAM, so more GPUs can run it
+    if model.is_llm() && model.id.starts_with("custom_") {
+        let use_ram = sync::model_settings_for(&ctrl_state, &model.id)
+            .and_then(|s| s.get("useRam").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        if use_ram {
+            if let Some(cm) = hub::custom_spec(&model.id) {
+                model.excluded_gpus = hub::excluded_gpus(&cm.quants, true);
+            }
+        }
+    }
     // A LoRA / Mac-only file added as an image/video model would only fail on the GPU: say it before paying for one
     if model.id.starts_with(hub::IMAGE_ID_PREFIX) || model.id.starts_with(hub::VIDEO_ID_PREFIX) {
         hub::check_media_models(&ctrl_state).await;

@@ -499,6 +499,10 @@ def main() -> None:
         MS = {}
     if MS.get("slots"):
         PARALLEL_SLOTS = max(1, int(MS["slots"]))
+    # "Use the RAM too" (model settings): MoE experts that don't fit the GPU go to the machine RAM
+    use_ram = bool(MS.get("useRam")) and not MS.get("cpuMoe")
+    if use_ram:
+        log(f"Uso anche la RAM della macchina: fino a ~{ram_offload_budget_gib(host_ram_gb):.0f} GB di esperti MoE in RAM (più lento, ma entrano modelli e contesti più grandi).")
     if MS:
         log("Impostazioni manuali: " + ", ".join(f"{k}={v}" for k, v in MS.items() if k not in ("id", "updatedAt", "deleted")))
     extra_args: list[str] = []
@@ -580,13 +584,15 @@ def main() -> None:
             raise RuntimeError("Modello personale non trovato nell'app: aggiungilo di nuovo da Esplora modelli.")
         model_alias = spec.get("alias") or llm_model
         repo_id = spec["repo"]
-        quant = custom_pick_quant(spec.get("quants") or [], vram_mb)
+        quant = custom_pick_quant(spec.get("quants") or [], vram_mb, host_ram_gb if use_ram else 0.0)
         if MS.get("quant"):
             forced = next((q for q in (spec.get("quants") or []) if q.get("name") == MS["quant"]), None)
             if forced:
                 quant = forced
                 log(f"Quantizzazione scelta da te: {forced['name']} ({forced['size'] / 1024 ** 3:.1f} GB)")
         if not quant:
+            if use_ram:
+                raise RuntimeError(f"{spec.get('name', repo_id)} non entra nemmeno usando la RAM ({vram_mb} MB VRAM · {host_ram_gb:.0f} GB RAM): scegli una GPU più grande.")
             raise RuntimeError(f"{spec.get('name', repo_id)} non entra in questa GPU ({vram_mb} MB VRAM): scegline una più grande.")
         files_to_download = list(quant["files"])
         filename = files_to_download[0]
@@ -759,7 +765,11 @@ fi
                 mm_gib = os.path.getsize(mmproj_args[1]) / 1024 ** 3
             except OSError:
                 mm_gib = 1.0
-        candidates, ctx_info = custom_ctx_candidates(meta, custom_quant["size"] / 1024 ** 3, mm_gib, vram_mb)
+        w_gib = custom_quant["size"] / 1024 ** 3
+        if use_ram:
+            # experts beyond the GPU go to RAM: the context is computed for the part that stays on the GPU
+            w_gib = min(w_gib, max(1.0, custom_weight_budget_gib(vram_mb / 1024.0)))
+        candidates, ctx_info = custom_ctx_candidates(meta, w_gib, mm_gib, vram_mb)
         log(f"Impostazioni calcolate: {ctx_info}")
 
     try:
@@ -861,6 +871,7 @@ fi
                     extra_args=run_extra,
                     llama_bin=llama_bin,
                     parallel=slots,
+                    auto_fit=use_ram,  # llama.cpp places on the GPU what fits at this context, the rest in RAM
                 )
                 if ok:
                     chosen_slots = slots
@@ -1051,8 +1062,12 @@ def custom_weight_budget_gib(vram_gib: float) -> float:
     return vram_gib * 0.8 - 1.0  # same formula as hub.rs (app side)
 
 
-def custom_pick_quant(quants: list, vram_mb: int):
-    budget = custom_weight_budget_gib(vram_mb / 1024.0) * 1024 ** 3
+def ram_offload_budget_gib(host_ram_gb: float) -> float:
+    return max(0.0, host_ram_gb * 0.75 - 6.0)  # same formula as hub.rs (app side)
+
+
+def custom_pick_quant(quants: list, vram_mb: int, host_ram_gb: float = 0.0):
+    budget = (custom_weight_budget_gib(vram_mb / 1024.0) + (ram_offload_budget_gib(host_ram_gb) if host_ram_gb else 0.0)) * 1024 ** 3
     def unq(n):
         u = n.upper()
         return u in ("F16", "BF16", "F32") or u.endswith(("-F16", "-BF16", "-F32"))
