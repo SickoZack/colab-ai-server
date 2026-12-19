@@ -201,30 +201,8 @@ const Studio = (() => {
       : "Descrivi l'immagine: soggetto, luce, stile, inquadratura… (anche in italiano)";
     el("stPromptLabel").textContent = "Prompt";
 
-    // formats
-    const box = el("stRatio");
-    box.innerHTML = "";
-    const sizes = (info.sizes || []).filter((z) => vid() || !/^Veloce/.test(z.label) || (info.vram_mb || 0) < 20000);
-    for (const z of sizes) {
-      const b = document.createElement("button");
-      b.className = "st-chip";
-      b.dataset.w = z.w; b.dataset.h = z.h;
-      const name = z.label.replace(/\s*\(.*\)$/, "");
-      const r = z.w / z.h;
-      const iw = r >= 1 ? 16 : Math.round(16 * r), ih = r >= 1 ? Math.round(16 / r) : 16;
-      b.innerHTML = `<i style="width:${iw}px;height:${ih}px"></i><span class="st-chip-txt"><span></span><small></small></span>`;
-      b.querySelector(".st-chip-txt span").textContent = name;
-      b.querySelector(".st-chip-txt small").textContent = `${z.w}×${z.h}`;
-      b.title = `${z.w}×${z.h}`;
-      b.addEventListener("click", () => { S.w = z.w; S.h = z.h; S.custom = false; syncForm(); saveSettings(); SoundFX.click(); });
-      box.appendChild(b);
-    }
-    const cb = document.createElement("button");
-    cb.className = "st-chip";
-    cb.id = "stRatioCustom";
-    cb.textContent = "Personalizzato";
-    cb.addEventListener("click", () => { S.custom = true; syncForm(); saveSettings(); SoundFX.click(); });
-    if (c.custom_size !== false) box.appendChild(cb);
+    // formats: aspect ratio + size tier (built around the model's native size), or a custom size
+    buildSizes();
     el("stW").max = el("stH").max = info.max_side;
     el("stCustomHint").textContent = `Multipli di 16, da 256 a ${info.max_side} px.`;
 
@@ -305,7 +283,185 @@ const Studio = (() => {
     fillMenu("stSamplerMenu", info.samplers || [], SAMPLER_NAMES, () => S.sampler, (v) => { S.sampler = v; });
     fillMenu("stSchedMenu", info.schedulers || [], SCHED_NAMES, () => S.scheduler, (v) => { S.scheduler = v; });
     fillLoras();
+    buildGuide();
     syncForm();
+  }
+
+
+  // ------------------------------------------------------------------ formats
+  const IMG_ASPECTS = [["1:1", 1, 1], ["4:5", 4, 5], ["3:4", 3, 4], ["2:3", 2, 3], ["9:16", 9, 16], ["5:4", 5, 4], ["4:3", 4, 3], ["3:2", 3, 2], ["16:9", 16, 9], ["21:9", 21, 9]];
+  const IMG_TIERS = [["Bozza", 0.45], ["Standard", 1], ["Grande", 1.5], ["Massima", 2.25]];
+  let sizeTable = []; // [{aspect, tier, w, h}]
+  function ratioName(w, h) {
+    const r = w / h;
+    let best = IMG_ASPECTS[0], d = 9;
+    for (const a of IMG_ASPECTS) { const x = Math.abs(Math.log(r / (a[1] / a[2]))); if (x < d) { d = x; best = a; } }
+    return d < 0.04 ? best[0] : `${w}:${h}`;
+  }
+  function imgSizes() {
+    const c = info.caps || {};
+    const ds = c.default_size || [1024, 1024];
+    const px = info.native_px || ds[0] * ds[1];
+    const st = info.size_step || 16;
+    const maxSide = info.max_side || 2048;
+    const out = [];
+    for (const [an, a, b] of IMG_ASPECTS) {
+      let last = "";
+      for (const [tn, k] of IMG_TIERS) {
+        let w = Math.sqrt(px * k * a / b), h = w * b / a;
+        const big = Math.max(w, h);
+        if (big > maxSide) { w *= maxSide / big; h *= maxSide / big; }
+        w = Math.max(256, Math.floor(w / st) * st); h = Math.max(256, Math.floor(h / st) * st);
+        const key = `${w}x${h}`;
+        if (key === last) continue; // the GPU limit made two tiers identical
+        last = key;
+        out.push({ aspect: an, tier: tn, w, h });
+      }
+    }
+    return out;
+  }
+  function vidSizes() {
+    return (info.sizes || []).map((z) => {
+      const m = String(z.label || "").match(/^(\d+:\d+)\s*·\s*(\S+)/);
+      return { aspect: m ? m[1] : ratioName(z.w, z.h), tier: m ? m[2] : `${Math.min(z.w, z.h)}p`, w: z.w, h: z.h };
+    });
+  }
+  function buildSizes() {
+    sizeTable = vid() ? vidSizes() : imgSizes();
+    const box = el("stAspects");
+    box.innerHTML = "";
+    const aspects = [...new Set(sizeTable.map((z) => z.aspect))];
+    for (const an of aspects) {
+      const [a, b] = an.split(":").map(Number);
+      const r = a / b;
+      const iw = r >= 1 ? 18 : Math.round(18 * r), ih = r >= 1 ? Math.round(18 / r) : 18;
+      const bt = document.createElement("button");
+      bt.className = "st-aspect";
+      bt.dataset.aspect = an;
+      bt.setAttribute("role", "radio");
+      bt.innerHTML = `<i style="width:${iw}px;height:${ih}px"></i><span>${an}</span>`;
+      bt.addEventListener("click", () => pickSize(an, null));
+      box.appendChild(bt);
+    }
+    el("stRatioCustom").hidden = (info.caps || {}).custom_size === false;
+    // on the phone: rows of equal length (10 → 2 × 5, 6 → 1 × 6)
+    box.style.setProperty("--cols", String(aspects.length <= 6 ? aspects.length : Math.ceil(aspects.length / 2)));
+  }
+  function currentAspect() {
+    const exact = sizeTable.find((z) => z.w === S.w && z.h === S.h);
+    return exact ? exact.aspect : ratioName(S.w, S.h);
+  }
+  function currentTier() {
+    const exact = sizeTable.find((z) => z.w === S.w && z.h === S.h);
+    return exact ? exact.tier : (S.tier || "Standard");
+  }
+  function pickSize(aspect, tier) {
+    const list = sizeTable.filter((z) => z.aspect === aspect);
+    if (!list.length) return;
+    const want = tier || currentTier();
+    const z = list.find((x) => x.tier === want) || list.find((x) => x.tier === "Standard" || x.tier === "480p") || list[Math.min(1, list.length - 1)];
+    S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false;
+    syncForm(); saveSettings(); SoundFX.click();
+  }
+  function syncSizes() {
+    const exact = !S.custom && sizeTable.find((z) => z.w === S.w && z.h === S.h);
+    const an = currentAspect();
+    el("stAspects").querySelectorAll(".st-aspect").forEach((b) => {
+      const on = !!exact && b.dataset.aspect === an;
+      b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+    });
+    // tiers of the chosen aspect
+    const tb = el("stTier");
+    const tiers = sizeTable.filter((z) => z.aspect === (exact ? an : (sizeTable.some((x) => x.aspect === an) ? an : sizeTable[0]?.aspect)));
+    const sig = tiers.map((z) => `${z.tier}${z.w}x${z.h}`).join("|");
+    if (tb.dataset.sig !== sig) {
+      tb.dataset.sig = sig;
+      tb.innerHTML = "";
+      for (const z of tiers) {
+        const b = document.createElement("button");
+        b.dataset.tier = z.tier;
+        b.innerHTML = `<span>${z.tier}</span><small>${z.w}×${z.h}</small>`;
+        b.addEventListener("click", () => pickSize(z.aspect, z.tier));
+        tb.appendChild(b);
+      }
+    }
+    tb.querySelectorAll("button").forEach((b) => b.classList.toggle("on", !!exact && b.dataset.tier === exact.tier));
+    el("stRatioCustom").classList.toggle("on", !exact);
+    const flipped = sizeTable.find((z) => z.w === S.h && z.h === S.w);
+    el("stSwap").disabled = S.w === S.h || (vid() && !flipped);
+    const mp = (S.w * S.h) / 1e6;
+    const native = info.native_px ? (S.w * S.h) / info.native_px : null;
+    const note = vid() ? "" : native == null ? "" : native > 1.6 ? " · sopra la risoluzione nativa: più lento, a volte doppioni" : native < 0.6 ? " · bozza veloce" : " · vicino alla risoluzione nativa";
+    el("stSizeInfo").textContent = `${S.w} × ${S.h} px · ${mp.toFixed(2).replace(".", ",")} MP${note}`;
+    return exact;
+  }
+
+  // ------------------------------------------------------------------ model guide
+  const GUIDE = {
+    sd15: ["Stable Diffusion 1.5", ["Nato a 512 px: per più dettaglio usa la Rifinitura HD invece di alzare tanto la risoluzione.", "Prompt a parole chiave separate da virgole; il prompt negativo conta molto."]],
+    sdxl: ["SDXL / Pony / Illustrious", ["Nativo a circa 1 megapixel (1024×1024, 1216×832…).", "Pony e Illustrious capiscono i tag in stile booru (1girl, masterpiece…); CFG tra 5 e 7."]],
+    sdxl_vpred: ["SDXL v-prediction", ["CFG basso (3–5) e scheduler Normal o Simple: con valori alti i colori si bruciano."]],
+    flux_dev: ["Flux.1 Dev", ["Scrivi frasi descrittive, anche lunghe; il CFG resta a 1 (la guida è già nel modello).", "Regge bene fino a 2 megapixel e qualsiasi proporzione."]],
+    flux_schnell: ["Flux.1 Schnell", ["Modello rapido: 4 step bastano, oltre non migliora.", "CFG a 1 e niente prompt negativo."]],
+    chroma: ["Chroma", ["Basato su Flux ma con CFG vero (3–5) e prompt negativo che funziona.", "Più step dei modelli Flux: 24–30 per i dettagli fini."]],
+    sd3: ["Stable Diffusion 3 / 3.5", ["Buono con il testo nelle immagini e con prompt lunghi.", "CFG tra 4 e 5,5."]],
+    qwen_image: ["Qwen-Image", ["Ottimo per scritte e grafiche: metti il testo tra virgolette nel prompt.", "Nativo a 1328×1328; capisce bene anche l'italiano."]],
+    lumina2: ["Lumina 2 / Z-Image", ["Le versioni Turbo vogliono pochi step e CFG basso; le normali 20–30 step."]],
+    diffusers_image: ["Diffusers", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
+    wan_t2v: ["Wan Video (da testo)", ["16 fotogrammi al secondo; 480p è il formato più stabile.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
+    wan_i2v: ["Wan Video (da immagine)", ["Parte dalla tua immagine: scegli un formato con le stesse proporzioni.", "Nel prompt descrivi solo il movimento, non di nuovo la scena."]],
+    ltxv: ["LTX-Video", ["Veloce, 24 fps; prompt lunghi e dettagliati danno i risultati migliori.", "I lati sono multipli di 32."]],
+    ltx2: ["LTX-2 (video + audio)", ["Descrivi anche suoni, musica e parole: il video esce con l'audio."]],
+    minimax_h3: ["MiniMax H3 (video + audio)", ["24 fps con audio: puoi scrivere dialoghi e rumori nel prompt."]],
+    hunyuan_video: ["HunyuanVideo", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
+    diffusers_video: ["Diffusers (video)", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
+  };
+  function qualitySteps() {
+    const c = info.caps || {};
+    if (!c.steps) return null;
+    const [lo, hi, d] = c.steps;
+    const clamp = (v) => Math.max(lo, Math.min(hi, Math.round(v)));
+    const fast = clamp(Math.max(lo, d <= 8 ? d - 2 : d * 0.6));
+    const best = clamp(d <= 8 ? d + 2 : d * 1.5);
+    return [["Veloce", fast], ["Bilanciata", d], ["Qualità", best]];
+  }
+  function buildGuide() {
+    const g = GUIDE[info.arch] || null;
+    const box = el("stGuide");
+    const q = qualitySteps();
+    box.hidden = !g && !q;
+    if (box.hidden) return;
+    el("stGuideName").textContent = g ? g[0] : info.name;
+    const c = info.caps || {};
+    const sub = [];
+    if (c.default_size && !vid()) sub.push(`nativo ${info.native_px ? Math.round(Math.sqrt(info.native_px)) + "²" : c.default_size.join("×")}`);
+    if (c.steps) sub.push(`${c.steps[2]} step`);
+    if (c.cfg) sub.push(`CFG ${String(c.cfg[2]).replace(".", ",")}`);
+    if (c.fps) sub.push(`${c.fps} fps`);
+    if (c.sampler && c.sampler_default) sub.push(SAMPLER_NAMES[c.sampler_default] || c.sampler_default);
+    el("stGuideSub").textContent = sub.length ? `consigliate: ${sub.join(" · ")}` : "";
+    el("stGuideTips").innerHTML = (g ? g[1] : []).map((t) => `<li>${t.replace(/[&<>]/g, (x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[x]))}</li>`).join("");
+    const qb = el("stQuality");
+    qb.innerHTML = "";
+    el("stQualityWrap").hidden = !q || !!(c.presets && c.presets.length > 1);
+    for (const [name, n] of q || []) {
+      const b = document.createElement("button");
+      b.dataset.steps = n;
+      b.innerHTML = `<span>${name}</span><small>${n} step</small>`;
+      b.addEventListener("click", () => { S.steps = n; syncForm(); saveSettings(); SoundFX.click(); });
+      qb.appendChild(b);
+    }
+  }
+  function syncGuide() {
+    el("stQuality").querySelectorAll("button").forEach((b) => b.classList.toggle("on", +b.dataset.steps === +S.steps));
+  }
+  function resetRecommended() {
+    const d = defaults();
+    for (const k of ["steps", "cfg", "sampler", "scheduler", "shift", "denoise", "negative", "hires", "hires_denoise", "img_strength", "seconds", "preset"]) S[k] = d[k];
+    const z = sizeTable.find((x) => x.w === d.w && x.h === d.h) || sizeTable.find((x) => x.aspect === "1:1" && x.tier === "Standard") || sizeTable.find((x) => x.aspect === "16:9" && x.tier === "480p");
+    if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; } else { S.w = d.w; S.h = d.h; }
+    syncForm(); saveSettings(); SoundFX.done?.();
+    if (typeof notify === "function") notify("Impostazioni consigliate ripristinate per questo modello.", "ok", 2200);
   }
 
   function fillMenu(menuId, values, names, get, set) {
@@ -411,8 +567,7 @@ const Studio = (() => {
     if (document.activeElement !== el("stPrompt")) el("stPrompt").value = S.prompt || "";
     if (document.activeElement !== el("stNeg")) el("stNeg").value = S.negative || "";
 
-    const preset = !S.custom && [...el("stRatio").querySelectorAll(".st-chip[data-w]")].find((b) => +b.dataset.w === S.w && +b.dataset.h === S.h);
-    el("stRatio").querySelectorAll(".st-chip").forEach((b) => b.classList.toggle("on", b === preset || (!preset && b.id === "stRatioCustom")));
+    const preset = syncSizes();
     el("stCustom").hidden = !!preset;
     if (document.activeElement !== el("stW")) el("stW").value = S.w;
     if (document.activeElement !== el("stH")) el("stH").value = S.h;
@@ -461,6 +616,7 @@ const Studio = (() => {
     if (S.hires > 1) bits.push(`HD ${String(S.hires).replace(".", ",")}×`);
     if (S.seed !== "" && S.seed != null) bits.push(`seed ${S.seed}`);
     el("stAdvSummary").textContent = bits.join(" · ");
+    syncGuide();
     renderStart();
   }
 
@@ -861,7 +1017,8 @@ const Studio = (() => {
         ? "Descrivi la scena e soprattutto l'<b>azione</b>: chi fa cosa, come si muove la camera" + (c.audio ? ", e anche i suoni o le parole: l'audio viene generato insieme al video." : ".")
         : "Descrivi soggetto, ambiente, luce, stile e inquadratura.")
         + " Puoi scrivere in italiano: viene tradotto in inglese prima dell'invio." + rec("frasi concrete e visive, 1–3 righe."),
-      format: "Dimensioni e orientamento del risultato. Più grande = più dettaglio, ma più lento e più memoria GPU."
+      quality: "Sceglie gli step in base a quelli consigliati per questo modello: <b>Veloce</b> per provare le idee, <b>Bilanciata</b> per l'uso normale, <b>Qualità</b> per il risultato finale (circa il doppio del tempo).",
+      format: "Prima le proporzioni, poi la dimensione: <b>Standard</b> è la risoluzione nativa del modello, la migliore per composizione e tempi. <b>Bozza</b> è più rapida, <b>Grande</b> e <b>Massima</b> danno più dettaglio ma usano più memoria e tempo. <b>Ruota</b> scambia orizzontale e verticale."
         + rec(sizeDef),
       seconds: "Lunghezza del video. Il tempo di generazione cresce più o meno in proporzione." + rec(c.seconds ? `${c.seconds[2]} s` : "5 s"),
       preset: "<b>20 step</b>: segue molto meglio il prompt, ma è 3–4× più lento. <b>4 step</b>: distillato LightX2V, veloce ma meno preciso." + rec("Qualità per il risultato finale, Veloce per provare."),
@@ -984,6 +1141,16 @@ const Studio = (() => {
       S[key] = v; S.custom = true; saveSettings(); syncForm();
     });
     dim("stW", "w"); dim("stH", "h");
+    el("stSwap").addEventListener("click", () => {
+      if (!S || S.w === S.h) return;
+      const flipped = sizeTable.find((z) => z.w === S.h && z.h === S.w);
+      if (vid() && !flipped) return;
+      [S.w, S.h] = [S.h, S.w];
+      if (flipped) { S.tier = flipped.tier; S.custom = false; }
+      syncForm(); saveSettings(); SoundFX.click();
+    });
+    el("stRatioCustom").addEventListener("click", () => { S.custom = true; syncForm(); saveSettings(); SoundFX.click(); });
+    el("stGuideReset").addEventListener("click", resetRecommended);
     const range = (id, key, num = parseFloat) => el(id).addEventListener("input", () => { S[key] = num(el(id).value); syncForm(); saveSettings(); });
     range("stSteps", "steps", (v) => parseInt(v, 10));
     range("stCfg", "cfg"); range("stShift", "shift"); range("stDenoise", "denoise");

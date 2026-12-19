@@ -335,7 +335,14 @@
                 </div>
                 <div class="field">
                   <span class="field-label" data-tip="format">Formato</span>
-                  <div class="st-chips" id="stRatio"></div>
+                  <div class="st-aspects" id="stAspects" role="radiogroup" aria-label="Proporzioni"></div>
+                  <div class="st-size-row">
+                    <div class="seg small" id="stTier" role="radiogroup" aria-label="Dimensione"></div>
+                    <button class="btn-chip" id="stSwap" title="Scambia orizzontale e verticale">Ruota</button>
+                    <button class="btn-chip" id="stRatioCustom" title="Larghezza e altezza a mano">Su misura</button>
+                  </div>
+                  <div class="st-size-info" id="stSizeInfo"></div>
+                  <div class="st-chips" id="stRatio" hidden></div>
                   <div class="st-custom" id="stCustom" hidden>
                     <label>L <input type="number" id="stW" min="256" step="16" inputmode="numeric"></label>
                     <span>×</span>
@@ -354,6 +361,15 @@
                 <div class="field" id="stBatchWrap">
                   <span class="field-label" data-tip="batch">Quante immagini</span>
                   <div class="seg small" id="stBatch"></div>
+                </div>
+                <div class="st-guide" id="stGuide" hidden>
+                  <div class="st-guide-head"><span class="field-label">Impostazioni del modello</span><b id="stGuideName"></b><small id="stGuideSub"></small></div>
+                  <div class="field" id="stQualityWrap">
+                    <span class="field-label" data-tip="quality">Qualità</span>
+                    <div class="seg small" id="stQuality"></div>
+                  </div>
+                  <ul class="st-guide-tips" id="stGuideTips"></ul>
+                  <button class="btn-chip" id="stGuideReset">Ripristina le impostazioni consigliate</button>
                 </div>
                 <button class="st-adv-toggle" id="stAdvToggle" aria-expanded="false"><span>Impostazioni avanzate</span><small id="stAdvSummary"></small><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
                 <div class="st-adv" id="stAdv" hidden>

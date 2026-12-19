@@ -1302,7 +1302,7 @@ function renderSnapshot(s) {
   const gpuReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
   const api = window.apiTarget; // a model from an API provider chosen in the chat (providers.js)
   const llmReady = gpuReady || !!api;
-  const infoTxt = api ? `${api.model} · ${api.provider} (API)`
+  const infoTxt = api ? `${String(api.model).split("/").pop().replace(/:free$/i, "")} · ${api.provider}`
     : gpuReady ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
     : "Nessun LLM attivo (avvialo in Server GPU o scegli un modello API)";
   if ($("chatModelTxt")) $("chatModelTxt").textContent = infoTxt; else $("chatModelInfo").textContent = infoTxt;

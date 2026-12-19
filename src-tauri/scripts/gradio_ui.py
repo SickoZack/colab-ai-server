@@ -2431,6 +2431,11 @@ def _api_item(path: str) -> dict:
     return m
 
 
+def _native_px() -> int:
+    """Pixels the model was trained at (width × height): the app builds every aspect ratio around it."""
+    return {"sd15": 512 * 512, "qwen_image": 1328 * 1328, "sd3": 1024 * 1024}.get(_ARCH, 1024 * 1024)
+
+
 def _api_max_side() -> int:
     return 1536 if _VRAM < 20000 else 2048
 
@@ -2500,6 +2505,9 @@ def _api_info(x_api_key: str = Header(default="")):
     return {
         "family": _FAM_ID, "name": _NAME, "kind": _KIND, "gpu": CFG.get("gpu", ""), "vram_mb": _VRAM,
         "unet": CFG.get("unet_name", ""), "caps": caps, "max_side": _api_max_side(),
+        # what the app needs to offer model-specific choices: the architecture, its native size and size step
+        "arch": _ARCH if _FAM != "checkpoint" else (_ARCH or "sdxl"),
+        "native_px": _native_px(), "size_step": 64 if _ARCH in ("sd15", "sdxl", "sdxl_vpred") else 16,
         "samplers": _comfy_choices("KSamplerSelect", "sampler_name", _SAMPLERS_FALLBACK),
         "schedulers": _comfy_choices("BasicScheduler", "scheduler", _SCHEDULERS_FALLBACK),
         "loras": [x for x in _list_loras() if x != "Nessun LoRA"],
@@ -2510,16 +2518,44 @@ def _api_info(x_api_key: str = Header(default="")):
 # Video models in the native screen: what each family accepts (modes, sizes, length, speed presets)
 
 
+# Video formats offered to the app: the usual aspect ratios at 360p / 480p / 720p, as far as the GPU allows.
+# Sides snap to 32 for LTX (it needs it) and to 16 for the others; the frame count is normalised per family later.
+_VIDEO_TABLE = (
+    ("16:9", ((640, 360), (832, 480), (1280, 720))),
+    ("9:16", ((360, 640), (480, 832), (720, 1280))),
+    ("1:1", ((480, 480), (640, 640), (960, 960))),
+    ("4:3", ((512, 384), (640, 480), (960, 720))),
+    ("3:4", ((384, 512), (480, 640), (720, 960))),
+    ("21:9", ((832, 352), (1120, 480), (1680, 720))),
+)
+_VIDEO_TIER_NAMES = ("360p", "480p", "720p")
+
+
+def _video_step() -> int:
+    return 32 if _ARCH in ("ltxv", "ltx2") else 16
+
+
 def _video_sizes() -> list[tuple[str, int, int]]:
-    t4 = _VRAM < 20000
+    big = _VRAM >= 38000
+    long_max, area_max = (1280, 1280 * 720) if big else (832, 640 * 640)
+    st = _video_step()
     out = []
-    for k, v in VIDEO_RATIOS.items():
-        if k.startswith("Compatto") and not t4:
-            continue
-        if max(v) > 832 and (t4 or _VRAM < 38000):
-            continue
-        out.append((k, v[0], v[1]))
+    for ti, tier in enumerate(_VIDEO_TIER_NAMES):
+        for name, sizes in _VIDEO_TABLE:
+            w, h = (max(st, int(round(v / st)) * st) for v in sizes[ti])
+            if max(w, h) <= long_max and w * h <= area_max:
+                out.append((f"{name} · {tier}", w, h))
     return out
+
+
+def _video_allowed() -> set[tuple[int, int]]:
+    """Sizes a request may use: the ones listed above plus those the web page has always offered."""
+    ok = {(w, h) for _, w, h in _video_sizes()}
+    for k, v in VIDEO_RATIOS.items():
+        if (k.startswith("Compatto") and _VRAM >= 20000) or (max(v) > 832 and _VRAM < 38000):
+            continue
+        ok.add(tuple(v))
+    return ok
 
 
 def _video_caps() -> dict:
@@ -2567,7 +2603,7 @@ def _video_caps() -> dict:
             "scheduler_default": d_sched,
             "shift": [0.5, 12.0, float(d_shift)] if (d_shift is not None and not is_diff) else None,
             "lora": not is_diff,
-            "default_size": [640, 384] if t4 else [832, 480],
+            "default_size": [640, 352] if t4 else [832, 480],
             "negative_default": d.get("negativeDefault") or "static, blurry, low quality, artifacts, deformed",
             "defaults_sig": f"{d_steps}|{d_cfg}|{d_sampler}|{d_sched}|{d_shift}|{fps}",
         })
@@ -2577,7 +2613,7 @@ def _video_caps() -> dict:
 def _api_generate_video(body: dict, prompt: str):
     vc = _video_caps()["caps"]
     w, h = int(_num(body, "width", 64, 4096, 0)), int(_num(body, "height", 64, 4096, 0))
-    allowed = {(x, y) for _, x, y in _video_sizes()}
+    allowed = _video_allowed()
     if (w, h) not in allowed:
         w, h = vc["default_size"]
     mode = str(body.get("mode") or vc["modes"][0])

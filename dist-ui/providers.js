@@ -37,31 +37,79 @@
   }
 
   // ------------------------------------------------------------------ model picker (drop popover)
+  // Each provider (= each API key) is its own fold, named with the key's last characters; inside, the models
+  // are grouped by who makes them (Google, OpenAI, Meta…). The search looks through all of them.
+  const MAKERS = [
+    [/^(google|gemini|gemma)/i, "Google"], [/^(openai|gpt|o\d|chatgpt|text-embedding|whisper|dall-e)/i, "OpenAI"],
+    [/^(anthropic|claude)/i, "Anthropic"], [/^(meta|llama)/i, "Meta"], [/^(mistral|codestral|pixtral|ministral|magistral|devstral|open-mistral)/i, "Mistral"],
+    [/^deepseek/i, "DeepSeek"], [/^(qwen|alibaba)/i, "Qwen"], [/^(x-ai|xai|grok)/i, "xAI"], [/^(microsoft|phi)/i, "Microsoft"],
+    [/^(nvidia|nemotron)/i, "NVIDIA"], [/^(cohere|command)/i, "Cohere"], [/^(moonshot|kimi)/i, "Moonshot"], [/^(z-ai|zhipu|glm)/i, "Zhipu"],
+    [/^(minimax)/i, "MiniMax"], [/^(perplexity|sonar)/i, "Perplexity"], [/^(amazon|nova)/i, "Amazon"], [/^(ai21|jamba)/i, "AI21"],
+  ];
+  const MAKER_SLUG = { "meta-llama": "Meta", "mistralai": "Mistral", "x-ai": "xAI", "z-ai": "Zhipu", "moonshotai": "Moonshot", "nousresearch": "Nous Research", "cognitivecomputations": "Cognitive Computations" };
+  function makerOf(id) {
+    const [pre, rest] = id.includes("/") ? [id.split("/")[0], id.split("/").slice(1).join("/")] : ["", id];
+    if (pre) {
+      if (MAKER_SLUG[pre.toLowerCase()]) return MAKER_SLUG[pre.toLowerCase()];
+      const hit = MAKERS.find(([re]) => re.test(pre));
+      return hit ? hit[1] : pre.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+    const hit = MAKERS.find(([re]) => re.test(rest));
+    return hit ? hit[1] : "Altri";
+  }
+  function shortName(id) {
+    const n = id.includes("/") ? id.split("/").slice(1).join("/") : id;
+    return n.replace(/:free$/i, "");
+  }
+  const openProv = JSON.parse(localStorage.getItem("provOpen") || "{}");
   function popHtml() {
     const cs = typeof chatSnap === "function" ? chatSnap() : null;
     const gm = cs && typeof modelById === "function" ? modelById(cs.activeModelId) : null;
     const gpuOn = !!(cs?.isRunning && gm?.category === "llm" && cs.activeUrl);
     const gpuSub = gpuOn ? `${typeof prettyModelLabel === "function" ? prettyModelLabel(gm.badgeTag) : gm.label} · ${cs.activeHardware || ""}` : "nessun modello acceso";
     const q = filter.trim().toLowerCase();
+    const [tPid] = String(data.target || "").split("|");
     let h = `<div class="dd-title">Modello della chat</div>`;
-    h += `<button class="dd-item${!data.target ? " selected" : ""}" data-target=""><span>GPU Colab</span><small>${esc(gpuSub)}</small></button>`;
-    const many = data.providers.some((p) => (p.models || []).length > 8);
-    if (many) h += `<input class="prov-filter" id="provFilter" type="search" placeholder="Cerca un modello…" value="${esc(filter)}">`;
+    h += `<button class="dd-item prov-gpu${!data.target ? " selected" : ""}" data-target=""><span>GPU Colab</span><small>${esc(gpuSub)}</small></button>`;
+    const total = data.providers.reduce((n, p) => n + (p.models || []).length, 0);
+    if (total > 8) h += `<input class="prov-filter" id="provFilter" type="search" placeholder="Cerca tra ${total} modelli…" value="${esc(filter)}">`;
     for (const p of data.providers) {
-      const models = (p.models || []).filter((m) => !q || m.toLowerCase().includes(q));
-      h += `<div class="prov-group">${esc(p.name)}</div>`;
-      if (!(p.models || []).length) {
-        h += `<button class="dd-item" data-load="${esc(p.id)}"><span>Carica i modelli</span><small>dal provider</small></button>`;
-        continue;
+      const all = p.models || [];
+      const models = all.filter((m) => !q || m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q));
+      if (q && !models.length) continue;
+      const isOpen = !!q || (openProv[p.id] ?? (p.id === tPid || data.providers.length === 1));
+      const keyTxt = p.hasKey ? `chiave …${esc(p.keyEnd || "")}` : "senza chiave";
+      const active = p.id === tPid;
+      h += `<div class="prov-sec-tile${isOpen ? " open" : ""}${active ? " active" : ""}">`;
+      h += `<button class="prov-head" data-fold="${esc(p.id)}" aria-expanded="${isOpen}"><span class="prov-head-main"><b>${esc(p.name)}</b><small>${keyTxt} · ${all.length ? `${all.length} modelli` : "modelli da caricare"}</small></span><span class="activity-chev">›</span></button>`;
+      if (isOpen) {
+        h += `<div class="prov-body">`;
+        if (!all.length) {
+          h += `<button class="dd-item" data-load="${esc(p.id)}"><span>Carica i modelli</span><small>dal provider</small></button>`;
+        } else {
+          const groups = new Map();
+          for (const m of models) { const k = makerOf(m); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(m); }
+          const order = [...groups.keys()].sort((a, b) => (a === "Altri") - (b === "Altri") || groups.get(b).length - groups.get(a).length || a.localeCompare(b));
+          let shown = 0;
+          for (const k of order) {
+            if (shown >= 120) break;
+            const list = groups.get(k);
+            if (groups.size > 1) h += `<div class="prov-group">${esc(k)} <em>${list.length}</em></div>`;
+            for (const m of list.slice(0, q ? 60 : 25)) {
+              const t = `${p.id}|${m}`;
+              const free = /:free$/i.test(m);
+              h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}</span></button>`;
+              shown++;
+            }
+            if (list.length > (q ? 60 : 25)) h += `<div class="prov-more">altri ${list.length - (q ? 60 : 25)} di ${esc(k)}: cercali per nome</div>`;
+          }
+        }
+        h += `</div>`;
       }
-      for (const m of models.slice(0, 60)) {
-        const t = `${p.id}|${m}`;
-        h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}"><span>${esc(m)}</span></button>`;
-      }
-      if (models.length > 60) h += `<div class="prov-more">altri ${models.length - 60}: scrivi nella ricerca</div>`;
-      if (q && !models.length) h += `<div class="prov-more">nessun modello con «${esc(filter)}»</div>`;
+      h += `</div>`;
     }
-    h += `<button class="dd-item prov-manage" data-manage="1"><span>Gestisci provider API…</span><small>aggiungi OpenRouter, DeepSeek, Groq…</small></button>`;
+    if (q && !data.providers.some((p) => (p.models || []).some((m) => m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q)))) h += `<div class="prov-more">nessun modello con «${esc(filter)}»</div>`;
+    h += `<button class="dd-item prov-manage" data-manage="1"><span>Gestisci provider API…</span><small>aggiungi OpenRouter, Google AI Studio, DeepSeek, Groq…</small></button>`;
     return h;
   }
   let popOpen = false;
@@ -70,6 +118,13 @@
     pop.innerHTML = popHtml();
     pop.querySelectorAll("[data-target]").forEach((b) => b.addEventListener("click", () => choose(b.dataset.target)));
     pop.querySelectorAll("[data-load]").forEach((b) => b.addEventListener("click", () => loadModels(b.dataset.load, true)));
+    pop.querySelectorAll("[data-fold]").forEach((b) => b.addEventListener("click", () => {
+      const id = b.dataset.fold;
+      openProv[id] = b.getAttribute("aria-expanded") !== "true";
+      localStorage.setItem("provOpen", JSON.stringify(openProv));
+      if (typeof SoundFX !== "undefined") SoundFX.click();
+      renderPop();
+    }));
     pop.querySelector("[data-manage]")?.addEventListener("click", () => { closePop(); openSheet(); });
     const f = el("provFilter");
     f?.addEventListener("input", () => { filter = f.value; const pos = f.selectionStart; renderPop(); const g = el("provFilter"); g?.focus(); g?.setSelectionRange(pos, pos); });
