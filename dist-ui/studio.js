@@ -426,7 +426,8 @@ const Studio = (() => {
       el("stDur").value = S.seconds;
       el("stDurV").textContent = `${S.seconds} s`;
     }
-    if (c.presets && !c.presets.some((x) => x.id === S.preset)) S.preset = c.preset_default || c.presets[0].id;
+    // an empty preset list (server without presets) must not break the form
+    if (c.presets?.length && !c.presets.some((x) => x.id === S.preset)) S.preset = c.preset_default || c.presets[0].id;
     el("stPreset").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.id === S.preset));
     el("stToggles").querySelectorAll(".st-toggle-row").forEach((f) => {
       const v = S[f.dataset.key] !== false;
@@ -603,7 +604,7 @@ const Studio = (() => {
       seed: S.seed === "" || S.seed == null ? -1 : Number(S.seed),
       lora: c.lora ? (S.lora || "") : "", lora_strength: S.lora_strength,
     };
-    if (c.presets) body.preset = S.preset;
+    if (c.presets?.length && S.preset) body.preset = S.preset;
     if (c.cfg) body.cfg = S.cfg;
     if (c.steps) body.steps = S.steps;
     if (c.sampler) body.sampler = S.sampler;
@@ -654,7 +655,7 @@ const Studio = (() => {
         SoundFX.done();
         if (document.hidden) {
           invoke("notify_native", {
-            title: "Colab AI Server",
+            title: "Daemon",
             body: vid() ? "Video pronto nella galleria!" : "Immagine pronta nella galleria!",
           }).catch(() => {});
         }

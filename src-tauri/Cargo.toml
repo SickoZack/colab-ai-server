@@ -1,7 +1,7 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.38"
-description = "Colab AI Server — Unified Rust + Tauri v2 app for Linux & Android"
+version = "1.0.65"
+description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"
 
@@ -42,3 +42,8 @@ strip = true
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "=3.1.0"
 javascriptcore-rs = "=2.1.0"
+# the agent's browser: page screenshots and real mouse / keyboard events (same versions WebKitGTK already uses)
+gtk = "0.19"
+gdk = "0.19"
+gdk-sys = "0.19"
+cairo-rs = { version = "0.22", features = ["png"] }

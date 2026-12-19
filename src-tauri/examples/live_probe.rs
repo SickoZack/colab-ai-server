@@ -225,6 +225,22 @@ async fn main() {
                     if let Ok(ms) = std::env::var("PROBE_MS") {
                         env.insert("MODEL_SETTINGS".into(), ms);
                     }
+                    // like the app's start: Engram of each version and the engine of "Automatico" for this GPU
+                    if m.id.starts_with("custom_") {
+                        let gpu = std::env::var("PROBE_GPU").unwrap_or_else(|_| "T4".into());
+                        if let Some(f) = colab_ai_server_lib::gguf::start_facts(&data_dir(), &m.id, &gpu, hf.trim()).await {
+                            if !f.engram.is_empty() {
+                                if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(env.get("CUSTOM_LLM").map(|s| s.as_str()).unwrap_or("")) {
+                                    spec["engram"] = serde_json::json!(f.engram);
+                                    env.insert("CUSTOM_LLM".into(), spec.to_string());
+                                }
+                            }
+                            if std::env::var("PROBE_MS").is_err() {
+                                println!("Motore automatico su {gpu}: {}", f.auto_engine);
+                                env.insert("AUTO_ENGINE".into(), f.auto_engine.into());
+                            }
+                        }
+                    }
                     println!("LAUNCH {} env={:?}", m.id, env.iter().filter(|(k, _)| !k.contains("KEY") && !k.contains("TOKEN")).collect::<Vec<_>>());
                     let t = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(m.timeout_sec);
                     (script.to_string(), env, t)
@@ -319,6 +335,13 @@ async fn main() {
                     println!("ANSWER:\n{}", ev.replace_content.unwrap_or_default().chars().take(1500).collect::<String>());
                 }
                 None => println!("NO FINAL EVENT"),
+            }
+        }
+        "precheck" => {
+            for acc in ["T4", "L4", "A100"] {
+                let t = std::time::Instant::now();
+                let r = api.assign_preflight(acc, acc != "T4").await;
+                println!("{acc}: {:?} in {:.1}s", r.map_err(|e| format!("{} {}", e.code, e.message.chars().take(120).collect::<String>())), t.elapsed().as_secs_f64());
             }
         }
         other => println!("unknown command {other}"),

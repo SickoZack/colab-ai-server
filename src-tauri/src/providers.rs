@@ -1,0 +1,202 @@
+//! Chat models from API providers (OpenRouter, DeepSeek, Groq, Mistral, OpenAI or any OpenAI-compatible
+//! server): the chat works without a Colab GPU. Stored in prefs.json (entry "apiProviders"), so it is synced to
+//! the user's other devices through their own Google Drive like the other preferences; keys never reach the UI.
+
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+const PREF_ID: &str = "apiProviders";
+
+pub fn init(data_dir: &std::path::Path) {
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
+}
+
+fn prefs_path() -> Option<std::path::PathBuf> {
+    DATA_DIR.get().map(|d| d.join("prefs.json"))
+}
+
+fn read_prefs() -> Vec<Value> {
+    prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn entry() -> Value {
+    read_prefs().into_iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(PREF_ID)).unwrap_or_else(|| json!({ "id": PREF_ID, "providers": [], "target": "" }))
+}
+
+fn write_entry(mut e: Value) -> Result<(), String> {
+    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
+    e["id"] = json!(PREF_ID);
+    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    let mut all = read_prefs();
+    all.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(PREF_ID));
+    all.push(e);
+    crate::storage::atomic_write_str(&path, &serde_json::to_string(&all).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+}
+
+/// "https://openrouter.ai/api/v1/" → "https://openrouter.ai/api": the chat adds "/v1/chat/completions" itself.
+pub fn normalize_base(base: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    let b = b.strip_suffix("/chat/completions").unwrap_or(b);
+    b.strip_suffix("/v1").unwrap_or(b).trim_end_matches('/').to_string()
+}
+
+/// Full URL of an API path ("chat/completions", "models"). Most servers live under "/v1"; Google AI Studio's
+/// OpenAI-compatible API already carries its version in the base ("…/v1beta/openai").
+pub fn api_url(base: &str, path: &str) -> String {
+    let b = base.trim_end_matches('/');
+    if b.contains("/v1beta") || b.ends_with("/openai") && b.contains("generativelanguage.googleapis.com") {
+        format!("{b}/{path}")
+    } else {
+        format!("{b}/v1/{path}")
+    }
+}
+
+fn providers() -> Vec<Value> {
+    entry().get("providers").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+
+/// The provider an endpoint belongs to (None = the Colab server).
+fn provider_for(url: &str) -> Option<Value> {
+    providers().into_iter().find(|p| {
+        let b = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+        !b.is_empty() && (url == b || url.starts_with(&format!("{b}/")))
+    })
+}
+
+/// The API key of the provider an endpoint belongs to.
+pub fn key_for(url: &str) -> Option<String> {
+    provider_for(url).and_then(|p| p.get("key").and_then(|v| v.as_str()).map(String::from)).filter(|k| !k.is_empty())
+}
+
+/// true for an API provider: no llama.cpp extras (thinking budgets, /props) in the requests.
+pub fn is_external(url: &str) -> bool {
+    provider_for(url).is_some()
+}
+
+/// The chat target chosen in the app: Some((base url, model)) for an API model, None for the Colab GPU.
+pub fn chat_target() -> Option<(String, String)> {
+    let t = entry().get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (pid, model) = t.split_once('|')?;
+    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))?;
+    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+    (!base.is_empty() && !model.is_empty()).then(|| (base, model.to_string()))
+}
+
+/// For the UI: everything but the keys (only whether one is set and its last 4 characters).
+fn public_view(e: &Value) -> Value {
+    let list: Vec<Value> = e.get("providers").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|mut p| {
+        let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(o) = p.as_object_mut() {
+            o.remove("key");
+            o.insert("hasKey".into(), json!(!key.is_empty()));
+            o.insert("keyEnd".into(), json!(key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()));
+        }
+        p
+    }).collect();
+    json!({ "providers": list, "target": e.get("target").cloned().unwrap_or(json!("")) })
+}
+
+#[tauri::command]
+pub async fn providers_get() -> Result<Value, String> {
+    Ok(public_view(&entry()))
+}
+
+/// Adds or updates a provider. An empty `key` keeps the saved one.
+#[tauri::command]
+pub async fn providers_put(provider: Value) -> Result<Value, String> {
+    let name = provider.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let base = normalize_base(provider.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("Indirizzo non valido: deve iniziare con https://".into());
+    }
+    let mut e = entry();
+    let mut list = providers();
+    let id = provider.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from)
+        .unwrap_or_else(|| format!("p{}", chrono::Utc::now().timestamp_millis()));
+    let old_key = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("key").and_then(|v| v.as_str())).unwrap_or("").to_string();
+    let new_key = provider.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let models: Vec<Value> = provider.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(&id));
+    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models }));
+    e["providers"] = json!(list);
+    write_entry(e)?;
+    Ok(public_view(&entry()))
+}
+
+#[tauri::command]
+pub async fn providers_delete(id: String) -> Result<Value, String> {
+    let mut e = entry();
+    let mut list = providers();
+    list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+    e["providers"] = json!(list);
+    if e.get("target").and_then(|v| v.as_str()).unwrap_or("").starts_with(&format!("{id}|")) {
+        e["target"] = json!("");
+    }
+    write_entry(e)?;
+    Ok(public_view(&entry()))
+}
+
+/// "" = the Colab GPU; "<provider id>|<model>" = that API model.
+#[tauri::command]
+pub async fn providers_set_target(target: String) -> Result<Value, String> {
+    let mut e = entry();
+    e["target"] = json!(target);
+    write_entry(e)?;
+    Ok(public_view(&entry()))
+}
+
+/// The models a provider offers (GET /v1/models), sorted by name; also saved with the provider.
+#[tauri::command]
+pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
+    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).ok_or("Provider non trovato")?;
+    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let http = crate::http_client_builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    let mut req = http.get(api_url(&base, "models"));
+    if !key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let resp = req.send().await.map_err(|e| format!("Provider non raggiungibile: {e}"))?;
+    let code = resp.status().as_u16();
+    if code == 401 || code == 403 {
+        return Err("Chiave API non valida o senza permessi.".into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Il provider ha risposto con errore HTTP {code}."));
+    }
+    let v: Value = resp.json().await.map_err(|e| format!("Risposta non valida: {e}"))?;
+    let mut names: Vec<String> = v.get("data").or_else(|| v.get("models")).and_then(|d| d.as_array()).cloned().unwrap_or_default()
+        .iter().filter_map(|m| m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()))
+        .map(|x| x.strip_prefix("models/").unwrap_or(x).to_string()) // Google AI Studio lists "models/gemini-…"
+        .collect();
+    names.sort();
+    names.dedup();
+    // remember them, so the model list is there on the other devices too
+    let mut e = entry();
+    let mut list = providers();
+    for q in list.iter_mut() {
+        if q.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+            q["models"] = json!(names);
+        }
+    }
+    e["providers"] = json!(list);
+    write_entry(e)?;
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bases_are_normalised() {
+        assert_eq!(normalize_base("https://openrouter.ai/api/v1/"), "https://openrouter.ai/api");
+        let g = normalize_base("https://generativelanguage.googleapis.com/v1beta/openai/");
+        assert_eq!(api_url(&g, "chat/completions"), "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+        assert_eq!(api_url("https://openrouter.ai/api", "models"), "https://openrouter.ai/api/v1/models");
+        assert_eq!(normalize_base("https://api.groq.com/openai/v1"), "https://api.groq.com/openai");
+        assert_eq!(normalize_base("https://api.deepseek.com"), "https://api.deepseek.com");
+        assert_eq!(normalize_base("https://x.dev/v1/chat/completions"), "https://x.dev");
+    }
+}

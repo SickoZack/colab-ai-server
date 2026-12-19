@@ -20,6 +20,33 @@ try:
     GRADIO_UI_CODE  # noqa: B018 - injected by the app
 except NameError:
     GRADIO_UI_CODE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gradio_ui.py"), encoding="utf-8").read()
+# Our small ComfyUI node pack (colab_nodes.py), injected the same way
+try:
+    COLAB_NODES_CODE  # noqa: B018 - injected by the app
+except NameError:
+    COLAB_NODES_CODE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "colab_nodes.py"), encoding="utf-8").read()
+
+VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "diffusers_video")
+
+
+def install_colab_nodes() -> None:
+    d = "/content/ComfyUI/custom_nodes/colab_nodes"
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "__init__.py"), "w", encoding="utf-8") as f:
+        f.write(COLAB_NODES_CODE)
+
+
+def hf_has_model_index(repo: str) -> bool | None:
+    """True/False when Hugging Face answers, None when it can't be checked (offline, private repo...)."""
+    try:
+        req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/tree/main", headers={"User-Agent": "colab-ai-server"})
+        tok = os.environ.get("HF_TOKEN", "")
+        if tok:
+            req.add_header("Authorization", f"Bearer {tok}")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return any(f.get("path") == "model_index.json" for f in json.load(r))
+    except Exception:
+        return None
 
 
 def log(msg: str) -> None:
@@ -341,7 +368,7 @@ def main() -> None:
             _stop_metrics.wait(1.0)
 
     threading.Thread(target=_metrics_loop, daemon=True).start()
-    for pat in ("llama-server", "ComfyUI/main.py", "gradio_qwen_ui.py", "cloudflared"):
+    for pat in ("llama-server", "ftenv/bin/ft", "ComfyUI/main.py", "gradio_qwen_ui.py", "cloudflared"):
         subprocess.run(["pkill", "-f", pat], check=False)
     # The previous model's runtime config / tunnel log must never be mistaken for the new model's
     for stale_file in ("/content/comfy_runtime.json", "/content/cf.log", "/content/gradio_qwen_ui.py"):
@@ -440,11 +467,17 @@ def main() -> None:
         if not custom_spec.get("repo"):
             raise RuntimeError("Specifica modello mancante: riaggiungi il modello dalla scheda Modelli.")
         custom_arch = str(user_settings.get("arch") or custom_spec.get("arch") or "sdxl")
-        custom_kind = "video" if custom_arch in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video", "diffusers_video") or custom_spec.get("kind") == "video" else "image"
+        custom_kind = "video" if custom_arch in VIDEO_ARCHS or custom_spec.get("kind") == "video" else "image"
         custom_backend = str(user_settings.get("backend") or custom_spec.get("backend") or ("diffusers" if custom_arch.startswith("diffusers_") else "comfyui"))
         if custom_arch.startswith("diffusers_"):
             custom_backend = "diffusers"
         custom_packaging = str(custom_spec.get("packaging") or ("diffusers" if custom_backend == "diffusers" else "checkpoint"))
+        if custom_backend == "diffusers" and custom_spec.get("source", "hf") != "civitai" and hf_has_model_index(custom_spec["repo"]) is False:
+            # a GGUF / safetensors bundle is not a Diffusers pipeline ("404 model_index.json" at the first prompt)
+            raise RuntimeError(
+                "Questo modello non è nel formato Diffusers (manca model_index.json), quindi non può partire così. "
+                "Aggiorna l'app: lo riconosce da sola. Altrimenti rimuovilo e aggiungilo di nuovo dalla scheda Modelli scegliendo l'architettura giusta."
+            )
         variants = custom_spec.get("variants") or []
         vram_gib = vram_mb / 1024.0
         wanted_file = str(user_settings.get("file") or user_settings.get("quant") or "")
@@ -559,6 +592,9 @@ def main() -> None:
                 elif role == "vae":
                     vae_local = cfn
                     custom_dl_tasks.append(("hf", crepo, cfile, f"vae/{cfn}"))
+                elif role == "audio_vae":
+                    audio_vae_local = cfn
+                    custom_dl_tasks.append(("hf", crepo, cfile, f"vae/{cfn}"))
                 elif role == "clip_vision":
                     clip_vision_name = cfn
                     custom_dl_tasks.append(("hf", crepo, cfile, f"clip_vision/{cfn}"))
@@ -651,7 +687,7 @@ fi
                     os.remove(_stale)
             except OSError:
                 pass
-        subprocess.run(["pkill", "-f", "llama-server"], check=False)
+        subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft"], check=False)
         subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
         subprocess.run(["pkill", "-f", "gradio_qwen_ui.py"], check=False)
         subprocess.run(["pkill", "-f", "cloudflared"], check=False)
@@ -796,6 +832,7 @@ wait
         subprocess.run(["pip", "install", "--no-cache-dir", "--no-input", "-q", f"gradio=={gradio_pin}"], check=True)
 
     patch_comfyui_gguf_qwen3vl()
+    install_colab_nodes()
 
     import urllib.parse
     from concurrent.futures import ThreadPoolExecutor
@@ -938,7 +975,7 @@ wait
                 os.remove(_stale)
         except OSError:
             pass
-    subprocess.run(["pkill", "-f", "llama-server"], check=False)
+    subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft"], check=False)
     subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
     subprocess.run(["pkill", "-f", "gradio_qwen_ui.py"], check=False)
     subprocess.run(["pkill", "-f", "cloudflared"], check=False)

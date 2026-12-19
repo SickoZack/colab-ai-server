@@ -688,6 +688,79 @@ pub fn edit_docx_text(path: &Path, find: &str, replace: &str) -> Result<usize, S
     Ok(replaced_count)
 }
 
+/// Up to 5 files whose name looks like the missing one (same name in another folder, other case or
+/// extension): the agent fixes the path itself instead of guessing again.
+pub fn similar_paths(workspace: &Path, missing: &Path) -> Vec<String> {
+    let want = missing.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    let stem = missing.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let root = if missing.starts_with(workspace) { workspace.to_path_buf() } else { missing.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| workspace.to_path_buf()) };
+    let mut out = Vec::new();
+    let mut stack = vec![(root.clone(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 || out.len() >= 5 {
+                break;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "__pycache__" | ".git") {
+                continue;
+            }
+            let path = e.path();
+            if path.is_dir() {
+                if depth < 4 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let low = name.to_lowercase();
+            if low == want || low.starts_with(&format!("{stem}.")) || (stem.len() >= 4 && low.contains(&stem)) {
+                out.push(path.strip_prefix(workspace).map(|r| r.display().to_string()).unwrap_or_else(|_| path.display().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn not_found(kind: &str, workspace: &Path, p: &Path) -> String {
+    let sim = similar_paths(workspace, p);
+    if sim.is_empty() {
+        format!("{kind}: {}. Controlla il percorso con list_files o glob_files.", p.display())
+    } else {
+        format!("{kind}: {}. File con un nome simile: {}.", p.display(), sim.join(", "))
+    }
+}
+
+/// When `find` is not in the file: the lines that look most like its first line, so the agent copies the
+/// real text (spaces, quotes) instead of trying again with the same wrong one.
+pub fn closest_lines(text: &str, find: &str) -> String {
+    let first = find.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if first.is_empty() {
+        return String::new();
+    }
+    let words: Vec<String> = first.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() >= 3).map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut scored: Vec<(usize, usize, &str)> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let low = l.to_lowercase();
+            (words.iter().filter(|w| low.contains(w.as_str())).count(), i + 1, l)
+        })
+        .filter(|(n, _, _)| *n * 2 >= words.len().max(1))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let best: Vec<String> = scored.iter().take(3).map(|(_, n, l)| format!("  riga {n}: {}", l.chars().take(200).collect::<String>())).collect();
+    if best.is_empty() { String::new() } else { format!(" Righe più simili nel file (copia il testo esatto, poi riprova):\n{}", best.join("\n")) }
+}
+
 pub fn format_bytes(sz: u64) -> String {
     if sz >= 1024 * 1024 {
         format!("{:.1} MB", sz as f64 / (1024.0 * 1024.0))
@@ -742,7 +815,7 @@ pub fn tool_read_file_range(
 ) -> Result<String, String> {
     let p = resolve_path(workspace, raw_path);
     if !p.is_file() {
-        return Err(format!("File non trovato: {}", p.display()));
+        return Err(not_found("File non trovato", workspace, &p));
     }
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let data = std::fs::read(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
@@ -1016,7 +1089,7 @@ pub fn tool_grep_search(
     } else if target.is_dir() {
         walk_workspace_files(&target, 6000)
     } else {
-        return Err(format!("Percorso non trovato: {}", target.display()));
+        return Err(not_found("Percorso non trovato", workspace, &target));
     };
     let mut matches = Vec::new();
     let mut files_with_hits = 0usize;
@@ -1110,7 +1183,7 @@ pub fn tool_edit_file_diff(
 ) -> Result<(PathBuf, usize, String), String> {
     let p = resolve_path(workspace, raw_path);
     if !p.is_file() {
-        return Err(format!("File non trovato: {}", p.display()));
+        return Err(not_found("File non trovato", workspace, &p));
     }
     let ext = p
         .extension()
@@ -1135,7 +1208,7 @@ pub fn tool_edit_file_diff(
         let orig_lines: Vec<&str> = norm_orig.lines().collect();
         let find_lines: Vec<&str> = norm_find.lines().collect();
         if find_lines.is_empty() || find_lines.len() > orig_lines.len() {
-            return Err(format!("Testo `{find}` non trovato in {}.", p.display()));
+            return Err(format!("Testo `{find}` non trovato in {}.{}", p.display(), closest_lines(&norm_orig, find)));
         }
         let mut found_at = None;
         for i in 0..=(orig_lines.len() - find_lines.len()) {
@@ -1149,7 +1222,7 @@ pub fn tool_edit_file_diff(
             }
         }
         let Some(pos) = found_at else {
-            return Err(format!("Testo `{find}` non trovato in {}.", p.display()));
+            return Err(format!("Testo `{find}` non trovato in {}.{}", p.display(), closest_lines(&norm_orig, find)));
         };
         let norm_replace = replace.replace("\r\n", "\n");
         let mut rebuilt = Vec::with_capacity(orig_lines.len());

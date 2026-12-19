@@ -244,7 +244,9 @@ function wireAgentBrowser() {
     try {
       if (op === "open") br.open(req, arg);
       else if (op === "eval") br.eval(req, arg);
-      else window.__abDone(req, false, "operazione sconosciuta");
+      // screenshot, real touches, keys, downloads: same (req, arg) shape in MainActivity.kt
+      else if (["shot", "click", "scroll", "drag", "key", "downloads"].includes(op) && typeof br[op] === "function") br[op](req, String(arg ?? ""));
+      else window.__abDone(req, false, "operazione non disponibile: aggiorna l'app");
     } catch (e) { window.__abDone(req, false, String(e)); }
   });
   $("btnBrowser")?.addEventListener("click", async () => {
@@ -505,6 +507,7 @@ function wireChatExtras() {
     chk.checked = subagentsEnabled;
     chk.addEventListener("change", () => { subagentsEnabled = chk.checked; localStorage.setItem("subagentsEnabled", String(subagentsEnabled)); });
   }
+  wireAdblock();
   wireAgentBrowser();
   wireMediaSession();
   const sc = $("chkSyncChats");
@@ -545,3 +548,25 @@ function bootChatExtras() {
 }
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootChatExtras);
 else bootChatExtras();
+
+// ---------------------------------------------------------------- ad blocking in the agent's browser (adblock.rs)
+function wireAdblock() {
+  const chk = $("chkAdblock");
+  const apply = (st) => {
+    if (!st) return;
+    if (chk) chk.checked = !!st.enabled;
+    if ($("adblockCount")) $("adblockCount").textContent = st.count ? `${st.count.toLocaleString("it-IT")} domini bloccati.` : "";
+    // Android: the browser is a native WebView, it reads the list itself
+    try { window.AndroidAgentBrowser?.setAdblock?.(st.path || "", !!st.enabled); } catch (_) {}
+  };
+  const load = () => invoke("adblock_state").then(apply).catch(() => {});
+  load();
+  setTimeout(load, 90000); // the list is downloaded in the background the first time
+  chk?.addEventListener("change", () => {
+    invoke("adblock_set", { enabled: chk.checked }).then((st) => {
+      apply(st);
+      if (typeof scheduleSync === "function") scheduleSync(800);
+      notify(chk.checked ? "Pubblicità bloccata nel browser dell'agente (vale dalla prossima pagina aperta)" : "Blocco pubblicità spento", "ok", 3000);
+    }).catch((e) => notify(errText(e)));
+  });
+}

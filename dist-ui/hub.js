@@ -32,9 +32,8 @@ const Hub = (() => {
   // image/video models added before the LoRA / MLX check: verified once per session (headers only, a few KB)
   let mediaChecked = false;
   // "My models" as four folders (Chat, Images, Video, LoRA): one open at a time, remembered on this device
-  let openFolder = localStorage.getItem("hubOpenFolder") || "";
+  let openFolder = localStorage.getItem("hubOpenFolder") || "llm";
   const openSubs = new Set();
-  const FOLDER_SVG = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   const CHEV = (on) => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="${on ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"}"/></svg>`;
 
   async function refreshMine() {
@@ -54,6 +53,8 @@ const Hub = (() => {
     const byName = (x, y) => String(x.name || x.label).localeCompare(String(y.name || y.label), "it", { sensitivity: "base" });
     const mine = (cat) => list.filter((x) => (x.kind || "llm") === cat).sort(byName);
     el("hubMineCount").textContent = `${list.length + loras.length} scaricati da te · ${builtins.filter((m) => !hidden.has(m.id)).length} inclusi nell'app`;
+    mineTotal = list.length + loras.length;
+    syncViewBtn();
 
     const folders = [
       { id: "llm", name: "Chat (LLM)" }, { id: "image", name: "Immagini" }, { id: "video", name: "Video" }, { id: "lora", name: "LoRA" },
@@ -69,47 +70,34 @@ const Hub = (() => {
       return { ...f, count: own.length, sub };
     });
 
-    const grid = document.createElement("div");
-    grid.className = "hub-folders";
+    const tabs = document.createElement("div");
+    tabs.className = "hub-mine-tabs";
+    if (!folders.some((f) => f.id === openFolder)) openFolder = "llm";
     for (const f of folders) {
       const t = document.createElement("button");
-      t.className = "hub-folder" + (openFolder === f.id ? " open" : "");
-      t.setAttribute("aria-expanded", String(openFolder === f.id));
-      t.innerHTML = `<div class="hub-folder-top">${FOLDER_SVG}<span class="hub-folder-count"></span></div><div class="hub-folder-name"></div><div class="hub-folder-sub"></div>`;
-      t.querySelector(".hub-folder-count").textContent = String(f.count);
-      t.querySelector(".hub-folder-name").textContent = f.name;
-      t.querySelector(".hub-folder-sub").textContent = f.sub;
+      t.className = "hub-mine-tab" + (openFolder === f.id ? " on" : "");
+      t.setAttribute("aria-pressed", String(openFolder === f.id));
+      t.textContent = `${f.name.replace(" (LLM)", "")} · ${f.count}`;
+      t.title = f.sub;
       t.addEventListener("click", () => {
-        openFolder = openFolder === f.id ? "" : f.id;
+        SoundFX.click();
+        openFolder = f.id;
         localStorage.setItem("hubOpenFolder", openFolder);
         refreshMine();
       });
-      grid.appendChild(t);
+      tabs.appendChild(t);
     }
-    box.appendChild(grid);
+    box.appendChild(tabs);
 
     const cur = folders.find((f) => f.id === openFolder);
-    if (!cur) {
-      const e = document.createElement("div");
-      e.className = "hub-folder-hint";
-      e.textContent = "Apri una cartella per vedere i modelli";
-      box.appendChild(e);
-      return;
-    }
     const panel = document.createElement("div");
-    panel.className = "hub-folder-panel";
-    const head = document.createElement("div");
-    head.className = "hub-folder-head";
-    head.innerHTML = `<b></b><button class="hub-folder-close">Chiudi cartella</button>`;
-    head.querySelector("b").textContent = cur.name;
-    head.querySelector("button").addEventListener("click", () => { openFolder = ""; localStorage.setItem("hubOpenFolder", ""); refreshMine(); });
-    panel.appendChild(head);
+    panel.className = "hub-folder-panel hub-mine-panel";
     box.appendChild(panel);
 
     if (cur.id === "lora") { renderLoraFolder(panel, loras, byName); return; }
 
     const own = mine(cur.id);
-    if (!own.length) panel.appendChild(groupNote("Nessuno scaricato da te: cercalo qui sotto in Esplora e premi Aggiungi."));
+    if (!own.length) panel.appendChild(groupNote("Nessuno aggiunto da te: cercalo in Esplora e premi Aggiungi."));
     for (const m of own) panel.appendChild(customRow(m));
 
     const app = builtins.filter((x) => x.category === cur.id);
@@ -367,6 +355,7 @@ const Hub = (() => {
       if (!ok) return false;
     }
     if ((kind === "llm" || kind === "vision") && el("hubVisionOnly")?.checked && !m.vision) return false;
+    if (el("hubUncensored")?.checked && !m.uncensored) return false;
     return true;
   };
   function syncHubGpuChips() {
@@ -386,6 +375,124 @@ const Hub = (() => {
     });
   }
 
+  const KIND_LABEL = { llm: "Chat", vision: "Vedono le immagini", image: "Immagini", video: "Video" };
+  const SORT_LABEL = { trending: "Di tendenza", downloads: "Più scaricati", likes: "Più apprezzati", recent: "Più recenti" };
+  const isMediaKind = () => kind === "image" || kind === "video";
+  // Active filters as removable tags under the search bar, and their count on the Filtri button
+  function renderActive() {
+    const box = el("hubActive");
+    if (!box) return;
+    box.innerHTML = "";
+    const tag = (label, cls, onRemove, popName) => {
+      const b = document.createElement("button");
+      b.className = "hub-tag" + (cls ? " " + cls : "");
+      b.textContent = label;
+      if (popName) {
+        b.dataset.pop = popName;
+        b.setAttribute("aria-haspopup", "menu");
+        b.setAttribute("aria-expanded", String(popOpen === popName));
+      }
+      if (onRemove) {
+        b.setAttribute("aria-label", `Togli il filtro ${label}`);
+        const x = document.createElement("span");
+        x.className = "hub-tag-x";
+        x.textContent = "✕";
+        x.setAttribute("aria-hidden", "true");
+        b.appendChild(x);
+        b.addEventListener("click", () => { SoundFX.click(); onRemove(); });
+      } else if (popName) {
+        b.addEventListener("click", () => openPop(popName, b));
+      }
+      box.appendChild(b);
+    };
+    let n = 0;
+    if (kind !== "llm") n++;
+    tag(`${KIND_LABEL[kind] || "Chat"} ▾`, "ghost", null, "kind");
+    if (isMediaKind() && source === "civitai") { n++; tag("CivitAI", "", () => setSource("hf")); }
+    const gl = [...selectedFitGpus];
+    if (gl.length) n++;
+    for (const g of gl) tag(g === "SELECTED" ? "Entra sulla GPU scelta" : `Entra su ${g}`, "", () => { selectedFitGpus.delete(g); refilter(); });
+    if (el("hubUncensored")?.checked) { n++; tag("Solo uncensored", "unc", () => { el("hubUncensored").checked = false; search(); }); }
+    if (!isMediaKind() && el("hubVisionOnly")?.checked) { n++; tag("Vede le immagini", "", () => { el("hubVisionOnly").checked = false; refilter(); }); }
+    if (el("hubFitComfort")?.checked) { n++; tag("Solo comodi", "", () => { el("hubFitComfort").checked = false; refilter(); }); }
+    tag(`${SORT_LABEL[sort] || ""} ▾`, "ghost", null, "sort");
+    el("hubFilterN").textContent = n ? ` · ${n}` : "";
+    el("hubFilterBtn").classList.toggle("on", n > 0);
+  }
+  // Three small panels (Tipo, Ordina, Filtri) that grow out of the button that opens them, like a drop
+  const POPS = { kind: "hubKindPop", sort: "hubSortPop", filter: "hubFilterPop" };
+  let popOpen = "";
+  let popAnchor = null;
+  function placePop(pop, anchor) {
+    const r = anchor.getBoundingClientRect();
+    const m = 12, vw = window.innerWidth, vh = window.innerHeight;
+    const w = Math.min(pop.classList.contains("hub-menu") ? 250 : 380, vw - 2 * m);
+    pop.style.width = `${w}px`;
+    let left = pop.classList.contains("hub-menu") ? r.left : r.right - w;
+    left = Math.max(m, Math.min(left, vw - w - m));
+    const top = r.bottom + 8;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.maxHeight = `${Math.max(160, vh - top - m)}px`;
+    const ox = r.left + r.width / 2 - left, oy = r.top + r.height / 2 - top;
+    pop.style.setProperty("--ox", `${ox}px`);
+    pop.style.setProperty("--oy", `${oy}px`);
+    pop.style.setProperty("--r", `${Math.ceil(Math.hypot(Math.max(ox, w - ox), pop.offsetHeight - oy)) + 24}px`);
+  }
+  function openPop(name, anchor) {
+    if (popOpen === name) { closePop(); return; }
+    SoundFX.click();
+    if (name === "filter") {
+      el("hubSourceSec").hidden = !isMediaKind();
+      if (el("hubVisionWrap")) el("hubVisionWrap").hidden = isMediaKind();
+    }
+    el("hubFilterSheet").hidden = false;
+    el("hubFilterSheet").classList.remove("closing");
+    for (const [k, id] of Object.entries(POPS)) el(id).hidden = k !== name;
+    const pop = el(POPS[name]);
+    placePop(pop, anchor);
+    Drop.open(pop, anchor);
+    document.querySelectorAll("[data-pop][aria-expanded], #hubFilterBtn").forEach((x) => x.setAttribute("aria-expanded", "false"));
+    anchor.setAttribute("aria-expanded", "true");
+    popOpen = name;
+    popAnchor = anchor;
+    (pop.querySelector("button.on") || pop.querySelector("button"))?.focus({ preventScroll: true });
+  }
+  function closePop() {
+    if (!popOpen) return;
+    const layer = el("hubFilterSheet");
+    const anchor = popAnchor;
+    popOpen = "";
+    popAnchor = null;
+    anchor?.setAttribute("aria-expanded", "false");
+    layer.classList.add("closing");
+    setTimeout(() => { if (!popOpen) { layer.hidden = true; layer.classList.remove("closing"); } }, 140);
+    if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+  }
+  const closeFilters = closePop;
+  function setSource(src) {
+    source = src;
+    el("hubSource").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.source === src));
+    search();
+  }
+  function refilter() { syncHubGpuChips(); renderResults(); if (allItems.filter(passes).length < 15 && nextCursor) loadMore(); }
+  // Esplora ⇄ I miei modelli: one view at a time
+  let view = "explore";
+  function setView(v) {
+    view = v;
+    el("hubExplore").hidden = v !== "explore";
+    el("hubMineView").hidden = v !== "mine";
+    el("hubTitle").textContent = v === "mine" ? "I miei modelli" : "Esplora";
+    syncViewBtn();
+    if (v === "mine") refreshMine();
+  }
+  let mineTotal = 0;
+  function syncViewBtn() {
+    const b = el("hubViewBtn");
+    b.textContent = view === "mine" ? "+ Esplora" : `I miei${mineTotal ? ` · ${mineTotal}` : ""}`;
+    b.classList.toggle("accent", view === "mine");
+  }
+
   function renderResults() {
     const box = el("hubResults");
     const msg = el("hubResultsMsg");
@@ -395,10 +502,10 @@ const Hub = (() => {
     msg.hidden = items.length > 0 || !!nextCursor;
     msg.textContent = isMedia ? "Nessun modello trovato: prova un altro nome o incolla il link diretto." : "Nessun modello GGUF trovato: prova un altro nome o cambia filtro.";
     el("hubCount").textContent = allItems.length ? `${items.length} mostrati su ${allItems.length} caricati${nextCursor ? " · ce ne sono altri" : ""}` : "";
-    el("hubFilters").hidden = false;
+    if (el("hubFilterDone")) el("hubFilterDone").textContent = allItems.length ? `Mostra ${items.length} modelli` : "Mostra i modelli";
     if (el("hubVisionWrap")) el("hubVisionWrap").hidden = isMedia;
     syncHubGpuChips();
-    if (el("hubSource")) el("hubSource").hidden = !isMedia;
+    renderActive();
     if (isMedia && items.length) {
       const note = document.createElement("div");
       note.className = "hub-note";
@@ -412,6 +519,7 @@ const Hub = (() => {
       b.className = "hub-item has-side";
       const badges = [];
       if (m.added) badges.push('<span class="hub-badge ok">Già nei tuoi modelli</span>');
+      if (m.uncensored) badges.push('<span class="hub-badge unc">Uncensored</span>');
       if (m.archLabel) badges.push(`<span class="hub-badge">${esc(m.archLabel)}</span>`);
       else if (m.baseModel) badges.push(`<span class="hub-badge muted">${esc(m.baseModel)}</span>`);
       if (m.vision) badges.push('<span class="hub-badge">Vede le immagini</span>');
@@ -466,7 +574,7 @@ const Hub = (() => {
     const q = el("hubQuery").value.trim();
     const my = reset ? ++seq : seq;
     const src = (kind === "image" || kind === "video") ? source : "hf";
-    const r = await invoke("hub_search", { query: q, sort, kind, cursor: reset ? null : nextCursor, source: src });
+    const r = await invoke("hub_search", { query: q, sort, kind, cursor: reset ? null : nextCursor, source: src, uncensored: !!el("hubUncensored")?.checked });
     if (my !== seq) return false;
     const seen = new Set(reset ? [] : allItems.map((m) => m.repo));
     const fresh = (r.items || []).filter((m) => !seen.has(m.repo));
@@ -528,7 +636,7 @@ const Hub = (() => {
     sheetRepo = repo;
     sheetExternalUrl = `https://huggingface.co/${repo}`;
     el("hubSheet").hidden = false;
-    el("hubSheetOpen").textContent = "Pagina Hugging Face";
+    el("hubSheetOpen").textContent = "Apri su HF";
     el("hubSheetName").textContent = "Leggo i file del modello…";
     el("hubSheetRepo").textContent = repo;
     el("hubSheetBody").innerHTML = "";
@@ -547,8 +655,6 @@ const Hub = (() => {
     sheetExternalUrl = `https://huggingface.co/${d.repo}`;
     el("hubSheetName").textContent = d.name;
     el("hubSheetRepo").textContent = d.repo;
-    const gpus = d.perGpu.map((g) => `<div class="hub-gpu ${g.quant ? "ok" : "no"}"><b>${esc(g.gpu)}</b><small>${g.quant ? `${esc(g.quant)} · ${gb(g.size)}` : "non entra"}</small></div>`).join("");
-    const quants = d.quants.map((q) => `<span class="hub-badge muted">${esc(q.name)} · ${gb(q.size)}</span>`).join("");
     const quantOpts = `<option value="">Auto (la migliore per ogni GPU)</option>` +
       d.quants.map((q) => `<option value="${esc(q.name)}">${esc(q.name)} (${gb(q.size)})</option>`).join("");
     const lic = d.license ? ` · licenza ${esc(Array.isArray(d.license) ? d.license.join(", ") : d.license)}` : "";
@@ -558,30 +664,92 @@ const Hub = (() => {
     const resolvedBox = d.resolvedFrom
       ? `<div class="hub-note"><b>✓ Risolto in automatico da <code>${esc(d.resolvedFrom)}</code>:</b> questo repository non conteneva pesi GGUF, quindi l'app ha selezionato la versione GGUF pronta <code>${esc(d.repo)}</code>.${altBtns ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px"><span>Altre versioni GGUF:</span> ${altBtns}</div>` : ""}</div>`
       : "";
-    const visBadge = d.mmproj
-      ? `<div class="hub-badges"><span class="hub-badge ok">👁 Vede le immagini in chat${d.autoPairedMmproj ? " (vision encoder abbinato in automatico)" : ""}</span></div>`
-      : (d.visionHint ? `<div class="hub-warn">⚠ Questo modello sembra multimodale ma il repository non include un file <code>mmproj</code>: puoi indicarlo manualmente qui sotto.</div>` : "");
+    const badges = [];
+    if (d.uncensored) badges.push('<span class="hub-badge unc">Uncensored</span>');
+    if (d.mmproj) badges.push(`<span class="hub-badge ok">Vede le immagini${d.autoPairedMmproj ? " · encoder abbinato da solo" : ""}</span>`);
+    if (d.gated) badges.push('<span class="hub-badge muted">Richiede accesso</span>');
+    badges.push(`<span class="hub-badge muted">${d.quants.length} ${d.quants.length === 1 ? "versione" : "versioni"}</span>`);
+    const visWarn = !d.mmproj && d.visionHint
+      ? `<div class="hub-warn">⚠ Questo modello sembra multimodale ma il repository non include un file <code>mmproj</code>: puoi indicarlo manualmente qui sotto.</div>` : "";
     const openLlmManual = !!d.resolvedFrom || (!!d.visionHint && !d.mmproj);
+    const fitList = Array.isArray(d.gpuFit) && d.gpuFit.length ? d.gpuFit : null;
     el("hubSheetBody").innerHTML = `
-      <div class="hub-item-meta">↓ ${kfmt(d.downloads)} download · ♥ ${kfmt(d.likes)} · aggiornato ${ago(d.updated)}${lic}</div>
-      ${resolvedBox}
-      ${visBadge}
-      ${d.gated ? '<div class="hub-note">⚠ Questo modello richiede di accettare la licenza su Hugging Face e il tuo token HF (menu ••• → Token Hugging Face).</div>' : ""}
-      <div class="hub-note"><b>Versione usata per ogni GPU</b> — la più grande che lascia spazio al contesto:</div>
-      <div class="hub-gpus">${gpus}</div>
-      <div class="hub-note">Versioni disponibili:</div>
-      <div class="hub-quants">${quants}</div>
-      <details class="hub-manual-box"${openLlmManual ? " open" : ""}>
-        <summary>Configurazione manuale / assistita (facoltativa)</summary>
-        <label class="hub-manual-row"><span>Quantizzazione predefinita (opzionale · Auto sceglie in base alla GPU attiva)</span><select id="hubLlmQuant">${quantOpts}</select></label>
-        <label class="hub-manual-row"><span>Vision Encoder mmproj per immagini in chat (opzionale · file o <code>autore/repo|mmproj.gguf</code> · scrivi <code>off</code> per disattivare)</span><input id="hubLlmMmproj" type="text" value="${esc(d.mmproj || "")}" placeholder="es. unsloth/Modello-GGUF|mmproj-F16.gguf"></label>
-      </details>
-      <div class="hub-note">All'avvio la GPU scarica solo la versione scelta, legge l'header GGUF e calcola il contesto più lungo che entra in VRAM; puoi sempre regolare contesto, cache KV, offload MoE e visione da <b>⚙ Impostazioni del modello</b>.</div>`;
+      <div class="hub-info">
+        <div class="hub-info-meta">${esc(d.repo.split("/")[0])} · aggiornato ${ago(d.updated)} · ↓ ${kfmt(d.downloads)} · ♥ ${kfmt(d.likes)}${lic}</div>
+        <div class="hub-badges">${badges.join("")}</div>
+        ${resolvedBox}${visWarn}
+        ${d.gated ? '<div class="hub-note">⚠ Questo modello richiede di accettare la licenza su Hugging Face e il tuo token HF (menu ••• → Token Hugging Face).</div>' : ""}
+        ${fitList ? `<div class="hub-flab">Su quale GPU lo vuoi usare</div>
+        <div class="hub-info-gpus" id="hubInfoGpus" role="radiogroup" aria-label="GPU"></div>
+        <div class="hub-flab">Versioni</div>
+        <div class="hub-info-vers" id="hubInfoVers"></div>` : ""}
+        <div class="hub-info-tip"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg><span>Non devi scegliere tu: all'avvio l'app prende la versione migliore che entra sulla GPU e calcola il contesto più lungo. Qui vedi solo cosa aspettarti.</span></div>
+        <details class="hub-manual-box"${openLlmManual ? " open" : ""}>
+          <summary>Configurazione manuale (facoltativa)</summary>
+          <label class="hub-manual-row"><span>Versione da usare sempre (Auto sceglie in base alla GPU)</span><select id="hubLlmQuant">${quantOpts}</select></label>
+          <label class="hub-manual-row"><span>Vision Encoder mmproj per immagini in chat (opzionale · file o <code>autore/repo|mmproj.gguf</code> · scrivi <code>off</code> per disattivare)</span><input id="hubLlmMmproj" type="text" value="${esc(d.mmproj || "")}" placeholder="es. unsloth/Modello-GGUF|mmproj-F16.gguf"></label>
+        </details>
+      </div>`;
+    if (fitList) renderInfoFit(d, fitList);
     el("hubSheetBody").querySelectorAll(".hub-alt-repo").forEach((b) => {
       b.addEventListener("click", () => { SoundFX.click(); openSheet(b.dataset.repo); });
     });
-    el("hubSheetAdd").disabled = !d.perGpu.some((g) => g.quant);
+    el("hubSheetAdd").disabled = !(d.gpuFit || []).some((g) => g.best || g.bestRam) && !d.perGpu.some((g) => g.quant);
     el("hubSheetAdd").textContent = d.added ? "Aggiorna nei miei modelli" : "Aggiungi ai miei modelli";
+  }
+
+  // Quality of a version, in words, from its name
+  function quantHint(name) {
+    const n = String(name).toUpperCase();
+    if (/(^|[^A-Z])(I?Q1|IQ2|Q2)/.test(n)) return "molto compressa, meno precisa";
+    if (/(^|[^A-Z])I?Q3/.test(n)) return "piccola, un po' meno precisa";
+    if (/(^|[^A-Z])I?Q4|MXFP4|NVFP4/.test(n)) return "buon equilibrio";
+    if (/(^|[^A-Z])Q[56]/.test(n)) return "quasi come l'originale";
+    if (/Q8|F16|BF16|F32|FP8/.test(n)) return "massima qualità";
+    return "";
+  }
+  let infoGpu = "";
+  // GPU picker + versions list of the Info card: which version fits on the chosen GPU
+  function renderInfoFit(d, fitList) {
+    if (!fitList.some((g) => g.gpu === infoGpu)) {
+      const idx = parseInt(el("selectGpu")?.value || "0", 10) || 0;
+      const want = (catalog?.gpus?.[idx]?.gpus || []).map((g) => String(g).toUpperCase());
+      infoGpu = (want.length === 1 && fitList.find((g) => g.gpu === want[0])?.gpu) || (fitList.find((g) => g.gpu === "L4") || fitList[0]).gpu;
+    }
+    const gbox = el("hubInfoGpus"), vbox = el("hubInfoVers");
+    if (!gbox || !vbox) return;
+    gbox.innerHTML = "";
+    for (const g of fitList) {
+      const b = document.createElement("button");
+      b.className = "hub-info-gpu" + (g.gpu === infoGpu ? " on" : "");
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(g.gpu === infoGpu));
+      b.textContent = g.gpu;
+      b.addEventListener("click", () => { SoundFX.click(); infoGpu = g.gpu; renderInfoFit(d, fitList); });
+      gbox.appendChild(b);
+    }
+    const cur = fitList.find((g) => g.gpu === infoGpu);
+    const best = cur.best || cur.bestRam;
+    const viaRam = !cur.best && !!cur.bestRam;
+    vbox.innerHTML = "";
+    if (!best) vbox.appendChild(groupNote(`Su ${infoGpu} non entra nessuna versione, neanche usando la RAM della macchina.`, "hub-info-none"));
+    for (const q of [...d.quants].sort((x, y) => x.size - y.size)) {
+      const f = cur.fits?.[q.name] || "no";
+      const row = document.createElement("div");
+      row.className = "hub-info-ver" + (q.name === best ? " best" : "") + (f === "no" ? " no" : "");
+      row.innerHTML = `<div class="hub-info-ver-main"><div class="hub-info-ver-name"><b></b></div><small></small></div><span class="hub-info-fit ${f}"></span>`;
+      row.querySelector("b").textContent = q.name;
+      if (q.name === best) {
+        const t = document.createElement("span");
+        t.className = "hub-info-best";
+        t.textContent = viaRam ? "consigliata · con la RAM" : "consigliata";
+        row.querySelector(".hub-info-ver-name").appendChild(t);
+      }
+      const hint = quantHint(q.name);
+      row.querySelector("small").textContent = hint ? `${gb(q.size)} · ${hint}` : gb(q.size);
+      row.querySelector(".hub-info-fit").textContent = f === "ok" ? "✓ entra" : f === "ram" ? "con la RAM" : "non entra";
+      vbox.appendChild(row);
+    }
   }
 
   async function openMediaSheet(repo, src, kindHint) {
@@ -590,7 +758,7 @@ const Hub = (() => {
     sheetRepo = repo;
     sheetExternalUrl = src === "civitai" ? `https://civitai.com/models/${String(repo).replace(/^civitai:/, "")}` : `https://huggingface.co/${repo}`;
     el("hubSheet").hidden = false;
-    el("hubSheetOpen").textContent = src === "civitai" ? "Pagina CivitAI" : "Pagina Hugging Face";
+    el("hubSheetOpen").textContent = src === "civitai" ? "Pagina CivitAI" : "Apri su HF";
     el("hubSheetName").textContent = "Ispeziono header e architettura…";
     el("hubSheetRepo").textContent = repo;
     el("hubSheetBody").innerHTML = '<div class="hub-note">Lettura rapida dei tensori senza scaricare il modello…</div>';
@@ -615,7 +783,7 @@ const Hub = (() => {
     sheetRepo = d.repo;
     sheetExternalUrl = d.externalUrl || (d.source === "civitai" ? `https://civitai.com/models/${String(d.repo).replace(/^civitai:/, "")}` : `https://huggingface.co/${d.repo}`);
     el("hubSheet").hidden = false;
-    el("hubSheetOpen").textContent = d.source === "civitai" ? "Pagina CivitAI" : "Pagina Hugging Face";
+    el("hubSheetOpen").textContent = d.source === "civitai" ? "Pagina CivitAI" : "Apri su HF";
     el("hubSheetName").textContent = d.name || d.repo;
     el("hubSheetRepo").textContent = d.repo;
 
@@ -735,7 +903,6 @@ const Hub = (() => {
   function wire() {
     el("hubGo").addEventListener("click", search);
     el("hubMore").addEventListener("click", () => { SoundFX.click(); loadMore(); });
-    const refilter = () => { syncHubGpuChips(); renderResults(); if (allItems.filter(passes).length < 15 && nextCursor) loadMore(); };
     el("hubGpuChips")?.querySelectorAll("button[data-gpu]").forEach((b) => b.addEventListener("click", () => {
       const g = b.dataset.gpu;
       if (!g) {
@@ -753,23 +920,44 @@ const Hub = (() => {
     }));
     el("hubFitComfort")?.addEventListener("change", refilter);
     el("hubVisionOnly").addEventListener("change", refilter);
+    el("hubUncensored")?.addEventListener("change", () => { SoundFX.click(); search(); });
+    el("hubFilterBtn")?.addEventListener("click", () => openPop("filter", el("hubFilterBtn")));
+    window.addEventListener("resize", () => { if (popOpen && popAnchor?.isConnected) placePop(el(POPS[popOpen]), popAnchor); });
+    el("hubFilterDone")?.addEventListener("click", () => { SoundFX.click(); closeFilters(); });
+    el("hubFilterSheet")?.addEventListener("click", (e) => { if (e.target === el("hubFilterSheet")) closeFilters(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && popOpen) closePop(); });
+    el("hubFilterReset")?.addEventListener("click", () => {
+      SoundFX.click();
+      selectedFitGpus.clear();
+      el("hubVisionOnly").checked = false;
+      el("hubFitComfort").checked = false;
+      const reload = el("hubUncensored").checked || sort !== "trending" || kind !== "llm" || source !== "hf";
+      el("hubUncensored").checked = false;
+      sort = "trending"; kind = "llm"; source = "hf";
+      el("hubSort").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.sort === sort));
+      el("hubKind").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.kind === kind));
+      el("hubSource").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.source === source));
+      el("hubSourceSec").hidden = true;
+      if (el("hubVisionWrap")) el("hubVisionWrap").hidden = false;
+      if (reload) search(); else refilter();
+    });
+    el("hubViewBtn")?.addEventListener("click", () => { SoundFX.click(); setView(view === "mine" ? "explore" : "mine"); });
     el("selectGpu")?.addEventListener("change", () => { if (selectedFitGpus.has("SELECTED")) refilter(); });
     el("hubQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); search(); } });
     el("hubKind")?.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
       kind = b.dataset.kind;
       el("hubKind").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-      if (el("hubSource")) el("hubSource").hidden = !(kind === "image" || kind === "video");
-      search();
-    }));
-    el("hubSource")?.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-      source = b.dataset.source;
-      el("hubSource").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      closePop();
+      el("hubSourceSec").hidden = !isMediaKind();
+      if (el("hubVisionWrap")) el("hubVisionWrap").hidden = isMediaKind();
       SoundFX.click();
       search();
     }));
+    el("hubSource")?.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { SoundFX.click(); setSource(b.dataset.source); }));
     el("hubSort").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
       sort = b.dataset.sort;
       el("hubSort").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      closePop();
       SoundFX.click();
       search();
     }));

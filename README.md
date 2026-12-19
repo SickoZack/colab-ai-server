@@ -1,14 +1,29 @@
-# Colab AI Server
+<p align="center"><img src="design/logo-1024.png" width="128" alt="Daemon icon"></p>
+
+# Daemon
 
 A **Linux** and **Android** app (Rust + Tauri v2) that uses **Google Colab** GPUs with your own account
-to run AI models in the cloud:
+to run AI models in the cloud, or talks to API providers when you have no GPU running.
 
 - **Chat (LLM)** with llama.cpp: GGUF models from Hugging Face, with context size and quantization picked automatically for the GPU;
+- **API models** from OpenRouter, Google AI Studio (Gemini), DeepSeek, Groq, Mistral, OpenAI or any OpenAI-compatible server; the reasoning level you pick is sent in the format each provider expects;
+- **Agent, web search and Deep Research** in the chat: search one or several sources at once (academic, coding, social, news), with permissions from read-only to full;
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX and more);
 - **LoRAs** detected automatically and offered only with compatible models;
 - connection to the GPU through **Cloudflare** (default) or **Tailscale** (private network, optional);
 - chats, preferences, models and LoRAs **synced** across your devices through your Google Drive;
 - interface in **English, Italian, Spanish, Russian, Chinese and Japanese** (Settings → Language); the chat answers in the chosen language.
+
+## Look and feel
+
+- Light and dark themes made of rounded tiles on a soft grey canvas, with a sparing orange accent;
+- the answers read across the whole column, like the common chatbots; only your messages are bubbles;
+- the work done before an answer (thoughts, searches, files read) sits in one tidy timeline that folds into a single line;
+- the server tile turns dark with an orange tag when the GPU is ready, and the resource bars change colour as they fill up;
+- soft, tactile interface sounds, synthesised on the fly (no audio files);
+- fonts are bundled with the app: Google Sans Flex for text and Silkscreen for the pixel titles (both SIL Open Font License, see `dist-ui/fonts/`).
+
+The icon, "Ombra", is a shadow demon drawn for this app; its sources are in `design/`.
 
 ## Building
 
@@ -23,11 +38,15 @@ npx tauri android build --apk --target aarch64    # Android
 `build-all.sh` does both, bumps the version and copies the packages to `~/Documents/Colab AI Server`
 (or to the folder set in `OUT_DIR`).
 
+The app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
+updating from an older version keeps your chats and settings.
+
 ## Layout
 
 | Folder | Contents |
 |---|---|
-| `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models) |
+| `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models, API providers) |
 | `src-tauri/scripts` | Python scripts run on the Colab GPU (llama.cpp, ComfyUI, tunnel) |
-| `dist-ui` | user interface (HTML/JS/CSS) |
+| `dist-ui` | user interface (HTML/JS/CSS, theme, fonts) |
+| `design` | app icon sources |
 | `src-tauri/examples/live_probe.rs` | command-line test tool |

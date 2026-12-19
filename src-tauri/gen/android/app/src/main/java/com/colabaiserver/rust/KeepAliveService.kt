@@ -109,9 +109,9 @@ class KeepAliveService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setContentTitle("Colab AI Server")
+      .setContentTitle("Daemon")
       .setContentText(label)
-      .setSmallIcon(android.R.drawable.stat_sys_download)
+      .setSmallIcon(R.drawable.ic_stat_daemon)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setContentIntent(open)

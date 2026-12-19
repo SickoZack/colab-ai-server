@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification icon: the "Ombra" demon as a white silhouette, eyes and grin cut out (Android tints it) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="100" android:viewportHeight="100">
+  <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+      android:pathData="M30 58 C28 49 30 41 34 35 L28 27 L38 30 L37 19 L45 27 L48 13 L53 26 L59 15 L60 28 L68 21 L66 32 L74 29 L68 38 C72 44 72 52 70 58 L82 49 L71 65 C67 75 58 81 50 81 C42 81 33 75 29 65 L18 49 Z M35.5 48.5 L47.5 54.2 C44 58 38.5 56.5 35.5 48.5 Z M64.5 48.5 L52.5 54.2 C56 58 61.5 56.5 64.5 48.5 Z M35 62 C41 76 59 76 65 62 C58 67 42 67 35 62 Z"/>
+  <path android:fillColor="#FFFFFFFF"
+      android:pathData="M36 80 C26 84 20 91 18 100 L82 100 C80 91 74 84 64 80 C60 82 55 83 50 83 C45 83 40 82 36 80 Z"/>
+</vector>

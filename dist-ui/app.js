@@ -215,7 +215,7 @@ function askConfirm(message, okLabel = "Conferma", danger = true) {
 }
 window.askConfirm = askConfirm;
 // LoRA ↔ model compatibility (same rule as media_meta::lora_compatible in Rust)
-const LORA_BASE_LABELS = { qwen_image: "Qwen-Image", ltx2: "LTX-2", ltxv1: "LTX-Video 0.9", wan14: "Wan 2.x 14B", wan5b: "Wan 2.2 5B", wan1_3b: "Wan 2.1 1.3B", hunyuan_video: "HunyuanVideo", chroma: "Chroma", flux: "Flux", sd3: "SD 3.5", lumina2: "Lumina 2", sdxl: "SDXL / Pony / Illustrious", sd15: "SD 1.5" };
+const LORA_BASE_LABELS = { qwen_image: "Qwen-Image", ltx2: "LTX-2", minimax_h3: "MiniMax H3", ltxv1: "LTX-Video 0.9", wan14: "Wan 2.x 14B", wan5b: "Wan 2.2 5B", wan1_3b: "Wan 2.1 1.3B", hunyuan_video: "HunyuanVideo", chroma: "Chroma", flux: "Flux", sd3: "SD 3.5", lumina2: "Lumina 2", sdxl: "SDXL / Pony / Illustrious", sd15: "SD 1.5" };
 function loraFits(loraBase, modelBase) { return !!loraBase && !!modelBase && (loraBase === modelBase || (modelBase === "chroma" && loraBase === "flux")); }
 window.loraFits = loraFits;
 window.LORA_BASE_LABELS = LORA_BASE_LABELS;
@@ -262,14 +262,26 @@ function syncPermUi() {
   invoke("permission_set", { mode: p }).catch(() => {});
 }
 function syncSearchModeUi() {
-  if (!FOCUS_LABELS[searchFocus]) searchFocus = "all";
+  // searchFocus may hold several modes: "coding,social,news" ("all" stands alone)
+  const fl = String(searchFocus || "").split(",").filter((f) => FOCUS_LABELS[f]);
+  searchFocus = fl.length && !fl.includes("all") ? [...new Set(fl)].join(",") : "all";
+  const chosen = searchFocus.split(",");
   if ($("btnDeepResearch")) {
     $("btnDeepResearch").classList.toggle("deep-on", deepResearchEnabled);
     $("btnDeepResearch").setAttribute("aria-pressed", String(deepResearchEnabled));
   }
-  if ($("focusTxt")) $("focusTxt").textContent = FOCUS_LABELS[searchFocus];
+  if ($("focusTxt")) $("focusTxt").textContent = chosen.map((f) => FOCUS_LABELS[f]).join(" + ");
   if ($("focusWrap")) $("focusWrap").hidden = !(webSearchEnabled || deepResearchEnabled);
-  document.querySelectorAll("#focusMenu .dd-item[data-focus]").forEach((c) => c.classList.toggle("selected", c.dataset.focus === searchFocus));
+  document.querySelectorAll("#focusMenu .dd-item[data-focus]").forEach((c) => c.classList.toggle("selected", chosen.includes(c.dataset.focus)));
+}
+// tap on a category: "Tutti" is alone; the others add up (Coding + Social + News), removing the last one goes back to "Tutti"
+function toggleSearchFocus(f) {
+  let cur = searchFocus === "all" ? [] : searchFocus.split(",");
+  if (f === "all") cur = [];
+  else cur = cur.includes(f) ? cur.filter((x) => x !== f) : [...cur, f];
+  searchFocus = cur.length ? cur.join(",") : "all";
+  localStorage.setItem("searchFocus", searchFocus);
+  syncSearchModeUi();
 }
 async function refreshUndoBtn() {
   try {
@@ -594,7 +606,57 @@ function syncCustomSelects() {
   }
 }
 
-const EFFORT_LABELS = { off: "Spento", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Massimo" };
+const EFFORT_LABELS = { off: "Spento", minimal: "Minimo", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Massimo", max: "Massimo" };
+const EFFORT_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+const EFFORT_DEFAULT = ["off", "low", "medium", "high", "xhigh"];
+// Levels the running model accepts, read from its chat template (null = unknown → classic menu).
+let effortLevels = null;
+let effortLevelsKey = "";
+// Nearest level the model supports (ties go to the stronger one); "off" always stays.
+function nearestEffort(effort, levels) {
+  if (!levels || !levels.length || effort === "off" || levels.includes(effort)) return effort;
+  const want = EFFORT_RANK[effort] ?? 2;
+  let best = null;
+  for (const l of levels) {
+    const r = EFFORT_RANK[l];
+    if (r == null) continue;
+    if (!best || Math.abs(r - want) < Math.abs(best.r - want) || (Math.abs(r - want) === Math.abs(best.r - want) && r > best.r)) best = { l, r };
+  }
+  return best ? best.l : levels[0];
+}
+function renderEffortMenu() {
+  const known = effortLevels && effortLevels.length ? effortLevels : null;
+  document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => {
+    const e = c.dataset.effort;
+    c.hidden = !(e === "off" || (known ? known.includes(e) : EFFORT_DEFAULT.includes(e)));
+  });
+  if (known && snap) {
+    const cur = snap.reasoningEffort || "medium";
+    const fit = nearestEffort(cur, known);
+    if (fit !== cur) {
+      snap.reasoningEffort = fit;
+      invoke("set_reasoning_effort", { effort: fit }).catch(() => {});
+    }
+    syncEffort(fit);
+  }
+}
+// Asks the server which reasoning levels the active model supports, once per model start.
+function refreshEffortLevels(cs, llmReady) {
+  const key = window.apiTarget ? `api|${window.apiTarget.pid}|${window.apiTarget.model}` : llmReady ? `${cs.activeUrl}|${cs.activeModelId}` : "";
+  if (key === effortLevelsKey) {
+    if (effortLevels) renderEffortMenu(); // a fresh snapshot may carry a level this model rejects
+    return;
+  }
+  effortLevelsKey = key;
+  effortLevels = null;
+  renderEffortMenu();
+  if (!key) return;
+  invoke("model_reasoning_levels").then((lv) => {
+    if (effortLevelsKey !== key) return;
+    effortLevels = Array.isArray(lv) && lv.length ? lv : null;
+    renderEffortMenu();
+  }).catch(() => { effortLevelsKey = ""; });
+}
 function syncEffort(effort) {
   if ($("effortTxt")) $("effortTxt").textContent = EFFORT_LABELS[effort] || "Medio";
   document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => c.classList.toggle("selected", c.dataset.effort === effort));
@@ -603,9 +665,11 @@ function syncEffort(effort) {
 // --- Synthesized Web Audio UI Sound Engine (zero external files) ---
 // Synthesized UI sounds (no files): soft mallet/bell voices, airy noise sweeps, a touch of room reverb.
 // Kept quiet and short so they inform without being annoying.
+// "Tattile" sound set: real-feeling keys and levers (a short snap + a resonant wood/plastic body) and soft
+// marimba notes for events, through a small synthesized room. Everything is generated with Web Audio: no files.
 const SoundFX = (() => {
   let ctx = null;
-  let bus = null; // dry+wet master
+  let bus = null; // dry + room
   let noiseBuf = null;
   function getCtx() {
     if (!soundEnabled) return null;
@@ -615,22 +679,28 @@ const SoundFX = (() => {
       if (!ctx) {
         ctx = new AC();
         const comp = ctx.createDynamicsCompressor();
-        comp.threshold.value = -20; comp.ratio.value = 3; comp.attack.value = 0.003; comp.release.value = 0.2;
+        comp.threshold.value = -18; comp.ratio.value = 3; comp.attack.value = 0.002; comp.release.value = 0.15;
+        comp.connect(ctx.destination);
         const master = ctx.createGain();
-        master.gain.value = 0.9;
-        // small room: two feedback delays, darkened
-        const wet = ctx.createGain(); wet.gain.value = 0.22;
-        const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 3200;
-        for (const [time, fb] of [[0.071, 0.38], [0.113, 0.32]]) {
-          const d = ctx.createDelay(1); d.delayTime.value = time;
-          const g = ctx.createGain(); g.gain.value = fb;
-          d.connect(g); g.connect(d); d.connect(lp);
-          wet.connect(d);
+        master.gain.value = 0.7;
+        master.connect(comp);
+        // small room: a short decaying stereo noise impulse
+        const len = Math.floor(ctx.sampleRate * 1.3);
+        const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+        for (let ch = 0; ch < 2; ch++) {
+          const d = ir.getChannelData(ch);
+          for (let i = 0; i < len; i++) {
+            const t = i / ctx.sampleRate;
+            d[i] = (Math.random() * 2 - 1) * Math.exp(-t * 4.2) * (t < 0.012 ? t / 0.012 : 1);
+          }
         }
+        const room = ctx.createConvolver(); room.buffer = ir;
+        const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 5000;
+        const wet = ctx.createGain(); wet.gain.value = 0.2;
+        room.connect(lp); lp.connect(wet); wet.connect(master);
         bus = ctx.createGain();
-        bus.connect(master); bus.connect(wet); lp.connect(master);
-        master.connect(comp); comp.connect(ctx.destination);
-        noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 0.5, ctx.sampleRate);
+        bus.connect(master); bus.connect(room);
+        noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.6), ctx.sampleRate);
         const ch = noiseBuf.getChannelData(0);
         for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
       }
@@ -640,64 +710,62 @@ const SoundFX = (() => {
       return null;
     }
   }
-  // Mallet: fundamental + a quieter, faster-dying 4th partial (marimba-like), optional bell shimmer
-  function mallet(freq, atMs = 0, vol = 0.07, decay = 0.45, bell = false) {
-    const c = getCtx();
-    if (!c) return;
-    const t0 = c.currentTime + atMs / 1000;
-    const parts = bell ? [[1, 1, decay], [2.01, 0.28, decay * 0.6], [3.98, 0.12, decay * 0.35]] : [[1, 1, decay], [3.93, 0.22, decay * 0.25]];
-    for (const [mul, amp, dec] of parts) {
-      const o = c.createOscillator();
-      const g = c.createGain();
-      o.type = "sine";
-      o.frequency.setValueAtTime(freq * mul, t0);
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(vol * amp, t0 + 0.006);
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dec);
-      o.connect(g); g.connect(bus);
-      o.start(t0); o.stop(t0 + dec + 0.05);
-    }
+  const at = (c, ms) => c.currentTime + 0.01 + ms / 1000;
+  function env(g, t, a, peak, dur) {
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   }
-  // Airy band-passed noise sweep (whoosh)
-  function swoosh(fromHz, toHz, durMs, atMs = 0, vol = 0.05) {
+  function tone(freq, ms, dur, vol, o = {}) {
     const c = getCtx();
     if (!c) return;
-    const t0 = c.currentTime + atMs / 1000;
-    const t1 = t0 + durMs / 1000;
-    const src = c.createBufferSource(); src.buffer = noiseBuf;
-    const bp = c.createBiquadFilter(); bp.type = "bandpass"; bp.Q.value = 1.4;
-    bp.frequency.setValueAtTime(fromHz, t0);
-    bp.frequency.exponentialRampToValueAtTime(toHz, t1);
+    const t = at(c, ms);
+    const x = c.createOscillator();
     const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol, t0 + (t1 - t0) * 0.4);
-    g.gain.exponentialRampToValueAtTime(0.0001, t1);
-    src.connect(bp); bp.connect(g); g.connect(bus);
-    src.start(t0); src.stop(t1 + 0.02);
+    x.type = o.wave || "sine";
+    x.frequency.setValueAtTime(freq, t);
+    if (o.f2) x.frequency.exponentialRampToValueAtTime(o.f2, t + (o.glide || dur));
+    let last = x;
+    if (o.lp) { const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.lp; x.connect(f); last = f; }
+    env(g, t, o.a || 0.005, vol, dur);
+    last.connect(g); g.connect(bus);
+    x.start(t); x.stop(t + dur + 0.05);
   }
-  // Soft tap: tiny filtered click + very short high mallet
-  function tap(vol = 0.035) {
+  // key / lever: a tiny bright snap plus a resonant band of noise (the body of the key)
+  function knock(ms, vol, body = 1600, q = 9, len = 0.05) {
     const c = getCtx();
     if (!c) return;
-    const t0 = c.currentTime;
-    const src = c.createBufferSource(); src.buffer = noiseBuf;
-    const hp = c.createBiquadFilter(); hp.type = "bandpass"; hp.frequency.value = 2600; hp.Q.value = 2.5;
-    const g = c.createGain();
-    g.gain.setValueAtTime(vol, t0);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.025);
-    src.connect(hp); hp.connect(g); g.connect(bus);
-    src.start(t0); src.stop(t0 + 0.03);
-    mallet(1567.98, 0, vol * 0.5, 0.06);
+    const t = at(c, ms);
+    const s1 = c.createBufferSource(); s1.buffer = noiseBuf;
+    const hp = c.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 3500;
+    const g1 = c.createGain(); env(g1, t, 0.0008, vol * 0.6, 0.006);
+    s1.connect(hp); hp.connect(g1); g1.connect(bus);
+    const s2 = c.createBufferSource(); s2.buffer = noiseBuf;
+    const bp = c.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = body; bp.Q.value = q;
+    const g2 = c.createGain(); env(g2, t, 0.001, vol * 2.2, len);
+    s2.connect(bp); bp.connect(g2); g2.connect(bus);
+    s1.start(t); s1.stop(t + 0.02); s2.start(t); s2.stop(t + len + 0.02);
   }
-  const N = { C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A4: 440, F4: 349.23, A5: 880, B5: 987.77, C6: 1046.5, E6: 1318.5 };
+  const thump = (ms, vol, f = 150) => tone(f, ms, 0.09, vol, { f2: 45, glide: 0.08, a: 0.002 });
+  // marimba-like wooden note
+  function wood(f, ms, vol, dur = 0.5) {
+    tone(f, ms, dur, vol, { a: 0.002 });
+    tone(f * 3.93, ms, dur * 0.18, vol * 0.25, { a: 0.001 });
+    tone(f * 9.2, ms, dur * 0.06, vol * 0.08, { a: 0.001 });
+  }
+  const N = { C5: 523.25, D5: 587.33, E5: 659.25, G5: 783.99, D6: 1174.66 };
   return {
-    click() { tap(); },
-    send() { swoosh(500, 2600, 170, 0, 0.045); mallet(N.G5, 120, 0.045, 0.3); },
-    search() { mallet(N.A5, 0, 0.035, 0.22); mallet(N.E6, 55, 0.02, 0.18); },
-    done() { mallet(N.E5, 0, 0.06, 0.55, true); mallet(N.B5, 110, 0.055, 0.8, true); },
-    ready() { [N.C5, N.E5, N.G5, N.C6].forEach((f, i) => mallet(f, i * 95, 0.06, i === 3 ? 1.0 : 0.5, true)); },
-    compact() { swoosh(2400, 450, 260, 0, 0.045); mallet(N.D5, 200, 0.045, 0.45); },
-    error() { mallet(N.A4, 0, 0.065, 0.35); mallet(N.F4, 140, 0.065, 0.55); },
+    click() { knock(0, 0.18, 1900); },
+    send() { knock(0, 0.16, 1500); knock(75, 0.12, 2300, 10, 0.035); tone(620, 110, 0.16, 0.06, { f2: 930, glide: 0.07, a: 0.004 }); },
+    search() { knock(0, 0.1, 3100, 12, 0.03); knock(70, 0.09, 3700, 12, 0.03); },
+    done() { wood(N.G5, 0, 0.09); wood(N.D6, 95, 0.08, 0.7); },
+    ready() {
+      [0, 55, 100, 135, 160].forEach((ms, i) => knock(ms, 0.08 + i * 0.02, 1700 + i * 300, 10, 0.03));
+      thump(200, 0.18);
+      [N.C5, N.E5, N.G5].forEach((f, i) => wood(f, 240 + i * 70, 0.07, 0.8));
+    },
+    compact() { [0, 45, 90].forEach((ms, i) => knock(ms, 0.13 - i * 0.02, 2900 - i * 600, 10, 0.035)); thump(140, 0.12, 120); wood(N.D5, 170, 0.06, 0.45); },
+    error() { knock(0, 0.22, 520, 6, 0.07); knock(130, 0.22, 440, 6, 0.08); tone(185, 10, 0.22, 0.05, { a: 0.004, lp: 900 }); },
   };
 })();
 
@@ -813,7 +881,7 @@ function updateContextMeter(hintText = null) {
   }
   if (btnCompact) {
     const activeModel = snap ? modelById(snap.activeModelId) : null;
-    const llmReady = snap?.isRunning && activeModel?.category === "llm";
+    const llmReady = (snap?.isRunning && activeModel?.category === "llm") || !!window.apiTarget;
     btnCompact.disabled = isCompacting || !llmReady || !!snap?.isChatStreaming || chatHistory.length < 2;
     btnCompact.classList.toggle("pulse-warn", pct >= 70 && !btnCompact.disabled);
   }
@@ -972,6 +1040,37 @@ function errText(e) {
   return t.replace(/^Error:\s*/, "").replace(/^err:/, "").trim() || "errore sconosciuto";
 }
 
+// Notices sit in the content column: right edge on the open tab's content, just under the top bar
+function placeToastHost() {
+  const host = $("toastHost");
+  if (!host) return;
+  if (window.innerWidth <= 600) { host.style.right = ""; host.style.top = ""; return; }
+  const panel = document.querySelector(".tab-panel.active");
+  if (!panel) return;
+  const vis = (e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.top < window.innerHeight; };
+  const bar = document.querySelector(".topbar");
+  let floor = (bar ? bar.getBoundingClientRect().bottom : 56) - 12; // the top bar has inner padding: tiles may start a bit above its box
+  let right = 0, top = Infinity;
+  const col = panel.querySelector(".composer-card"); // chat: the message column, under the chat header
+  if (col && vis(col)) {
+    right = col.getBoundingClientRect().right;
+    const head = panel.querySelector(".chat-header");
+    if (head && vis(head)) floor = head.getBoundingClientRect().bottom + 8;
+    top = floor;
+  } else {
+    for (const c of panel.children) {
+      if (!vis(c)) continue;
+      const b = c.getBoundingClientRect();
+      right = Math.max(right, b.right);
+      top = Math.min(top, b.top);
+    }
+  }
+  if (!right) right = window.innerWidth - 12;
+  host.style.right = `${Math.max(12, Math.round(window.innerWidth - right))}px`;
+  host.style.top = `${Math.round(Math.max(floor, Math.min(top, floor + 40)))}px`;
+}
+window.addEventListener("resize", () => placeToastHost());
+
 function notify(message, level = "error", ms = null) {
   const icon = { error: "⚠", warn: "⚠", info: "ℹ", ok: "✓" }[level] || "ℹ";
   appendLogLine(`${icon} ${message}`);
@@ -982,6 +1081,7 @@ function notify(message, level = "error", ms = null) {
     host.className = "toast-host";
     document.body.appendChild(host);
   }
+  placeToastHost();
   // the same message twice in a row only refreshes the existing toast
   const last = host.lastElementChild;
   if (last && last.dataset.msg === message) {
@@ -1062,6 +1162,16 @@ function renderSnapshot(s) {
   const badge = $("statusBadge");
   badge.textContent = prettyStatus(s.badgeText);
   badge.className = `badge ${s.badgeStyle}`;
+  // the whole status tile changes colour when the server is ready, so it is noticed at a glance
+  const stCard = badge.closest(".status-card, .card");
+  if (stCard) {
+    const ready = String(s.badgeStyle).toLowerCase() === "running";
+    if (ready && !stCard.classList.contains("is-ready") && stCard.dataset.wasReady === "0") stCard.classList.add("just-ready");
+    stCard.classList.toggle("is-ready", ready);
+    stCard.classList.toggle("is-warn", String(s.badgeStyle).toLowerCase() === "warn");
+    stCard.dataset.wasReady = ready ? "1" : "0";
+    if (ready) setTimeout(() => stCard.classList.remove("just-ready"), 1600);
+  }
   $("usageText").textContent = s.usageSummary || "N/D";
 
   // Session row
@@ -1177,25 +1287,36 @@ function renderSnapshot(s) {
   const eta = m.genEtaSec != null ? ` · ETA ${m.genEtaSec}s` : "";
   $("mGenText").textContent = m.genActive ? `${m.genStage || "Generazione"} ${m.genPct}%${eta}` : (m.genStage || "In attesa");
   $("mGenBar").style.width = m.genActive ? `${Math.min(100, m.genPct)}%` : "0%";
+  // resource bars take a colour from how full they are: calm, then amber from 70%, red from 90%
+  for (const id of ["mVramBar", "mGpuBar", "mCpuBar", "mRamBar", "mIoBar", "mSsdBar"]) {
+    const b = $(id);
+    if (!b) continue;
+    const p = parseFloat(b.style.width) || 0;
+    b.dataset.level = p >= 90 ? "hot" : p >= 70 ? "warm" : p > 0 ? "ok" : "";
+  }
 
   // Chat tab state
   const activeModel = modelById(s.activeModelId);
   const cs = chatSnap() || s;
   const chatModel = modelById(cs.activeModelId);
-  const llmReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
-  $("chatModelInfo").textContent = llmReady
-    ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
-    : "Nessun LLM attivo (avvialo in Server GPU)";
+  const gpuReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
+  const api = window.apiTarget; // a model from an API provider chosen in the chat (providers.js)
+  const llmReady = gpuReady || !!api;
+  const infoTxt = api ? `${api.model} · ${api.provider} (API)`
+    : gpuReady ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
+    : "Nessun LLM attivo (avvialo in Server GPU o scegli un modello API)";
+  if ($("chatModelTxt")) $("chatModelTxt").textContent = infoTxt; else $("chatModelInfo").textContent = infoTxt;
   updateSendButton(llmReady);
 
   syncEffort(s.reasoningEffort);
+  refreshEffortLevels(cs, llmReady);
   updateContextMeter();
 }
 
 function updateSendButton(llmReadyArg) {
   const s = chatSnap() || {};
   const am = modelById(s.activeModelId);
-  const llmReady = llmReadyArg ?? (s.isRunning && am && am.category === "llm" && !!s.activeUrl);
+  const llmReady = llmReadyArg ?? ((s.isRunning && am && am.category === "llm" && !!s.activeUrl) || !!window.apiTarget);
   const sendBtn = $("btnSendChat");
   if (!sendBtn) return;
   const typed = !!($("chatInput")?.value || "").trim();
@@ -2022,10 +2143,14 @@ const TOOL_ICONS = {
   net: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
   approval: '<path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
   browser: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
   video: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
   agent: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   memory: '<path d="M12 2a7 7 0 0 0-4 12.7V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.3A7 7 0 0 0 12 2z"/><path d="M9 22h6"/>',
+  compact: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
+  verify: '<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
+  plan: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
 };
 
 function renderDiffLinesHtml(text) {
@@ -2039,10 +2164,14 @@ function renderDiffLinesHtml(text) {
 }
 
 // "Ha lavorato per 18 s · 2 ricerche · 3 pagine · 1 file"
+// prompt reading is technical: it only shows in the live line, never as a step
+function isPrefillStep(st) {
+  return !!st && st.kind === "read" && (String(st.id || "").startsWith("prefill") || /^(Prompt letto|Lettura del prompt|Il modello sta ancora leggendo)/.test(st.label || ""));
+}
 function activitySummary(msg) {
-  const steps = msg.toolSteps || [];
+  const steps = (msg.toolSteps || []).filter((st) => !isPrefillStep(st) && st.kind !== "todo");
   const secs = msg.workMs ? Math.max(1, Math.round(msg.workMs / 1000)) : null;
-  const dur = secs == null ? "" : secs < 60 ? ` per ${secs} s` : ` per ${Math.floor(secs / 60)} min ${secs % 60} s`;
+  const dur = secs == null ? "" : secs < 60 ? ` ${secs} s` : ` ${Math.floor(secs / 60)} min ${secs % 60} s`;
   if (!steps.length) return `Ha ragionato${dur}`;
   const n = (kinds) => steps.filter((st) => kinds.includes(st.kind)).length;
   const parts = [];
@@ -2050,8 +2179,11 @@ function activitySummary(msg) {
   if (n(["search"])) parts.push(plural(n(["search"]), "ricerca", "ricerche"));
   if (n(["fetch"])) parts.push(plural(n(["fetch"]), "pagina aperta", "pagine aperte"));
   if (n(["read", "fs", "zip"])) parts.push(plural(n(["read", "fs", "zip"]), "file letto", "file letti"));
-  if (n(["write", "edit"])) parts.push(plural(n(["write", "edit"]), "file modificato", "file modificati"));
+  if (n(["write", "edit"])) parts.push(plural(n(["write", "edit"]), "file scritto", "file scritti"));
   if (n(["shell"])) parts.push(plural(n(["shell"]), "comando", "comandi"));
+  if (n(["agent"])) parts.push(plural(n(["agent"]), "sotto-agente", "sotto-agenti"));
+  if (n(["image", "video"])) parts.push(plural(n(["image", "video"]), "immagine", "immagini"));
+  if (n(["verify"]) && n(["read", "fs", "shell"])) parts.push("controllato");
   return `Ha lavorato${dur}${parts.length ? " · " + parts.join(" · ") : ""}`;
 }
 
@@ -2189,21 +2321,67 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
   const steps = msg.toolSteps || [];
   const tl = timelineOf(msg);
   const working = !!msg.isStreaming;
+  const collapsed = msg.timelineCollapsed !== false; // a finished answer shows its work in one line
   if (tl.length && !working && steps.length) {
     const sum = document.createElement("button");
-    sum.className = "activity-summary" + (msg.timelineCollapsed ? " collapsed" : "");
+    sum.className = "activity-summary" + (collapsed ? " collapsed" : "");
     sum.innerHTML = `<span>${escapeHtml(activitySummary(msg))}</span><span class="activity-chev">›</span>`;
     sum.addEventListener("click", () => {
-      msg.timelineCollapsed = !msg.timelineCollapsed;
+      msg.timelineCollapsed = !collapsed;
       patchOrRender(msg, host, idx, assistantLabel);
     });
     el.appendChild(sum);
   }
-  if (tl.length && !(msg.timelineCollapsed && !working)) {
+  if (tl.length && !(collapsed && !working)) {
     const wrap = document.createElement("div");
-    wrap.className = "work-timeline";
+    wrap.className = "work-timeline" + (working ? " live" : "");
     if (!msg.openThinks) msg.openThinks = {};
-    tl.forEach((item, i) => {
+    // what is drawn: no prompt-reading steps; while working only the latest thought and the last 4 steps
+    const stepOf = (item) => item.t === "step" ? steps.find((x) => x.id === item.id) : null;
+    let shown = tl.map((item, i) => ({ item, i })).filter(({ item }) => {
+      const st = stepOf(item);
+      if (item.t === "step" && (!st || isPrefillStep(st))) return false;
+      if (item.t === "step" && st.kind === "todo" && working) return false; // pinned above the composer instead
+      return true;
+    });
+    if (working) {
+      const lastThink = shown.map((x) => x.item.t).lastIndexOf("think");
+      shown = shown.filter((x, k) => x.item.t !== "think" || k === lastThink);
+      const stepIdx = shown.map((x, k) => (x.item.t === "step" && stepOf(x.item).kind !== "approval" ? k : -1)).filter((k) => k >= 0);
+      const hide = new Set(stepIdx.slice(0, Math.max(0, stepIdx.length - 4)));
+      if (hide.size) {
+        const more = document.createElement("div");
+        more.className = "work-more";
+        more.textContent = hide.size === 1 ? "1 passo precedente" : `${hide.size} passi precedenti`;
+        wrap.appendChild(more);
+      }
+      shown = shown.filter((_, k) => !hide.has(k));
+    }
+    // consecutive finished steps of the same kind become one row ("Salvati 3 file: a · b · c")
+    const GROUP = { write: ["Salvati {0} file", "file"], edit: ["Modificati {0} file", "file"], read: ["Letti {0} file", "file"], fs: ["Esplorate {0} cartelle", "dir"], fetch: ["Aperte {0} pagine", "page"], search: ["{0} ricerche", "q"] };
+    const groups = [];
+    for (const x of shown) {
+      const st = stepOf(x.item);
+      const prev = groups[groups.length - 1];
+      if (st && st.done && GROUP[st.kind] && prev && prev.kind === st.kind && prev.items.every((y) => stepOf(y.item).done)) prev.items.push(x);
+      else groups.push({ kind: st && GROUP[st.kind] ? st.kind : null, items: [x] });
+    }
+    const shortName = (label) => { const t = String(label || "").replace(/^[^:]*:\s*/, ""); return t.split("/").filter(Boolean).pop() || t; };
+    const flat = [];
+    for (const g of groups) {
+      if (g.items.length < 2) { flat.push(g.items[0]); continue; }
+      const sts = g.items.map((y) => stepOf(y.item));
+      const names = sts.map((st) => shortName(st.label));
+      const det = document.createElement("details");
+      det.className = "tool-step tool-group done";
+      const icon = `<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS[g.kind] || TOOL_ICONS.shell}</svg>`;
+      const list = names.length > 4 ? names.slice(0, 4).join(" · ") + ` · +${names.length - 4}` : names.join(" · ");
+      det.innerHTML = `<summary>${icon}<span>${escapeHtml(GROUP[g.kind][0].replace("{0}", sts.length))}</span><span class="tool-group-names">${escapeHtml(list)}</span></summary>` +
+        `<div class="tool-group-body">${sts.map((st) => `<div class="tool-group-item">${escapeHtml(st.label)}</div>`).join("")}</div>`;
+      flat.push({ node: det });
+    }
+    flat.forEach(({ item, i, node }) => {
+      if (node) { wrap.appendChild(node); return; }
       const isLast = i === tl.length - 1;
       if (item.t === "think") {
         const det = document.createElement("details");
@@ -2224,9 +2402,8 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
         if (!st) return;
         if (st.kind === "todo") {
           // the plan is shown once, at its latest state, where it was first written
-          if (tl.findIndex((x) => x.t === "step" && x.id === "todo") !== i) return;
           const card = document.createElement("div");
-          card.className = "todo-card";
+          card.className = working ? "todo-card" : "todo-card stopped";
           card.innerHTML = todoHtml(parseTodo(st));
           wrap.appendChild(card);
           return;
@@ -2248,7 +2425,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
           return;
         }
         const row = document.createElement("details");
-        row.className = `tool-step tool-step-card ${st.done ? "done" : "running"}`;
+        row.className = `tool-step tool-row ${st.done ? "done" : "running"}`;
         const icon = `<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS[st.kind] || TOOL_ICONS.shell}</svg>`;
         const detClipped = st.detail && st.detail.length > 6000 ? st.detail.slice(0, 6000) + `\n… (${Math.round(st.detail.length / 1000)}k caratteri, mostrati i primi 6k)` : st.detail;
         const detHtml = detClipped
@@ -2256,7 +2433,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
             ? `<div class="tool-detail-wrap"><pre class="tool-detail-pre diff-pre">${renderDiffLinesHtml(detClipped)}</pre></div>`
             : `<div class="tool-detail-wrap"><pre class="tool-detail-pre">${escapeHtml(detClipped)}</pre></div>`)
           : "";
-        row.innerHTML = `<summary><span class="tool-dot"></span>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span></summary>` + detHtml;
+        row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         if ((st.kind === "write" || st.kind === "edit") && st.done) refreshUndoBtn();
         if ((st.kind === "image" || st.kind === "video") && st.done) {
           row.open = true;
@@ -2283,11 +2460,16 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
   // live status while nothing is being written yet
   if (working && !msg.content) {
     const last = tl[tl.length - 1];
-    if (!last || last.t !== "think") {
-      const running = [...steps].reverse().find((st) => !st.done);
+    // a running step is already on screen as its own live row: no second line saying the same
+    const runningShown = steps.some((st) => !st.done && st.kind !== "approval" && !isPrefillStep(st));
+    if ((!last || last.t !== "think") && !runningShown) {
+      const running = [...steps].reverse().find((st) => !st.done && st.kind !== "approval");
+      const todo = steps.find((st) => st.kind === "todo");
+      const items = todo ? parseTodo(todo) : [];
+      const prog = items.length ? ` · ${items.filter((x) => x.status === "completed").length}/${items.length}` : "";
       const live = document.createElement("div");
       live.className = "activity-live live-line";
-      live.textContent = running ? "Sto lavorando…" : "Sto pensando…";
+      live.textContent = (running ? `${String(running.label).replace(/…$/, "")}…` : "Sto pensando…") + prog;
       el.appendChild(live);
     }
   }
@@ -2306,6 +2488,12 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
     (last || mdDiv).appendChild(dot);
   }
   el.appendChild(mdDiv);
+  if (!working && msg.statusNote && !msg.content) {
+    const note = document.createElement("div");
+    note.className = "msg-note";
+    note.textContent = msg.statusNote;
+    el.appendChild(note);
+  }
 
   // Sources: one compact row at the end ("Fonti"), expandable into the full list
   if (msg.sources && msg.sources.length > 0 && !working) {
@@ -2674,7 +2862,16 @@ function switchToTab(tabName) {
   }
 }
 
-async function loadEmbeddedDsh(forceRestart) {
+// One launch at a time: re-entering the tab (or pressing Riavvia) while DeepSeek Harness is still starting
+// must not start a second launch, which would kill the first one and report a false "non ha risposto".
+let dshLaunching = null;
+function loadEmbeddedDsh(forceRestart) {
+  if (dshLaunching) return dshLaunching;
+  dshLaunching = runEmbeddedDsh(forceRestart).finally(() => { dshLaunching = null; });
+  return dshLaunching;
+}
+
+async function runEmbeddedDsh(forceRestart) {
   $("dshLoading").style.display = "block";
   $("dshFrame").style.display = "none";
   $("dshStatus").textContent = forceRestart
@@ -2925,8 +3122,8 @@ async function sendChat() {
     return;
   }
   const activeLlm = snap ? modelById(snap.activeModelId) : null;
-  if (!(snap?.isRunning && activeLlm?.category === "llm" && snap?.activeUrl)) {
-    updateContextMeter("⚠ Nessun LLM attivo: avvialo nella tab Server GPU (il messaggio resta nella casella).");
+  if (!(snap?.isRunning && activeLlm?.category === "llm" && snap?.activeUrl) && !window.apiTarget) {
+    updateContextMeter("⚠ Nessun LLM attivo: avvialo nella tab Server GPU o scegli un modello API (il messaggio resta nella casella).");
     SoundFX.error();
     return;
   }
@@ -3064,6 +3261,9 @@ async function init() {
     if (d.done) {
       cancelPendingStreamFrame();
       msg.isStreaming = false;
+      // nothing keeps spinning once the answer is over (stopped, failed or finished)
+      for (const st of msg.toolSteps || []) if (!st.done && st.kind !== "approval") st.done = true;
+      if (!d.error && !(msg.content || "").trim() && !(msg.timeline || []).some((x) => x.t === "note")) msg.statusNote = "Fermata prima della risposta: premi Rigenera per riprovare.";
       if (Array.isArray(msg.versions)) {
         const vi = typeof msg.versionIdx === "number" ? msg.versionIdx : msg.versions.length;
         msg.versions[vi] = snapshotAssistantVersion(msg);
@@ -3100,10 +3300,7 @@ async function init() {
   syncPermUi();
   setupDropdown("focusBtn", "focusMenu");
   document.querySelectorAll("#focusMenu .dd-item[data-focus]").forEach((c) => c.addEventListener("click", () => {
-    searchFocus = c.dataset.focus;
-    localStorage.setItem("searchFocus", searchFocus);
-    syncSearchModeUi();
-    closeDropdown();
+    toggleSearchFocus(c.dataset.focus);
     SoundFX.click();
   }));
   $("btnDeepResearch")?.addEventListener("click", () => {

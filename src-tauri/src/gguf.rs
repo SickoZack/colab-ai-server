@@ -217,7 +217,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return Ok(v.clone());
     }
-    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("expertCount").is_some()) {
+    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("expertCount").is_some() && v.get("tensorCount").is_some()) {
         CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
         return Ok(v.clone());
     }
@@ -227,9 +227,11 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     let mut tok_embd = 0u64; // llama.cpp always keeps the input token embeddings in RAM
     let mut experts = 0u64; // MoE expert weights (the part --n-cpu-moe can move to the CPU)
     let mut moe_layers = std::collections::HashSet::new();
+    let mut tensor_count = 0usize;
     for (i, f) in files.iter().enumerate() {
         let (h, total, arch) = fetch_header(repo, f, token).await?;
         weights += total;
+        tensor_count += h.tensors.len();
         let mut t: Vec<(&String, u64)> = h.tensors.iter().map(|(n, o)| (n, *o)).collect();
         t.sort_by_key(|x| x.1);
         for (j, (name, off)) in t.iter().enumerate() {
@@ -294,7 +296,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
         "trainCtx": g("context_length").unwrap_or(32768.0),
         "weightsGiB": weights as f64 / gib, "cpuGiB": offload as f64 / gib, "tokEmbdGiB": tok_embd as f64 / gib,
         "expertsGiB": experts as f64 / gib, "moeLayers": moe_layers.len(), "attnLayers": attn_layers, "idxBytes": idx_bytes,
-        "expertCount": expert_count, "expertUsed": expert_used,
+        "expertCount": expert_count, "expertUsed": expert_used, "tensorCount": tensor_count,
     });
     disk_cache_put(&format!("a:{key}"), &out);
     CACHE.get_or_init(Default::default).lock().unwrap().insert(key, out.clone());
@@ -380,61 +382,182 @@ pub async fn model_quants(model_id: String, ctrl: State<'_, Arc<AppController>>)
 
 /// VRAM facts for `model_id` on a GPU with `vram_mb`. `quant` forces a version; otherwise the one the launcher
 /// would pick for that GPU.
+/// Engram (Qwen4's per-layer token embeddings, `per_layer_token_embd`): llama.cpp keeps it in the machine RAM
+/// (`-ot per_layer_token_embd=CPU`), so it does not count on the GPU. Measured on one version (`reference`),
+/// estimated for the others: it does not grow as fast as the file (measured on Qwen4-35B-A3B Uncensored:
+/// 10.7 GB in IQ2_XXS and IQ3_S, 13.1 in Q4_K_M, 20.3 in Q6_K), so the estimate stays on the low side
+/// (more on the GPU than real, never an out-of-memory).
+pub fn engram_estimates(quants: &[hub::Quant], reference: &hub::Quant, ref_engram_gib: f64) -> HashMap<String, f64> {
+    let gib = 1024f64.powi(3);
+    let ref_size = reference.size.max(1) as f64 / gib;
+    let frac = (ref_engram_gib / ref_size).min(0.9) * 0.72;
+    quants
+        .iter()
+        .map(|q| {
+            let size = q.size as f64 / gib;
+            let e = if q.name == reference.name {
+                ref_engram_gib
+            } else if size <= ref_size {
+                ref_engram_gib * size / ref_size
+            } else {
+                ref_engram_gib.max(size * frac)
+            };
+            (q.name.clone(), e.min(size * 0.9))
+        })
+        .collect()
+}
+
+/// The versions with what stays on the GPU: file size minus the Engram that goes to the RAM.
+pub fn engram_less(quants: &[hub::Quant], engram: &HashMap<String, f64>) -> Vec<hub::Quant> {
+    let gib = 1024f64.powi(3);
+    quants
+        .iter()
+        .map(|q| hub::Quant { size: q.size.saturating_sub((engram.get(&q.name).copied().unwrap_or(0.0) * gib) as u64), ..q.clone() })
+        .collect()
+}
+
+/// What the start needs to know about a downloaded model on `gpu`: the engine of "Automatico" and the Engram of
+/// each version (empty when the model has none). None for the built-in models or when the model can't be read.
+pub struct StartFacts {
+    pub auto_engine: &'static str,
+    pub engram: HashMap<String, f64>,
+    pub gpu_quants: Vec<hub::Quant>,
+}
+
+pub async fn start_facts(data_dir: &std::path::Path, model_id: &str, gpu: &str, token: &str) -> Option<StartFacts> {
+    let _ = CACHE_FILE.set(data_dir.join("gguf_cache.json"));
+    let (repo, quants, builtin) = quants_for(model_id, token).await.ok()?;
+    if builtin {
+        return None;
+    }
+    let reference = hub::pick_quant(&quants, 15.0).or_else(|| quants.iter().filter(|x| x.size > 0).min_by_key(|x| x.size))?.clone();
+    let v = analyse(&repo, &reference.files, token).await.ok()?;
+    let moe = v["expertCount"].as_f64().unwrap_or(0.0) > 0.0 && v["moeLayers"].as_u64().unwrap_or(0) > 0;
+    let cpu = v["cpuGiB"].as_f64().unwrap_or(0.0);
+    let engram = if cpu > 0.05 { engram_estimates(&quants, &reference, cpu) } else { HashMap::new() };
+    let gpu_quants = engram_less(&quants, &engram);
+    let vram = hub::GPUS.iter().find(|g| g.0.eq_ignore_ascii_case(gpu)).map(|g| g.1).unwrap_or(15.0);
+    let auto_engine = hub::auto_engine(&quants, &gpu_quants, vram, hub::host_ram_gib(gpu), moe, v["arch"].as_str().unwrap_or(""));
+    Some(StartFacts { auto_engine, engram, gpu_quants })
+}
+
+/// The engine "Automatico" uses at the start of a downloaded model on `gpu` ("gpu" | "ram" | "freetoken"; None for
+/// the built-in models, which keep their tuned start, or when the model can't be read).
+pub async fn auto_engine_for(data_dir: &std::path::Path, model_id: &str, gpu: &str, token: &str) -> Option<&'static str> {
+    start_facts(data_dir, model_id, gpu, token).await.map(|f| f.auto_engine)
+}
+
 #[tauri::command]
-pub async fn model_arch(model_id: String, vram_mb: u64, quant: Option<String>, use_ram: Option<bool>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn model_arch(
+    model_id: String,
+    vram_mb: u64,
+    quant: Option<String>,
+    use_ram: Option<bool>,
+    freetoken: Option<bool>,
+    engine: Option<String>,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<Value, String> {
     let _ = CACHE_FILE.set(ctrl.data_dir.join("gguf_cache.json"));
     let token = ctrl.auth.get_hf_token().await;
-    let (repo, quants, builtin) = quants_for(&model_id, &token).await?;
-    let wanted = quant.filter(|q| !q.is_empty());
-    let q = match &wanted {
-        Some(n) => quants.iter().find(|x| &x.name == n),
-        None if builtin => {
-            let pat = builtin_default_file(&model_id, vram_mb);
+    // "gpu" | "ram" | "freetoken" chosen in the settings; "" / "auto" = Automatico (older apps send the two flags)
+    let asked = match engine.as_deref().unwrap_or("") {
+        "gpu" => "gpu",
+        "ram" => "ram",
+        "freetoken" => "freetoken",
+        _ if freetoken.unwrap_or(false) => "freetoken",
+        _ if use_ram.unwrap_or(false) => "ram",
+        _ => "",
+    };
+    let vram = vram_mb as f64 / 1024.0;
+    let gpu = hub::GPUS.iter().min_by(|x, y| (x.1 - vram).abs().total_cmp(&(y.1 - vram).abs())).map(|g| g.0).unwrap_or("T4");
+    let mut tries = 0;
+    let (q, mut v, reference, builtin, eng) = loop {
+        let (repo, quants, builtin) = quants_for(&model_id, &token).await?;
+        let wanted = quant.clone().filter(|q| !q.is_empty());
+        // The structure is the same in every version: read ONE header (smallest version, cached on disk) and scale the
+        // weight figures to the requested version from its file size.
+        let reference = if builtin {
+            let pat = builtin_default_file(&model_id, 15360);
             quants.iter().find(|x| x.files.iter().any(|f| f.contains(pat)))
+        } else {
+            hub::pick_quant(&quants, 15.0)
         }
-        None if use_ram.unwrap_or(false) => {
-            // "use the RAM too": the biggest version that fits GPU + machine RAM (host RAM of that GPU's VM)
-            let vram = vram_mb as f64 / 1024.0;
-            let gpu = hub::GPUS.iter().min_by(|x, y| (x.1 - vram).abs().total_cmp(&(y.1 - vram).abs())).map(|g| g.0).unwrap_or("T4");
-            hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu))
+        .or_else(|| quants.iter().filter(|x| x.size > 0).min_by_key(|x| x.size))
+        .ok_or("Nessuna versione disponibile.")?
+        .clone();
+        let v = analyse(&repo, &reference.files, &token).await?;
+        // Automatico: the built-in models keep their tuned start; a downloaded one gets the fastest engine that fits
+        let moe = v["expertCount"].as_f64().unwrap_or(0.0) > 0.0 && v["moeLayers"].as_u64().unwrap_or(0) > 0;
+        // a downloaded model with Engram gets it in RAM like the built-in Qwen4: only the rest counts on the GPU
+        let ref_engram = if builtin { 0.0 } else { v["cpuGiB"].as_f64().unwrap_or(0.0) };
+        let engram = if ref_engram > 0.05 { engram_estimates(&quants, &reference, ref_engram) } else { HashMap::new() };
+        let gpu_quants = engram_less(&quants, &engram);
+        let by_name = |x: &hub::Quant| quants.iter().find(|o| o.name == x.name);
+        let eng = if !asked.is_empty() {
+            asked
+        } else if builtin {
+            "gpu"
+        } else {
+            hub::auto_engine(&quants, &gpu_quants, vram, hub::host_ram_gib(gpu), moe, v["arch"].as_str().unwrap_or(""))
+        };
+        let q = match &wanted {
+            Some(n) => quants.iter().find(|x| &x.name == n),
+            None if builtin => {
+                let pat = builtin_default_file(&model_id, vram_mb);
+                quants.iter().find(|x| x.files.iter().any(|f| f.contains(pat)))
+            }
+            // FreeToken: every expert must fit the machine RAM (host RAM of that GPU's VM); none fits → llama.cpp + RAM
+            None if eng == "freetoken" => hub::pick_quant_freetoken(&quants, vram, hub::host_ram_gib(gpu))
+                .or_else(|| hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu))),
+            // "GPU + RAM": the biggest version that fits GPU + machine RAM
+            None if eng == "ram" => hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu)),
+            None => hub::pick_quant(&gpu_quants, vram).and_then(by_name),
         }
-        None => hub::pick_quant(&quants, vram_mb as f64 / 1024.0),
-    }
-    .or_else(|| quants.iter().min_by_key(|q| q.size))
-    .ok_or("Nessuna versione disponibile.")?
-    .clone();
-    // The structure is the same in every version: read ONE header (smallest version, cached on disk) and scale the
-    // weight figures to the requested version from its file size.
-    let reference = if builtin {
-        let pat = builtin_default_file(&model_id, 15360);
-        quants.iter().find(|x| x.files.iter().any(|f| f.contains(pat)))
-    } else {
-        hub::pick_quant(&quants, 15.0)
-    }
-    .or_else(|| quants.iter().filter(|x| x.size > 0).min_by_key(|x| x.size))
-    .unwrap_or(&q)
-    .clone();
-    let mut v = analyse(&repo, &reference.files, &token).await?;
+        .or_else(|| quants.iter().min_by_key(|q| q.size))
+        .ok_or("Nessuna versione disponibile.")?
+        .clone();
+        // A version that is not a whole model (a patch, a piece of a file, partial weights): no architecture in the
+        // header or far too few tensors. A downloaded model loses that version (so neither this sheet nor the start
+        // picks it) and the pick is done again; saying so beats a made-up 32k context and a wrong fit estimate.
+        let mut bad = incomplete_reason(&v).map(|w| (reference.name.clone(), w));
+        let mut q_engram = ref_engram;
+        if bad.is_none() && !builtin && q.name != reference.name {
+            let vq = analyse(&repo, &q.files, &token).await?;
+            bad = incomplete_reason(&vq).map(|w| (q.name.clone(), w));
+            q_engram = vq["cpuGiB"].as_f64().unwrap_or(0.0);
+        }
+        if let Some((name, why)) = bad {
+            if !builtin && wanted.is_none() && tries < 8 && hub::drop_quant(&model_id, &name) {
+                tries += 1;
+                continue;
+            }
+            return Err(format!("la versione {name} non contiene un modello completo ({why}). Scegli un'altra versione o un altro repository."));
+        }
+        break (q, v, reference, builtin, (eng, q_engram));
+    };
+    let (eng, q_engram) = eng;
+    v["engine"] = json!(eng);
     let gib = 1024f64.powi(3);
     let cpu = v["cpuGiB"].as_f64().unwrap_or(0.0);
+    let engram_model = has_engram_offload(&model_id) || (!builtin && cpu > 0.05);
+    let q_cpu = if builtin { cpu } else { q_engram };
     let ref_w = v["weightsGiB"].as_f64().unwrap_or(reference.size as f64 / gib);
     let q_w = q.size as f64 / gib;
-    let scale = if ref_w - cpu > 0.01 { ((q_w - cpu) / (ref_w - cpu)).max(0.05) } else { 1.0 };
+    let scale = if ref_w - cpu > 0.01 { ((q_w - q_cpu) / (ref_w - cpu)).max(0.05) } else { 1.0 };
     v["weightsGiB"] = json!(q_w);
     for k in ["expertsGiB", "tokEmbdGiB"] {
         let x = v[k].as_f64().unwrap_or(0.0);
         v[k] = json!(x * scale);
     }
-    if !has_engram_offload(&model_id) {
-        v["cpuGiB"] = json!(0.0); // the Engram offload is only set up by the built-in Qwen4 launchers
-    }
+    // the Engram offload is set up for the built-in Qwen4 and for the downloaded models that have Engram
+    v["cpuGiB"] = json!(if engram_model { q_cpu } else { 0.0 });
     v["files"] = json!(q.files);
     if let Some((c, k, vv)) = builtin_auto(&model_id, vram_mb) {
         v["autoCtx"] = json!(c);
         v["autoK"] = json!(k);
         v["autoV"] = json!(vv);
     }
-    v["engram"] = json!(has_engram_offload(&model_id));
+    v["engram"] = json!(engram_model);
     v["version"] = json!(q.name);
     v["builtin"] = json!(builtin);
     // Hardware-aware speed & fit estimate (inspired by llmfit / gguf-parser-go / quantprobe, MIT)
@@ -445,6 +568,19 @@ pub async fn model_arch(model_id: String, vram_mb: u64, quant: Option<String>, u
     v["fitLabel"] = json!(fit_info.label);
     v["activeGiB"] = json!(fit_info.active_gib);
     Ok(v)
+}
+
+/// Why a version is not a whole model, if it isn't (no architecture, or far fewer tensors than its layers need).
+fn incomplete_reason(v: &Value) -> Option<String> {
+    if v["arch"].as_str().unwrap_or("").is_empty() {
+        return Some("l'architettura non si legge: forse è una patch o un pezzo di file".into());
+    }
+    let layers = v["layers"].as_f64().unwrap_or(0.0);
+    let tensors = v["tensorCount"].as_f64().unwrap_or(f64::MAX);
+    if layers > 0.0 && tensors < layers * 4.0 {
+        return Some(format!("ha solo {} parti su almeno {}: sono pesi parziali da completare a mano", tensors as u64, (layers * 4.0) as u64));
+    }
+    None
 }
 
 pub struct FitEstimate {
@@ -597,4 +733,62 @@ mod tests {
             }
         }
     }
+
+#[cfg(test)]
+mod patch_live {
+    /// Rete: cargo test huihui_patch_repo -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn huihui_patch_repo() {
+        let repo = "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF";
+        let (_, quants, _) = crate::hub::inspect(repo, "").await.unwrap();
+        for q in &quants {
+            let v = super::analyse(repo, &q.files, "").await.unwrap();
+            println!("{:<14} {:>7.1} GB  parti={:<5} -> {:?}", q.name, q.size as f64 / 1073741824.0, v["tensorCount"], super::incomplete_reason(&v));
+        }
+    }
+
+    /// cargo test facts_for_user_model -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn facts_for_user_model() {
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/com.colabaiserver.rust");
+        crate::hub::init(&dir);
+        let id = "custom_atomicchat_qwen4_35b_a3b_uncensored_gguf";
+        let (repo, quants, _) = super::quants_for(id, "").await.unwrap();
+        for q in &quants { println!("versione {} {:.1} GB", q.name, q.size as f64 / 1073741824.0); }
+        let r = crate::hub::pick_quant(&quants, 15.0).or_else(|| quants.iter().min_by_key(|x| x.size)).unwrap();
+        let v = super::analyse(&repo, &r.files, "").await.unwrap();
+        let moe = v["expertCount"].as_f64().unwrap_or(0.0) > 0.0 && v["moeLayers"].as_u64().unwrap_or(0) > 0;
+        println!("riferimento {}: pesi {:.1} GB, cpuGiB(Engram) {:.2}, tokEmbd {:.2}, esperti {:.1}", r.name, v["weightsGiB"].as_f64().unwrap_or(0.0), v["cpuGiB"].as_f64().unwrap_or(0.0), v["tokEmbdGiB"].as_f64().unwrap_or(0.0), v["expertsGiB"].as_f64().unwrap_or(0.0));
+        for name in ["IQ3_S", "Q4_K_M", "Q6_K"] {
+            if let Some(x) = quants.iter().find(|q| q.name == name) {
+                let a = super::analyse(&repo, &x.files, "").await.unwrap();
+                println!("{name}: file {:.1} GB, Engram {:.2} GB", x.size as f64 / 1073741824.0, a["cpuGiB"].as_f64().unwrap_or(0.0));
+            }
+        }
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/com.colabaiserver.rust");
+        for g in ["T4", "L4", "A100"] {
+            let f = super::start_facts(&home, id, g, "").await.unwrap();
+            let gq = crate::hub::pick_quant(&f.gpu_quants, crate::hub::GPUS.iter().find(|x| x.0 == g).unwrap().1).map(|q| q.name.clone());
+            println!("avvio su {g}: motore {} · versione solo GPU {:?} · Engram stimato {:?}", f.auto_engine, gq, gq.as_ref().and_then(|n| f.engram.get(n)));
+        }
+        for (g, vr) in crate::hub::GPUS {
+            println!("Automatico su {g}: {} (arch {}, MoE {moe})", crate::hub::auto_engine(&quants, &quants, *vr, crate::hub::host_ram_gib(g), moe, v["arch"].as_str().unwrap_or("")), v["arch"]);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn normal_models_stay() {
+        for repo in ["unsloth/Qwen3-0.6B-GGUF", "unsloth/gpt-oss-20b-GGUF"] {
+            let (_, quants, _) = crate::hub::inspect(repo, "").await.unwrap();
+            let q = quants.iter().min_by_key(|q| q.size).unwrap();
+            let v = super::analyse(repo, &q.files, "").await.unwrap();
+            println!("{repo} {} parti={} -> {:?}", q.name, v["tensorCount"], super::incomplete_reason(&v));
+            assert!(super::incomplete_reason(&v).is_none());
+        }
+    }
+}
+
 }

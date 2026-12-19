@@ -1,15 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#DE825F"/>
-      <stop offset="1" stop-color="#C4613F"/>
-    </linearGradient>
-  </defs>
-  <!-- squircle -->
-  <path fill="url(#bg)" d="M512 40c330 0 472 142 472 472S842 984 512 984 40 842 40 512 182 40 512 40z"/>
-  <!-- open orbit: the GPU you rent, always running -->
-  <path d="M702 330A250 250 0 1 0 762 512" fill="none" stroke="#FBF6EF" stroke-width="74" stroke-linecap="round"/>
-  <!-- spark: the model thinking -->
-  <path fill="#FBF6EF" d="M748 178c10 62 38 90 100 100-62 10-90 38-100 100-10-62-38-90-100-100 62-10 90-38 100-100z"/>
-  <circle cx="512" cy="512" r="70" fill="#FBF6EF"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><!-- Daemon "Ombra" icon --><defs><filter id="ink"><feTurbulence type="fractalNoise" baseFrequency=".05" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="2.2"/></filter><clipPath id="r"><rect width="100" height="100" rx="22"/></clipPath></defs><g clip-path="url(#r)"><rect width="100" height="100" fill="#eef2f1"/><g filter="url(#ink)"><path d="M36 78 C26 82 20 90 18 100 L82 100 C80 90 74 82 64 78 Z" fill="#120f10"/><path d="M30 58 C28 49 30 41 34 35 L28 27 L38 30 L37 19 L45 27 L48 13 L53 26 L59 15 L60 28 L68 21 L66 32 L74 29 L68 38 C72 44 72 52 70 58 L82 49 L71 65 C67 75 58 81 50 81 C42 81 33 75 29 65 L18 49 Z" fill="#120f10"/><path d="M28 27 L22 24 M74 29 L80 25 M48 13 L47 7 M59 15 L62 9 M37 19 L33 14 M82 49 L88 47 M18 49 L12 47" stroke="#120f10" stroke-width="2.6" stroke-linecap="round" fill="none"/><path d="M35.5 48.5 L47.5 54.2 C44 58 38.5 56.5 35.5 48.5 Z M64.5 48.5 L52.5 54.2 C56 58 61.5 56.5 64.5 48.5 Z" fill="#fff"/><path d="M35 62 C41 76 59 76 65 62 C58 67 42 67 35 62 Z" fill="#fff"/><path d="M37.5 63.6 L40 68.5 L42.5 65 L45 70 L47.5 65.8 L50 70.6 L52.5 65.8 L55 70 L57.5 65 L60 68.5 L62.5 63.6 C55 66.6 45 66.6 37.5 63.6 Z" fill="#120f10"/></g></g></svg>

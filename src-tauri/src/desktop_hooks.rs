@@ -401,7 +401,8 @@ pub async fn launch_dsh_web() -> Result<String, String> {
             .map_err(|e| format!("Errore avvio dsh web: {e}"))?;
 
         let mut token_url = None;
-        for _ in 0..40 {
+        // up to ~20 s: a cold Node start on a busy PC can take longer than a few seconds
+        for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(log_path) {
                 if let Some(u) = extract_dsh_token_url(&text) {
                     if TcpStream::connect("127.0.0.1:3080").await.is_ok() {

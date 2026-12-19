@@ -647,6 +647,124 @@ def _build_checkpoint_workflow(
     return g
 
 
+_VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "diffusers_video")
+_AV_ARCHS = ("ltx2", "minimax_h3")  # video + audio in one latent
+_LTX2_DISTILLED_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+
+
+def _clip_loader_node(c_loader: str, c_name: str, c_l_name: str, c_type: str) -> dict:
+    if c_loader in ("DualCLIPLoader", "DualCLIPLoaderGGUF") and c_l_name:
+        return {"class_type": c_loader, "inputs": {"clip_name1": c_l_name, "clip_name2": c_name, "type": c_type}}
+    if c_loader == "CLIPLoaderGGUF" or c_name.lower().endswith(".gguf"):
+        # our node: also loads GGUF encoders made by stable-diffusion.cpp tools (no metadata)
+        return {"class_type": "CLIPLoaderGGUFAny", "inputs": {"clip_name": c_name, "type": c_type}}
+    return {"class_type": "CLIPLoader", "inputs": {"clip_name": c_name, "type": c_type}}
+
+
+def _unet_loader_node(u_loader: str, u_name: str, u_dtype: str) -> dict:
+    if u_loader == "UnetLoaderGGUF" or u_name.lower().endswith(".gguf"):
+        return {"class_type": "UnetLoaderGGUFAny", "inputs": {"unet_name": u_name}}
+    return {"class_type": "UNETLoader", "inputs": {"unet_name": u_name, "weight_dtype": u_dtype}}
+
+
+def _build_av_video_workflow(arch: str, prompt: str, negative_prompt: str, width: int, height: int, seed: int,
+                             cfg: float, steps: int, frames: int, image_name: str | None, opts: dict,
+                             sampler: str, scheduler: str, fps: int) -> dict:
+    """LTX-2.x and MiniMax H3: video and audio are generated together (graphs follow ComfyUI's official
+    templates, MIT, github.com/Comfy-Org/workflow_templates)."""
+    u_loader = str(CFG.get("unet_loader") or "UNETLoader")
+    u_name = str(CFG.get("unet_name") or CFG.get("checkpoint_name") or "")
+    u_dtype = str(CFG.get("unet_weight_dtype") or "default")
+    c_loader = str(CFG.get("clip_loader") or "")
+    c_name = str(CFG.get("clip_name") or "")
+    c_l_name = str(CFG.get("clip_l_name") or "")
+    v_name = str(CFG.get("vae_name") or "")
+    a_name = str(CFG.get("audio_vae_name") or "")
+    dflts = dict(CFG.get("defaults") or {})
+    g: dict = {}
+    if u_loader == "CheckpointLoaderSimple":
+        g["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": u_name}}
+        model_src, vae_src = ["1", 0], ["1", 2]
+    else:
+        g["1"] = _unet_loader_node(u_loader, u_name, u_dtype)
+        model_src, vae_src = ["1", 0], None
+    if v_name:
+        g["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": v_name}}
+        vae_src = ["3", 0]
+    if a_name:
+        g["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": a_name}}
+        avae_src = ["4", 0]
+    elif u_loader == "CheckpointLoaderSimple" and arch == "ltx2":
+        g["4"] = {"class_type": "LTXVAudioVAELoader", "inputs": {"ckpt_name": u_name}}
+        avae_src = ["4", 0]
+    else:
+        avae_src = None
+    if not c_name or vae_src is None:
+        raise gr.Error("Encoder di testo o VAE mancanti per questo modello: riavvialo dalla scheda Modelli.")
+    if u_loader == "CheckpointLoaderSimple" and arch == "ltx2":
+        g["2"] = {"class_type": "LTXAVTextEncoderLoader", "inputs": {"text_encoder": c_name, "ckpt_name": u_name, "device": "default"}}
+    else:
+        g["2"] = _clip_loader_node(c_loader, c_name, c_l_name, "minimax" if arch == "minimax_h3" else "ltxv")
+    clip_src = ["2", 0]
+    if _lora_ok(opts):
+        g["16"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_src, "lora_name": opts["lora"], "strength_model": float(opts.get("lora_strength", 1.0))}}
+        model_src = ["16", 0]
+    if image_name:
+        g["17"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+    g["11"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}}
+    g["12"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}}
+
+    if arch == "minimax_h3":
+        # 24 fps, 17k+5 frames (5, 22, 39 ... 124 = ~5 s)
+        n = max(5, min(362, int(frames)))
+        n += (5 - n % 17) % 17
+        i2v: dict = {"clip": clip_src, "vae": vae_src, "prompt": prompt, "width": int(width), "height": int(height), "length": int(n)}
+        if image_name:
+            i2v["first_frame"] = ["17", 0]
+        g["5"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": i2v}
+        g["14"] = {"class_type": "BasicGuider", "inputs": {"model": model_src, "conditioning": ["5", 0]}}
+        g["13"] = {"class_type": "BasicScheduler", "inputs": {"model": model_src, "scheduler": scheduler or "simple", "steps": int(steps), "denoise": 1.0}}
+        g["15"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["14", 0], "sampler": ["12", 0], "sigmas": ["13", 0], "latent_image": ["5", 1]}}
+        g["17d"] = {"class_type": "VAEDecode", "inputs": {"samples": ["15", 0], "vae": vae_src}}
+        video_in: dict = {"images": ["17d", 0], "fps": 24.0}
+        if avae_src:
+            g["18"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["15", 0], "vae": avae_src}}
+            video_in["audio"] = ["18", 0]
+    else:
+        # LTX-2.x: 8k+1 frames, one AV latent; distilled models use the official 8-sigma schedule
+        n = ((max(9, min(257, int(frames))) - 1) // 8) * 8 + 1
+        g["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": prompt}}
+        g["6"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": negative_prompt or "pc game, console game, video game, cartoon, childish, ugly"}}
+        g["7"] = {"class_type": "LTXVConditioning", "inputs": {"positive": ["5", 0], "negative": ["6", 0], "frame_rate": float(fps)}}
+        g["8"] = {"class_type": "EmptyLTXVLatentVideo", "inputs": {"width": int(width), "height": int(height), "length": int(n), "batch_size": 1}}
+        vlat = ["8", 0]
+        if image_name:
+            g["19"] = {"class_type": "ImageScale", "inputs": {"image": ["17", 0], "upscale_method": "lanczos", "width": int(width), "height": int(height), "crop": "center"}}
+            g["20"] = {"class_type": "LTXVPreprocess", "inputs": {"image": ["19", 0], "img_compression": 35}}
+            g["21"] = {"class_type": "LTXVImgToVideoInplace", "inputs": {"vae": vae_src, "image": ["20", 0], "latent": vlat, "strength": 1.0, "bypass": False}}
+            vlat = ["21", 0]
+        if avae_src is None:
+            raise gr.Error("VAE audio mancante per questo modello LTX-2: riavvialo dalla scheda Modelli.")
+        g["9"] = {"class_type": "LTXVEmptyLatentAudio", "inputs": {"frames_number": int(n), "frame_rate": int(fps), "batch_size": 1, "audio_vae": avae_src}}
+        g["10"] = {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": vlat, "audio_latent": ["9", 0]}}
+        distilled = bool(dflts.get("distilled")) or int(steps) <= 10 or float(cfg) <= 1.0
+        if distilled:
+            g["13"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": _LTX2_DISTILLED_SIGMAS}}
+            vcfg, acfg = 1.0, 1.0
+        else:
+            g["13"] = {"class_type": "LTXVScheduler", "inputs": {"steps": int(steps), "max_shift": 2.05, "base_shift": 0.95, "stretch": True, "terminal": 0.1, "latent": ["10", 0]}}
+            vcfg, acfg = float(cfg), max(float(cfg), 7.0)
+        g["14"] = {"class_type": "LTXVDualCFGGuider", "inputs": {"model": model_src, "positive": ["7", 0], "negative": ["7", 1], "video_cfg": vcfg, "audio_cfg": acfg}}
+        g["15"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["14", 0], "sampler": ["12", 0], "sigmas": ["13", 0], "latent_image": ["10", 0]}}
+        g["16s"] = {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["15", 0]}}
+        g["17d"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["16s", 0], "vae": vae_src, "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}}
+        g["18"] = {"class_type": "LTXVAudioVAEDecode", "inputs": {"samples": ["16s", 1], "audio_vae": avae_src}}
+        video_in = {"images": ["17d", 0], "audio": ["18", 0], "fps": float(fps)}
+    g["19v"] = {"class_type": "CreateVideo", "inputs": video_in}
+    g["20v"] = {"class_type": "SaveVideo", "inputs": {"video": ["19v", 0], "filename_prefix": "video/custom_colab", "format": "mp4", "codec": "h264"}}
+    return g
+
+
 def _build_custom_media_workflow(
     prompt: str,
     negative_prompt: str,
@@ -732,13 +850,18 @@ def _build_custom_media_workflow(
             filename_prefix="video/custom_wan22_colab",
         )
 
+    # 1c) Video + audio models (LTX-2.x, MiniMax H3): their own graph
+    if arch in _AV_ARCHS:
+        fps = int(udflts.get("defaultFps") or dflts.get("fps") or 24)
+        return _build_av_video_workflow(arch, prompt, negative_prompt, width, height, seed, cfg, steps, frames, image_name, opts, sampler, scheduler, fps)
+
     g: dict = {}
     # 2) Load main denoiser / checkpoint
     if u_loader == "CheckpointLoaderSimple":
         g["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": u_name}}
         model_src, clip_src, vae_src = ["1", 0], ["1", 1], ["1", 2]
     elif u_loader == "UnetLoaderGGUF":
-        g["1"] = {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": u_name}}
+        g["1"] = _unet_loader_node(u_loader, u_name, u_dtype)
         model_src, clip_src, vae_src = ["1", 0], None, None
     else:
         g["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": u_name, "weight_dtype": u_dtype}}
@@ -751,7 +874,7 @@ def _build_custom_media_workflow(
         elif c_loader in ("DualCLIPLoader", "DualCLIPLoaderGGUF") and c_l_name:
             g["2"] = {"class_type": c_loader, "inputs": {"clip_name1": c_l_name, "clip_name2": c_name, "type": c_type or "flux"}}
         elif c_loader == "CLIPLoaderGGUF":
-            g["2"] = {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": c_name, "type": c_type or "flux"}}
+            g["2"] = _clip_loader_node(c_loader, c_name, "", c_type or "flux")
         else:
             g["2"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": c_name, "type": c_type or "flux"}}
         clip_src = ["2", 0]
@@ -887,7 +1010,7 @@ def _build_workflow(
 
 
 def _apply_vae_tiling(wf: dict, opts: dict | None) -> dict:
-    if not (opts or {}).get("vae_tiling"):
+    if not (opts or {}).get("vae_tiling") or CFG.get("arch") == "minimax_h3":  # MiniMax VAE decodes whole clips
         return wf
     for nid, nd in list(wf.items()):
         if isinstance(nd, dict) and nd.get("class_type") == "VAEDecode":
@@ -1068,11 +1191,14 @@ _LOAD_CLASSES = {
     "T5TokenizerOptions", "KSamplerSelect", "RandomNoise", "ManualSigmas",
     "BasicScheduler", "EmptyLatentImage", "EmptySD3LatentImage", "EmptyHunyuanLatentVideo", "CFGGuider",
     "LatentUpscaleModelLoader", "EmptyLTXVLatentVideo", "LTXVEmptyLatentAudio", "LTXVConcatAVLatent", "LTXVDualCFGGuider",
+    "CLIPLoaderGGUFAny", "UnetLoaderGGUFAny", "LTXVAudioVAELoader", "LTXAVTextEncoderLoader", "BasicGuider", "LTXVScheduler",
+    "CheckpointLoaderSimple",
 }
 _ENCODE_CLASSES = {"CLIPTextEncode", "TextEncodeQwenImage21", "WanImageToVideo",
-                   "VAEEncode", "CLIPVisionEncode", "LTXVConditioning", "LTXVPreprocess", "LTXVImgToVideoInplace"}
+                   "VAEEncode", "CLIPVisionEncode", "LTXVConditioning", "LTXVPreprocess", "LTXVImgToVideoInplace",
+                   "MiniMaxH3ImageToVideo"}
 _SAMPLER_CLASSES = {"SamplerCustomAdvanced", "KSamplerAdvanced", "KSampler"}
-_DECODE_CLASSES = {"VAEDecode", "VAEDecodeTiled", "LTXVAudioVAEDecode"}
+_DECODE_CLASSES = {"VAEDecode", "VAEDecodeTiled", "LTXVAudioVAEDecode", "VAEDecodeAudio", "LTXVSeparateAVLatent"}
 _SAVE_CLASSES = {"SaveImage", "SaveVideo", "CreateVideo"}
 
 
@@ -1364,7 +1490,7 @@ def _free_gpu_vram() -> None:
 def _shrink_size_for_oom(size: tuple | None, args) -> tuple[int, int] | None:
     fam = CFG.get("model_family", "custom_media")
     is_vid = (
-        fam == "custom_media" and (CFG.get("kind") == "video" or CFG.get("arch") in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video", "diffusers_video"))
+        fam == "custom_media" and (CFG.get("kind") == "video" or CFG.get("arch") in _VIDEO_ARCHS)
     )
     w = h = 0
     if size and len(size) == 2:
@@ -1514,7 +1640,7 @@ def _run_generation_core(
     """Generator for Gradio: yields (result, progress_html, gallery) about twice per second."""
     t0 = time.time()
     fam = CFG.get("model_family", "custom_media")
-    is_custom_vid = fam == "custom_media" and (CFG.get("kind") == "video" or CFG.get("arch") in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video", "diffusers_video"))
+    is_custom_vid = fam == "custom_media" and (CFG.get("kind") == "video" or CFG.get("arch") in _VIDEO_ARCHS)
     is_wan = is_custom_vid and CFG.get("arch") in ("wan_t2v", "wan_i2v")
     is_video = is_custom_vid
 
@@ -1849,7 +1975,7 @@ def run_chroma(p, n, r, s, c, st):
 def run_custom_video(img, p, n, r, dur, st, c, lora_name, lora_str, s):
     d = dict(CFG.get("defaults") or {})
     u = dict(CFG.get("user_defaults") or {})
-    fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "hunyuan_video") else 16))
+    fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
     frames = max(17, int(round(float(dur))) * fps + 1)
     yield from run_generation(p, n, r, s, float(c), img or None, int(st), frames, True, float(dur), True, lora_name, float(lora_str))
 
@@ -1864,7 +1990,7 @@ def run_custom_video_t2v(p, n, r, dur, st, c, lora_name, lora_str, s):
 _FAM = CFG.get("model_family", "custom_media")
 _ARCH = CFG.get("arch") or "sdxl"
 _IS_CUSTOM_MEDIA = _FAM == "custom_media"
-_IS_CUSTOM_VIDEO = _IS_CUSTOM_MEDIA and (CFG.get("kind") == "video" or _ARCH in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video", "diffusers_video"))
+_IS_CUSTOM_VIDEO = _IS_CUSTOM_MEDIA and (CFG.get("kind") == "video" or _ARCH in _VIDEO_ARCHS)
 _IS_CHROMA = _FAM == "checkpoint" or (_IS_CUSTOM_MEDIA and not _IS_CUSTOM_VIDEO)  # image screen
 _FAM_ID = (CFG.get("custom_id") or f"custom_{_ARCH}") if _IS_CUSTOM_MEDIA else (f"checkpoint_{_ARCH}" if _FAM == "checkpoint" else _FAM)
 _VRAM = int(CFG.get("vram_total_mb", 0))
@@ -2159,8 +2285,8 @@ with gr.Blocks(title=_TITLE) as demo:
             _cv_repo_low = str(CFG.get("repo") or CFG.get("unet_name") or "").lower()
             _cv_is_diff = CFG.get("backend") == "diffusers"
             cv_need_img = (_ARCH == "wan_i2v") or (_ARCH == "ltxv" and "i2v" in _cv_repo_low and "t2v" not in _cv_repo_low) or (_cv_is_diff and any(k in _cv_repo_low for k in ("i2v", "image-to-video", "img2vid")) and "t2v" not in _cv_repo_low)
-            cv_opt_img = (_ARCH == "ltxv") and not cv_need_img and not ("t2v" in _cv_repo_low and "i2v" not in _cv_repo_low)
-            cv_fps = int(cv_u.get("defaultFps") or cv_d.get("fps") or (24 if _ARCH in ("ltxv", "hunyuan_video") else 16))
+            cv_opt_img = ((_ARCH == "ltxv") and not cv_need_img and not ("t2v" in _cv_repo_low and "i2v" not in _cv_repo_low)) or _ARCH in _AV_ARCHS
+            cv_fps = int(cv_u.get("defaultFps") or cv_d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
             cv_steps_def = int(cv_u.get("defaultSteps") or cv_d.get("steps") or 20)
             cv_cfg_def = float(cv_u.get("defaultCfg") or cv_d.get("cfg") or 4.0)
             with gr.Column(scale=5, min_width=320, elem_classes="cx-card"):
@@ -2406,7 +2532,7 @@ def _video_caps() -> dict:
         d = dict(CFG.get("defaults") or {})
         u = dict(CFG.get("user_defaults") or {})
         is_diff = CFG.get("backend") == "diffusers"
-        fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "hunyuan_video") else 16))
+        fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
         d_steps = int(u.get("defaultSteps") or d.get("steps") or 20)
         d_cfg = float(u.get("defaultCfg") or d.get("cfg") or 4.0)
         d_sec = int(d.get("seconds") or (3 if t4 else 4))

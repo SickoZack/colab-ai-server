@@ -81,7 +81,7 @@ pub fn init_logging(data_dir: &Path) {
             log_event("PANIC", "rust", &format!("{info}"));
             prev_hook(info);
         }));
-        log_event("INFO", "app", &format!("Avvio Colab AI Server v{}", env!("CARGO_PKG_VERSION")));
+        log_event("INFO", "app", &format!("Avvio Daemon v{}", env!("CARGO_PKG_VERSION")));
     }
 }
 
@@ -136,9 +136,15 @@ pub fn notify_desktop(title: &str, body: &str) {
     {
         let t = title.to_string();
         let b = body.to_string();
+        // the app icon: the one installed by hand on this PC, else the .deb's theme icon
+        let icon = std::env::var("HOME")
+            .ok()
+            .map(|h| format!("{h}/.local/share/icons/hicolor/256x256/apps/colab-ai-server-rust.png"))
+            .filter(|p| std::path::Path::new(p).is_file())
+            .unwrap_or_else(|| "colab-ai-server".into());
         std::thread::spawn(move || {
             let _ = std::process::Command::new("notify-send")
-                .args(["-a", "Colab AI Server", &t, &b])
+                .args(["-a", "Daemon", "-i", &icon, &t, &b])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

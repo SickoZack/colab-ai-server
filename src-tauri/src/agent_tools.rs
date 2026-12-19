@@ -62,8 +62,110 @@ return 'ok';}})()"#
     )
 }
 
-fn scroll_js(down: bool) -> String {
-    format!("(function(){{window.scrollBy(0,{}*innerHeight*0.85);return 'ok';}})()", if down { 1 } else { -1 })
+/// Numbers drawn on the visible elements for the screenshot (removed right after): the model reads
+/// "[12]" on the picture and can say browser_click 12, or click a point of the picture.
+const MARKS_JS: &str = r#"(function(){
+  var old = document.getElementById('__ai_marks'); if (old) old.remove();
+  var box = document.createElement('div'); box.id = '__ai_marks';
+  box.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+  var vw = innerWidth, vh = innerHeight, n = 0;
+  document.querySelectorAll('[data-ai-id]').forEach(function(e){
+    var r = e.getBoundingClientRect();
+    if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw || n > 120) return;
+    n++;
+    var o = document.createElement('div');
+    o.style.cssText = 'position:fixed;border:1.5px solid #e8590c;border-radius:3px;left:'+r.left+'px;top:'+r.top+'px;width:'+r.width+'px;height:'+r.height+'px';
+    var t = document.createElement('div'); t.textContent = e.getAttribute('data-ai-id');
+    t.style.cssText = 'position:fixed;left:'+Math.max(0,r.left-1)+'px;top:'+Math.max(0,r.top-15)+'px;background:#e8590c;color:#fff;font:bold 11px/14px sans-serif;padding:0 3px;border-radius:3px';
+    box.appendChild(o); box.appendChild(t);
+  });
+  document.documentElement.appendChild(box);
+  return JSON.stringify([innerWidth, innerHeight]);
+})()"#;
+const UNMARK_JS: &str = "(function(){var o=document.getElementById('__ai_marks');if(o)o.remove();return 'ok'})()";
+
+/// Scrolls element `id` into view and returns its centre in CSS px, "[x,y]".
+fn center_js(id: u64) -> String {
+    format!(
+        r#"(function(){{var e=document.querySelector('[data-ai-id="{id}"]');if(!e)return 'Elemento {id} non trovato: rileggi la pagina';e.scrollIntoView({{block:'center',inline:'center'}});var r=e.getBoundingClientRect();return JSON.stringify([r.left+r.width/2,r.top+r.height/2]);}})()"#
+    )
+}
+
+/// Types into the focused field like a keyboard would (input events the page trusts).
+fn insert_text_js(text: &str) -> String {
+    let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{var e=document.activeElement;if(!e||e===document.body)return 'Nessun campo selezionato: clicca prima il campo';
+var before=e.isContentEditable?e.textContent:e.value;var ok=false;try{{ok=document.execCommand('insertText',false,{t});}}catch(x){{}}
+var after=e.isContentEditable?e.textContent:e.value;
+if(!ok||after===before){{if(e.isContentEditable){{e.textContent=(e.textContent||'')+{t};}}else{{var p=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var s=Object.getOwnPropertyDescriptor(p,'value');var v=(e.value||'')+{t};s&&s.set?s.set.call(e,v):(e.value=v);}}
+e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}));}}
+return 'ok';}})()"#
+    )
+}
+
+/// Images of the page (or of the post around element `id`): links to full images first, then big <img>.
+fn images_js(id: Option<u64>, min: u64) -> String {
+    let scope = match id {
+        Some(id) => format!("(function(){{var e=document.querySelector('[data-ai-id=\"{id}\"]');return e?(e.closest('article,[class*=message],[class*=post],[class*=comment],li,section')||e.parentElement):document;}})()"),
+        None => "document".into(),
+    };
+    format!(
+        r#"(function(){{var root={scope},out=[],seen={{}};var IMG=/\.(jpe?g|png|webp|gif|bmp|avif)(\?|#|$)/i;
+function add(u){{if(!u||seen[u]||/^data:/.test(u)&&u.length<400)return;seen[u]=1;out.push(u);}}
+root.querySelectorAll('a[href]').forEach(function(a){{if(IMG.test(a.href)||/\/attachments?\//i.test(a.href)&&a.querySelector('img'))add(a.href);}});
+root.querySelectorAll('img').forEach(function(i){{var w=i.naturalWidth||i.width,h=i.naturalHeight||i.height;if(w<{min}||h<{min})return;var a=i.closest('a[href]');if(a&&seen[a.href])return;var s=i.getAttribute('data-src')||i.getAttribute('data-url')||i.currentSrc||i.src;if(s)add(new URL(s,location.href).href);}});
+return JSON.stringify({{page:location.href,title:document.title,urls:out.slice(0,300)}});}})()"#
+    )
+}
+
+/// Downloads `url` inside the page (with its login cookies) and returns "mime|base64".
+fn fetch_b64_js(url: &str) -> String {
+    let u = serde_json::to_string(url).unwrap_or_default();
+    format!(
+        r#"(async function(){{try{{var r=await fetch({u},{{credentials:'include'}});if(!r.ok)return 'ERR '+r.status;var b=await r.blob();
+var d=await new Promise(function(ok){{var f=new FileReader();f.onload=function(){{ok(f.result)}};f.readAsDataURL(b);}});return b.type+'|'+String(d).split(',')[1];}}catch(e){{return 'ERR '+e}}}})()"#
+    )
+}
+
+
+// ---------------------------------------------------------------- downloads (shared)
+
+#[derive(Clone)]
+pub struct Download {
+    pub url: String,
+    pub path: String,
+    pub done: bool,
+    pub ok: bool,
+}
+pub fn downloads() -> &'static Mutex<Vec<Download>> {
+    static D: OnceLock<Mutex<Vec<Download>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// "https://x/a/foto%201.jpg?w=2" → "foto 1.jpg"; `ext` is added when the name has none.
+pub fn file_name_from_url(url: &str, ext: &str) -> String {
+    let last = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let dec = url::form_urlencoded::parse(format!("x={last}").as_bytes()).next().map(|(_, v)| v.to_string()).unwrap_or_default();
+    let mut name: String = dec.chars().map(|c| if c.is_alphanumeric() || " ._-()[]".contains(c) { c } else { '_' }).collect();
+    name = name.trim().trim_matches('.').to_string();
+    if name.is_empty() {
+        name = "file".into();
+    }
+    if !ext.is_empty() && !name.contains('.') {
+        name = format!("{name}.{ext}");
+    }
+    name.chars().take(120).collect()
+}
+
+/// A path in `dir` that does not overwrite anything: "a.jpg", "a (2).jpg"…
+pub fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rfind('.') { Some(i) if i > 0 => (&name[..i], &name[i..]), _ => (name, "") };
+    (2..10000).map(|k| dir.join(format!("{stem} ({k}){ext}"))).find(|p| !p.exists()).unwrap_or(p)
 }
 
 // ---------------------------------------------------------------- platform layer
@@ -128,11 +230,89 @@ mod desktop {
         (w - bw, 56.0, bw, (h - 56.0).max(200.0))
     }
 
+    /// Files the page downloads (a click on a "Download" link, a PDF…) go to the Downloads folder;
+    /// the agent is told where (see `downloads_since`).
+    fn on_download(_w: tauri::Webview, ev: tauri::webview::DownloadEvent<'_>) -> bool {
+        match ev {
+            tauri::webview::DownloadEvent::Requested { url, destination } => {
+                if std::env::var("COLAB_AB_DEBUG").is_ok() { eprintln!("DL requested {url} -> {}", destination.display()); }
+                let dir = webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
+                    .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"));
+                let _ = std::fs::create_dir_all(&dir);
+                let name = destination.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| super::file_name_from_url(url.as_str(), ""));
+                let path = super::free_path(&dir, &name);
+                *destination = path.clone();
+                super::downloads().lock().unwrap().push(super::Download { url: url.to_string(), path: path.display().to_string(), done: false, ok: false });
+            }
+            tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                let mut d = super::downloads().lock().unwrap();
+                if let Some(x) = d.iter_mut().rev().find(|x| x.url == url.as_str() && !x.done) {
+                    x.done = true;
+                    x.ok = success;
+                    if let Some(p) = path {
+                        x.path = p.display().to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// WebKit's own download signal (Tauri's hook is not called for the docked view): every file the page
+    /// downloads goes to the Downloads folder and is listed for the agent.
+    fn track_downloads(view: &webkit2gtk::WebView) {
+        use webkit2gtk::{DownloadExt, URIRequestExt, WebContextExt, WebViewExt};
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let Some(ctx) = view.context() else { return };
+        if std::env::var("COLAB_AB_DEBUG").is_ok() { eprintln!("track_downloads: collegato (già={})", DONE.load(Ordering::SeqCst)); }
+        if DONE.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        ctx.connect_download_started(|_, dl| {
+            let url = dl.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+            // listed right away (the agent waits for it), path filled in when known
+            super::downloads().lock().unwrap().push(super::Download { url: url.clone(), path: String::new(), done: false, ok: false });
+            let url2 = url.clone();
+            dl.connect_decide_destination(move |d, suggested| {
+                let dir = webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
+                    .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"));
+                let _ = std::fs::create_dir_all(&dir);
+                let name = if suggested.trim().is_empty() { super::file_name_from_url(&url2, "") } else { suggested.replace('/', "_") };
+                let path = super::free_path(&dir, &name);
+                d.set_destination(&path.to_string_lossy());
+                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == url2 && !x.done) {
+                    x.path = path.display().to_string();
+                }
+                true
+            });
+            let (u1, u2) = (url.clone(), url);
+            dl.connect_failed(move |_, _| {
+                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == u1 && !x.done) {
+                    x.done = true;
+                    x.ok = false;
+                }
+            });
+            dl.connect_finished(move |d| {
+                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == u2 && !x.done) {
+                    x.done = true;
+                    x.ok = true;
+                    if let Some(p) = d.destination() {
+                        let p = p.to_string();
+                        x.path = url::Url::parse(&p).ok().and_then(|u| u.to_file_path().ok()).map(|p| p.display().to_string()).unwrap_or(p);
+                    }
+                }
+            });
+        });
+    }
+
     async fn build_window(app: &AppHandle, url: tauri::Url) -> Result<(), String> {
         let app2 = app.clone();
         let (tx, rx) = oneshot::channel();
         app.run_on_main_thread(move || {
             let r = WebviewWindowBuilder::new(&app2, LABEL, WebviewUrl::External(url))
+                .on_download(on_download)
                 .title("Browser dell'agente · Colab AI")
                 .inner_size(1180.0, 860.0)
                 .build()
@@ -156,7 +336,7 @@ mod desktop {
         let (x, y, w, h) = RECT.lock().unwrap().unwrap_or_else(|| default_rect(app));
         let win = app.get_window("main").ok_or("Finestra principale non trovata")?;
         tokio::task::spawn_blocking(move || {
-            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)), LogicalPosition::new(x, y), LogicalSize::new(w, h))
+            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -175,11 +355,21 @@ mod desktop {
             }
             return Ok(());
         }
-        if DOCKED.load(Ordering::SeqCst) {
+        let r = if DOCKED.load(Ordering::SeqCst) {
             build_docked(app, parsed).await
         } else {
             build_window(app, parsed).await
+        };
+        // a new browser view: ads and trackers blocked (the first time the filter compiles, ~seconds)
+        if r.is_ok() {
+            if let Some(wv) = app.get_webview(LABEL) {
+                let _ = wv.with_webview(|pv| {
+                    crate::adblock::apply_webkit(&pv.inner());
+                    track_downloads(&pv.inner());
+                });
+            }
         }
+        r
     }
 
     pub async fn eval(app: &AppHandle, js: &str) -> Result<String, String> {
@@ -203,6 +393,177 @@ mod desktop {
             Ok(Ok(r)) => r,
             _ => Err("La pagina non ha risposto.".into()),
         }
+    }
+
+    /// Runs `f` on the GTK thread with the browser's WebKit view and waits for its answer.
+    async fn on_view<T: Send + 'static>(
+        app: &AppHandle,
+        f: impl FnOnce(&webkit2gtk::WebView, oneshot::Sender<Result<T, String>>) + Send + 'static,
+    ) -> Result<T, String> {
+        let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
+        let (tx, rx) = oneshot::channel::<Result<T, String>>();
+        w.with_webview(move |pv| f(&pv.inner(), tx)).map_err(|e| e.to_string())?;
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(r)) => r,
+            _ => Err("Il browser non ha risposto.".into()),
+        }
+    }
+
+    /// Screenshot of the visible page, drawn at CSS-pixel size (capped at `max_w` wide) as PNG.
+    /// Returns (png bytes, width, height of the picture, css width).
+    pub async fn screenshot(app: &AppHandle, css_w: f64, css_h: f64, max_w: f64) -> Result<(Vec<u8>, i32, i32), String> {
+        on_view(app, move |view, tx| {
+            use webkit2gtk::WebViewExt;
+            view.snapshot(webkit2gtk::SnapshotRegion::Visible, webkit2gtk::SnapshotOptions::NONE, None::<&webkit2gtk::gio::Cancellable>, move |res| {
+                let out = (|| -> Result<(Vec<u8>, i32, i32), String> {
+                    let surf = res.map_err(|e| e.to_string())?;
+                    let img = cairo::ImageSurface::try_from(surf).map_err(|_| "foto non leggibile".to_string())?;
+                    let (sw, sh) = (img.width() as f64, img.height() as f64);
+                    let k = (max_w / css_w).min(1.0);
+                    let (tw, th) = ((css_w * k).round().max(1.0), (css_h * k).round().max(1.0));
+                    let out = cairo::ImageSurface::create(cairo::Format::Rgb24, tw as i32, th as i32).map_err(|e| e.to_string())?;
+                    {
+                        let cr = cairo::Context::new(&out).map_err(|e| e.to_string())?;
+                        cr.scale(tw / sw, th / sh);
+                        cr.set_source_surface(&img, 0.0, 0.0).map_err(|e| e.to_string())?;
+                        cr.source().set_filter(cairo::Filter::Good);
+                        cr.paint().map_err(|e| e.to_string())?;
+                    }
+                    let mut png = Vec::new();
+                    out.write_to_png(&mut png).map_err(|e| e.to_string())?;
+                    Ok((png, tw as i32, th as i32))
+                })();
+                let _ = tx.send(out);
+            });
+        })
+        .await
+    }
+
+    /// Real input events (trusted by the page, unlike clicks made with JavaScript). Coordinates in CSS px.
+    pub enum Input {
+        Click { x: f64, y: f64, button: u32, count: u32 },
+        Scroll { x: f64, y: f64, dy: f64 },
+        Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
+        Key { keyval: u32, mods: u32 },
+    }
+
+    pub async fn input(app: &AppHandle, ev: Input) -> Result<(), String> {
+        on_view(app, move |view, tx| {
+            let _ = tx.send(send_input(view, ev));
+        })
+        .await
+    }
+
+    fn send_input(view: &webkit2gtk::WebView, ev: Input) -> Result<(), String> {
+        use gdk::prelude::*;
+        use gtk::prelude::*;
+        use webkit2gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
+        let w: gtk::Widget = view.clone().upcast();
+        let win = w.window().ok_or("Il browser non è visibile")?;
+        // without a window of its own the view draws in its parent's: shift by its place in it
+        let (ox, oy) = if w.has_window() { (0.0, 0.0) } else { let a = w.allocation(); (a.x() as f64, a.y() as f64) };
+        let (_, rx, ry) = win.origin();
+        let seat = w.display().default_seat().ok_or("Nessun mouse")?;
+        let pointer = seat.pointer().ok_or("Nessun mouse")?;
+        let keyboard = seat.keyboard();
+        w.grab_focus();
+        let fill_btn = |ty: gdk::EventType, x: f64, y: f64, button: u32, state: u32| -> gdk::Event {
+            let mut e = gdk::Event::new(ty);
+            unsafe {
+                let p = ToGlibPtrMut::<*mut gdk_sys::GdkEvent>::to_glib_none_mut(&mut e).0 as *mut gdk_sys::GdkEventButton;
+                (*p).window = ToGlibPtr::<*mut gdk_sys::GdkWindow>::to_glib_full(&win);
+                (*p).send_event = 1;
+                (*p).time = gtk::current_event_time();
+                (*p).x = x + ox;
+                (*p).y = y + oy;
+                (*p).x_root = rx as f64 + x + ox;
+                (*p).y_root = ry as f64 + y + oy;
+                (*p).button = button;
+                (*p).state = state;
+            }
+            e.set_device(Some(&pointer));
+            e
+        };
+        let motion = |x: f64, y: f64, state: u32| {
+            let mut e = gdk::Event::new(gdk::EventType::MotionNotify);
+            unsafe {
+                let p = ToGlibPtrMut::<*mut gdk_sys::GdkEvent>::to_glib_none_mut(&mut e).0 as *mut gdk_sys::GdkEventMotion;
+                (*p).window = ToGlibPtr::<*mut gdk_sys::GdkWindow>::to_glib_full(&win);
+                (*p).send_event = 1;
+                (*p).time = gtk::current_event_time();
+                (*p).x = x + ox;
+                (*p).y = y + oy;
+                (*p).x_root = rx as f64 + x + ox;
+                (*p).y_root = ry as f64 + y + oy;
+                (*p).state = state;
+            }
+            e.set_device(Some(&pointer));
+            w.event(&e);
+        };
+        const B1: u32 = 1 << 8; // GDK_BUTTON1_MASK
+        match ev {
+            Input::Click { x, y, button, count } => {
+                motion(x, y, 0);
+                for i in 0..count.max(1) {
+                    w.event(&fill_btn(gdk::EventType::ButtonPress, x, y, button, 0));
+                    if i == 1 {
+                        w.event(&fill_btn(gdk::EventType::DoubleButtonPress, x, y, button, 0));
+                    }
+                    w.event(&fill_btn(gdk::EventType::ButtonRelease, x, y, button, if button == 1 { B1 } else { 0 }));
+                }
+            }
+            Input::Drag { x1, y1, x2, y2 } => {
+                motion(x1, y1, 0);
+                w.event(&fill_btn(gdk::EventType::ButtonPress, x1, y1, 1, 0));
+                for k in 1..=14 {
+                    let t = k as f64 / 14.0;
+                    motion(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, B1);
+                }
+                w.event(&fill_btn(gdk::EventType::ButtonRelease, x2, y2, 1, B1));
+            }
+            Input::Scroll { x, y, dy } => {
+                motion(x, y, 0);
+                let ticks = ((dy.abs() / 60.0).ceil() as i32).clamp(1, 60);
+                for _ in 0..ticks {
+                    let mut e = gdk::Event::new(gdk::EventType::Scroll);
+                    unsafe {
+                        let p = ToGlibPtrMut::<*mut gdk_sys::GdkEvent>::to_glib_none_mut(&mut e).0 as *mut gdk_sys::GdkEventScroll;
+                        (*p).window = ToGlibPtr::<*mut gdk_sys::GdkWindow>::to_glib_full(&win);
+                        (*p).send_event = 1;
+                        (*p).time = gtk::current_event_time();
+                        (*p).x = x + ox;
+                        (*p).y = y + oy;
+                        (*p).x_root = rx as f64 + x + ox;
+                        (*p).y_root = ry as f64 + y + oy;
+                        (*p).direction = if dy < 0.0 { gdk_sys::GDK_SCROLL_UP } else { gdk_sys::GDK_SCROLL_DOWN };
+                    }
+                    e.set_device(Some(&pointer));
+                    w.event(&e);
+                }
+            }
+            Input::Key { keyval, mods } => {
+                let code = gdk::Keymap::for_display(&w.display())
+                    .and_then(|km| km.entries_for_keyval(keyval).first().map(|k| k.keycode() as u16))
+                    .unwrap_or(0);
+                for ty in [gdk::EventType::KeyPress, gdk::EventType::KeyRelease] {
+                    let mut e = gdk::Event::new(ty);
+                    unsafe {
+                        let p = ToGlibPtrMut::<*mut gdk_sys::GdkEvent>::to_glib_none_mut(&mut e).0 as *mut gdk_sys::GdkEventKey;
+                        (*p).window = ToGlibPtr::<*mut gdk_sys::GdkWindow>::to_glib_full(&win);
+                        (*p).send_event = 1;
+                        (*p).time = gtk::current_event_time();
+                        (*p).keyval = keyval;
+                        (*p).state = mods;
+                        (*p).hardware_keycode = code;
+                    }
+                    if let Some(k) = &keyboard {
+                        e.set_device(Some(k));
+                    }
+                    w.event(&e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn bounds(app: &AppHandle, x: f64, y: f64, w: f64, h: f64, visible: bool) {
@@ -285,6 +646,255 @@ async fn b_eval(app: &AppHandle, js: &str) -> Result<String, String> {
     #[cfg(not(target_os = "linux"))]
     {
         via_ui(app, "eval", js).await
+    }
+}
+
+/// Picture pixels per CSS pixel of the last screenshot (the model clicks on picture coordinates).
+static SHOT_SCALE: Mutex<f64> = Mutex::new(1.0);
+const IMG_MARK: &str = "\u{1}IMG\u{1}";
+
+/// Screenshot of what the browser shows, with the element numbers drawn on it, as a data URL.
+async fn b_shot(app: &AppHandle) -> Result<String, String> {
+    let vp = b_eval(app, MARKS_JS).await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r = shot_raw(app, &vp).await;
+    let _ = b_eval(app, UNMARK_JS).await;
+    r
+}
+
+#[cfg(target_os = "linux")]
+async fn shot_raw(app: &AppHandle, vp: &str) -> Result<String, String> {
+    use base64::Engine;
+    let v: Vec<f64> = serde_json::from_str(vp).unwrap_or_else(|_| vec![1000.0, 800.0]);
+    let (cw, ch) = (v.first().copied().unwrap_or(1000.0).max(50.0), v.get(1).copied().unwrap_or(800.0).max(50.0));
+    let (png, w, _h) = desktop::screenshot(app, cw, ch, 1280.0).await?;
+    *SHOT_SCALE.lock().unwrap() = w as f64 / cw;
+    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn shot_raw(app: &AppHandle, _vp: &str) -> Result<String, String> {
+    let raw = via_ui(app, "shot", "1280").await?;
+    let v: Value = serde_json::from_str(&raw).map_err(|_| "Foto non riuscita".to_string())?;
+    let (w, css) = (v["w"].as_f64().unwrap_or(1.0), v["cssW"].as_f64().unwrap_or(1.0).max(1.0));
+    *SHOT_SCALE.lock().unwrap() = w / css;
+    v["img"].as_str().map(String::from).ok_or_else(|| "Foto non riuscita".to_string())
+}
+
+/// Real mouse / keyboard input. `op`: click {x,y,button,count} · scroll {x,y,dy} · drag {x1,y1,x2,y2} · key {key}
+async fn b_input(app: &AppHandle, op: &str, a: Value) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let ev = match op {
+            "click" => desktop::Input::Click { x: f("x"), y: f("y"), button: a["button"].as_u64().unwrap_or(1) as u32, count: a["count"].as_u64().unwrap_or(1) as u32 },
+            "scroll" => desktop::Input::Scroll { x: f("x"), y: f("y"), dy: f("dy") },
+            "drag" => desktop::Input::Drag { x1: f("x1"), y1: f("y1"), x2: f("x2"), y2: f("y2") },
+            "key" => {
+                let (keyval, mods) = gdk_key(a["key"].as_str().unwrap_or(""))?;
+                desktop::Input::Key { keyval, mods }
+            }
+            _ => return Err(format!("operazione sconosciuta {op}")),
+        };
+        desktop::input(app, ev).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        via_ui(app, op, &a.to_string()).await.map(|_| ())
+    }
+}
+
+/// "ctrl+a", "Enter", "PageDown", "é" → GDK keyval and modifier mask.
+#[cfg(target_os = "linux")]
+fn gdk_key(spec: &str) -> Result<(u32, u32), String> {
+    let mut mods = 0u32;
+    let parts: Vec<&str> = spec.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let Some((key, pre)) = parts.split_last() else { return Err("Tasto mancante".into()) };
+    for m in pre {
+        mods |= match m.to_ascii_lowercase().as_str() {
+            "shift" => 1,
+            "ctrl" | "control" | "cmd" | "meta" => 1 << 2,
+            "alt" => 1 << 3,
+            other => return Err(format!("Modificatore sconosciuto: {other}")),
+        };
+    }
+    let name = match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" | "invio" => "Return",
+        "tab" => "Tab",
+        "esc" | "escape" => "Escape",
+        "backspace" => "BackSpace",
+        "delete" | "canc" => "Delete",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "pageup" => "Page_Up",
+        "pagedown" => "Page_Down",
+        "home" => "Home",
+        "end" => "End",
+        "space" | "spazio" => "space",
+        _ => "",
+    };
+    let cname = |n: &str| std::ffi::CString::new(n).unwrap_or_default();
+    let kv: u32 = unsafe {
+        if !name.is_empty() {
+            gdk_sys::gdk_keyval_from_name(cname(name).as_ptr())
+        } else if key.chars().count() == 1 {
+            gdk_sys::gdk_unicode_to_keyval(key.chars().next().unwrap_or(' ') as u32)
+        } else {
+            gdk_sys::gdk_keyval_from_name(cname(key).as_ptr())
+        }
+    };
+    if kv == 0 || kv == 0xffffff {
+        return Err(format!("Tasto sconosciuto: {key}"));
+    }
+    Ok((kv, mods))
+}
+
+/// Files downloaded by the page so far.
+async fn b_downloads(app: &AppHandle) -> Vec<Download> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        downloads().lock().unwrap().clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let raw = via_ui(app, "downloads", "").await.unwrap_or_default();
+        serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default().iter().map(|d| Download {
+            url: d["url"].as_str().unwrap_or("").into(),
+            path: d["path"].as_str().unwrap_or("").into(),
+            done: d["done"].as_bool().unwrap_or(false),
+            ok: d["ok"].as_bool().unwrap_or(false),
+        }).collect()
+    }
+}
+
+/// After an action: page loaded, downloads it started (waited for, up to a minute), what is on screen now.
+async fn after_action(app: &AppHandle, downloads_before: usize, navigates: bool) -> Result<String, String> {
+    if navigates {
+        wait_loaded(app).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    let mut note = String::new();
+    let mut new: Vec<Download> = b_downloads(app).await.into_iter().skip(downloads_before).collect();
+    if std::env::var("COLAB_AB_DEBUG").is_ok() { eprintln!("after_action: before={downloads_before} new={}", new.len()); }
+    if !new.is_empty() {
+        for _ in 0..120 {
+            if new.iter().all(|d| d.done) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            new = b_downloads(app).await.into_iter().skip(downloads_before).collect();
+        }
+        note = new.iter().map(|d| if d.ok { format!("Scaricato: {}", d.path) } else if d.done { format!("Download non riuscito: {}", d.url) } else { format!("Download ancora in corso: {}", d.path) }).collect::<Vec<_>>().join("\n") + "\n\n";
+    }
+    observe(app, &note).await
+}
+
+/// The page as text + numbered elements, and (when it works) a screenshot for models that see images.
+async fn observe(app: &AppHandle, note: &str) -> Result<String, String> {
+    let text = snapshot(app).await?;
+    match b_shot(app).await {
+        Ok(img) => {
+            let k = *SHOT_SCALE.lock().unwrap();
+            Ok(format!("{note}{text}\n\n(Foto della pagina allegata: i numeri arancioni sono gli elementi. Per cliccare un punto senza numero usa browser_click con x,y in pixel della foto{}.){IMG_MARK}{img}", if (k - 1.0).abs() > 0.01 { format!(", scala {k:.2}") } else { String::new() }))
+        }
+        Err(_) => Ok(format!("{note}{text}")),
+    }
+}
+
+/// Centre of element `id` (scrolled into view), or of the picture point x,y, in CSS px.
+async fn target_point(app: &AppHandle, a: &Value, el_key: &str, xk: &str, yk: &str) -> Result<(f64, f64), String> {
+    if let Some(id) = a.get(el_key).and_then(|v| v.as_u64()) {
+        let r = b_eval(app, &center_js(id)).await?;
+        let v: Vec<f64> = serde_json::from_str(&r).map_err(|_| r.clone())?;
+        tokio::time::sleep(Duration::from_millis(250)).await; // after scrolling into view
+        return Ok((v[0], v[1]));
+    }
+    let k = SHOT_SCALE.lock().unwrap().max(0.05);
+    match (a.get(xk).and_then(|v| v.as_f64()), a.get(yk).and_then(|v| v.as_f64())) {
+        (Some(x), Some(y)) => Ok((x / k, y / k)),
+        _ => Err(format!("Indica `{el_key}` (numero) oppure `{xk}` e `{yk}` (pixel della foto)")),
+    }
+}
+
+/// Saves the images of the page (or of one post) into a folder; returns what was saved.
+async fn save_images(app: &AppHandle, ws: &std::path::Path, a: &Value) -> Result<String, String> {
+    use base64::Engine;
+    let id = a.get("element").and_then(|v| v.as_u64());
+    let min = a.get("min_size").and_then(|v| v.as_u64()).unwrap_or(150);
+    let raw = b_eval(app, &images_js(id, min)).await?;
+    let v: Value = serde_json::from_str(&raw).map_err(|_| "Pagina non leggibile".to_string())?;
+    let urls: Vec<String> = v["urls"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    if urls.is_empty() {
+        return Ok("Nessuna immagine trovata (prova a scorrere la pagina per caricarle, o abbassa min_size).".into());
+    }
+    let title: String = v["title"].as_str().unwrap_or("immagini").chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { ' ' }).collect::<String>().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+    let dir = match a.get("folder").and_then(|v| v.as_str()).filter(|f| !f.trim().is_empty()) {
+        Some(f) if std::path::Path::new(f).is_absolute() => std::path::PathBuf::from(f),
+        Some(f) => ws.join(f),
+        None => default_download_dir(ws).join(if title.is_empty() { "immagini".to_string() } else { title }),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cartella non creata {}: {e}", dir.display()))?;
+    let page = v["page"].as_str().unwrap_or("").to_string();
+    let http = crate::http_client_builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+    let (mut ok, mut failed) = (Vec::new(), Vec::new());
+    for u in urls.iter() {
+        // first as a normal download (fast); pages behind a login: through the page, with its cookies
+        let mut got: Option<(Vec<u8>, String)> = None;
+        if let Ok(r) = http.get(u).header("Referer", &page).header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15").send().await {
+            let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if r.status().is_success() && ct.starts_with("image/") {
+                if let Ok(b) = r.bytes().await {
+                    got = Some((b.to_vec(), ct));
+                }
+            }
+        }
+        if got.is_none() {
+            if let Ok(r) = b_eval(app, &fetch_b64_js(u)).await {
+                if let Some((mime, b64)) = r.split_once('|') {
+                    if mime.starts_with("image/") {
+                        if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                            got = Some((b, mime.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        match got {
+            Some((bytes, mime)) if bytes.len() > 500 => {
+                let ext = mime.trim_start_matches("image/").split(';').next().unwrap_or("jpg").replace("jpeg", "jpg");
+                let path = free_path(&dir, &file_name_from_url(u, &ext));
+                match std::fs::write(&path, &bytes) {
+                    Ok(_) => ok.push(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+                    Err(e) => failed.push(format!("{u} ({e})")),
+                }
+            }
+            _ => failed.push(u.clone()),
+        }
+    }
+    Ok(format!(
+        "Salvate {} immagini in {}{}{}",
+        ok.len(),
+        dir.display(),
+        if ok.is_empty() { String::new() } else { format!(":\n{}", ok.join("\n")) },
+        if failed.is_empty() { String::new() } else { format!("\n\nNon scaricate ({}):\n{}", failed.len(), failed.iter().take(20).cloned().collect::<Vec<_>>().join("\n")) }
+    ))
+}
+
+/// Where downloads go by default: the system Downloads folder (Linux), the work folder on Android.
+fn default_download_dir(ws: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ws;
+        webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ws.join("Download")
     }
 }
 
@@ -386,12 +996,23 @@ impl ToolHost for AppToolHost {
     fn tools(&self) -> Vec<Value> {
         let mut v = vec![];
         if self.browser {
-            v.push(tool("browser_open", "Apre un URL nel browser integrato (pagine dinamiche, siti che il semplice fetch non legge, moduli, login fatti dall'utente). Restituisce testo e elementi numerati.", json!({ "url": { "type": "string" } }), &["url"]));
-            v.push(tool("browser_read", "Rilegge la pagina attuale del browser (dopo un clic o un caricamento).", json!({}), &[]));
-            v.push(tool("browser_click", "Clicca l'elemento numerato della pagina.", json!({ "element": { "type": "integer" } }), &["element"]));
-            v.push(tool("browser_type", "Scrive testo in un campo numerato; submit=true preme Invio.", json!({ "element": { "type": "integer" }, "text": { "type": "string" }, "submit": { "type": "boolean" } }), &["element", "text"]));
-            v.push(tool("browser_scroll", "Scorre la pagina su o giù.", json!({ "direction": { "type": "string", "enum": ["down", "up"] } }), &["direction"]));
+            v.push(tool("browser_open", "Apre un URL nel browser integrato (pagine dinamiche, siti che il semplice fetch non legge, moduli, login fatti dall'utente). Restituisce testo, elementi numerati e una foto della pagina.", json!({ "url": { "type": "string" } }), &["url"]));
+            v.push(tool("browser_read", "Rilegge la pagina attuale del browser (testo, elementi numerati e foto).", json!({}), &[]));
+            v.push(tool("browser_click", "Clicca con il mouse vero: l'elemento numerato (`element`) oppure un punto della foto (`x`,`y` in pixel della foto). `double`=doppio clic, `right`=tasto destro.", json!({
+                "element": { "type": "integer" }, "x": { "type": "number" }, "y": { "type": "number" },
+                "double": { "type": "boolean" }, "right": { "type": "boolean" } }), &[]));
+            v.push(tool("browser_type", "Scrive come una tastiera: clicca il campo (`element`, oppure `x`,`y`) e digita il testo. `clear`=true (default) cancella prima il contenuto; `submit`=true preme Invio.", json!({
+                "element": { "type": "integer" }, "x": { "type": "number" }, "y": { "type": "number" },
+                "text": { "type": "string" }, "clear": { "type": "boolean" }, "submit": { "type": "boolean" } }), &["text"]));
+            v.push(tool("browser_key", "Preme un tasto o una combinazione: Enter, Tab, Escape, Backspace, Delete, ArrowDown, PageDown, Home, End, Space, ctrl+a, ctrl+f, shift+Tab…", json!({ "key": { "type": "string" } }), &["key"]));
+            v.push(tool("browser_scroll", "Scorre con la rotellina del mouse, su o giù. `amount` = schermate (default 0.8); `x`,`y` = punto della foto dove scorrere (per riquadri con scorrimento proprio).", json!({
+                "direction": { "type": "string", "enum": ["down", "up"] }, "amount": { "type": "number" }, "x": { "type": "number" }, "y": { "type": "number" } }), &["direction"]));
+            v.push(tool("browser_drag", "Trascina con il mouse (cursori, mappe, elementi da spostare): da `from_element` o (`from_x`,`from_y`) a (`to_x`,`to_y`), in pixel della foto.", json!({
+                "from_element": { "type": "integer" }, "from_x": { "type": "number" }, "from_y": { "type": "number" }, "to_x": { "type": "number" }, "to_y": { "type": "number" } }), &["to_x", "to_y"]));
             v.push(tool("browser_back", "Torna alla pagina precedente.", json!({}), &[]));
+            v.push(tool("browser_save_images", "Salva le immagini della pagina in una cartella (prende le versioni grandi quando la miniatura è un link). `element` = un elemento numerato dentro il messaggio/post da cui prendere solo le sue immagini. `folder` = cartella (relativa alla cartella di lavoro o assoluta; di base: Download/<titolo pagina>). `min_size` = lato minimo in px (default 150). Scorri prima la pagina se le immagini si caricano scorrendo.", json!({
+                "element": { "type": "integer" }, "folder": { "type": "string" }, "min_size": { "type": "integer" } }), &[]));
+            v.push(tool("browser_downloads", "Elenca i file scaricati dal browser (dopo un clic su un link di download) con il loro percorso.", json!({}), &[]));
             v.push(tool("preview_app", "Apre nel browser integrato un file HTML locale (es. il sito che hai creato) per provarlo; restituisce la pagina e gli errori JavaScript.", json!({ "path": { "type": "string", "description": "Percorso del file .html" } }), &["path"]));
         }
         match &self.media {
@@ -409,7 +1030,7 @@ impl ToolHost for AppToolHost {
     fn prompt_lines(&self) -> Vec<String> {
         let mut l = vec![];
         if self.browser {
-            l.push("- Browser integrato: `browser_open` per pagine dinamiche o che `fetch_url` non legge, poi `browser_click`/`browser_type` con i numeri degli elementi. Se serve un login, chiedi all'utente di farlo nella finestra del browser. Per provare un sito che hai creato usa `preview_app`.".to_string());
+            l.push("- Browser integrato con mouse e tastiera veri: `browser_open` per pagine dinamiche o che `fetch_url` non legge. Ricevi il testo, gli elementi numerati e (se vedi le immagini) una foto con i numeri disegnati. Usa `browser_click`/`browser_type` con il numero, oppure con x,y della foto per ciò che non ha numero; `browser_key`, `browser_scroll`, `browser_drag` come una persona. I file scaricati con un clic finiscono nei Download (`browser_downloads`); per le immagini di una pagina o di un post usa `browser_save_images`, poi spostale con gli strumenti dei file se servono altrove. Password, codici e captcha: chiedi all'utente di farli nella finestra del browser, poi continua. Per provare un sito che hai creato usa `preview_app`.".to_string());
         }
         if let Some((cat, name)) = &self.media {
             l.push(format!(
@@ -426,9 +1047,16 @@ impl ToolHost for AppToolHost {
         match name {
             "browser_open" => ("browser".into(), format!("Apro nel browser: {}", s("url"))),
             "browser_read" => ("browser".into(), "Leggo la pagina del browser".into()),
-            "browser_click" => ("browser".into(), format!("Clicco l'elemento {}", args.get("element").cloned().unwrap_or_default())),
+            "browser_click" => ("browser".into(), match args.get("element") {
+                Some(e) => format!("{} l'elemento {e}", if args["double"].as_bool() == Some(true) { "Doppio clic sul" } else { "Clicco" }).replace("sul l'", "sull'"),
+                None => format!("Clicco nel punto {}, {}", args["x"], args["y"]),
+            }),
             "browser_type" => ("browser".into(), format!("Scrivo \"{}\"", s("text"))),
+            "browser_key" => ("browser".into(), format!("Premo {}", s("key"))),
             "browser_scroll" => ("browser".into(), format!("Scorro la pagina {}", if s("direction") == "up" { "su" } else { "giù" })),
+            "browser_drag" => ("browser".into(), "Trascino con il mouse".into()),
+            "browser_save_images" => ("download".into(), format!("Salvo le immagini della pagina{}", if s("folder").is_empty() { String::new() } else { format!(" in {}", s("folder")) })),
+            "browser_downloads" => ("download".into(), "Controllo i download".into()),
             "browser_back" => ("browser".into(), "Torno indietro".into()),
             "preview_app" => ("browser".into(), format!("Provo l'app: {}", s("path"))),
             "generate_image" => ("image".into(), format!("Genero immagine: {}", s("prompt"))),
@@ -448,41 +1076,94 @@ impl ToolHost for AppToolHost {
                     let url = normalize_url(args.get("url").and_then(|v| v.as_str()).unwrap_or(""));
                     b_open(&app, &url).await?;
                     wait_loaded(&app).await;
-                    snapshot(&app).await
+                    observe(&app, "").await
                 }
-                "browser_read" => snapshot(&app).await,
+                "browser_read" => observe(&app, "").await,
                 "browser_click" => {
-                    let id = args.get("element").and_then(|v| v.as_u64()).ok_or("Manca element")?;
-                    let r = b_eval(&app, &click_js(id)).await?;
-                    if !r.contains("ok") {
-                        return Ok(r);
+                    let before = b_downloads(&app).await.len();
+                    let (x, y) = target_point(&app, &args, "element", "x", "y").await?;
+                    let button = if args["right"].as_bool() == Some(true) { 3 } else { 1 };
+                    let count = if args["double"].as_bool() == Some(true) { 2 } else { 1 };
+                    if let Err(e) = b_input(&app, "click", json!({ "x": x, "y": y, "button": button, "count": count })).await {
+                        // no real mouse here: a click made in the page instead
+                        match args.get("element").and_then(|v| v.as_u64()) {
+                            Some(id) => { b_eval(&app, &click_js(id)).await?; }
+                            None => return Err(format!("Clic non riuscito: {e}")),
+                        }
                     }
-                    wait_loaded(&app).await;
-                    snapshot(&app).await
+                    after_action(&app, before, true).await
                 }
                 "browser_type" => {
-                    let id = args.get("element").and_then(|v| v.as_u64()).ok_or("Manca element")?;
                     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let r = b_eval(&app, &type_js(id, text, submit)).await?;
-                    if !r.contains("ok") {
-                        return Ok(r);
+                    let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let has_target = args.get("element").is_some() || args.get("x").is_some();
+                    let mut real = true;
+                    if has_target {
+                        let (x, y) = target_point(&app, &args, "element", "x", "y").await?;
+                        real = b_input(&app, "click", json!({ "x": x, "y": y, "button": 1, "count": 1 })).await.is_ok();
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
-                    if submit {
-                        wait_loaded(&app).await;
+                    if !real {
+                        let id = args.get("element").and_then(|v| v.as_u64()).ok_or("Indica il campo con `element`")?;
+                        let r = b_eval(&app, &type_js(id, text, submit)).await?;
+                        if !r.contains("ok") {
+                            return Ok(r);
+                        }
+                    } else {
+                        if clear {
+                            let _ = b_input(&app, "key", json!({ "key": "ctrl+a" })).await;
+                            let _ = b_input(&app, "key", json!({ "key": "Delete" })).await;
+                        }
+                        let r = b_eval(&app, &insert_text_js(text)).await?;
+                        if !r.contains("ok") {
+                            return Ok(r);
+                        }
+                        if submit {
+                            b_input(&app, "key", json!({ "key": "Enter" })).await?;
+                        }
                     }
-                    snapshot(&app).await
+                    let before = b_downloads(&app).await.len();
+                    after_action(&app, before, submit).await
+                }
+                "browser_key" => {
+                    let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let before = b_downloads(&app).await.len();
+                    b_input(&app, "key", json!({ "key": key })).await?;
+                    after_action(&app, before, key.eq_ignore_ascii_case("enter")).await
                 }
                 "browser_scroll" => {
-                    let down = args.get("direction").and_then(|v| v.as_str()) != Some("up");
-                    b_eval(&app, &scroll_js(down)).await?;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    snapshot(&app).await
+                    let up = args.get("direction").and_then(|v| v.as_str()) == Some("up");
+                    let amount = args.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.1, 10.0);
+                    let vp: Vec<f64> = serde_json::from_str(&b_eval(&app, "JSON.stringify([innerWidth,innerHeight])").await?).unwrap_or_else(|_| vec![800.0, 600.0]);
+                    let (cx, cy) = if args.get("x").is_some() { target_point(&app, &args, "element", "x", "y").await? } else { (vp[0] / 2.0, vp[1] / 2.0) };
+                    let dy = vp[1] * amount * if up { -1.0 } else { 1.0 };
+                    if b_input(&app, "scroll", json!({ "x": cx, "y": cy, "dy": dy })).await.is_err() {
+                        b_eval(&app, &format!("(function(){{window.scrollBy(0,{dy});return 'ok'}})()")).await?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    observe(&app, "").await
+                }
+                "browser_drag" => {
+                    let (x1, y1) = target_point(&app, &args, "from_element", "from_x", "from_y").await?;
+                    let k = SHOT_SCALE.lock().unwrap().max(0.05);
+                    let (x2, y2) = (args["to_x"].as_f64().unwrap_or(0.0) / k, args["to_y"].as_f64().unwrap_or(0.0) / k);
+                    b_input(&app, "drag", json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2 })).await?;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    observe(&app, "").await
                 }
                 "browser_back" => {
                     b_eval(&app, "(function(){history.back();return 'ok'})()").await?;
                     wait_loaded(&app).await;
-                    snapshot(&app).await
+                    observe(&app, "").await
+                }
+                "browser_save_images" => save_images(&app, &ws, &args).await,
+                "browser_downloads" => {
+                    let d = b_downloads(&app).await;
+                    if d.is_empty() {
+                        return Ok("Nessun file scaricato dal browser finora.".into());
+                    }
+                    Ok(d.iter().rev().take(30).map(|d| format!("{} {} ← {}", if d.ok { "✓" } else if d.done { "✗" } else { "…" }, d.path, d.url)).collect::<Vec<_>>().join("\n"))
                 }
                 "preview_app" => {
                     let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -638,6 +1319,87 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             let r = host.call("browser_read", json!({})).await.map(|s| s.lines().take(2).collect::<Vec<_>>().join(" | "));
             step("read dopo attach", &r, &mut rep);
             hold("riagganciato").await;
+        }
+        // real mouse / keyboard / screenshot / downloads on a test page that logs what it receives
+        if let Ok(u) = std::env::var("COLAB_AB_INPUT") {
+            let logs = |app: AppHandle| async move { b_eval(&app, "document.getElementById('log').textContent").await.unwrap_or_default() };
+            let r = host.call("browser_open", json!({ "url": u })).await;
+            let txt = r.clone().unwrap_or_else(|e| e);
+            let (t, img) = crate::chat::split_tool_image(&txt);
+            rep.push_str(&format!("===== browser_open (input) =====\n{}\nfoto: {}\n", t.chars().take(1500).collect::<String>(), img.as_ref().map(|i| i.len()).unwrap_or(0)));
+            if let Some(i) = img {
+                use base64::Engine;
+                if let Some(b) = i.split_once(',').and_then(|(_, b)| base64::engine::general_purpose::STANDARD.decode(b).ok()) {
+                    let _ = std::fs::write(out.with_extension("png"), b);
+                }
+            }
+            let num = |label: &str| t.lines().find(|l| l.starts_with('[') && l.contains(label)).and_then(|l| l.trim_start_matches('[').split(']').next()).and_then(|n| n.parse::<u64>().ok());
+            if let Some(id) = num("Premi") {
+                let r = host.call("browser_click", json!({ "element": id })).await.map(|s| s.lines().take(1).collect::<String>());
+                step("click", &r, &mut rep);
+            }
+            if let Some(id) = num("input[text]") {
+                let r = host.call("browser_type", json!({ "element": id, "text": "ciao mondo", "submit": true })).await.map(|s| s.lines().take(1).collect::<String>());
+                step("type+invio", &r, &mut rep);
+            }
+            let r = host.call("browser_key", json!({ "key": "ctrl+a" })).await.map(|s| s.lines().take(1).collect::<String>());
+            step("key ctrl+a", &r, &mut rep);
+            let r = host.call("browser_scroll", json!({ "direction": "down", "amount": 1.0 })).await.map(|s| s.lines().find(|l| l.starts_with("Scorrimento")).unwrap_or("").to_string());
+            step("scroll", &r, &mut rep);
+            let r = host.call("browser_scroll", json!({ "direction": "up", "amount": 3.0 })).await.map(|s| s.lines().find(|l| l.starts_with("Scorrimento")).unwrap_or("").to_string());
+            step("scroll su", &r, &mut rep);
+            let pos = b_eval(&app, "(function(){var r=document.getElementById('r').getBoundingClientRect();return JSON.stringify([r.left+4,r.top+r.height/2,r.right-4])})()").await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_str::<Vec<f64>>(&pos) {
+                let k = *SHOT_SCALE.lock().unwrap();
+                let r = host.call("browser_drag", json!({ "from_x": v[0] * k, "from_y": v[1] * k, "to_x": v[2] * k, "to_y": v[1] * k })).await.map(|_| "ok".to_string());
+                step("drag", &r, &mut rep);
+            }
+            let t2 = snapshot(&app).await.unwrap_or_default();
+            let num2 = |label: &str| t2.lines().find(|l| l.starts_with('[') && l.contains(label)).and_then(|l| l.trim_start_matches('[').split(']').next()).and_then(|n| n.parse::<u64>().ok());
+            if let Some(id) = num2("Scarica file") {
+                let r = host.call("browser_click", json!({ "element": id })).await.map(|s| s.lines().take(2).collect::<Vec<_>>().join(" | "));
+                step("download", &r, &mut rep);
+            }
+            let r = host.call("browser_save_images", json!({ "folder": std::env::temp_dir().join("colab-ab-imgs").display().to_string() })).await;
+            step("save_images", &r, &mut rep);
+            rep.push_str(&format!("LOG PAGINA: {}\n", logs(app.clone()).await));
+        }
+        // the whole agent on a real model: "url|alias|request" (the server key is read from the user's app data, read only)
+        if let Ok(spec) = std::env::var("COLAB_AB_CHAT") {
+            let mut it = spec.splitn(3, '|');
+            let (url, alias, prompt) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+            // the test's data folder is separate: copy in it only the server key entry (read from the user's prefs)
+            if let Ok(h) = std::env::var("HOME") {
+                let real = std::path::PathBuf::from(h).join(".local/share/com.colabaiserver.rust/prefs.json");
+                let test = std::env::temp_dir().join("colab-ai-selftest").join("prefs.json");
+                let key: Option<Value> = std::fs::read_to_string(&real).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+                    .and_then(|v| v.into_iter().find(|e| e["id"] == "server_key"));
+                if let Some(k) = key {
+                    let mut all: Vec<Value> = std::fs::read_to_string(&test).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                    all.retain(|e| e["id"] != "server_key");
+                    all.push(k);
+                    let _ = std::fs::write(&test, serde_json::to_string(&all).unwrap_or_default());
+                }
+            }
+            crate::permissions::set_mode("full");
+            let client = crate::chat::LlmChatClient::new();
+            let ws2 = std::env::temp_dir().join("colab-ai-selftest-ws");
+            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: None });
+            client.set_options(crate::chat::ChatOptions { host: Some(host2), ..Default::default() });
+            let t0 = std::time::Instant::now();
+            let mut lines = Vec::new();
+            let mut answer = String::new();
+            client.stream_chat(&url, &alias, vec![crate::chat::WireMessage { role: "user".into(), content: Value::String(prompt) }], "low", false, true, ws2, None, 0.6, "selftest".into(), |ev| {
+                if let Some(st) = &ev.tool_step {
+                    if st.done {
+                        lines.push(format!("[{:>4.0}s] {} · {}", t0.elapsed().as_secs_f64(), st.kind, st.label.chars().take(140).collect::<String>()));
+                    }
+                }
+                if ev.done {
+                    answer = format!("{}{}", ev.replace_content.clone().unwrap_or_default(), ev.error.clone().map(|e| format!("\nERRORE: {e}")).unwrap_or_default());
+                }
+            }).await;
+            rep.push_str(&format!("===== chat agente ({:.0}s) =====\n{}\n--- risposta ---\n{}\n", t0.elapsed().as_secs_f64(), lines.join("\n"), answer));
         }
         if let Ok(p) = std::env::var("COLAB_AB_PREVIEW") {
             let r = host.call("preview_app", json!({ "path": p })).await;

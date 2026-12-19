@@ -260,6 +260,25 @@ impl ColabApiClient {
         Ok(out)
     }
 
+    /// Only the first step of an assignment (the GET that returns the XSRF token): nothing is turned on.
+    /// Tells whether Colab answers at all for this accelerator, and how fast.
+    pub async fn assign_preflight(&self, accelerator: &str, high_mem: bool) -> Result<String, ColabError> {
+        let nbh = uuid_to_web_safe_base64(Uuid::new_v4());
+        let mut url = Url::parse(&format!("{COLAB_DOMAIN}/tun/m/assign")).unwrap();
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("nbh", &nbh).append_pair("variant", "GPU").append_pair("accelerator", accelerator).append_pair("authuser", "0");
+            if should_send_high_mem_param(accelerator, high_mem) {
+                pairs.append_pair("shape", "hm");
+            }
+        }
+        let body = self.authorized_request(url.as_str(), false, None).await?;
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut keys: Vec<String> = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        keys.retain(|k| k != "token");
+        Ok(format!("token XSRF: {} · altri campi: {:?}", v.get("token").map(|_| "sì").unwrap_or("no"), keys))
+    }
+
     pub async fn assign_gpu(
         &self,
         accelerator: &str,

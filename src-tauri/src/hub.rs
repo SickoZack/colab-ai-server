@@ -68,7 +68,8 @@ static STORE_PATH: OnceLock<PathBuf> = OnceLock::new();
 pub fn init(data_dir: &std::path::Path) {
     let p = data_dir.join("custom_models.json");
     if let Ok(s) = std::fs::read_to_string(&p) {
-        if let Ok(v) = serde_json::from_str::<Vec<CustomModel>>(&s) {
+        if let Ok(mut v) = serde_json::from_str::<Vec<CustomModel>>(&s) {
+            drop_patch_quants(&mut v);
             *STORE.write().unwrap() = v;
         }
     }
@@ -101,6 +102,7 @@ pub fn sync_values() -> Vec<Value> {
 /// Replaces the catalogue with the merged one from the other devices (oldest first, like adding them).
 pub fn sync_apply(list: &[Value]) {
     let mut models: Vec<CustomModel> = list.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+    drop_patch_quants(&mut models);
     models.sort_by_key(|m| m.added_ts);
     let same = {
         let cur = STORE.read().unwrap();
@@ -154,7 +156,8 @@ pub fn host_ram_gib(gpu: &str) -> f64 {
 /// Part of the machine RAM that can hold MoE experts ("use the RAM too"): the system, llama.cpp buffers and
 /// the page cache keep the rest. Same formula as remote_start.py.
 pub fn ram_offload_budget_gib(host_ram_gib: f64) -> f64 {
-    (host_ram_gib * 0.75 - 6.0).max(0.0)
+    // measured on a T4 High-RAM: 51 GiB total, 49.4 free at start; ~7 GB stay for the system and the engine's own buffers
+    (host_ram_gib - 7.0).max(0.0)
 }
 
 /// Like `pick_quant`, but with "use the RAM too": the weights may also fill the RAM budget (MoE experts).
@@ -162,6 +165,36 @@ pub fn pick_quant_ram<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> O
     let extra = ram_offload_budget_gib(ram_gib);
     // pick_quant's budget is vram*0.8-1: express the extra room in the same units
     pick_quant(quants, vram_gib + extra / 0.8)
+}
+
+/// FreeToken keeps EVERY expert in the machine RAM (the GPU only caches the most used ones): the version must
+/// also fit there. Experts are ~90% of a MoE file. Same rule as remote_start.py.
+pub fn pick_quant_freetoken<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> Option<&'a Quant> {
+    let ram_cap = (ram_offload_budget_gib(ram_gib) / 0.9 * 1024f64.powi(3)) as u64;
+    let fits: Vec<Quant> = quants.iter().filter(|q| q.size <= ram_cap).cloned().collect();
+    let best = pick_quant_ram(&fits, vram_gib, ram_gib)?.name.clone();
+    quants.iter().find(|q| q.name == best)
+}
+
+/// GGUF architectures FreeToken can serve (freetoken/models/gguf/config.py, GGUF_ARCH_TO_REGISTRY, 0.2.5 nightly).
+/// Same list as model-settings.js.
+pub const FT_ARCHS: &[&str] = &["flint", "deepseek4", "deepseek41", "gemma4", "gpt-oss", "glm4moe", "glm5-next", "glm5next", "llama",
+    "minimax-m2", "minimax-m3", "muse-glimmer", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3vl", "qwen3vlmoe", "qwen4exp", "ricursive"];
+
+/// The engine "Automatico" uses for a model on a GPU: "gpu" (llama.cpp, all on the GPU), "ram" (llama.cpp,
+/// the experts that don't fit go to the machine RAM) or "freetoken". All on the GPU always comes first (fastest):
+/// only a MoE with no version that fits the GPU goes to FreeToken when it can read the architecture, else to
+/// llama.cpp + RAM.
+/// `gpu_quants`: the versions with what stays on the GPU (without the Engram that goes to the RAM, see
+/// `gguf::engram_less`); same as `quants` for a model without Engram.
+pub fn auto_engine(quants: &[Quant], gpu_quants: &[Quant], vram_gib: f64, ram_gib: f64, moe: bool, arch: &str) -> &'static str {
+    if !moe || pick_quant(gpu_quants, vram_gib).is_some() {
+        return "gpu"; // a dense model in RAM runs at ~1 token/s
+    }
+    if FT_ARCHS.contains(&arch) && pick_quant_freetoken(quants, vram_gib, ram_gib).is_some() {
+        return "freetoken";
+    }
+    if pick_quant_ram(quants, vram_gib, ram_gib).is_some() { "ram" } else { "gpu" }
 }
 
 /// GPUs a custom LLM can't run on, with or without "use the RAM too".
@@ -172,12 +205,38 @@ pub fn excluded_gpus(quants: &[Quant], use_ram: bool) -> Vec<String> {
         .collect()
 }
 
+
 /// For each Colab GPU: the quantization that would be used (None = does not fit).
 pub fn per_gpu(quants: &[Quant]) -> Vec<Value> {
     GPUS.iter()
         .map(|(g, v)| {
             let q = pick_quant(quants, *v);
             json!({"gpu": g, "quant": q.map(|q| q.name.clone()), "size": q.map(|q| q.size)})
+        })
+        .collect()
+}
+
+/// For the Info card: on every GPU, the version the app would pick (GPU only / with the RAM) and, for each
+/// version, whether it fits on the GPU ("ok"), only with the machine RAM ("ram") or not at all ("no").
+pub fn gpu_fit(quants: &[Quant]) -> Vec<Value> {
+    GPUS.iter()
+        .map(|(g, v)| {
+            let ram = host_ram_gib(g);
+            let fits: serde_json::Map<String, Value> = quants
+                .iter()
+                .map(|q| {
+                    let one = std::slice::from_ref(q);
+                    let f = if pick_quant(one, *v).is_some() { "ok" } else if pick_quant_ram(one, *v, ram).is_some() { "ram" } else { "no" };
+                    (q.name.clone(), json!(f))
+                })
+                .collect();
+            json!({
+                "gpu": g,
+                "vram": v,
+                "best": pick_quant(quants, *v).map(|q| q.name.clone()),
+                "bestRam": pick_quant_ram(quants, *v, ram).map(|q| q.name.clone()),
+                "fits": fits,
+            })
         })
         .collect()
 }
@@ -406,6 +465,38 @@ pub fn quant_label(stem: &str) -> String {
     stem.split('/').rev().nth(1).map(|s| s.to_string()).unwrap_or_else(|| base.to_string())
 }
 
+/// A GGUF that is only a patch for another model ("patch-unsloth-Q2/…-patch-Q2-1.gguf", "…-UD-IQ1_S-patch.gguf"):
+/// it has no full model inside and must be applied by hand, so it is never offered as a version.
+pub fn is_patch_file(path: &str) -> bool {
+    path.to_ascii_lowercase().split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ' ')).any(|t| t == "patch" || t == "patches")
+}
+
+/// Removes one version from a downloaded model (found not to be a whole model). True if something changed.
+pub fn drop_quant(model_id: &str, quant: &str) -> bool {
+    let changed = {
+        let mut st = STORE.write().unwrap();
+        match st.iter_mut().find(|m| m.id == model_id) {
+            Some(m) => {
+                let before = m.quants.len();
+                m.quants.retain(|q| q.name != quant);
+                m.quants.len() != before
+            }
+            None => false,
+        }
+    };
+    if changed {
+        let _ = save();
+    }
+    changed
+}
+
+/// Drops the versions made of patch files from a model saved by an older version of the app.
+fn drop_patch_quants(models: &mut [CustomModel]) {
+    for m in models.iter_mut() {
+        m.quants.retain(|q| !q.files.iter().any(|f| is_patch_file(f)));
+    }
+}
+
 /// Groups the GGUF files of a repo into quantizations (split files summed) and finds the vision projector.
 pub fn group_files(tree: &[Value]) -> (Vec<Quant>, Option<String>) {
     let mut groups: BTreeMap<String, Quant> = BTreeMap::new();
@@ -427,6 +518,10 @@ pub fn group_files(tree: &[Value]) -> (Vec<Quant>, Option<String>) {
         let lower = path.to_ascii_lowercase();
         if lower.contains("mmproj") {
             mmproj.push((path.to_string(), size));
+            continue;
+        }
+        // patches (to apply by hand over another model, e.g. abliteration deltas) are not models to start
+        if is_patch_file(path) {
             continue;
         }
         // speculative drafts / imatrix helpers are not models to chat with
@@ -561,77 +656,93 @@ pub async fn hub_search(
     kind: Option<String>,
     cursor: Option<String>,
     source: Option<String>,
+    uncensored: Option<bool>,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<Value, String> {
     let kind = kind.unwrap_or_else(|| "llm".into());
     let src = source.unwrap_or_else(|| "hf".into());
+    let only_unc = uncensored.unwrap_or(false);
     if src == "civitai" && (kind == "image" || kind == "video") {
         return civitai_search(&query, &sort, &kind, cursor, &ctrl).await;
     }
     let token = ctrl.auth.get_hf_token().await;
-    let sort = match sort.as_str() {
+    let sort_key = match sort.as_str() {
         "trending" => "trendingScore",
         "recent" => "lastModified",
         "likes" => "likes",
         _ => "downloads",
     };
     let q: String = query.trim().chars().take(80).collect();
-    let url = match cursor.filter(|c| !c.is_empty()) {
+    let build_url = |search: &str| {
+        let mut url = reqwest::Url::parse("https://huggingface.co/api/models").unwrap();
+        {
+            let mut qp = url.query_pairs_mut();
+            match kind.as_str() {
+                "image" => { qp.append_pair("pipeline_tag", "text-to-image"); }
+                "video" => {
+                    let tag = if q.to_ascii_lowercase().contains("i2v") { "image-to-video" } else { "text-to-video" };
+                    qp.append_pair("pipeline_tag", tag);
+                }
+                "vision" => { qp.append_pair("filter", "gguf"); qp.append_pair("pipeline_tag", "image-text-to-text"); }
+                _ => { qp.append_pair("filter", "gguf"); }
+            }
+            qp.append_pair("sort", sort_key);
+            qp.append_pair("direction", "-1");
+            qp.append_pair("limit", "60");
+            for f in ["gguf", "downloads", "likes", "lastModified", "pipeline_tag", "gated", "tags", "trendingScore"] {
+                qp.append_pair("expand[]", f);
+            }
+            if !search.is_empty() {
+                qp.append_pair("search", search);
+            }
+        }
+        url.to_string()
+    };
+    let (raw, next) = match cursor.filter(|c| !c.is_empty()) {
         Some(c) => {
             if !c.starts_with("https://huggingface.co/api/models?") {
                 return Err("Pagina non valida.".into());
             }
-            c
+            hf_models_page(&c, &token).await?
         }
-        None => {
-            let mut url = reqwest::Url::parse("https://huggingface.co/api/models").unwrap();
-            {
-                let mut qp = url.query_pairs_mut();
-                match kind.as_str() {
-                    "image" => { qp.append_pair("pipeline_tag", "text-to-image"); }
-                    "video" => {
-                        let tag = if q.to_ascii_lowercase().contains("i2v") { "image-to-video" } else { "text-to-video" };
-                        qp.append_pair("pipeline_tag", tag);
+        // "Only uncensored" with no search words: ask Hugging Face for each usual name and merge
+        None if only_unc && q.is_empty() => {
+            let urls: Vec<String> = UNCENSORED_SEARCH.iter().map(|t| build_url(t)).collect();
+            let pages = futures_util::future::join_all(urls.iter().map(|u| hf_models_page(u, &token))).await;
+            let mut seen = std::collections::HashSet::new();
+            let mut all: Vec<Value> = Vec::new();
+            let mut last_err = None;
+            for p in pages {
+                match p {
+                    Ok((items, _)) => {
+                        for m in items {
+                            let id = m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if seen.insert(id) {
+                                all.push(m);
+                            }
+                        }
                     }
-                    "vision" => { qp.append_pair("filter", "gguf"); qp.append_pair("pipeline_tag", "image-text-to-text"); }
-                    _ => { qp.append_pair("filter", "gguf"); }
-                }
-                qp.append_pair("sort", sort);
-                qp.append_pair("direction", "-1");
-                qp.append_pair("limit", "60");
-                for f in ["gguf", "downloads", "likes", "lastModified", "pipeline_tag", "gated"] {
-                    qp.append_pair("expand[]", f);
-                }
-                if !q.is_empty() {
-                    qp.append_pair("search", &q);
+                    Err(e) => last_err = Some(e),
                 }
             }
-            url.to_string()
+            if all.is_empty() {
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+            }
+            let key = |m: &Value| -> f64 {
+                match sort_key {
+                    "lastModified" => m.get("lastModified").and_then(|x| x.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp() as f64).unwrap_or(0.0),
+                    k => m.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0),
+                }
+            };
+            all.sort_by(|a, b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal));
+            (all, None)
         }
+        None => hf_models_page(&build_url(&q), &token).await?,
     };
-    let mut req = http().get(&url);
-    if !token.is_empty() {
-        req = req.bearer_auth(&token);
-    }
-    let resp = req.send().await.map_err(|_| "Hugging Face non raggiungibile: controlla la connessione.".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Errore di Hugging Face (HTTP {}).", resp.status().as_u16()));
-    }
-    // `Link: <https://…&cursor=…>; rel="next"`
-    let next = resp
-        .headers()
-        .get("link")
-        .and_then(|l| l.to_str().ok())
-        .and_then(|l| l.split(',').find(|p| p.contains("rel=\"next\"")))
-        .and_then(|p| p.split('<').nth(1))
-        .and_then(|p| p.split('>').next())
-        .map(String::from);
-    let v: Value = resp.json().await.map_err(|_| "Risposta di Hugging Face non leggibile.".to_string())?;
     let added: Vec<String> = STORE.read().unwrap().iter().map(|m| m.repo.clone()).collect();
-    let items: Vec<Value> = v
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let items: Vec<Value> = raw
         .into_iter()
         .filter(|m| {
             if kind == "image" || kind == "video" {
@@ -645,6 +756,7 @@ pub async fn hub_search(
             let id = m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let params = m.pointer("/gguf/total").and_then(|t| t.as_f64()).unwrap_or(0.0);
             let is_llm = kind == "llm" || kind == "vision";
+            let tags: Vec<&str> = m.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
             json!({
                 "repo": id,
                 "source": "hf",
@@ -655,6 +767,7 @@ pub async fn hub_search(
                 "updated": m.get("lastModified"),
                 "vision": m.get("pipeline_tag").and_then(|t| t.as_str()) == Some("image-text-to-text"),
                 "gated": m.get("gated").map(|g| g != &json!(false)).unwrap_or(false),
+                "uncensored": is_uncensored(&id, &tags),
                 "added": added.contains(&id),
                 "kind": kind,
                 "params": if params > 0.0 { json!(params) } else { Value::Null },
@@ -670,6 +783,42 @@ pub async fn hub_search(
         })
         .collect();
     Ok(json!({"items": items, "next": next}))
+}
+
+/// Usual names of models with the refusals removed ("Solo uncensored" filter).
+const UNCENSORED_SEARCH: [&str; 4] = ["abliterated", "uncensored", "heretic", "dolphin"];
+const UNCENSORED_MARKS: [&str; 9] = ["uncensor", "abliterat", "heretic", "dolphin", "unfilter", "unalign", "derestrict", "amoral", "nsfw"];
+
+/// A model without refusals: recognised by its name or Hugging Face tags.
+pub fn is_uncensored(id: &str, tags: &[&str]) -> bool {
+    let id = id.to_ascii_lowercase();
+    UNCENSORED_MARKS.iter().any(|w| id.contains(w))
+        || tags.iter().any(|t| {
+            let t = t.to_ascii_lowercase();
+            UNCENSORED_MARKS.iter().any(|w| t.contains(w))
+        })
+}
+
+/// One page of the Hugging Face model list, with the `Link: rel="next"` cursor.
+async fn hf_models_page(url: &str, token: &str) -> Result<(Vec<Value>, Option<String>), String> {
+    let mut req = http().get(url);
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|_| "Hugging Face non raggiungibile: controlla la connessione.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Errore di Hugging Face (HTTP {}).", resp.status().as_u16()));
+    }
+    let next = resp
+        .headers()
+        .get("link")
+        .and_then(|l| l.to_str().ok())
+        .and_then(|l| l.split(',').find(|p| p.contains("rel=\"next\"")))
+        .and_then(|p| p.split('<').nth(1))
+        .and_then(|p| p.split('>').next())
+        .map(String::from);
+    let v: Value = resp.json().await.map_err(|_| "Risposta di Hugging Face non leggibile.".to_string())?;
+    Ok((v.as_array().cloned().unwrap_or_default(), next))
 }
 
 async fn civitai_get(url: &str, token: &str) -> Result<Value, String> {
@@ -774,6 +923,7 @@ async fn civitai_search(
                 "kind": det_kind,
                 "gated": false,
                 "nsfw": m.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false),
+                "uncensored": m.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false),
                 "fit": estimate_media_fit(&arch, &name, &det_kind),
             }))
         })
@@ -946,6 +1096,11 @@ pub async fn hub_inspect(repo: String, ctrl: State<'_, Arc<AppController>>) -> R
         "autoPairedMmproj": auto_paired_mmproj,
         "visionHint": looks_like_vision_llm(&info, &active_repo),
         "perGpu": per_gpu(&quants),
+        "gpuFit": gpu_fit(&quants),
+        "uncensored": is_uncensored(
+            &active_repo,
+            &info.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+        ),
         "downloads": info.get("downloads"),
         "likes": info.get("likes"),
         "updated": info.get("lastModified"),
@@ -1049,7 +1204,9 @@ fn supported_archs_json() -> Value {
         {"id": "diffusers_image", "label": "Diffusers (Immagini universale)", "kind": "image"},
         {"id": "wan_t2v", "label": "Wan Video T2V (Testo → Video)", "kind": "video"},
         {"id": "wan_i2v", "label": "Wan Video I2V (Immagine → Video)", "kind": "video"},
-        {"id": "ltxv", "label": "LTX-Video (T2V / I2V)", "kind": "video"},
+        {"id": "ltxv", "label": "LTX-Video 0.9 (T2V / I2V)", "kind": "video"},
+        {"id": "ltx2", "label": "LTX-2 / 2.3 / 2.5 (video + audio)", "kind": "video"},
+        {"id": "minimax_h3", "label": "MiniMax H3 (video + audio)", "kind": "video"},
         {"id": "hunyuan_video", "label": "HunyuanVideo", "kind": "video"},
         {"id": "diffusers_video", "label": "Diffusers (Video universale)", "kind": "video"}
     ])
@@ -1298,8 +1455,14 @@ pub async fn hub_inspect_media(
         return inspect_civitai_media(mid, vid, &ctrl).await;
     }
 
-    let repo = valid_repo(&repo)?;
     let token = ctrl.auth.get_hf_token().await;
+    inspect_hf_media(&repo, kind_hint, &token).await
+}
+
+/// Hugging Face part of the media inspection (also used to re-check models added with older versions).
+async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str) -> Result<Value, String> {
+    let repo = valid_repo(repo)?;
+    let token = token.to_string();
     let info = hf_get(&format!("https://huggingface.co/api/models/{repo}"), &token).await?;
     let tree_val = hf_get(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"), &token).await?;
     let tree = tree_val.as_array().map(|v| v.as_slice()).unwrap_or(&[]);
@@ -1454,6 +1617,14 @@ pub async fn hub_inspect_media(
             confidence = "manual".into();
         }
     }
+    // only a repo with model_index.json is a Diffusers pipeline: anything else sent to Diffusers fails
+    // with "404 model_index.json". Unknown GGUF / safetensors bundles need the architecture picked by hand.
+    let mut reason_unknown: Option<String> = None;
+    if !has_model_index && arch.starts_with("diffusers_") {
+        reason_unknown = Some("Non riconosco il tipo di questo modello (non è una pipeline Diffusers): scegli l'architettura giusta nella configurazione manuale.".into());
+        arch = String::new();
+        confidence = "manual".into();
+    }
     if media_meta::is_video_arch(&arch) {
         kind = "video".into();
     }
@@ -1511,7 +1682,7 @@ pub async fn hub_inspect_media(
         "confidence": confidence,
         "headerInspected": header_inspected,
         "supported": !variants.is_empty(),
-        "reason": if variants.is_empty() { Some("Nessun file pesi (.safetensors / .gguf / model_index.json) trovato in questo repository.") } else { None },
+        "reason": if variants.is_empty() { Some("Nessun file pesi (.safetensors / .gguf / model_index.json) trovato in questo repository.".to_string()) } else { reason_unknown },
         "requiresCivitai": false,
         "added": added,
         "gated": info.get("gated").map(|g| g != &json!(false)).unwrap_or(false),
@@ -1541,7 +1712,13 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
         return Err("Repository del modello mancante.".into());
     }
     let source = spec.get("source").and_then(|x| x.as_str()).unwrap_or("hf").to_string();
-    let arch = spec.get("arch").and_then(|x| x.as_str()).unwrap_or("sdxl").to_string();
+    let arch = spec.get("arch").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if arch.is_empty() {
+        return Err("Scegli l'architettura del modello nella configurazione manuale.".into());
+    }
+    if arch.starts_with("diffusers_") && spec.get("backend").and_then(|x| x.as_str()) != Some("diffusers") && source != "civitai" {
+        return Err("Questo modello non è una pipeline Diffusers (manca model_index.json): scegli l'architettura giusta nella configurazione manuale.".into());
+    }
     let kind = if media_meta::is_video_arch(&arch) || spec.get("kind").and_then(|x| x.as_str()) == Some("video") {
         "video".to_string()
     } else {
@@ -1756,7 +1933,8 @@ pub async fn add_repo_with_mmproj(repo: &str, token: &str, mmproj_override: Opti
     if quants.is_empty() {
         return Err("In questo repository non ci sono file GGUF.".into());
     }
-    if GPUS.iter().all(|(_, v)| pick_quant(&quants, *v).is_none()) {
+    // big MoE models may still run with the experts in the machine RAM ("use the RAM too" / FreeToken)
+    if GPUS.iter().all(|(g, v)| pick_quant_ram(&quants, *v, host_ram_gib(g)).is_none()) {
         return Err("Questo modello è troppo grande anche per le GPU più potenti di Colab.".into());
     }
     if let Some(ov) = mmproj_override {
@@ -1798,7 +1976,48 @@ pub async fn hub_add(
     Ok(json!({"model": to_option(&m), "models": crate::catalog::all_models()}))
 }
 
-const MEDIA_CHECK_VERSION: i64 = 3;
+const MEDIA_CHECK_VERSION: i64 = 4;
+
+/// Video models added before LTX-2 / MiniMax H3 support were filed under the wrong engine
+/// (Diffusers -> "404 model_index.json", or LTX-Video 0.9 -> T5 encoder and the audio VAE used as video VAE).
+fn needs_arch_fix(m: &CustomModel) -> bool {
+    m.arch.starts_with("diffusers_") || m.arch == "ltxv"
+}
+
+/// Takes architecture, engine, companions and defaults from a fresh inspection when it found a better match.
+fn apply_arch_fix(m: &mut CustomModel, spec: &mut Value, d: &Value) {
+    let new_arch = d.get("arch").and_then(|x| x.as_str()).unwrap_or("");
+    let was_diffusers = m.arch.starts_with("diffusers_");
+    if new_arch.is_empty() {
+        if was_diffusers && d.get("backend").and_then(|x| x.as_str()) != Some("diffusers") {
+            spec["problem"] = d.get("reason").cloned().unwrap_or_else(|| json!("Tipo di modello non riconosciuto: riaggiungilo scegliendo l'architettura."));
+        }
+        return;
+    }
+    if new_arch == m.arch || !(was_diffusers || matches!(new_arch, "ltx2" | "minimax_h3")) {
+        return;
+    }
+    m.arch = new_arch.to_string();
+    m.kind = if media_meta::is_video_arch(new_arch) { "video".into() } else { d.get("kind").and_then(|x| x.as_str()).unwrap_or("image").to_string() };
+    m.backend = d.get("backend").and_then(|x| x.as_str()).unwrap_or("comfyui").to_string();
+    if let Some(p) = d.get("packaging").and_then(|x| x.as_str()).filter(|p| !p.is_empty()) {
+        m.packaging = p.to_string();
+    }
+    for k in ["companions", "companionsT4", "defaults", "perGpu"] {
+        if let Some(v) = d.get(k) {
+            spec[k] = v.clone();
+        }
+    }
+    let vars: Vec<MediaVariant> = d.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if !vars.is_empty() {
+        if !vars.iter().any(|v| v.file == m.file) {
+            m.file = d.get("defaultFile").and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| vars[0].file.clone());
+        }
+        m.quants = vars.iter().map(|v| Quant { name: v.name.clone(), files: vec![v.file.clone()], size: v.size }).collect();
+        spec["variants"] = json!(vars);
+    }
+    spec["problem"] = Value::Null;
+}
 
 /// Re-checks image/video models added before LoRA/MLX detection and Wan HIGH/LOW pairing existed:
 /// flags non-models (with the reason and, for LoRAs, where they can be used) and gives CivitAI Wan
@@ -1828,6 +2047,9 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
                         }
                     }
                     Ok(d) => {
+                        if needs_arch_fix(&m) {
+                            apply_arch_fix(&mut m, &mut spec, &d);
+                        }
                         // Wan: take the paired variant of the file the user picked (or the best one)
                         let vars: Vec<MediaVariant> = d.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
                         if vars.iter().any(|v| v.low_noise_file.is_some()) {
@@ -1851,6 +2073,11 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
                     }
                     Err(_) => continue, // offline: try again next time
                 }
+            }
+        } else if needs_arch_fix(&m) {
+            match inspect_hf_media(&m.repo, Some(m.kind.clone()), &hf_tok).await {
+                Ok(d) => apply_arch_fix(&mut m, &mut spec, &d),
+                Err(_) => continue, // offline: try again next time
             }
         } else if m.backend != "diffusers" && m.file.to_ascii_lowercase().ends_with(".safetensors") {
             let url = format!("https://huggingface.co/{}/resolve/main/{}", m.repo, m.file);
@@ -2106,6 +2333,62 @@ pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Resu
 mod tests {
     use super::*;
 
+    /// Network: the real MiniMax H3 bundle from Hugging Face is no longer filed as "Diffusers".
+    #[tokio::test]
+    #[ignore]
+    async fn live_minimax_bundle_inspection() {
+        let d = inspect_hf_media("MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M", None, "").await.unwrap();
+        println!("{}", serde_json::to_string_pretty(&json!({"arch": d["arch"], "backend": d["backend"], "packaging": d["packaging"], "defaultFile": d["defaultFile"], "companions": d["companions"], "defaults": d["defaults"]})).unwrap());
+        assert_eq!(d["arch"], "minimax_h3");
+        assert_eq!(d["backend"], "comfyui");
+        assert_eq!(d["defaultFile"], "minimax_h3_fl2va_pruned-Q4_K_M.gguf");
+    }
+
+    #[test]
+    fn patch_files_are_not_versions() {
+        assert!(is_patch_file("patch-unsloth-Q2/patch-unsloth-Q2_2/Huihui-DeepSeek-V4.1-Flash-1017-patch-Q2-2-3.gguf"));
+        assert!(is_patch_file("unsloth/patch-UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-patch.gguf"));
+        assert!(!is_patch_file("UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf"));
+        assert!(!is_patch_file("Qwen3-8B-Q4_K_M.gguf"));
+        let tree = vec![
+            json!({"type": "file", "path": "patch-unsloth-Q2/x-patch-Q2-1.gguf", "size": 3}),
+            json!({"type": "file", "path": "UD-IQ1_S/m-UD-IQ1_S-00001-of-00002.gguf", "size": 5}),
+            json!({"type": "file", "path": "UD-IQ1_S/m-UD-IQ1_S-00002-of-00002.gguf", "size": 5}),
+        ];
+        let (q, _) = group_files(&tree);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].size, 10);
+    }
+
+    #[test]
+    fn uncensored_models_are_recognised() {
+        assert!(is_uncensored("huihui-ai/Qwen3-30B-A3B-abliterated-GGUF", &[]));
+        assert!(is_uncensored("x/Some-Model-GGUF", &["uncensored", "gguf"]));
+        assert!(is_uncensored("x/Dolphin3.0-Llama3.1-8B-GGUF", &[]));
+        assert!(!is_uncensored("Qwen/Qwen3-8B-GGUF", &["gguf", "text-generation"]));
+    }
+
+    #[test]
+    fn auto_engine_picks_the_fastest_that_fits() {
+        let g = 1024u64.pow(3);
+        let q = |n: &str, gb: f64| Quant { name: n.into(), size: (gb * g as f64) as u64, files: vec![format!("{n}.gguf")] };
+        // Qwen4-35B-A3B Uncensored: no version fits a 22.5 GB L4 with room for context
+        let qwen = vec![q("IQ2_XXS", 21.6), q("IQ3_S", 29.0), q("Q4_K_M", 35.9), q("Q6_K", 50.4), q("Q8_0", 55.9)];
+        assert_eq!(auto_engine(&qwen, &qwen, 22.5, host_ram_gib("L4"), true, "qwen4exp"), "freetoken");
+        assert_eq!(auto_engine(&qwen, &qwen, 15.0, host_ram_gib("T4"), true, "qwen4exp"), "freetoken");
+        assert_eq!(auto_engine(&qwen, &qwen, 22.5, host_ram_gib("L4"), true, "nemochonk"), "ram");
+        // some version fits the GPU: all on the GPU first, even if the RAM would allow a bigger one
+        assert_eq!(auto_engine(&qwen, &qwen, 40.0, host_ram_gib("A100"), true, "qwen4exp"), "gpu");
+        let small = vec![q("Q2_K", 8.0), q("Q8_0", 21.0)];
+        assert_eq!(auto_engine(&small, &small, 15.0, host_ram_gib("T4"), true, "gpt-oss"), "gpu");
+        // a dense model never goes to RAM
+        assert_eq!(auto_engine(&qwen, &qwen, 22.5, host_ram_gib("L4"), false, "llama"), "gpu");
+        // with its 10.7 GB of Engram in RAM, the 2-bit versions fit the L4 and the T4: all on the GPU first
+        let less = vec![q("IQ2_XXS", 10.9), q("IQ3_S", 18.3), q("Q4_K_M", 23.0), q("Q6_K", 32.4), q("Q8_0", 36.0)];
+        assert_eq!(auto_engine(&qwen, &less, 22.5, host_ram_gib("L4"), true, "qwen4exp"), "gpu");
+        assert_eq!(auto_engine(&qwen, &less, 15.0, host_ram_gib("T4"), true, "qwen4exp"), "gpu");
+    }
+
     #[test]
     fn use_ram_lets_big_moe_fit_small_gpus() {
         let gib = 1024u64.pow(3);
@@ -2117,12 +2400,18 @@ mod tests {
         assert!(pick_quant(&qs, 15.0).is_none());
         let only_gpu = excluded_gpus(&qs, false);
         assert!(only_gpu.contains(&"T4".to_string()) && only_gpu.contains(&"L4".to_string()));
-        // GPU + High-RAM machine: the T4 takes Q2_K (11 GB GPU budget + ~32 GB RAM), the L4 takes Q4_K_M
-        assert_eq!(pick_quant_ram(&qs, 15.0, host_ram_gib("T4")).map(|q| q.name.as_str()), Some("Q2_K"));
+        // GPU + High-RAM machine: the T4 takes Q4_K_M (11 GB GPU budget + 44 GB RAM), the L4 too
+        assert_eq!(pick_quant_ram(&qs, 15.0, host_ram_gib("T4")).map(|q| q.name.as_str()), Some("Q4_K_M"));
         assert_eq!(pick_quant_ram(&qs, 22.5, host_ram_gib("L4")).map(|q| q.name.as_str()), Some("Q4_K_M"));
         assert!(excluded_gpus(&qs, true).is_empty());
         // a Standard T4 (12.7 GB RAM) has almost no room for experts
         assert!(pick_quant_ram(&qs, 15.0, 12.7).is_none());
+        // FreeToken: every expert in RAM, so on a T4 (44 GB of RAM for experts) a 49.7 GB file is too big,
+        // while llama.cpp + RAM (the fallback) still runs it
+        let big = vec![Quant { name: "MXFP4_MOE".into(), files: vec!["m.gguf".into()], size: (49.7 * gib as f64) as u64 }];
+        assert!(pick_quant_freetoken(&big, 15.0, host_ram_gib("T4")).is_none());
+        assert!(pick_quant_ram(&big, 15.0, host_ram_gib("T4")).is_some());
+        assert_eq!(pick_quant_freetoken(&qs, 40.0, host_ram_gib("A100")).map(|q| q.name.as_str()), Some("Q8_0"));
     }
 
     fn f(path: &str, gib: f64) -> Value {

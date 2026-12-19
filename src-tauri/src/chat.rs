@@ -80,6 +80,16 @@ pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
             body["reasoning_budget"] = json!(3072);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
+        "minimal" => {
+            body["reasoning_effort"] = Value::String("minimal".into());
+            body["reasoning_budget"] = json!(512);
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+        }
+        "max" => {
+            body["reasoning_effort"] = Value::String("max".into());
+            body["reasoning_budget"] = json!(-1);
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+        }
         "xhigh" => {
             body["reasoning_effort"] = Value::String("xhigh".into());
             body["reasoning_budget"] = json!(-1);
@@ -89,6 +99,306 @@ pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
             body["reasoning_effort"] = Value::String("high".into());
             body["reasoning_budget"] = json!(8192);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+        }
+    }
+}
+
+/// Reasoning levels the model's chat template accepts, as llama-server reports them in `/props`
+/// (`chat_template_caps.reasoning_effort_levels`). Empty = unknown (any level is sent as is).
+pub fn parse_reasoning_levels(props: &Value) -> Vec<String> {
+    props["chat_template_caps"]["reasoning_effort_levels"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+static REASONING_LEVELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+static CTX_SIZES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Does the running llama-server read images (`/props` modalities.vision)?
+static VISION: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// A tool result can carry a picture after this mark (browser screenshot): text, then a data URL.
+pub const IMG_MARK: &str = "\u{1}IMG\u{1}";
+pub fn split_tool_image(out: &str) -> (String, Option<String>) {
+    match out.split_once(IMG_MARK) {
+        Some((t, img)) if img.starts_with("data:image/") => (t.to_string(), Some(img.to_string())),
+        Some((t, _)) => (t.to_string(), None),
+        None => (out.to_string(), None),
+    }
+}
+const SHOT_TAG: &str = "[Foto della pagina del browser]";
+
+/// Only the newest browser screenshot stays in the conversation (each one costs ~1000+ tokens).
+fn drop_old_screenshots(messages: &mut [Value]) {
+    for m in messages.iter_mut() {
+        let is_shot = m["content"].as_array().map(|a| a.iter().any(|p| p["text"].as_str().map(|t| t.starts_with(SHOT_TAG)).unwrap_or(false))).unwrap_or(false);
+        if is_shot {
+            m["content"] = json!("[Foto precedente della pagina: tolta, vale quella più recente]");
+        }
+    }
+}
+
+/// Context window of one conversation on the running llama-server (`/props`), 0 = unknown (FreeToken, APIs).
+pub fn parse_ctx_size(props: &Value) -> u64 {
+    props.pointer("/default_generation_settings/n_ctx").and_then(|v| v.as_u64())
+        .or_else(|| props.get("n_ctx").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
+pub async fn fetch_ctx_size(http: &Client, base_url: &str, model_alias: &str) -> u64 {
+    let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
+    if let Some(v) = CTX_SIZES.lock().unwrap().get(&key) {
+        return *v;
+    }
+    // one /props request gives both: fetch_reasoning_levels stores the context size too
+    let _ = fetch_reasoning_levels(http, base_url, model_alias).await;
+    CTX_SIZES.lock().unwrap().get(&key).copied().unwrap_or(0)
+}
+
+/// The to-do list as the model sent it, cleaned up: the list may come as a JSON string, items as plain strings,
+/// statuses in other words ("done", "in corso"…). Exactly one step stays in progress (the first; when none is,
+/// the first step not done yet). Returns the list and what had to be fixed.
+pub fn normalize_todo(args: &Value) -> (Vec<Value>, Vec<String>) {
+    let mut fixes = Vec::new();
+    let raw = match args.get("items").or_else(|| args.get("todos")).or_else(|| args.get("todo")) {
+        Some(Value::String(t)) => {
+            fixes.push("la lista era testo, non un elenco".to_string());
+            serde_json::from_str::<Value>(t).ok().and_then(|v| v.as_array().cloned()).unwrap_or_else(|| {
+                t.lines().map(|l| l.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c.is_ascii_digit() || c == '.' || c == ')').trim()).filter(|l| !l.is_empty()).map(|l| json!(l)).collect()
+            })
+        }
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let mut items: Vec<Value> = raw.iter().filter_map(|it| {
+        let (content, status) = match it {
+            Value::String(t) => (t.trim().to_string(), String::new()),
+            Value::Object(o) => (
+                ["content", "text", "title", "step", "task", "description"].iter().find_map(|k| o.get(*k).and_then(|v| v.as_str())).unwrap_or("").trim().to_string(),
+                o.get("status").or_else(|| o.get("state")).and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        if content.is_empty() {
+            return None;
+        }
+        let st = match status.replace(['-', ' '], "_").as_str() {
+            "completed" | "complete" | "done" | "finished" | "fatto" | "completato" | "ok" | "✓" => "completed",
+            "in_progress" | "inprogress" | "doing" | "active" | "current" | "in_corso" | "running" | "started" => "in_progress",
+            "pending" | "todo" | "to_do" | "da_fare" | "not_started" | "" => "pending",
+            other => { let _ = other; "pending" }
+        };
+        if !matches!(status.as_str(), "completed" | "in_progress" | "pending") {
+            fixes.push(format!("stato «{status}» letto come {st}"));
+        }
+        Some(json!({ "content": content, "status": st }))
+    }).collect();
+    let in_prog: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i["status"] == "in_progress").map(|(k, _)| k).collect();
+    if in_prog.len() > 1 {
+        fixes.push(format!("{} passi erano in corso insieme: tengo solo il primo", in_prog.len()));
+        for k in &in_prog[1..] {
+            items[*k]["status"] = json!("pending");
+        }
+    } else if in_prog.is_empty() {
+        if let Some(k) = items.iter().position(|i| i["status"] == "pending") {
+            items[k]["status"] = json!("in_progress");
+        }
+    }
+    fixes.dedup();
+    (items, fixes)
+}
+
+/// After a compaction the to-do list goes into the system prompt, so the agent does not lose its plan.
+fn keep_todo_in_system(messages: &mut [Value], todo: &[Value]) {
+    if todo.is_empty() || messages.is_empty() {
+        return;
+    }
+    let sys = messages[0]["content"].as_str().unwrap_or("").to_string();
+    let sys = match sys.find("\n\n[Lista dei passi attuale") { Some(i) => sys[..i].to_string(), None => sys };
+    messages[0]["content"] = json!(format!("{sys}\n\n[Lista dei passi attuale (todo_write)] {}", todo_text(todo)));
+}
+
+/// "2/5 completati · in corso: X · da fare: Y, Z" for the model and the summary after a compaction.
+pub fn todo_text(items: &[Value]) -> String {
+    let done = items.iter().filter(|i| i["status"] == "completed").count();
+    let cur = items.iter().find(|i| i["status"] == "in_progress").and_then(|i| i["content"].as_str()).unwrap_or("");
+    let next: Vec<&str> = items.iter().filter(|i| i["status"] == "pending").filter_map(|i| i["content"].as_str()).collect();
+    let mut t = format!("{done}/{} completati", items.len());
+    if !cur.is_empty() {
+        t.push_str(&format!(" · in corso: {cur}"));
+    }
+    if !next.is_empty() {
+        t.push_str(&format!(" · da fare: {}", next.join("; ")));
+    }
+    t
+}
+
+fn add_sources(all: &mut Vec<WebSource>, new: &[WebSource]) {
+    for s in new {
+        if !all.iter().any(|x| x.url == s.url) {
+            all.push(s.clone());
+        }
+    }
+}
+
+/// The sub-questions of a Deep Research plan from the model's answer: a JSON array, or one per line.
+pub fn parse_research_plan(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = match (text.find('['), text.rfind(']')) {
+        (Some(a), Some(b)) if b > a => serde_json::from_str::<Vec<Value>>(&text[a..=b]).ok().map(|v| v.iter().filter_map(|x| x.as_str().or_else(|| x.get("question").and_then(|q| q.as_str()))).map(|x| x.trim().to_string()).collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if out.is_empty() {
+        out = text.lines().map(|l| l.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c.is_ascii_digit() || c == '.' || c == ')').trim().to_string()).filter(|l| l.len() > 8 && l.ends_with('?') || l.len() > 20).collect();
+    }
+    out.retain(|q| !q.is_empty());
+    out.dedup();
+    out.truncate(3); // one researcher per GPU slot: all of them at the same time
+    out
+}
+
+/// A tool result that reports a failure (the tools answer in Italian, the host tools may answer in English).
+pub fn looks_like_tool_error(out: &str) -> bool {
+    let t = out.trim_start();
+    ["Errore", "ERRORE", "Error", "error:", "File non trovato", "Cartella non trovata", "Percorso non trovato", "Testo `", "Impossibile", "Tool sconosciuto", "Comando fallito", "Il comando è fallito"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+/// "the request exceeds the available context size" (llama.cpp), "maximum context length" (OpenAI-style APIs)…
+pub fn is_context_overflow(err: &str) -> bool {
+    let l = err.to_lowercase();
+    (l.contains("context") && (l.contains("exceed") || l.contains("too long") || l.contains("maximum") || l.contains("length")))
+        || l.contains("too many tokens") || l.contains("prompt is too long")
+}
+
+/// API providers (OpenAI, Groq…) refuse llama.cpp's extra fields: keep only the standard ones, and send the
+/// reasoning level the way each one expects it:
+/// - OpenRouter: `reasoning: {effort}` (none … max), mapped by OpenRouter to every model family;
+/// - Google AI Studio: `reasoning_effort` none / low / medium / high;
+/// - the others (OpenAI-compatible): `reasoning_effort` minimal … high ("off" is left out: not every API knows "none").
+/// `_no_reasoning` (set after a 400 about reasoning) drops the level altogether.
+pub fn body_for(url: &str, body: &Value) -> Value {
+    if !crate::providers::is_external(url) {
+        let mut b = body.clone();
+        if let Some(o) = b.as_object_mut() {
+            o.remove("_no_reasoning");
+        }
+        return b;
+    }
+    body_for_api(url, body)
+}
+
+fn body_for_api(url: &str, body: &Value) -> Value {
+    let mut b = body.clone();
+    if let Some(o) = b.as_object_mut() {
+        o.remove("reasoning_budget");
+        o.remove("chat_template_kwargs");
+        let eff = o.remove("reasoning_effort").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        let drop = o.remove("_no_reasoning").is_some();
+        if drop || eff.is_empty() {
+            return b;
+        }
+        let eff = if eff == "off" { "none".to_string() } else { eff };
+        if url.contains("openrouter.ai") {
+            o.insert("reasoning".into(), json!({ "effort": eff }));
+        } else if url.contains("generativelanguage.googleapis.com") {
+            let g = match eff.as_str() {
+                "none" => "none",
+                "minimal" | "low" => "low",
+                "medium" => "medium",
+                _ => "high",
+            };
+            o.insert("reasoning_effort".into(), json!(g));
+        } else {
+            let g = match eff.as_str() {
+                "none" => None,
+                "xhigh" | "max" => Some("high"),
+                other => Some(other),
+            };
+            if let Some(g) = g {
+                o.insert("reasoning_effort".into(), json!(g));
+            }
+        }
+    }
+    b
+}
+
+/// Bearer key for a chat endpoint: an API provider's own key, else the Colab server key.
+pub fn auth_for(url: &str) -> String {
+    crate::providers::key_for(url).unwrap_or_else(api_key)
+}
+
+/// Asks the running llama-server which reasoning levels its model supports (cached per server + model).
+pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: &str) -> Vec<String> {
+    let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
+    if let Some(v) = REASONING_LEVELS.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let url = format!("{}/props", base_url.trim_end_matches('/'));
+    let req = http.get(&url).header("Authorization", format!("Bearer {}", auth_for(base_url))).send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(8), req).await else {
+        return Vec::new(); // network hiccup: not cached, retried next time
+    };
+    let levels = if resp.status().is_success() {
+        let props = resp.json::<Value>().await.unwrap_or(Value::Null);
+        CTX_SIZES.lock().unwrap().insert(key.clone(), parse_ctx_size(&props));
+        VISION.lock().unwrap().insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
+        parse_reasoning_levels(&props)
+    } else {
+        CTX_SIZES.lock().unwrap().insert(key.clone(), 0);
+        Vec::new() // server without /props (e.g. FreeToken): remember "unknown"
+    };
+    REASONING_LEVELS.lock().unwrap().insert(key, levels.clone());
+    levels
+}
+
+fn effort_rank(level: &str) -> Option<i32> {
+    Some(match level {
+        "minimal" => 0,
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "xhigh" => 4,
+        "max" => 5,
+        _ => return None,
+    })
+}
+
+/// Maps the chat's chosen level to the nearest one the model supports (ties go to the stronger one).
+/// "off" stays off; with no known levels the choice is kept.
+pub fn resolve_reasoning_effort(requested: &str, levels: &[String]) -> String {
+    if levels.is_empty() || matches!(requested, "off" | "none") || levels.iter().any(|l| l == requested) {
+        return requested.to_string();
+    }
+    let want = effort_rank(requested).unwrap_or(2);
+    levels
+        .iter()
+        .filter_map(|l| effort_rank(l).map(|r| (l, r)))
+        .min_by_key(|(_, r)| ((r - want).abs(), -r))
+        .map(|(l, _)| l.clone())
+        .unwrap_or_else(|| levels[0].clone())
+}
+
+/// `apply_reasoning_params` that never sends a level the model's template would reject.
+pub fn apply_reasoning_for_model(body: &mut Value, reasoning_effort: &str, levels: &[String]) {
+    apply_reasoning_params(body, &resolve_reasoning_effort(reasoning_effort, levels));
+    if levels.is_empty() {
+        return;
+    }
+    let sent = body["reasoning_effort"].as_str().unwrap_or("").to_string();
+    if !levels.iter().any(|l| *l == sent) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("reasoning_effort");
         }
     }
 }
@@ -1600,6 +1910,11 @@ pub struct LlmChatClient {
 }
 
 impl LlmChatClient {
+    /// Reasoning levels the running model accepts (empty = unknown).
+    pub async fn reasoning_levels(&self, base_url: &str, model_alias: &str) -> Vec<String> {
+        fetch_reasoning_levels(&self.http, base_url, model_alias).await
+    }
+
     pub fn new() -> Self {
         let mut builder = Client::builder()
             .http1_only()
@@ -1742,6 +2057,16 @@ impl LlmChatClient {
                         "task": { "type": "string", "description": "Istruzioni complete e autosufficienti: il sotto-agente non vede questa conversazione" }
                     }, "required": ["task"] }
                 }}));
+                defs.push(json!({ "type": "function", "function": {
+                    "name": "run_subagents",
+                    "description": "Swarm: avvia 2-3 sotto-agenti IN PARALLELO, ognuno con un ruolo e un compito indipendente (es. ricercatore, programmatore, revisore; oppure una sotto-domanda di una ricerca ciascuno). Lavorano insieme sulla stessa GPU; ricevi tutti i loro resoconti e li unisci tu.",
+                    "parameters": { "type": "object", "properties": {
+                        "tasks": { "type": "array", "maxItems": 3, "items": { "type": "object", "properties": {
+                            "role": { "type": "string", "description": "Ruolo breve, es. «ricercatore»" },
+                            "task": { "type": "string", "description": "Istruzioni complete e autosufficienti: l'agente non vede questa conversazione né gli altri agenti" }
+                        }, "required": ["task"] } }
+                    }, "required": ["tasks"] }
+                }}));
             }
         }
         if agent_mode || web_search {
@@ -1750,6 +2075,117 @@ impl LlmChatClient {
             }
         }
         Value::Array(defs)
+    }
+
+    /// Swarm (idea from OpenAI Swarm, MIT): 2-3 agents work at the same time, each in its own client and context;
+    /// llama-server serves them in its parallel slots. Their steps show up live under one card each; Stop stops
+    /// them all. Returns the reports, one section per agent.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_swarm<F>(
+        &self,
+        tasks: &[(String, String)],
+        base_url: &str,
+        model_alias: &str,
+        reasoning_effort: &str,
+        web: bool,
+        workspace_dir: &std::path::Path,
+        temperature: f64,
+        message_id: &str,
+        step_id: &str,
+        rx: &mut watch::Receiver<bool>,
+        on_event: &mut F,
+        agent: bool,
+        sources_out: &mut Vec<WebSource>,
+    ) -> String
+    where
+        F: FnMut(ChatDeltaEvent) + Send,
+    {
+        let n = tasks.len();
+        on_event(step_event(message_id, step_id, "agent", format!("Swarm: {n} agenti al lavoro insieme"), Some(tasks.iter().map(|(r, t)| format!("• {}: {}", if r.is_empty() { "agente" } else { r }, t.chars().take(160).collect::<String>())).collect::<Vec<_>>().join("\n")), false, None));
+        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<(usize, ChatDeltaEvent)>();
+        let children: Vec<Arc<LlmChatClient>> = (0..n).map(|_| {
+            let c = self.child();
+            if !agent {
+                // a researcher: a short web search (8 rounds), not a whole Deep Research of its own (18)
+                let mut o = c.options();
+                o.deep_research = false;
+                c.set_options(o);
+            }
+            Arc::new(c)
+        }).collect();
+        let reports: Vec<Arc<std::sync::Mutex<String>>> = (0..n).map(|_| Arc::new(std::sync::Mutex::new(String::new()))).collect();
+        let futs = tasks.iter().enumerate().map(|(k, (role, task))| {
+            let child = children[k].clone();
+            let rep = reports[k].clone();
+            let etx = etx.clone();
+            let role_s = if role.is_empty() { "agente".to_string() } else { role.clone() };
+            let prompt = format!("Sei il sotto-agente «{role_s}» di uno swarm: altri agenti lavorano in parallelo su altre parti. Svolgi SOLO il tuo compito con gli strumenti, poi scrivi un resoconto conciso e completo (percorsi, dati, fonti con link).");
+            let (task, msg, ws) = (task.clone(), message_id.to_string(), workspace_dir.to_path_buf());
+            async move {
+                let cb: Box<dyn FnMut(ChatDeltaEvent) + Send> = Box::new(move |ev: ChatDeltaEvent| {
+                    if let Ok(mut c) = rep.lock() {
+                        if let Some(r) = &ev.replace_content { *c = r.clone(); }
+                        c.push_str(&ev.content_delta);
+                    }
+                    let _ = etx.send((k, ev));
+                });
+                child.stream_chat_boxed(base_url, model_alias, vec![WireMessage { role: "user".into(), content: Value::String(task) }],
+                    reasoning_effort, web, agent, ws, Some(prompt), temperature, msg, cb).await;
+            }
+        }).collect::<Vec<_>>();
+        drop(etx);
+        let all = futures_util::future::join_all(futs);
+        tokio::pin!(all);
+        let mut stop_sent = false;
+        let roles: Vec<String> = tasks.iter().enumerate().map(|(k, (r, _))| if r.is_empty() { format!("agente {}", k + 1) } else { r.clone() }).collect();
+        let forward = |k: usize, ev: ChatDeltaEvent, on_event: &mut F| {
+            if let Some(mut st) = ev.tool_step {
+                if st.kind != "user" && st.kind != "todo" {
+                    st.id = format!("{step_id}-a{k}-{}", st.id);
+                    st.label = format!("↳ [{}] {}", roles[k], st.label);
+                    on_event(step_event(&ev.message_id, &st.id, &st.kind, st.label, st.detail, st.done, ev.sources.clone()));
+                }
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = &mut all => break,
+                Some((k, ev)) = erx.recv() => {
+                    if let Some(src) = &ev.sources { add_sources(sources_out, src); }
+                    forward(k, ev, on_event)
+                }
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                    if !stop_sent && (*rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst)) {
+                        stop_sent = true;
+                        for c in &children { c.cancel().await; }
+                    }
+                }
+            }
+        }
+        while let Ok((k, ev)) = erx.try_recv() {
+            if let Some(src) = &ev.sources { add_sources(sources_out, src); }
+            forward(k, ev, on_event);
+        }
+        let mut out = String::new();
+        for (k, r) in reports.iter().enumerate() {
+            let text = r.lock().map(|c| c.trim().to_string()).unwrap_or_default();
+            out.push_str(&format!("## Resoconto di «{}»\n{}\n\n", roles[k], if text.is_empty() { "(nessun resoconto)" } else { &text }));
+        }
+        on_event(step_event(message_id, step_id, "agent", format!("Swarm finito: {n} resoconti"), Some(out.chars().take(3000).collect()), true, None));
+        out
+    }
+
+    /// A client for one agent of a swarm: same connection, search key and tools, its own stop and context.
+    fn child(&self) -> LlmChatClient {
+        LlmChatClient {
+            http: self.http.clone(),
+            cancel_tx: Arc::new(Mutex::new(None)),
+            search_key: std::sync::RwLock::new(self.search_key.read().map(|k| k.clone()).unwrap_or_default()),
+            steer: std::sync::Mutex::new(Vec::new()),
+            opts: std::sync::RwLock::new(self.options()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            in_sub: std::sync::atomic::AtomicBool::new(true),
+        }
     }
 
     pub async fn cancel(&self) {
@@ -2073,6 +2509,88 @@ impl LlmChatClient {
         rerank_sources(&q, sources, 15)
     }
 
+    /// The context is nearly full in the middle of a task: the older steps become a summary (made by the model
+    /// itself, or a plain list of the steps if that fails) appended to the system prompt; the request and the
+    /// latest steps stay word for word. Returns false when there is nothing left to shorten.
+    async fn compact_agent_messages(&self, base_url: &str, model_alias: &str, messages: &mut Vec<Value>, keep_tail: usize) -> bool {
+        // [0] system · [1..=req] the chat so far, ending with the current request · then the agent's steps
+        let req = messages.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().unwrap_or("").starts_with('[')).unwrap_or(1).max(1);
+        let steps_start = req + 1;
+        // the kept tail must start with an assistant message, never with a tool result cut off from its call
+        let mut tail = messages.len().saturating_sub(keep_tail).max(steps_start);
+        while tail < messages.len() && messages[tail]["role"] != "assistant" {
+            tail += 1;
+        }
+        let old_chat: Vec<Value> = messages[1..req].to_vec();
+        let old_steps: Vec<Value> = messages[steps_start..tail].to_vec();
+        if old_chat.is_empty() && old_steps.is_empty() {
+            // nothing old to summarise: shorten the big tool results of the tail instead
+            let mut cut = false;
+            for m in messages.iter_mut().skip(steps_start) {
+                if m["role"] == "tool" || (m["role"] == "user" && m["content"].as_str().unwrap_or("").starts_with("Risultato dello strumento")) {
+                    if let Some(c) = m["content"].as_str() {
+                        if c.chars().count() > 6000 {
+                            let short: String = c.chars().take(6000).collect();
+                            m["content"] = json!(format!("{short}\n[… risultato accorciato: il contesto stava finendo]"));
+                            cut = true;
+                        }
+                    }
+                }
+            }
+            return cut;
+        }
+        let as_text = |m: &Value| -> String {
+            let role = m["role"].as_str().unwrap_or("");
+            let c = match &m["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(a) => a.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" "),
+                _ => String::new(),
+            };
+            let calls = m.get("tool_calls").and_then(|t| t.as_array()).map(|a| a.iter().map(|c| format!("{}({})", c.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or("?"), c.pointer("/function/arguments").and_then(|n| n.as_str()).unwrap_or("").chars().take(300).collect::<String>())).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+            let body: String = c.chars().take(1500).collect();
+            format!("[{role}] {}{body}", if calls.is_empty() { String::new() } else { format!("chiama {calls} ") })
+        };
+        let transcript: String = old_chat.iter().chain(old_steps.iter()).map(as_text).collect::<Vec<_>>().join("\n");
+        let transcript: String = if transcript.chars().count() > 60_000 {
+            let v: Vec<char> = transcript.chars().collect();
+            format!("{}\n[…]\n{}", v[..20_000].iter().collect::<String>(), v[v.len() - 40_000..].iter().collect::<String>())
+        } else {
+            transcript
+        };
+        let summary = match self.compact_conversation(base_url, model_alias, &transcript).await {
+            Ok(t) if !t.trim().is_empty() => t,
+            _ => old_steps.iter().map(|m| as_text(m).chars().take(240).collect::<String>()).collect::<Vec<_>>().join("\n"),
+        };
+        let sys = messages[0]["content"].as_str().unwrap_or("").to_string();
+        let sys = match sys.find("\n\n[Riassunto automatico") { Some(i) => sys[..i].to_string(), None => sys };
+        let mut out = vec![json!({ "role": "system", "content": format!("{sys}\n\n[Riassunto automatico della conversazione e dei passi già fatti: il contesto stava finendo]\n{summary}") })];
+        out.push(messages[req].clone());
+        out.extend(messages[tail..].iter().cloned());
+        *messages = out;
+        true
+    }
+
+    /// One answer without streaming or tools (planning steps), reasoning off.
+    async fn complete_once(&self, base_url: &str, model_alias: &str, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        let endpoint = crate::providers::api_url(base_url, "chat/completions");
+        let mut body = json!({
+            "model": model_alias,
+            "messages": [{ "role": "system", "content": system }, { "role": "user", "content": user }],
+            "stream": false, "temperature": 0.3, "max_tokens": max_tokens,
+        });
+        apply_reasoning_params(&mut body, "off");
+        let resp = tokio::time::timeout(Duration::from_secs(120), self.http.post(&endpoint)
+            .header("Authorization", format!("Bearer {}", auth_for(&endpoint)))
+            .header("Content-Type", "application/json")
+            .json(&body_for(&endpoint, &body)).send())
+            .await.map_err(|_| "tempo scaduto".to_string())?.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let j: Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(j.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
+    }
+
     /// Compacts a long chat transcript into a dense, lossless Italian context summary using the active LLM.
     pub async fn compact_conversation(
         &self,
@@ -2080,7 +2598,7 @@ impl LlmChatClient {
         model_alias: &str,
         transcript: &str,
     ) -> Result<String, String> {
-        let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let endpoint = crate::providers::api_url(base_url, "chat/completions");
         let mut body = json!({
             "model": model_alias,
             "messages": [
@@ -2103,9 +2621,9 @@ impl LlmChatClient {
             Duration::from_secs(90),
             self.http
                 .post(&endpoint)
-                .header("Authorization", format!("Bearer {}", api_key()))
+                .header("Authorization", format!("Bearer {}", auth_for(&endpoint)))
                 .header("Content-Type", "application/json")
-                .json(&body)
+                .json(&body_for(&endpoint, &body))
                 .send(),
         )
         .await
@@ -2145,7 +2663,18 @@ impl LlmChatClient {
     }
 
     async fn search_many_focused(&self, queries: &[String], focus: &str) -> Vec<WebSource> {
-        let res = futures_util::future::join_all(queries.iter().map(|q| self.exec_web_search_focused(q, focus))).await;
+        // several focus modes at once ("coding,social,news"): every query runs on every chosen mode, results interleaved
+        let mut focuses: Vec<String> = focus
+            .split(',')
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| matches!(f.as_str(), "all" | "academic" | "coding" | "social" | "news"))
+            .collect();
+        focuses.dedup();
+        if focuses.is_empty() || focuses.iter().any(|f| f == "all") {
+            focuses = vec!["all".into()];
+        }
+        let pairs: Vec<(&String, &String)> = queries.iter().flat_map(|q| focuses.iter().map(move |f| (q, f))).collect();
+        let res = futures_util::future::join_all(pairs.iter().map(|(q, f)| self.exec_web_search_focused(q, f))).await;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let longest = res.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -2376,10 +2905,10 @@ impl LlmChatClient {
             Duration::from_secs(90),
             self.http
                 .post(endpoint)
-                .header("Authorization", format!("Bearer {}", api_key()))
+                .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
                 .header("Content-Type", "application/json")
                 .header("Accept", "text/event-stream")
-                .json(&body)
+                .json(&body_for(endpoint, &body))
                 .send(),
         );
 
@@ -2437,7 +2966,15 @@ impl LlmChatClient {
             }
             let err_txt = resp.text().await.unwrap_or_default();
             let mut retried = false;
-            if err_txt.contains("reasoning_effort") && err_txt.contains("not supported") {
+            let low_err = err_txt.to_lowercase();
+            if crate::providers::is_external(endpoint)
+                && body.get("_no_reasoning").is_none()
+                && (low_err.contains("reasoning") || low_err.contains("effort") || low_err.contains("thinking"))
+            {
+                // this API model refuses the chosen level: retry without it (the model then uses its own default)
+                body["_no_reasoning"] = json!(true);
+                retried = true;
+            } else if err_txt.contains("reasoning_effort") && err_txt.contains("not supported") {
                 if let Some(fb) = pick_fallback_reasoning_effort(reasoning_effort, &err_txt) {
                     body["reasoning_effort"] = Value::String(fb);
                 } else if let Some(obj) = body.as_object_mut() {
@@ -2476,10 +3013,10 @@ impl LlmChatClient {
                 Duration::from_secs(90),
                 self.http
                     .post(endpoint)
-                    .header("Authorization", format!("Bearer {}", api_key()))
+                    .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
-                    .json(&body)
+                    .json(&body_for(endpoint, &body))
                     .send(),
             )
             .await
@@ -2562,6 +3099,8 @@ impl LlmChatClient {
         let mut prefill_shown = false;
         let mut prefill_closed = false;
         let mut prefill_last_emit = std::time::Instant::now() - Duration::from_secs(5);
+        let mut stall_waits = 0u32;
+        let health_url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
         let prefill_step = |label: String, done: bool| ChatDeltaEvent {
             message_id: message_id.to_string(),
             content_delta: String::new(),
@@ -2590,6 +3129,23 @@ impl LlmChatClient {
 
             match next_chunk {
                 Err(_) => {
+                    // 90s without data. A model with experts in RAM can read a long prompt that slowly: while
+                    // nothing was written yet and the server still answers, keep waiting (up to ~15 minutes)
+                    // instead of dropping the request and sending a new one (the old one would keep a slot busy).
+                    if approx_tokens == 0 && turn_content.is_empty() && raw_tool_calls.is_empty() && stall_waits < 9 {
+                        let alive = tokio::time::timeout(Duration::from_secs(10), self.http.get(&health_url).header("Authorization", format!("Bearer {}", auth_for(endpoint))).send())
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .map(|r| r.status().is_success() || r.status().as_u16() == 503)
+                            .unwrap_or(false);
+                        if alive {
+                            stall_waits += 1;
+                            on_event(prefill_step(format!("Il modello sta ancora leggendo il prompt (lento con la RAM): aspetto… {} min", (stall_waits as u64 * 100) / 60), false));
+                            prefill_shown = true;
+                            continue 'stream_loop;
+                        }
+                    }
                     // Stream stalled for 90s (typically the phone screen turned off / network changed)
                     if turn_content.is_empty() || !raw_tool_calls.is_empty() {
                         fatal_error = Some("Stream in stallo per 90s: connessione interrotta.".into());
@@ -2860,7 +3416,10 @@ impl LlmChatClient {
     ) where
         F: FnMut(ChatDeltaEvent) + Send,
     {
-        let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let endpoint = crate::providers::api_url(base_url, "chat/completions");
+        let effort_levels = fetch_reasoning_levels(&self.http, base_url, model_alias).await;
+        let resolved_effort = resolve_reasoning_effort(reasoning_effort, &effort_levels);
+        let reasoning_effort: &str = &resolved_effort;
         let (tx, mut rx) = watch::channel(false);
         {
             let mut guard = self.cancel_tx.lock().await;
@@ -2920,7 +3479,7 @@ impl LlmChatClient {
         if agent_mode {
             how.push("- Compiti con più di 3 passi: crea subito la lista con `todo_write` e aggiornala man mano (un passo in_progress alla volta). Mentre lavori scrivi brevi frasi su cosa hai scoperto e cosa fai dopo: l'utente le vede.".to_string());
             if opts.subagents && !self.in_sub.load(std::sync::atomic::Ordering::SeqCst) {
-                how.push("- Puoi delegare sotto-compiti indipendenti a `run_subagent` (istruzioni complete: non vede la chat).".to_string());
+                how.push("- Puoi delegare sotto-compiti indipendenti a `run_subagent` (istruzioni complete: non vede la chat). Se il lavoro si divide in 2-3 parti indipendenti, usa `run_subagents` per farle IN PARALLELO, poi unisci e controlla i resoconti.".to_string());
             }
         }
         if agent_mode || effective_web {
@@ -2985,10 +3544,87 @@ impl LlmChatClient {
         let mut cancelled = false;
         let mut need_clean_synthesis = false;
 
+        // reliability: context size (automatic compaction), repeated calls, errors in a row, final check
+        // filled by the /props request already made for the reasoning levels: no second request
+        // context size and image support come from the server's /props (read once per model, then cached)
+        let ctx_size = fetch_ctx_size(&self.http, base_url, model_alias).await;
+        let mut compactions = 0usize;
+        let mut call_counts: HashMap<String, usize> = HashMap::new();
+        let mut err_streak = 0usize;
+        let mut call_seq = 0usize;
+        let mut last_modify_seq = 0usize;
+        let mut last_check_seq = 0usize;
+        let mut verify_nudged = false;
+        // the agent's to-do list: checked before the final answer, reminded when forgotten, kept through compactions
+        let mut todo_state: Vec<Value> = Vec::new();
+        let mut last_todo_seq = 0usize;
+        let mut todo_nudged = false;
+
+        // Deep Research in visible steps (ideas from local-deep-research and open_deep_research, MIT): a plan the
+        // user sees as a list, one researcher per sub-question working in parallel, then the agent checks, fills
+        // the gaps and writes the report in the normal loop below.
+        if opts.deep_research && !is_sub && effective_web && max_tool_rounds > 0 && !*rx.borrow() {
+            let question = history.iter().rev().find(|m| m.role == "user").map(|m| match &m.content {
+                Value::String(t) => t.clone(),
+                Value::Array(a) => a.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" "),
+                _ => String::new(),
+            }).unwrap_or_default();
+            if question.trim().len() > 12 {
+                step_counter += 1;
+                let plan_id = format!("plan_{step_counter}");
+                on_event(step_event(&message_id, &plan_id, "plan", "Deep Research: preparo il piano".into(), None, false, None));
+                let plan = self.complete_once(base_url, model_alias,
+                    "Sei il pianificatore di una ricerca approfondita. Scomponi la domanda in 2-3 sotto-domande di ricerca indipendenti, concrete e verificabili sul web, che insieme coprono tutta la domanda. Rispondi SOLO con un array JSON di stringhe, nella lingua della domanda.",
+                    &format!("Data di oggi: {today}.\nDomanda: {question}"), 600).await.map(|t| parse_research_plan(&t)).unwrap_or_default();
+                let subs = if plan.is_empty() { vec![question.trim().chars().take(300).collect::<String>()] } else { plan };
+                on_event(step_event(&message_id, &plan_id, "plan", format!("Piano: {} sotto-domande", subs.len()), Some(subs.iter().map(|q| format!("• {q}")).collect::<Vec<_>>().join("\n")), true, None));
+                let mut items: Vec<Value> = subs.iter().map(|q| json!({ "content": format!("Ricerca: {q}"), "status": "in_progress" })).collect();
+                items.push(json!({ "content": "Confronta le fonti e chiarisci lacune e contraddizioni", "status": "pending" }));
+                items.push(json!({ "content": "Scrivi il report finale con le fonti", "status": "pending" }));
+                on_event(step_event(&message_id, "todo", "todo", format!("To-do · 0/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
+                let mut reports = String::new();
+                for (b, chunk) in subs.chunks(3).enumerate() {
+                    if *rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let tasks: Vec<(String, String)> = chunk.iter().enumerate().map(|(k, q)| (format!("ricercatore {}", b * 3 + k + 1), format!(
+                        "Domanda principale (contesto): {question}\n\nLa tua parte: {q}\n\nCerca con web_search (più query diverse) e leggi le fonti migliori con fetch_url, preferendo fonti primarie e recenti. Riporta i fatti trovati con numeri e date, ognuno con il link della fonte. Segnala se le fonti non sono d'accordo."))).collect();
+                    step_counter += 1;
+                    let sid = format!("research_{step_counter}");
+                    reports.push_str(&self.run_swarm(&tasks, base_url, model_alias, reasoning_effort, true, &workspace_dir, temperature, &message_id, &sid, &mut rx, &mut on_event, false, &mut all_sources).await);
+                }
+                for it in items.iter_mut() {
+                    if it["status"] == "in_progress" { it["status"] = json!("completed"); }
+                }
+                let k = items.len() - 2;
+                items[k]["status"] = json!("in_progress");
+                let done_n = items.iter().filter(|i| i["status"] == "completed").count();
+                on_event(step_event(&message_id, "todo", "todo", format!("To-do · {done_n}/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
+                todo_state = items;
+                last_todo_seq = call_seq;
+                collected_tool_notes.push(format!("### Ricerca preliminare (swarm)\n{}", reports.chars().take(8000).collect::<String>()));
+                let todo_step = if agent_mode { format!(" (3) aggiorna la lista dei passi con todo_write ({});", todo_text(&todo_state)) } else { String::new() };
+                messages.push(json!({ "role": "user", "content": format!(
+                    "[Ricerca preliminare: {} ricercatori hanno lavorato in parallelo sulle sotto-domande]\n\n{reports}\n\nOra: (1) confronta i resoconti e trova lacune o contraddizioni; (2) se serve chiariscile con ricerche mirate (web_search, fetch_url);{todo_step} poi scrivi il report finale: sintesi iniziale, analisi per punti, tabella comparativa se utile, e le fonti come link.",
+                    subs.len()) }));
+            }
+        }
+
         for turn in 0..=max_tool_rounds {
             if *rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 cancelled = true;
                 break;
+            }
+            // about 80% of the context used: the older steps become a summary before the next request
+            if ctx_size > 0 && compactions < 6 && last_prompt_tokens.unwrap_or(0) as f64 > ctx_size as f64 * 0.8 {
+                step_counter += 1;
+                let sid = format!("compact_{step_counter}");
+                on_event(step_event(&message_id, &sid, "compact", "Contesto quasi pieno: riassumo i passi più vecchi".into(), None, false, None));
+                let ok = self.compact_agent_messages(base_url, model_alias, &mut messages, 6).await;
+                compactions += 1;
+                keep_todo_in_system(&mut messages, &todo_state);
+                last_prompt_tokens = Some(0);
+                on_event(step_event(&message_id, &sid, "compact", if ok { "Passi vecchi riassunti: continuo".into() } else { "Niente da riassumere".into() }, None, true, None));
             }
             // the user wrote while we were working: show it in the timeline and let the model read it now
             if turn > 0 && allow_steer {
@@ -3006,7 +3642,7 @@ impl LlmChatClient {
                 "stream_options": { "include_usage": true },
                 "temperature": temperature.clamp(0.0, 2.0),
             });
-            apply_reasoning_params(&mut body, reasoning_effort);
+            apply_reasoning_for_model(&mut body, reasoning_effort, &effort_levels);
             if allow_tools {
                 body["tools"] = self.all_tool_defs(effective_web, agent_mode);
                 body["tool_choice"] = Value::String("auto".into());
@@ -3033,6 +3669,19 @@ impl LlmChatClient {
             if res.cancelled {
                 cancelled = true;
                 break;
+            }
+            if let Some(err) = res.fatal_error.as_ref().filter(|e| is_context_overflow(e) && compactions < 6) {
+                let _ = err;
+                step_counter += 1;
+                let sid = format!("compact_{step_counter}");
+                on_event(step_event(&message_id, &sid, "compact", "Il contesto è pieno: riassumo i passi più vecchi e riprovo".into(), None, false, None));
+                let ok = self.compact_agent_messages(base_url, model_alias, &mut messages, 4).await;
+                compactions += 1;
+                keep_todo_in_system(&mut messages, &todo_state);
+                on_event(step_event(&message_id, &sid, "compact", if ok { "Passi vecchi riassunti: riprovo".into() } else { "Non c'è più niente da riassumere".into() }, None, true, None));
+                if ok {
+                    continue;
+                }
             }
             if let Some(err) = res.fatal_error {
                 on_event(ChatDeltaEvent {
@@ -3108,6 +3757,57 @@ impl LlmChatClient {
                 }
             }
 
+            if pending_calls.is_empty() && agent_mode && !verify_nudged && last_modify_seq > last_check_seq && turn + 2 < max_tool_rounds {
+                // files were changed and nothing was checked after: one look before saying it is done
+                verify_nudged = true;
+                messages.push(json!({ "role": "assistant", "content": res.turn_content.clone() }));
+                messages.push(json!({ "role": "user", "content": "[Controllo automatico] Prima di concludere verifica davvero il risultato: rileggi i file che hai modificato (read_file) oppure rilancia il comando o il test (run_shell). Se trovi un errore correggilo. Poi scrivi la risposta finale." }));
+                step_counter += 1;
+                on_event(step_event(&message_id, &format!("verify_{step_counter}"), "verify", "Verifico il risultato prima di concludere".into(), None, true, None));
+                on_event(ChatDeltaEvent {
+                    message_id: message_id.clone(),
+                    content_delta: String::new(),
+                    keep_as_note: false,
+                    replace_content: Some(String::new()),
+                    reasoning_delta: String::new(),
+                    tokens_per_sec: last_tps,
+                    total_tokens: last_tokens,
+                    cache_tokens: last_cache_tokens,
+                    prompt_tokens: last_prompt_tokens,
+                    tool_step: None,
+                    sources: None,
+                    created_files: None,
+                    done: false,
+                    error: None,
+                });
+                continue;
+            }
+            let unfinished = todo_state.iter().filter(|i| i["status"] != "completed").count();
+            if pending_calls.is_empty() && agent_mode && unfinished > 0 && !todo_nudged && turn + 2 < max_tool_rounds {
+                // the plan still has steps to do: finish them, or say in the list that they are done / not needed
+                todo_nudged = true;
+                messages.push(json!({ "role": "assistant", "content": res.turn_content.clone() }));
+                messages.push(json!({ "role": "user", "content": format!("[Controllo automatico della lista] La tua lista ha ancora {unfinished} passi non completati ({}). Se li hai già fatti, aggiorna la lista con todo_write segnandoli completed; se mancano, falli ora; se non servono più, toglili dalla lista. Poi scrivi la risposta finale.", todo_text(&todo_state)) }));
+                step_counter += 1;
+                on_event(step_event(&message_id, &format!("todochk_{step_counter}"), "verify", format!("Controllo la lista: {unfinished} passi non completati"), None, true, None));
+                on_event(ChatDeltaEvent {
+                    message_id: message_id.clone(),
+                    content_delta: String::new(),
+                    keep_as_note: false,
+                    replace_content: Some(String::new()),
+                    reasoning_delta: String::new(),
+                    tokens_per_sec: last_tps,
+                    total_tokens: last_tokens,
+                    cache_tokens: last_cache_tokens,
+                    prompt_tokens: last_prompt_tokens,
+                    tool_step: None,
+                    sources: None,
+                    created_files: None,
+                    done: false,
+                    error: None,
+                });
+                continue;
+            }
             if pending_calls.is_empty() {
                 final_visible_text = strip_tool_xml_for_display(&res.turn_content);
                 if final_visible_text.is_empty() {
@@ -3148,12 +3848,25 @@ impl LlmChatClient {
 
             // Execute each tool call and emit live step + clickable source cards
             let is_last_tool_round = turn + 1 >= max_tool_rounds;
+            let mut round_shot: Option<Value> = None; // goes after all the tool results of this round
             for call in pending_calls {
                 step_counter += 1;
                 let step_id = format!("step_{step_counter}");
+                // the same call with the same arguments a third time: it will not give anything new
+                let times = {
+                    let n = call_counts.entry(format!("{}|{}", call.name, call.arguments)).or_insert(0);
+                    *n += 1;
+                    *n
+                };
+                let repeated = times > 2 && call.name != "todo_write";
+                if repeated {
+                    on_event(step_event(&message_id, &format!("{step_id}_rep"), "verify", format!("Fermato: {} ripetuto con gli stessi dati", call.name), None, true, None));
+                }
                 // permissions (Plan / Chiedi / Auto / Accesso completo)
                 let cur_mode = crate::permissions::mode();
-                let refused: Option<String> = if crate::permissions::is_plan_blocked(cur_mode, &call.name) {
+                let refused: Option<String> = if repeated {
+                    Some(format!("Hai già chiamato `{}` {} volte con gli stessi argomenti: il risultato non cambierà. Cambia strategia (altri argomenti, un altro strumento) oppure, se hai già quello che ti serve, scrivi la risposta.", call.name, times - 1))
+                } else if crate::permissions::is_plan_blocked(cur_mode, &call.name) {
                     on_event(step_event(
                         &message_id,
                         &format!("{step_id}_plan"),
@@ -3184,6 +3897,7 @@ impl LlmChatClient {
                 } else {
                     None
                 };
+                let mut pending_image: Option<String> = None;
                 let tool_output = if let Some(msg) = refused { msg } else { match call.name.as_str() {
                     "web_search" => {
                         let mut wanted: Vec<String> = Vec::new();
@@ -3200,7 +3914,7 @@ impl LlmChatClient {
                             .get("focus")
                             .and_then(|v| v.as_str())
                             .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| matches!(s.as_str(), "all" | "academic" | "coding" | "social" | "news"))
+                            .filter(|s| s.split(',').all(|f| matches!(f.trim(), "all" | "academic" | "coding" | "social" | "news")))
                             .unwrap_or_else(|| default_focus.clone());
                         let mut queries: Vec<String> = Vec::new();
                         for q in wanted {
@@ -3366,7 +4080,12 @@ impl LlmChatClient {
                                     done: false,
                                     error: None,
                                 });
-                                err_m
+                                if err_m.contains("404") {
+                                    // usually an address the model made up: send it back to real links
+                                    format!("{err_m}\nLa pagina non esiste: non inventare indirizzi. Apri solo link presi dai risultati di web_search o dalle pagine già lette.")
+                                } else {
+                                    err_m
+                                }
                             }
                         }
                     }
@@ -3768,10 +4487,34 @@ impl LlmChatClient {
                         out_str
                     }
                     "todo_write" => {
-                        let items = call.arguments.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                        let done_n = items.iter().filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("completed")).count();
-                        on_event(step_event(&message_id, "todo", "todo", format!("To-do · {done_n}/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
-                        format!("Lista aggiornata ({done_n}/{} completati). Continua con il passo in_progress.", items.len())
+                        let (mut items, mut fixes) = normalize_todo(&call.arguments);
+                        // a step already done does not go back to "to do" when the model rewrites the list
+                        let mut back = 0;
+                        for it in items.iter_mut() {
+                            if it["status"] != "completed" && todo_state.iter().any(|o| o["status"] == "completed" && o["content"] == it["content"]) {
+                                it["status"] = json!("completed");
+                                back += 1;
+                            }
+                        }
+                        if back > 0 {
+                            fixes.push(format!("{back} passi erano già completati: li lascio completati (se vanno rifatti, riscrivili con un altro nome)"));
+                            let (fixed, _) = normalize_todo(&json!({ "items": items }));
+                            items = fixed;
+                        }
+                        if items.is_empty() {
+                            "Lista vuota o non leggibile: passa `items` come elenco di {content, status} con status pending, in_progress o completed.".to_string()
+                        } else {
+                            let done_n = items.iter().filter(|i| i["status"] == "completed").count();
+                            on_event(step_event(&message_id, "todo", "todo", format!("To-do · {done_n}/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
+                            todo_state = items.clone();
+                            last_todo_seq = call_seq + 1;
+                            let fix = if fixes.is_empty() { String::new() } else { format!(" Ho corretto: {}.", fixes.join("; ")) };
+                            if done_n == items.len() {
+                                format!("Lista aggiornata: tutti i {} passi completati.{fix} Verifica il risultato e scrivi la risposta finale.", items.len())
+                            } else {
+                                format!("Lista aggiornata ({}).{fix} Continua con il passo in corso e aggiorna la lista appena finisce.", todo_text(&items))
+                            }
+                        }
                     }
                     "run_subagent" => {
                         let task = call.arguments.get("task").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -3811,6 +4554,21 @@ impl LlmChatClient {
                         on_event(step_event(&message_id, &step_id, "agent", format!("Sotto-agente finito: {short}"), Some(report.chars().take(3000).collect()), true, None));
                         if report.trim().is_empty() { "Il sotto-agente non ha prodotto un resoconto.".into() } else { report }
                     }
+                    "run_subagents" => {
+                        let tasks: Vec<(String, String)> = call.arguments.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter()
+                            .filter_map(|t| {
+                                let task = t.get("task").and_then(|v| v.as_str()).or_else(|| t.as_str()).unwrap_or("").trim().to_string();
+                                let role = t.get("role").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                (!task.is_empty()).then_some((role, task))
+                            })
+                            .take(3)
+                            .collect();
+                        if tasks.is_empty() {
+                            "Nessun compito ricevuto: passa `tasks` con 2-3 compiti {role, task}.".to_string()
+                        } else {
+                            self.run_swarm(&tasks, base_url, model_alias, reasoning_effort, effective_web, &workspace_dir, temperature, &message_id, &step_id, &mut rx, &mut on_event, true, &mut all_sources).await
+                        }
+                    }
                     other => {
                         if let Some(h) = self.options().host.filter(|h| h.tools().iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(other))) {
                             let (kind, label) = h.step_label(other, &call.arguments);
@@ -3819,6 +4577,8 @@ impl LlmChatClient {
                                 Ok(o) => o,
                                 Err(e) => format!("Errore: {e}"),
                             };
+                            let (out, img) = split_tool_image(&out);
+                            pending_image = img;
                             on_event(step_event(&message_id, &step_id, &kind, label, Some(out.chars().take(3000).collect()), true, None));
                             collected_tool_notes.push(format!("### {other}\n{}", out.chars().take(2000).collect::<String>()));
                             out
@@ -3828,6 +4588,24 @@ impl LlmChatClient {
                     }
                 } };
 
+                call_seq += 1;
+                match call.name.as_str() {
+                    "write_file" | "edit_file" | "extract_zip" => last_modify_seq = call_seq,
+                    "run_shell" => { last_modify_seq = call_seq; last_check_seq = call_seq; }
+                    "read_file" | "grep_search" | "glob_files" | "list_files" => last_check_seq = call_seq,
+                    _ => {}
+                }
+                err_streak = if !repeated && looks_like_tool_error(&tool_output) { err_streak + 1 } else { 0 };
+                // the browser screenshot reaches models that read images, right after the tool result
+                let vision = VISION.lock().unwrap().get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false);
+                if let Some(m) = pending_image.take().filter(|_| vision).map(|img| {
+                    json!({ "role": "user", "content": [
+                        { "type": "text", "text": format!("{SHOT_TAG} dopo `{}`: i riquadri arancioni con il numero sono gli elementi cliccabili.", call.name) },
+                        { "type": "image_url", "image_url": { "url": img } }
+                    ] })
+                }) {
+                    round_shot = Some(m);
+                }
                 if used_native_tools {
                     messages.push(json!({
                         "role": "tool",
@@ -3844,6 +4622,24 @@ impl LlmChatClient {
                         )
                     }));
                 }
+            }
+            if let Some(m) = round_shot.take() {
+                drop_old_screenshots(&mut messages);
+                messages.push(m);
+            }
+
+
+            if !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 6 {
+                // six tool calls without touching the plan: it is probably out of date
+                last_todo_seq = call_seq;
+                messages.push(json!({ "role": "user", "content": format!("[Promemoria] La lista dei passi non è aggiornata da un po' ({}). Aggiornala con todo_write: segna completed i passi finiti e metti in corso quello che stai facendo.", todo_text(&todo_state)) }));
+            }
+            if err_streak >= 3 {
+                // three failures in a row: stop and rethink instead of burning the remaining rounds
+                err_streak = 0;
+                messages.push(json!({ "role": "user", "content": "[Controllo automatico] Gli ultimi 3 strumenti hanno dato errore. Fermati un momento: rileggi i messaggi d'errore, controlla percorsi e nomi (list_files, glob_files) e cambia approccio invece di riprovare allo stesso modo." }));
+                step_counter += 1;
+                on_event(step_event(&message_id, &format!("errs_{step_counter}"), "verify", "Tre errori di fila: chiedo di cambiare approccio".into(), None, true, None));
             }
 
             // Clear any pre-tool preamble before the next turn
@@ -3871,6 +4667,12 @@ impl LlmChatClient {
                 need_clean_synthesis = true;
                 break;
             }
+        }
+
+        // Deep Research without the agent tools: the model can't tick the list itself, the report closes it
+        if opts.deep_research && !agent_mode && !cancelled && !todo_state.is_empty() {
+            for it in todo_state.iter_mut() { it["status"] = json!("completed"); }
+            on_event(step_event(&message_id, "todo", "todo", format!("To-do · {0}/{0} completati", todo_state.len()), Some(Value::Array(todo_state.clone()).to_string()), true, None));
         }
 
         // Guaranteed Clean Synthesis Turn:
@@ -3913,7 +4715,7 @@ impl LlmChatClient {
                 "stream_options": { "include_usage": true },
                 "temperature": temperature.clamp(0.0, 2.0),
             });
-            apply_reasoning_params(&mut body, synth_effort);
+            apply_reasoning_for_model(&mut body, synth_effort, &effort_levels);
 
             // Clear any blank/stale text before streaming final synthesis
             on_event(ChatDeltaEvent {
@@ -4020,11 +4822,18 @@ impl LlmChatClient {
         } else {
             None
         };
+        // never end on an empty bubble without saying why
+        let empty_error = if final_replace.is_none() && !cancelled {
+            Some("Il modello non ha scritto nessuna risposta (forse il contesto è troppo piccolo per questa chat, o il server si è bloccato). Premi Rigenera, oppure compatta la chat.".to_string())
+        } else {
+            None
+        };
 
         on_event(ChatDeltaEvent {
             message_id,
             content_delta: String::new(),
             keep_as_note: false,
+            error: empty_error,
             replace_content: final_replace,
             reasoning_delta: String::new(),
             tokens_per_sec: last_tps,
@@ -4035,7 +4844,6 @@ impl LlmChatClient {
             sources: if all_sources.is_empty() { None } else { Some(all_sources) },
             created_files: if all_created_files.is_empty() { None } else { Some(all_created_files) },
             done: true,
-            error: None,
         });
         let mut guard = self.cancel_tx.lock().await;
         *guard = None;
@@ -4229,5 +5037,85 @@ mod text_tool_call_tests {
         let rr = rerank_sources("rust deep research", src, 10);
         assert_eq!(rr[0].domain, "good.dev");
         assert_eq!(rr.iter().filter(|x| x.domain == "dup.com").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    #[test]
+    fn todo_lists_are_cleaned_up() {
+        // statuses in other words, two steps in progress together
+        let (it, fixes) = normalize_todo(&json!({"items": [
+            {"content": "Leggi il file", "status": "done"},
+            {"content": "Correggi", "status": "in progress"},
+            {"content": "Prova", "status": "in_progress"},
+            {"content": "  ", "status": "pending"}
+        ]}));
+        assert_eq!(it.len(), 3);
+        assert_eq!(it[0]["status"], "completed");
+        assert_eq!(it[1]["status"], "in_progress");
+        assert_eq!(it[2]["status"], "pending");
+        assert!(fixes.iter().any(|f| f.contains("in corso insieme")));
+        // a list sent as text, no step in progress: the first one to do starts
+        let (it, _) = normalize_todo(&json!({"items": "1. Cerca\n2. Scrivi"}));
+        assert_eq!(it.len(), 2);
+        assert_eq!(it[0]["status"], "in_progress");
+        assert_eq!(todo_text(&it), "0/2 completati · in corso: Cerca · da fare: Scrivi");
+        // all done: nothing put back in progress
+        let (it, _) = normalize_todo(&json!({"items": [{"content": "A", "status": "completed"}]}));
+        assert_eq!(it[0]["status"], "completed");
+    }
+
+    #[test]
+    fn errors_and_overflows_are_recognised() {
+        assert!(looks_like_tool_error("File non trovato: /x/a.txt. File con un nome simile: b/a.txt."));
+        assert!(looks_like_tool_error("Errore: timeout"));
+        assert!(!looks_like_tool_error("Letto file: a.txt\n1 | ciao"));
+        assert!(is_context_overflow("the request exceeds the available context size, try increasing it"));
+        assert!(is_context_overflow("This model's maximum context length is 8192 tokens"));
+        assert!(!is_context_overflow("HTTP 502 Bad Gateway"));
+        assert_eq!(parse_ctx_size(&json!({"default_generation_settings": {"n_ctx": 262144}})), 262144);
+    }
+
+    #[test]
+    fn closest_lines_help_fix_an_edit() {
+        let txt = "fn main() {\n    let total = conta(&voci);\n    println!(\"{total}\");\n}";
+        let hint = crate::harness::closest_lines(txt, "let totale = conta(&voci);");
+        assert!(hint.contains("riga 2"), "{hint}");
+    }
+
+    #[test]
+    fn research_plans_are_read() {
+        let p = parse_research_plan("Ecco il piano:\n[\"Quanto costa X nel 2026?\", \"Chi lo produce?\", \"Alternative open source a X\"]");
+        assert_eq!(p.len(), 3);
+        assert_eq!(parse_research_plan("[\"a1 domanda lunga?\", \"b2 domanda lunga?\", \"c3 domanda lunga?\", \"d4 domanda lunga?\"]").len(), 3);
+        let p = parse_research_plan("1. Quanto costa X nel 2026?\n2. Quali sono le alternative a X disponibili?");
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn colab_requests_keep_llama_fields() {
+        let b = json!({"model": "m", "reasoning_budget": 1024, "chat_template_kwargs": {"enable_thinking": true}});
+        assert_eq!(body_for("http://127.0.0.1:1/v1/chat/completions", &b), b);
+    }
+
+    #[test]
+    fn api_providers_get_their_reasoning_format() {
+        let mut b = json!({"model": "m", "reasoning_budget": 8192, "chat_template_kwargs": {"enable_thinking": true}});
+        apply_reasoning_params(&mut b, "high");
+        let or = body_for_api("https://openrouter.ai/api/v1/chat/completions", &b);
+        assert_eq!(or["reasoning"]["effort"], "high");
+        assert!(or.get("reasoning_effort").is_none() && or.get("chat_template_kwargs").is_none());
+        apply_reasoning_params(&mut b, "off");
+        assert_eq!(body_for_api("https://openrouter.ai/api/v1/chat/completions", &b)["reasoning"]["effort"], "none");
+        let g = body_for_api("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", &b);
+        assert_eq!(g["reasoning_effort"], "none");
+        apply_reasoning_params(&mut b, "max");
+        assert_eq!(body_for_api("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", &b)["reasoning_effort"], "high");
+        b["_no_reasoning"] = json!(true);
+        let d = body_for_api("https://openrouter.ai/api/v1/chat/completions", &b);
+        assert!(d.get("reasoning").is_none() && d.get("_no_reasoning").is_none());
     }
 }

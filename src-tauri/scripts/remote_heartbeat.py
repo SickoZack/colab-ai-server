@@ -236,7 +236,7 @@ def main() -> None:
     else:
         is_ui = (
             os.path.exists("/content/comfy_runtime.json")
-            and subprocess.run(["pgrep", "-f", "llama-server"], capture_output=True).returncode != 0
+            and subprocess.run(["pgrep", "-f", "llama-server|ftenv/bin/ft"], capture_output=True).returncode != 0
         )
     port = "7860" if is_ui else "11435"
 
@@ -292,7 +292,8 @@ def main() -> None:
         backend_ok = comfy_ok and gradio_ok
     else:
         backend_ok = _probe_http(f"http://127.0.0.1:{port}/health", timeout=3.0)
-        if (not backend_ok) and (not _proc_running("llama-server")) and os.path.exists("/content/llama_cmd.json") and _watchdog_can_restart():
+        # llama-server or FreeToken (`ft serve`): restart only when no engine process is alive (not while loading)
+        if (not backend_ok) and (not _proc_running("llama-server|ftenv/bin/ft")) and os.path.exists("/content/llama_cmd.json") and _watchdog_can_restart():
             try:
                 with open("/content/llama_cmd.json", encoding="utf-8") as lf:
                     meta = json.load(lf) or {}

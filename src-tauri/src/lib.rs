@@ -15,6 +15,8 @@ pub mod permissions;
 pub mod web_guidance;
 pub mod tailscale;
 pub mod storage;
+pub mod providers;
+pub mod adblock;
 
 use crate::auth::ColabAuth;
 use crate::catalog::{
@@ -40,6 +42,9 @@ const SCRIPT_REMOTE_COMFYUI: &str = concat!(
     include_str!("../scripts/remote_tailscale.py"),
     "GRADIO_UI_CODE = r\'\'\'",
     include_str!("../scripts/gradio_ui.py"),
+    "\'\'\'\n",
+    "COLAB_NODES_CODE = r\'\'\'",
+    include_str!("../scripts/colab_nodes.py"),
     "\'\'\'\n",
     include_str!("../scripts/remote_comfyui.py")
 );
@@ -149,8 +154,8 @@ if st_llm == 200:
         except Exception:
             pass
     try:
-        ps_out = subprocess.check_output(["pgrep", "-af", "llama-server"], text=True, timeout=2)
-        cm = re.search(r"(?:--ctx-size|-c)\s+(\d+)", ps_out)
+        ps_out = subprocess.check_output(["pgrep", "-af", "llama-server|ftenv/bin/ft"], text=True, timeout=2)
+        cm = re.search(r"(?:--ctx-size|-c|--max-seq-len-override)\s+(\d+)", ps_out)
         if cm:
             ctx = int(cm.group(1))
     except Exception:
@@ -166,6 +171,7 @@ else:
                 fam = rt.get("model_family") or rt.get("mode") or ""
                 if fam in ("checkpoint", "custom_media") and rt.get("custom_id"):
                     mode = rt["custom_id"]
+                media_rt = {"backend": rt.get("backend") or "", "arch": rt.get("arch") or ""}
             except Exception:
                 pass
 
@@ -183,7 +189,7 @@ if launcher.get("status") == "running" and launcher.get("pid_alive"):
     starting = True
 if not alive and not starting:
     try:
-        ps = subprocess.check_output(["pgrep", "-af", "llama-server|ComfyUI/main\\.py|gradio_qwen_ui\\.py"], text=True, timeout=2)
+        ps = subprocess.check_output(["pgrep", "-af", "llama-server|ftenv/bin/ft|ComfyUI/main\\.py|gradio_qwen_ui\\.py"], text=True, timeout=2)
         lines = [ln for ln in ps.splitlines() if ln.strip() and "pgrep" not in ln]
         if lines:
             starting = True
@@ -193,6 +199,7 @@ if not alive and not starting:
 if starting and launcher.get("status") == "running":
     alive = False
 print("DISCOVER_JSON=" + json.dumps({"alive": alive, "starting": starting, "mode": mode, "url": url, "ctx": ctx,
+    "media": globals().get("media_rt") or {},
     "ts_url": ts_url("11435" if st_llm == 200 else "7860") if alive else "",
     "launcher": {k: launcher.get(k) for k in ("status", "model", "msg", "pid_alive")}}), flush=True)
 "#);
@@ -287,6 +294,9 @@ impl AppController {
             Some(m) => (Arc::clone(&m.auth), Arc::clone(&m.api), Arc::clone(&m.chat)),
             None => {
                 hub::init(&data_dir);
+                providers::init(&data_dir);
+                adblock::init(&data_dir);
+                tauri::async_runtime::spawn(adblock::refresh_if_old());
                 let auth = Arc::new(ColabAuth::new(data_dir.clone()));
                 let api = Arc::new(ColabApiClient::new(Arc::clone(&auth)));
                 (auth, api, Arc::new(LlmChatClient::new()))
@@ -873,6 +883,26 @@ impl AppController {
                                     format!("Sessione agganciata automaticamente: {} su {url}", model.badge_tag),
                                 )
                                 .await;
+                                // a video/image session started by an older app version may run the model with the
+                                // wrong engine (e.g. Diffusers -> "404 model_index.json"): say so instead of failing later
+                                if let Some(cm) = hub::custom_spec(&model.id) {
+                                    let rt_backend = j.pointer("/media/backend").and_then(|v| v.as_str()).unwrap_or("");
+                                    let rt_arch = j.pointer("/media/arch").and_then(|v| v.as_str()).unwrap_or("");
+                                    let want_backend = if cm.backend.is_empty() { "comfyui" } else { cm.backend.as_str() };
+                                    if (!rt_backend.is_empty() && rt_backend != want_backend) || (!rt_arch.is_empty() && !cm.arch.is_empty() && rt_arch != cm.arch) {
+                                        self.append_log(
+                                            app,
+                                            format!(
+                                                "Attenzione: questo modello sulla GPU è stato avviato con una versione vecchia dell'app ({rt_backend} · {rt_arch}, ora serve {want_backend} · {}). Riavvialo dalla scheda Server per usare la configurazione corretta.",
+                                                cm.arch
+                                            ),
+                                        )
+                                        .await;
+                                        let mut st = self.inner.lock().await;
+                                        st.snapshot.badge_text = format!("● {} ATTIVO CON CONFIGURAZIONE VECCHIA · RIAVVIA IL MODELLO", model.badge_tag);
+                                        st.snapshot.badge_style = BadgeStyle::Warn;
+                                    }
+                                }
                                 if model.is_llm() {
                                     let mut hook_logs = Vec::new();
                                     desktop_hooks::sync_local_desktop_harness(&url, &model, ctx, &mut |m| hook_logs.push(m));
@@ -1081,12 +1111,12 @@ impl AppController {
                                     idle_warned = true;
                                     let msg = format!("Inattività GPU: spegnimento automatico tra 2 minuti (limite {limit_min} min) per risparmiare crediti Colab.");
                                     ctrl.append_log(&app, msg.clone()).await;
-                                    storage::notify_desktop("Colab AI Server · Inattività", &msg);
+                                    storage::notify_desktop("Daemon · Inattività", &msg);
                                 } else if idle_secs >= limit_s {
                                     if let Some(ref asg) = assignment {
                                         let msg = format!("GPU inattiva da {limit_min} minuti: spegnimento automatico per risparmiare crediti Colab.");
                                         ctrl.append_log(&app, msg.clone()).await;
-                                        storage::notify_desktop("Colab AI Server · GPU spenta", &msg);
+                                        storage::notify_desktop("Daemon · GPU spenta", &msg);
                                         let _ = ctrl.api.unassign(&asg.endpoint).await;
                                         {
                                             let mut st = ctrl.inner.lock().await;
@@ -1268,6 +1298,16 @@ async fn set_reasoning_effort(
     Ok(())
 }
 
+/// Reasoning levels the active chat model declares in its template (e.g. ["low","high","max"]).
+/// Empty when no LLM is running or the server does not say.
+#[tauri::command]
+async fn model_reasoning_levels(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<String>, String> {
+    let Some((url, alias)) = chat_endpoint(&ctrl).await else {
+        return Ok(Vec::new());
+    };
+    Ok(ctrl.chat.reasoning_levels(&url, &alias).await)
+}
+
 #[tauri::command]
 async fn set_hf_token(token: String, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     ctrl.auth.set_hf_token(token).await;
@@ -1440,6 +1480,11 @@ pub fn remote_launch_spec(
         );
         // Never let a stale image-model selection from a previous run leak into this kernel
         env_vars.insert("COLAB_IMAGE_MODEL".into(), String::new());
+        // The kernel keeps the variables of the previous start: with automatic settings an old MODEL_SETTINGS
+        // (another model's engine, version, context) would come back. Cleared here, set again by the start.
+        for k in ["MODEL_SETTINGS", "AUTO_ENGINE", "LAUNCH_HINT"] {
+            env_vars.insert(k.into(), String::new());
+        }
         (env_vars, SCRIPT_REMOTE_START)
     } else {
         env_vars.insert("COLAB_IMAGE_MODEL".into(), model.image_model_env.clone());
@@ -1527,14 +1572,22 @@ async fn start_or_switch_server(
     }
 
     let mut model = model_by_id(&selected_model_id);
-    // "Use the RAM too" (model settings): MoE experts may go to the machine RAM, so more GPUs can run it
+    // "Use the RAM too" or the FreeToken engine (model settings): MoE experts may go to the machine RAM, so more GPUs can run it
     if model.is_llm() && model.id.starts_with("custom_") {
-        let use_ram = sync::model_settings_for(&ctrl_state, &model.id)
-            .and_then(|s| s.get("useRam").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
-        if use_ram {
-            if let Some(cm) = hub::custom_spec(&model.id) {
+        let ms = sync::model_settings_for(&ctrl_state, &model.id);
+        let engine = ms.as_ref().and_then(|s| s.get("engine").and_then(|v| v.as_str())).unwrap_or("").to_string();
+        let use_ram = ms.as_ref().and_then(|s| s.get("useRam").and_then(|v| v.as_bool())).unwrap_or(false);
+        // "Solo GPU" keeps the GPU-only list; GPU + RAM, FreeToken (falls back to llama.cpp + RAM) and Automatico
+        // (picks the RAM when the GPU alone is not enough) may use the machine RAM
+        if let Some(cm) = hub::custom_spec(&model.id) {
+            if engine != "gpu" && (use_ram || !engine.is_empty() || ms.as_ref().map_or(true, |s| s.get("cpuMoe").is_none())) {
                 model.excluded_gpus = hub::excluded_gpus(&cm.quants, true);
+            } else {
+                // all on the GPU: a model with Engram keeps it in RAM, only the rest has to fit
+                let tok = ctrl_state.auth.get_hf_token().await;
+                if let Some(f) = gguf::start_facts(&ctrl_state.data_dir, &model.id, "T4", &tok).await.filter(|f| !f.engram.is_empty()) {
+                    model.excluded_gpus = hub::excluded_gpus(&f.gpu_quants, false);
+                }
             }
         }
     }
@@ -2009,7 +2062,35 @@ async fn start_or_switch_server(
             }
             // Configuration that worked last time on this GPU type + model (slots, vision placement, context)
             let hint_key = format!("{}|{}", assignment.accelerator, model.id);
-            if let Some(ms) = sync::model_settings_for(&ctrl, &model.id) {
+            let saved_ms = sync::model_settings_for(&ctrl, &model.id);
+            // Motore «Automatico» (no engine chosen): the app picks all on the GPU, GPU + RAM or FreeToken for this GPU
+            if model.is_llm() && model.id.starts_with("custom_") {
+                let chosen = saved_ms.as_ref().is_some_and(|s| {
+                    s.get("engine").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty())
+                        || s.get("useRam").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || s.get("cpuMoe").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+                });
+                let facts = gguf::start_facts(&ctrl.data_dir, &model.id, &assignment.accelerator, &hf_tok).await;
+                // Engram of each version: the VM keeps it in RAM and leaves it out when it picks the version
+                if let Some(f) = facts.as_ref().filter(|f| !f.engram.is_empty()) {
+                    if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(env_vars.get("CUSTOM_LLM").map(|s| s.as_str()).unwrap_or("")) {
+                        spec["engram"] = serde_json::json!(f.engram);
+                        env_vars.insert("CUSTOM_LLM".into(), spec.to_string());
+                    }
+                }
+                if !chosen {
+                    if let Some(eng) = facts.as_ref().map(|f| f.auto_engine) {
+                        env_vars.insert("AUTO_ENGINE".into(), eng.into());
+                        let what = match eng {
+                            "freetoken" => "FreeToken (esperti nella RAM, i più usati in cache sulla GPU)",
+                            "ram" => "llama.cpp con GPU + RAM (gli esperti che non entrano vanno nella RAM)",
+                            _ => "llama.cpp tutto sulla GPU",
+                        };
+                        ctrl.append_log(&app, format!("Motore automatico su {}: {what}.", assignment.accelerator)).await;
+                    }
+                }
+            }
+            if let Some(ms) = saved_ms {
                 env_vars.insert("MODEL_SETTINGS".into(), ms.to_string());
                 ctrl.append_log(&app, "Uso le tue impostazioni manuali per questo modello.").await;
             } else if model.is_llm() {
@@ -2287,7 +2368,7 @@ async fn start_or_switch_server(
             ctrl.refresh_usage_internal(&app).await;
             ctrl.spawn_background_monitors(app.clone());
             storage::notify_desktop(
-                "Colab AI Server pronto",
+                "Daemon pronto",
                 &format!("{} attivo su {}", model.badge_tag, assignment.accelerator),
             );
             Ok(())
@@ -2387,7 +2468,12 @@ async fn stop_server(slot: Option<String>, app: AppHandle, ctrl_main: State<'_, 
 }
 
 /// Which session runs the chat LLM: the main one, else the second one. Returns (url, model id).
+/// Where the chat sends its messages: (base url, model alias). An API model chosen in the chat wins, else the
+/// LLM running on the Colab GPU.
 async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
+    if let Some(t) = providers::chat_target() {
+        return Some(t);
+    }
     let mut slots: Vec<&AppController> = vec![ctrl];
     let ms = ctrl.media_slot();
     if let Some(m) = ms.as_deref() {
@@ -2396,7 +2482,7 @@ async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
     for c in slots {
         let st = c.inner.lock().await;
         if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model_by_id(&st.snapshot.active_model_id).is_llm() {
-            return Some((st.snapshot.active_url.clone(), st.snapshot.active_model_id.clone()));
+            return Some((st.snapshot.active_url.clone(), model_by_id(&st.snapshot.active_model_id).alias));
         }
     }
     None
@@ -2418,11 +2504,13 @@ async fn send_chat_message(
     ctrl_state: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
     let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
-    let Some((url, active_model_id)) = chat_endpoint(&ctrl_state).await else {
-        return Err("Avvia prima un modello LLM nella tab Server GPU.".into());
+    let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
+        return Err("Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.".into());
     };
-    let model = model_by_id(&active_model_id);
 
+    // One answer at a time: an older one still winding down (Stop was just pressed) is finished first,
+    // otherwise both would run on the same client and the new one would undo the old one's Stop.
+    finish_previous_answer(&app, &ctrl_state).await;
     {
         let mut st = ctrl_state.inner.lock().await;
         st.snapshot.is_chat_streaming = true;
@@ -2448,12 +2536,12 @@ async fn send_chat_message(
         host,
     });
     let chat_state_after = Arc::clone(&chat_state);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let app_ev = app.clone();
         ctrl.chat
             .stream_chat(
                 &url,
-                &model.alias,
+                &alias,
                 history,
                 &effort,
                 use_web,
@@ -2484,8 +2572,10 @@ async fn send_chat_message(
                 || err_l.contains("530")
                 || err_l.contains("1033")
                 || err_l.contains("timeout"))
+            && !providers::is_external(&url)
             && !ctrl.api.probe_llm_models(&url).await
         {
+            let model = model_by_id(&ctrl.inner.lock().await.snapshot.active_model_id);
             let asg_opt = ctrl.inner.lock().await.active_assignment.clone();
             if let Some(asg) = asg_opt {
                 ctrl.append_log(
@@ -2499,6 +2589,7 @@ async fn send_chat_message(
             }
         }
     });
+    *CHAT_TASK.lock().unwrap() = Some(handle);
 
     Ok(())
 }
@@ -2522,13 +2613,12 @@ async fn compact_chat_context(
     transcript: String,
     ctrl_state: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
-    let Some((url, active_model_id)) = chat_endpoint(&ctrl_state).await else {
-        return Err("Avvia prima un modello LLM nella tab Server GPU.".into());
+    let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
+        return Err("Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.".into());
     };
-    let model = model_by_id(&active_model_id);
     ctrl_state
         .chat
-        .compact_conversation(&url, &model.alias, &transcript)
+        .compact_conversation(&url, &alias, &transcript)
         .await
 }
 
@@ -2819,6 +2909,9 @@ async fn open_deepseek_harness(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
+    // launches are serialized: a second call while one is starting must not kill the process it is waiting for
+    static DSH_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = DSH_LAUNCH.lock().await;
     ctrl.append_log(&app, "Avvio DeepSeek Harness integrato (--no-open + proxy locale)...").await;
     let url = desktop_hooks::launch_dsh_web().await?;
     ctrl.append_log(&app, format!("DeepSeek Harness integrato pronto su {url}")).await;
@@ -2861,6 +2954,29 @@ fn undo_last_agent_edit() -> Result<String, String> {
 #[tauri::command]
 fn get_undo_count() -> usize {
     crate::harness::undo_count()
+}
+
+static CHAT_TASK: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Stops the answer still running (if any) and waits for it to end; after 15 s it is dropped (that closes its
+/// request, so the server frees the slot) and the app gets its "done", so no bubble stays spinning.
+async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>) {
+    let Some(h) = CHAT_TASK.lock().unwrap().take() else { return };
+    if h.is_finished() {
+        return;
+    }
+    ctrl.chat.cancel().await;
+    let abort = h.abort_handle();
+    if tokio::time::timeout(std::time::Duration::from_secs(15), h).await.is_err() {
+        abort.abort();
+        let old_id = ctrl.chat_state.lock().unwrap().message_id.clone();
+        if !old_id.is_empty() {
+            let mut st = ctrl.chat_state.lock().unwrap();
+            st.done = true;
+            drop(st);
+            let _ = app.emit("chat-delta", serde_json::json!({ "messageId": old_id, "contentDelta": "", "keepAsNote": false, "reasoningDelta": "", "done": true }));
+        }
+    }
 }
 
 #[tauri::command]
@@ -2946,6 +3062,7 @@ pub fn run() {
             set_selected_model,
             set_selected_gpu,
             set_reasoning_effort,
+            model_reasoning_levels,
             set_civitai_token,
             set_search_api_key,
             has_search_api_key,
@@ -2988,6 +3105,13 @@ pub fn run() {
             tailscale::tailscale_local_status,
             tailscale::tailscale_local_setup,
             sync::prefs_put,
+            providers::providers_get,
+            providers::providers_put,
+            providers::providers_delete,
+            providers::providers_set_target,
+            providers::providers_models,
+            adblock::adblock_state,
+            adblock::adblock_set,
             desktop_hooks::install_deepseek_harness,
             agent_tools::agent_browser_reply,
             agent_tools::open_agent_browser,
@@ -3159,6 +3283,16 @@ mod tests {
     }
 
     #[test]
+    fn test_colab_nodes_cover_the_loaders_the_ui_uses() {
+        // every custom node class the generated workflows use must be in the node pack sent to the VM
+        for cls in ["CLIPLoaderGGUFAny", "UnetLoaderGGUFAny"] {
+            assert!(include_str!("../scripts/gradio_ui.py").contains(&format!("\"{cls}\"")));
+            assert!(SCRIPT_REMOTE_COMFYUI.contains(&format!("class {cls}:")), "{cls} missing from colab_nodes.py");
+            assert!(SCRIPT_REMOTE_COMFYUI.contains(&format!("\"{cls}\": {cls}")), "{cls} not registered");
+        }
+    }
+
+    #[test]
     fn test_remote_python_scripts_compile() {
         let dir = std::env::temp_dir().join(format!("colab_py_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3233,6 +3367,18 @@ mod tests {
         let msg = colab_api::explain_assign_failure(&serde_json::json!({"outcome": 2}));
         assert!(msg.contains("momentaneamente esaurita"));
 
+        let lv: Vec<String> = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(crate::chat::resolve_reasoning_effort("medium", &lv), "high");
+        assert_eq!(crate::chat::resolve_reasoning_effort("xhigh", &lv), "max");
+        assert_eq!(crate::chat::resolve_reasoning_effort("low", &lv), "low");
+        assert_eq!(crate::chat::resolve_reasoning_effort("off", &lv), "off");
+        assert_eq!(crate::chat::resolve_reasoning_effort("medium", &[]), "medium");
+        let mut b = serde_json::json!({});
+        crate::chat::apply_reasoning_for_model(&mut b, "off", &lv);
+        assert!(b.get("reasoning_effort").is_none());
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+        let props = serde_json::json!({"chat_template_caps": {"reasoning_effort_levels": ["low", "high", "max"]}});
+        assert_eq!(crate::chat::parse_reasoning_levels(&props), lv);
         let fb = crate::chat::pick_fallback_reasoning_effort(
             "high",
             r#"{"error":{"message":"reasoning_effort \"high\" is not supported by the chat template, supported levels: low, medium, xhigh"}}"#,
@@ -3351,6 +3497,10 @@ mod tests {
                     }
                 }
                 let body_str = String::from_utf8_lossy(&buf[..total]);
+                if body_str.starts_with("GET /props") {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                }
                 if body_str.starts_with("GET /page") {
                     let html = "<html><title>Post X</title><body>Novità GPT-6.3 Astra confermate su X.</body></html>";
                     let resp = format!(
@@ -3477,6 +3627,11 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8_lossy(&buf[..total]).to_string();
+                if req.starts_with("GET ") {
+                    // /props (context size, reasoning levels): not part of what this test counts
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                }
                 bodies_srv.lock().unwrap().push(req);
                 let k = n_srv.fetch_add(1, AtOrd::SeqCst);
                 match k {

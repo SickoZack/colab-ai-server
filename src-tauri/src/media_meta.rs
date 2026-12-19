@@ -290,7 +290,9 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
         || hint.contains("v_pred");
 
     // Determine exact architecture + kind
-    let (arch, kind, confidence) = if has_hunyuan_vid {
+    let (arch, kind, confidence) = if is_minimax_h3_text(&hint) {
+        ("minimax_h3", "video", "medium")
+    } else if has_hunyuan_vid {
         ("hunyuan_video", "video", "high")
     } else if has_wan_patch3d {
         let a = if wan_in_ch >= 32 || hint.contains("i2v") {
@@ -299,8 +301,10 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
             "wan_t2v"
         };
         (a, "video", "high")
-    } else if has_ltx_keys || has_ltx_audio || hint.contains("ltx-video") || hint.contains("ltxv") || hint.contains("ltx-2") {
-        ("ltxv", "video", if has_ltx_keys || has_ltx_audio { "high" } else { "medium" })
+    } else if has_ltx_audio || (has_ltx_keys && is_ltx2_text(&hint)) || (!has_ltx_keys && is_ltx2_text(&hint)) {
+        ("ltx2", "video", if has_ltx_keys || has_ltx_audio { "high" } else { "medium" })
+    } else if has_ltx_keys || hint.contains("ltx-video") || hint.contains("ltxv") {
+        ("ltxv", "video", if has_ltx_keys { "high" } else { "medium" })
     } else if has_qwen_img {
         ("qwen_image", "image", "high")
     } else if has_distilled_guidance {
@@ -335,7 +339,7 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
 
     let packaging = if has_clip && has_vae {
         "checkpoint"
-    } else if arch == "ltxv" && has_vae {
+    } else if (arch == "ltxv" || arch == "ltx2") && has_vae {
         // LTX official checkpoints embed VAE (loaded via CheckpointLoaderSimple + separate T5)
         "checkpoint"
     } else {
@@ -357,9 +361,30 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
 }
 
 /// Fingerprints a GGUF file's `general.architecture` + filename into a media architecture.
+/// MiniMax H3 (text/image to video with audio) from a repo name, tag or file name.
+pub fn is_minimax_h3_text(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("minimax-h3") || t.contains("minimax_h3") || t.contains("minimaxh3") || t.contains("minimax h3")
+}
+
+/// LTX-2.x (video + audio, Gemma text encoder) rather than the old LTX-Video 0.9 (T5).
+pub fn is_ltx2_text(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    ["ltx-2", "ltx2", "ltx_2", "ltx 2", "ltxv2", "ltxv-2", "ltx25", "ltx23"].iter().any(|k| t.contains(k))
+}
+
+/// LTX 2.5 uses the Gemma 4 encoder; LTX 2 / 2.3 use Gemma 3.
+pub fn is_ltx25_text(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    ["ltx-2.5", "ltx2.5", "ltx_2.5", "ltx_2_5", "ltx-2-5", "ltx25", "ltx 2.5"].iter().any(|k| t.contains(k))
+}
+
 pub fn fingerprint_gguf_media(gguf_arch: Option<&str>, hint_name: &str) -> (String, String, String) {
     let a = gguf_arch.unwrap_or("").to_ascii_lowercase();
     let h = hint_name.to_ascii_lowercase();
+    if a.contains("minimax") || is_minimax_h3_text(&h) {
+        return ("minimax_h3".into(), "video".into(), "high".into());
+    }
     if a.contains("chroma") || h.contains("chroma") {
         return ("chroma".into(), "image".into(), "high".into());
     }
@@ -381,7 +406,8 @@ pub fn fingerprint_gguf_media(gguf_arch: Option<&str>, hint_name: &str) -> (Stri
         return (f.into(), "video".into(), "high".into());
     }
     if a.contains("ltx") || h.contains("ltx") {
-        return ("ltxv".into(), "video".into(), "high".into());
+        let f = if is_ltx2_text(&h) || a.contains("ltx2") || a.contains("ltxav") { "ltx2" } else { "ltxv" };
+        return (f.into(), "video".into(), "high".into());
     }
     if a.contains("hunyuan") && (a.contains("video") || h.contains("video") || h.contains("framepack")) {
         return ("hunyuan_video".into(), "video".into(), "high".into());
@@ -413,6 +439,9 @@ pub fn fingerprint_diffusers(model_index: &Value, scheduler_cfg: Option<&Value>,
     }
     if cl.contains("wan") {
         return ("wan_t2v".into(), "video".into(), "diffusers".into(), vpred);
+    }
+    if cl.contains("ltx2") {
+        return ("ltx2".into(), "video".into(), "diffusers".into(), vpred);
     }
     if cl.contains("ltx") {
         return ("ltxv".into(), "video".into(), "diffusers".into(), vpred);
@@ -464,8 +493,12 @@ pub fn arch_from_civitai_base(base_model: &str, name: &str) -> (String, String) 
         let a = if b.contains("i2v") || n.contains("i2v") { "wan_i2v" } else { "wan_t2v" };
         return (a.into(), "video".into());
     }
+    if is_minimax_h3_text(&b) || is_minimax_h3_text(&n) {
+        return ("minimax_h3".into(), "video".into());
+    }
     if b.contains("ltx") {
-        return ("ltxv".into(), "video".into());
+        let a = if is_ltx2_text(&b) || is_ltx2_text(&n) { "ltx2" } else { "ltxv" };
+        return (a.into(), "video".into());
     }
     if b.contains("hunyuan") && (b.contains("video") || n.contains("video")) {
         return ("hunyuan_video".into(), "video".into());
@@ -492,7 +525,13 @@ pub fn guess_arch_from_text(text: &str, extra: &str) -> (&'static str, &'static 
     if all.contains("wan2") || all.contains("wan-2") || all.contains("wan_2") || all.contains("wan-ai") {
         return (if all.contains("i2v") { "wan_i2v" } else { "wan_t2v" }, "video");
     }
-    if all.contains("ltx-2") || all.contains("ltx2") || all.contains("ltx-video") || all.contains("ltxv") {
+    if is_minimax_h3_text(&all) {
+        return ("minimax_h3", "video");
+    }
+    if is_ltx2_text(&all) {
+        return ("ltx2", "video");
+    }
+    if all.contains("ltx-video") || all.contains("ltxv") {
         return ("ltxv", "video");
     }
     if all.contains("hunyuanvideo") || all.contains("hunyuan-video") || all.contains("framepack") {
@@ -541,6 +580,8 @@ pub fn arch_label(arch: &str) -> &'static str {
         "wan_t2v" => "Wan Video T2V",
         "wan_i2v" => "Wan Video I2V",
         "ltxv" => "LTX-Video",
+        "ltx2" => "LTX-2 (video + audio)",
+        "minimax_h3" => "MiniMax H3 (video + audio)",
         "hunyuan_video" => "HunyuanVideo",
         "diffusers_image" => "Diffusers (Immagini)",
         "diffusers_video" => "Diffusers (Video)",
@@ -549,7 +590,7 @@ pub fn arch_label(arch: &str) -> &'static str {
 }
 
 pub fn is_video_arch(arch: &str) -> bool {
-    matches!(arch, "wan_t2v" | "wan_i2v" | "ltxv" | "hunyuan_video" | "diffusers_video")
+    matches!(arch, "wan_t2v" | "wan_i2v" | "ltxv" | "ltx2" | "minimax_h3" | "hunyuan_video" | "diffusers_video")
 }
 
 /// Auto-pairs companion Text Encoder(s), VAE, and optional CLIP-Vision for an architecture + GPU VRAM.
@@ -820,6 +861,86 @@ pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tr
                 }
             }
         }
+        "ltx2" | "minimax_h3" => {
+            // the repo's own encoder / VAEs first (uncensored bundles ship them), else the official ones
+            let files: Vec<(String, f64)> = tree
+                .iter()
+                .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("file"))
+                .filter_map(|f| {
+                    let path = f.get("path")?.as_str()?.to_string();
+                    let low = path.to_ascii_lowercase();
+                    if !(low.ends_with(".safetensors") || low.ends_with(".gguf")) {
+                        return None;
+                    }
+                    let sz = f.pointer("/lfs/size").and_then(|s| s.as_u64()).or_else(|| f.get("size").and_then(|s| s.as_u64())).unwrap_or(0) as f64 / GIB;
+                    Some((path, sz.max(0.2)))
+                })
+                .collect();
+            let pick = |want: &dyn Fn(&str) -> bool| files.iter().find(|(p, _)| want(&p.to_ascii_lowercase())).cloned();
+            let fname = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+            let own_te = pick(&|l: &str| {
+                let n = l.rsplit('/').next().unwrap_or(l);
+                !n.contains("connector")
+                    && (l.contains("text_encoder") || n.contains("textencoder") || n.contains("text-encoder") || n.contains("gemma") || n.contains("qwen3vl") || n.contains("qwen3_vl"))
+            });
+            let own_conn = pick(&|l: &str| l.contains("connector"));
+            let own_vae = pick(&|l: &str| l.contains("vae") && !l.contains("audio"));
+            let own_audio = pick(&|l: &str| l.contains("vae") && l.contains("audio"));
+            let ltx25 = arch == "ltx2" && (is_ltx25_text(repo) || files.iter().any(|(p, _)| is_ltx25_text(&fname(p))));
+            let comp = |role: &str, r: &str, f: &str, loader: &str, ct: &str, sz: f64| CompanionFile {
+                role: role.into(),
+                repo: r.into(),
+                file: f.into(),
+                loader: loader.into(),
+                clip_type: ct.into(),
+                size_gib: sz,
+                min_vram_gib: 0.0,
+                max_vram_gib: 0.0,
+            };
+            let ct = if arch == "minimax_h3" { "minimax" } else { "ltxv" };
+            let gguf_loader = |f: &str| if f.to_ascii_lowercase().ends_with(".gguf") { "CLIPLoaderGGUF" } else { "CLIPLoader" };
+            if arch == "minimax_h3" {
+                match own_te {
+                    Some((f, sz)) => out.push(comp("clip", repo, &f, gguf_loader(&f), ct, sz)),
+                    // Q4 GGUF of the 32B Qwen3-VL encoder: tested on L4 (the official nvfp4 one is for Blackwell GPUs)
+                    None => out.push(comp("clip", "MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M", "Sakura-MiniMax-H3-TextEncoder-Uncensored-Q4_K_M-14.05GiB.gguf", "CLIPLoaderGGUF", ct, 14.05)),
+                }
+            } else if ltx25 {
+                match own_te {
+                    Some((f, sz)) => out.push(comp("clip", repo, &f, gguf_loader(&f), ct, sz)),
+                    // Lightricks/LTX-2.5 is gated: this int8 Gemma 4 encoder (with the LTX projection) is open
+                    None => out.push(comp("clip", "DeepNeuralNerd/Gemma-4-12B-it-uncensored-heretic-DeepNeuralNerd-LTX_2.5_ComfyUI", "Gemma-4-12B-it-uncensored-heretic - DeepNeuralNerd -LTX 2.5-ComfyUI-int8convrot.safetensors", "CLIPLoader", ct, 12.26)),
+                }
+            } else {
+                // LTX 2 / 2.3: Gemma 3 + the model's embeddings connector (unsloth's recipe)
+                match own_te {
+                    Some((f, sz)) => out.push(comp("clip", repo, &f, "DualCLIPLoaderGGUF", ct, sz)),
+                    None => out.push(comp("clip", "unsloth/gemma-3-12b-it-qat-GGUF", "gemma-3-12b-it-qat-UD-Q4_K_XL.gguf", "DualCLIPLoaderGGUF", ct, 7.3)),
+                }
+                let dist = repo.to_ascii_lowercase().contains("distill") || files.iter().any(|(p, _)| p.to_ascii_lowercase().contains("distill"));
+                match own_conn {
+                    Some((f, sz)) => out.push(comp("clip2", repo, &f, "DualCLIPLoaderGGUF", ct, sz)),
+                    None => {
+                        let conn = if dist { "text_encoders/ltx-2.3-22b-distilled_embeddings_connectors.safetensors" } else { "text_encoders/ltx-2.3-22b-dev_embeddings_connectors.safetensors" };
+                        out.push(comp("clip2", "unsloth/LTX-2.3-GGUF", conn, "DualCLIPLoaderGGUF", ct, 2.15));
+                    }
+                }
+            }
+            if packaging != "checkpoint" {
+                match (own_vae, arch) {
+                    (Some((f, sz)), _) => out.push(comp("vae", repo, &f, "VAELoader", "", sz)),
+                    (None, "minimax_h3") => out.push(comp("vae", "Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors", "VAELoader", "", 4.85)),
+                    (None, _) if ltx25 => out.push(comp("vae", "unsloth/LTX-2.5-GGUF", "vae/ltx-2.5-video-vae-conv-bf16.safetensors", "VAELoader", "", 1.35)),
+                    (None, _) => out.push(comp("vae", "unsloth/LTX-2.3-GGUF", "vae/ltx-2.3-22b-dev_video_vae.safetensors", "VAELoader", "", 1.35)),
+                }
+                match (own_audio, arch) {
+                    (Some((f, sz)), _) => out.push(comp("audio_vae", repo, &f, "VAELoader", "", sz)),
+                    (None, "minimax_h3") => out.push(comp("audio_vae", "Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors", "VAELoader", "", 0.56)),
+                    (None, _) if ltx25 => out.push(comp("audio_vae", "unsloth/LTX-2.5-GGUF", "vae/ltx-2.5-audio-vae-bf16.safetensors", "VAELoader", "", 0.34)),
+                    (None, _) => out.push(comp("audio_vae", "unsloth/LTX-2.3-GGUF", "vae/ltx-2.3-22b-dev_audio_vae.safetensors", "VAELoader", "", 0.34)),
+                }
+            }
+        }
         "hunyuan_video" => {
             out.push(CompanionFile {
                 role: "clip".into(),
@@ -868,7 +989,10 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
         || h.contains("lcm")
         || h.contains("dmd")
         || h.contains("4step")
-        || h.contains("4-step");
+        || h.contains("4-step")
+        || h.contains("8step")
+        || h.contains("8-step")
+        || h.contains("distill");
     let vpred = arch == "sdxl_vpred" || h.contains("vpred") || h.contains("v-pred");
 
     match arch {
@@ -1016,6 +1140,38 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
             trigger_words,
             negative_default: "low quality, worst quality, deformed, distorted, blurry, watermark".into(),
         },
+        "ltx2" => MediaDefaults {
+            width: 768,
+            height: 512,
+            steps: if distilled { 8 } else { 20 },
+            cfg: if distilled { 1.0 } else { 3.0 },
+            sampler: "euler_ancestral".into(),
+            scheduler: "simple".into(),
+            shift: None,
+            fps: Some(24),
+            seconds: Some(4),
+            vpred: false,
+            distilled,
+            modes: vec!["t2v".into(), "i2v".into()],
+            trigger_words,
+            negative_default: "pc game, console game, video game, cartoon, childish, ugly, blurry, low quality".into(),
+        },
+        "minimax_h3" => MediaDefaults {
+            width: 640,
+            height: 384,
+            steps: if distilled { 8 } else { 20 },
+            cfg: 1.0,
+            sampler: "res_multistep".into(),
+            scheduler: "simple".into(),
+            shift: None,
+            fps: Some(24),
+            seconds: Some(3),
+            vpred: false,
+            distilled,
+            modes: vec!["t2v".into(), "i2v".into()],
+            trigger_words,
+            negative_default: String::new(),
+        },
         "hunyuan_video" => MediaDefaults {
             width: 848,
             height: 480,
@@ -1093,6 +1249,8 @@ pub fn estimate_media_vram(
             "lumina2" => 5.2,
             "wan_t2v" | "wan_i2v" => 14.5,
             "ltxv" => 9.5,
+            "ltx2" => 14.0,
+            "minimax_h3" => 11.5,
             "hunyuan_video" => 24.0,
             "diffusers_video" => 12.0,
             _ => 8.0,
@@ -1128,6 +1286,8 @@ pub fn estimate_media_vram(
         "lumina2" => 5.2,
         "wan_t2v" | "wan_i2v" => if vram_gib < 18.0 { 4.3 } else { 6.5 },
         "ltxv" => if vram_gib < 18.0 { 3.6 } else { 5.0 },
+        // big LLM encoders: ComfyUI keeps them in RAM and only moves them in to read the prompt
+        "ltx2" | "minimax_h3" => 4.0,
         "hunyuan_video" => 8.8,
         _ => 3.5,
     };
@@ -1245,7 +1405,8 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
         "vae", "clip_l", "clip_g", "t5xxl", "t5-v1", "umt5", "gemma", "llava",
         "mmproj", "imatrix", "controlnet", "ip-adapter", "ip_adapter", "embedding",
         "safety_checker", "upscale", "upscaler", "taesd", "taef", "taehv", "audio_vae",
-        "lora", "lycoris", "lightx2v", "rank",
+        "lora", "lycoris", "lightx2v", "rank", "textencoder", "text_encoder", "text-encoder",
+        "qwen3vl", "qwen3_vl", "qwen_2.5_vl",
     ];
     let min_bytes: u64 = 500 * 1024 * 1024; // 500 MB minimum for diffusion weights
     let max_bytes: u64 = 65 * 1024u64.pow(3); // up to 65 GiB (G4 96GB can hold huge BF16 models)
@@ -1548,7 +1709,9 @@ pub fn parse_gguf_arch_bytes(b: &[u8]) -> Option<String> {
 /// LoRA "base" families: a LoRA works on every model of the same base (empty = unknown).
 pub fn lora_base_from_text(text: &str) -> &'static str {
     let t = text.to_ascii_lowercase();
-    if t.contains("qwen") {
+    if t.contains("minimax") {
+        "minimax_h3"
+    } else if t.contains("qwen") {
         "qwen_image"
     } else if t.contains("ltx") {
         if t.contains("ltx2") || t.contains("ltx-2") || t.contains("ltx 2") || t.contains("ltxv 2") || t.contains("ltxv2") || t.contains("ltx_2") { "ltx2" } else { "ltxv1" }
@@ -1625,6 +1788,8 @@ pub fn model_lora_base(image_model_env: &str, arch: &str, name: &str) -> &'stati
             let b = lora_base_from_text(name);
             if b == "ltxv1" { "ltxv1" } else { "ltx2" }
         }
+        "ltx2" => "ltx2",
+        "minimax_h3" => "minimax_h3",
         _ => "",
     }
 }
@@ -1639,6 +1804,7 @@ pub fn lora_base_label(b: &str) -> &'static str {
     match b {
         "qwen_image" => "Qwen-Image",
         "ltx2" => "LTX-2",
+        "minimax_h3" => "MiniMax H3",
         "ltxv1" => "LTX-Video 0.9",
         "wan14" => "Wan 2.x 14B",
         "wan5b" => "Wan 2.2 5B",
@@ -1715,7 +1881,9 @@ pub fn weight_problem(header: &Value) -> Option<WeightProblem> {
 /// For a LoRA: (readable base model name, Studio family of a built-in model that can load it: none any more).
 pub fn lora_target(base: &str, hint: &str) -> (String, Option<&'static str>) {
     let b = format!("{base} {hint}").to_ascii_lowercase();
-    if b.contains("qwen") {
+    if b.contains("minimax") {
+        ("MiniMax H3".into(), None)
+    } else if b.contains("qwen") {
         ("Qwen-Image".into(), None)
     } else if b.contains("ltx") {
         ("LTX-Video".into(), None)
@@ -1809,6 +1977,59 @@ pub fn pair_wan_variants(variants: Vec<MediaVariant>, low_urls: &mut BTreeMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tree(files: &[(&str, u64)]) -> Vec<Value> {
+        files.iter().map(|(p, sz)| json!({"type": "file", "path": p, "size": sz, "lfs": {"size": sz}})).collect()
+    }
+
+    #[test]
+    fn video_av_archs_are_recognized() {
+        assert_eq!(guess_arch_from_text("MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M minimax-h3 text-to-video", ""), ("minimax_h3", "video"));
+        assert_eq!(fingerprint_gguf_media(None, "x ltx25_uncensored_v1.1-Q4_K_M.gguf").0, "ltx2");
+        assert_eq!(fingerprint_gguf_media(Some("ltxv"), "LTX-Video-0.9.8-13B-distilled-Q8_0.gguf").0, "ltxv");
+        assert_eq!(fingerprint_gguf_media(None, "minimax_h3_fl2va_pruned-Q4_K_M.gguf").0, "minimax_h3");
+        assert_eq!(guess_arch_from_text("unsloth/LTX-2.3-GGUF", "").0, "ltx2");
+        // something unknown that only says "text-to-video" still maps to the Diffusers family (blocked later without model_index.json)
+        assert_eq!(guess_arch_from_text("someone/cool-model text-to-video", "").0, "diffusers_video");
+        assert!(is_video_arch("ltx2") && is_video_arch("minimax_h3"));
+        assert_eq!(model_lora_base("custom_media", "minimax_h3", ""), "minimax_h3");
+        assert_eq!(lora_base_from_text("minimax_h3_fl2v_turbo_8step"), "minimax_h3");
+    }
+
+    #[test]
+    fn minimax_bundle_uses_its_own_encoder_and_vaes() {
+        let t = tree(&[
+            ("Sakura-MiniMax-H3-TextEncoder-Uncensored-Q4_K_M-14.05GiB.gguf", 15_084_123_104),
+            ("minimax_h3_fl2va_pruned-Q4_K_M.gguf", 11_420_663_904),
+            ("vae/minimax_h3_audio_vae_fp32.safetensors", 605_254_808),
+            ("vae/minimax_h3_video_vae_fp16.safetensors", 5_207_808_496),
+        ]);
+        let vars = collect_media_variants(&t, false, "MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M");
+        assert_eq!(vars.len(), 1, "only the diffusion model is a variant: {vars:?}");
+        assert_eq!(vars[0].file, "minimax_h3_fl2va_pruned-Q4_K_M.gguf");
+        let c = companions_for("minimax_h3", "gguf", 22.5, "MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M", &t);
+        let get = |r: &str| c.iter().find(|x| x.role == r).unwrap();
+        assert_eq!(get("clip").loader, "CLIPLoaderGGUF");
+        assert_eq!(get("clip").clip_type, "minimax");
+        assert!(get("clip").file.starts_with("Sakura"));
+        assert_eq!(get("vae").file, "vae/minimax_h3_video_vae_fp16.safetensors");
+        assert_eq!(get("audio_vae").file, "vae/minimax_h3_audio_vae_fp32.safetensors");
+    }
+
+    #[test]
+    fn ltx25_gets_gemma4_and_separate_vaes() {
+        let t = tree(&[("ltx25_uncensored_v1.1-Q4_K_M.gguf", 14_179_508_672), ("ltx25_uncensored_audio_vae.safetensors", 364_866_540)]);
+        let c = companions_for("ltx2", "gguf", 22.5, "someone/ltx25-uncensored", &t);
+        let get = |r: &str| c.iter().find(|x| x.role == r).unwrap();
+        assert!(get("clip").file.contains("Gemma-4"), "{:?}", get("clip"));
+        assert_eq!(get("clip").clip_type, "ltxv");
+        // the repo's audio VAE is the audio one, never the video one
+        assert_eq!(get("audio_vae").file, "ltx25_uncensored_audio_vae.safetensors");
+        assert_eq!(get("vae").file, "vae/ltx-2.5-video-vae-conv-bf16.safetensors");
+        // LTX 2.3: Gemma 3 + embeddings connector
+        let c23 = companions_for("ltx2", "gguf", 22.5, "unsloth/LTX-2.3-GGUF", &[]);
+        assert!(c23.iter().any(|x| x.role == "clip2" && x.file.contains("connectors")));
+    }
 
     #[test]
     fn recognises_lora_and_mlx_headers() {

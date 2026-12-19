@@ -173,6 +173,70 @@ def try_prebuilt_llama(official_dir: str) -> str | None:
         return None
 
 
+def llama_knows_arch(llama_bin: str, env: dict, model_path: str) -> bool:
+    """llama.cpp rejects an unknown architecture right after reading the GGUF header (< 1 s), before any weight is
+    loaded: start it on the CPU and stop it as soon as it is past that point."""
+    proc = subprocess.Popen([llama_bin, "-m", model_path, "-ngl", "0", "-c", "256", "--host", "127.0.0.1", "--port", "11499"],
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            errors="replace", start_new_session=True)
+    known = [True]
+    done = threading.Event()
+
+    def read() -> None:
+        for line in proc.stdout:  # type: ignore[union-attr]
+            if "unknown model architecture" in line:
+                known[0] = False
+                break
+            # past the architecture check (NOT "common_params_print_info", printed before the model is read)
+            if "print_info: arch" in line or "load_tensors" in line:
+                break
+        done.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        # a hard limit: llama.cpp may go silent while it reads the weights (seen: 17 min with no line)
+        done.wait(60)
+    finally:
+        try:
+            os.killpg(proc.pid, 9)
+        except Exception:
+            proc.kill()
+        proc.wait()
+    return known[0]
+
+
+def install_latest_llama() -> tuple[str, str]:
+    """Newest official llama.cpp release with a Linux CUDA 12.8 build, for models newer than the pinned build."""
+    req = urllib.request.Request("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "colab-ai-server"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        releases = json.loads(r.read().decode("utf-8"))
+    for rel in releases:
+        tag = rel.get("tag_name", "")
+        names = {a.get("name"): a.get("browser_download_url") for a in rel.get("assets", [])}
+        main = names.get(f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")
+        cudart = names.get(f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")
+        if not (main and cudart):
+            continue
+        dst = f"/content/llama-{tag}"
+        if not os.path.exists(f"{dst}/llama-server"):
+            log(f"Scarico llama.cpp {tag} (l'ultima versione, per questa architettura nuova)...")
+            subprocess.run(["bash", "-lc", f"""
+set -euo pipefail
+mkdir -p "{dst}"
+curl -fsSL -o /tmp/ln.tar.gz '{main}'
+curl -fsSL -o /tmp/cn.tar.gz '{cudart}'
+tar -xzf /tmp/ln.tar.gz -C "{dst}" --strip-components=1
+tar -xzf /tmp/cn.tar.gz -C "{dst}" --strip-components=1
+find "{dst}" -mindepth 2 -name '*.so*' -exec mv -f {{}} "{dst}/" \\;
+find "{dst}" -mindepth 2 -name 'llama-server' -exec mv -f {{}} "{dst}/" \\;
+chmod +x "{dst}/llama-server"
+rm -f /tmp/ln.tar.gz /tmp/cn.tar.gz
+"""], check=True)
+        return dst, tag
+    raise RuntimeError("nessuna versione recente di llama.cpp con build Linux CUDA trovata")
+
+
 def run_checked(cmd: list[str]) -> str:
     return subprocess.check_output(cmd, text=True).strip()
 
@@ -246,6 +310,156 @@ def _lru_evict_models(min_free_gb: float, keep_basenames: set[str] | None = None
         pass
 
 
+# ---------------------------------------------------------------------------------------------------------
+# FreeToken (github.com/FlashML-org/FreeToken, Apache-2.0): MoE engine that keeps the experts in the machine RAM
+# and an LRU cache of the most used ones on the GPU. Optional engine ("FreeToken" in the model settings); same
+# port, key and OpenAI API as llama-server, so the app, the tunnel and the chat work unchanged.
+# ---------------------------------------------------------------------------------------------------------
+FT_VENV = "/content/ftenv"
+FT_PATTERN = "ftenv/bin/ft"  # matches the running `ft serve` process (python /content/ftenv/bin/ft serve ...)
+FT_MANIFEST = "https://github.com/FlashML-org/FreeToken/releases/download/nightly/engine-linux_x86_64.json"
+FT_FLASHINFER = "0.6.18.post1"  # the version FreeToken's install.sh pins
+
+
+def ensure_freetoken() -> str:
+    """Installs FreeToken (runtime + prebuilt kernels, CUDA 13) in its own venv, once per machine."""
+    ft = f"{FT_VENV}/bin/ft"
+    if os.path.exists(ft):
+        return ft
+    t0 = time.time()
+    log("Installo FreeToken su questa macchina (solo la prima volta: qualche minuto)...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "uv"], check=True, capture_output=True, timeout=300)
+    with urllib.request.urlopen(FT_MANIFEST, timeout=30) as r:
+        man = json.loads(r.read().decode("utf-8"))
+    uv = [sys.executable, "-m", "uv"]
+    subprocess.run([*uv, "venv", FT_VENV, "--python", "3.12", "--clear"], check=True, capture_output=True, timeout=600)
+    res = subprocess.run(
+        [*uv, "pip", "install", "--python", FT_VENV,
+         "--index-strategy", "unsafe-best-match",
+         "--extra-index-url", "https://download.pytorch.org/whl/cu130",
+         "--extra-index-url", "https://flashinfer.ai/whl",
+         "--extra-index-url", "https://flashinfer.ai/whl/cu130",
+         f"freetoken[accel] @ {man['runtime']['url']}",
+         f"flashinfer-python=={FT_FLASHINFER}", f"flashinfer-cubin=={FT_FLASHINFER}", f"flashinfer-jit-cache=={FT_FLASHINFER}",
+         man["kernel_cache"]["url"]],
+        capture_output=True, text=True, timeout=1800,
+    )
+    if res.returncode != 0 or not os.path.exists(ft):
+        raise RuntimeError("installazione FreeToken fallita: " + (res.stderr or res.stdout)[-600:])
+    log(f"FreeToken {man.get('version', '')} installato in {int(time.time() - t0)}s.")
+    return ft
+
+
+def try_launch_freetoken(ft: str, model_path: str, alias: str, ctx: int, slots: int, mm_path: str, vision_off: bool) -> tuple[bool, str]:
+    """Starts `ft serve` on PORT; ok once /health answers and a first answer is generated."""
+    force_kill_pattern("llama-server", wait_s=2.0)
+    force_kill_pattern(FT_PATTERN, wait_s=3.0)
+    cmd = [ft, "serve", "--model", model_path, "--served-model-name", alias,
+           "--host", "127.0.0.1", "--port", PORT, "--api-key", API_KEY,
+           "--max-running-requests", str(max(1, slots)),
+           # the context you asked for is reserved in the KV cache BEFORE the expert cache takes the rest
+           "--max-seq-len-override", str(ctx), "--kv-reserve-tokens", str(ctx)]
+    if vision_off:
+        cmd.append("--text-model-only")
+    elif mm_path:
+        cmd.extend(["--mmproj", mm_path])
+    env = os.environ.copy()
+    env.pop("FREETOKEN_API_KEY", None)
+    with open("/content/llama.log", "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    log(f"Avvio FreeToken: contesto={ctx} token, esperti MoE nella RAM con cache sulla GPU...")
+    t0 = time.time()
+    healthy = False
+    while time.time() - t0 < 1500:  # first start compiles kernels (NVRTC) and loads the experts into RAM
+        if proc.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    healthy = True
+                    break
+        except Exception:
+            pass
+        waited = int(time.time() - t0)
+        if waited and waited % 30 < 3:
+            log(f"FreeToken in caricamento... ({waited}s)")
+        time.sleep(3)
+    if healthy:
+        try:
+            body = json.dumps({"model": alias, "messages": [{"role": "user", "content": "Say OK"}], "max_tokens": 4, "temperature": 0.0}).encode()
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body,
+                                         headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                if r.status == 200 and '"choices"' in r.read().decode("utf-8", "replace"):
+                    # the heartbeat watchdog restarts this same command if the engine dies
+                    with open("/content/llama_cmd.json", "w", encoding="utf-8") as cf:
+                        json.dump({"cmd": cmd, "ld_library_path": ""}, cf)
+                    log(f"FreeToken pronto in {int(time.time() - t0)}s.")
+                    return True, ""
+        except Exception as exc:  # noqa: BLE001
+            healthy = False
+            err = str(exc)
+        else:
+            err = "nessuna risposta al primo test"
+    else:
+        err = "non risponde" if proc.poll() is None else f"terminato (codice {proc.returncode})"
+    try:
+        with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
+            full = f.read()
+        tail = full[-1500:]
+        # llama.cpp writes the same file next: keep FreeToken's own log for later
+        with open("/content/freetoken_error.log", "w", encoding="utf-8") as ef:
+            ef.write(full[-200000:])
+    except OSError:
+        tail = ""
+    force_kill_pattern(FT_PATTERN, wait_s=3.0)
+    return False, f"{err}\n{tail}"
+
+
+def ft_error_line(text: str) -> str:
+    """The line of a FreeToken log that says what went wrong (the exception, not the traceback footer)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if re.search(r"(Error|Exception|error:|out of memory|not supported|unsupported)", ln) and not ln.startswith("File "):
+            return ln
+    return lines[-1] if lines else text
+
+
+def gguf_total_gib(model_path: str) -> float:
+    """Size of a GGUF model with all its split parts (…-00001-of-00003.gguf …)."""
+    m = re.search(r"-\d{5}-of-(\d{5})\.gguf$", model_path)
+    parts = [model_path]
+    if m:
+        stem = model_path[: m.start()]
+        parts = [f"{stem}-{i:05d}-of-{m.group(1)}.gguf" for i in range(1, int(m.group(1)) + 1)]
+    return sum(os.path.getsize(p) for p in parts if os.path.exists(p)) / 1024 ** 3
+
+
+def cpu_moe_steps(model_path: str) -> list[int]:
+    """How many MoE layers to keep in RAM, in increasing order, when llama.cpp's own --fit can't be used
+    (it refuses to run when other tensors are already placed by hand, e.g. Qwen4's Engram on the CPU)."""
+    try:
+        meta = read_gguf_meta(model_path)
+        arch = meta.get("general.architecture", "")
+        blocks = int(meta.get(f"{arch}.block_count") or 0)
+    except Exception:
+        blocks = 0
+    if blocks <= 0:
+        return []
+    try:
+        vram_gib = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                      capture_output=True, text=True, timeout=20).stdout.split()[0]) / 1024
+    except Exception:
+        vram_gib = 15.0
+    size = gguf_total_gib(model_path)
+    experts = size * 0.9
+    room = vram_gib * 0.7 - size * 0.1  # what is left on the GPU for experts after the rest and the context
+    first = max(1, min(blocks, int((size * 0.9 - max(0.0, room)) / max(experts, 0.1) * blocks + 0.999)))
+    step = max(2, blocks // 8)
+    out = list(range(first, blocks, step)) + [blocks]
+    return out
+
+
 def try_launch_llama(
     model_path: str,
     ldd_env: dict[str, str],
@@ -273,9 +487,31 @@ def try_launch_llama(
         "--port",
         PORT,
     ]
-    if auto_fit:
+    hand_placed = any(a in ("-ot", "--override-tensor", "--n-cpu-moe", "-ncmoe") for a in (extra_args or []))
+    if auto_fit and hand_placed and not any(a in ("--n-cpu-moe", "-ncmoe") for a in (extra_args or [])):
+        # --fit aborts when tensors are already placed by hand: put whole MoE layers in RAM ourselves, from the
+        # estimate up, until the model loads (an out-of-memory error comes within seconds)
+        steps = cpu_moe_steps(model_path)
+        last = (False, "nessuna stima possibile")
+        for n in steps:
+            log(f"Esperti MoE di {n} strati nella RAM (il resto sulla GPU)...")
+            last = try_launch_llama(model_path, ldd_env, ctx, cache_k, cache_v, batch, ubatch, alias,
+                                    [*(extra_args or []), "--n-cpu-moe", str(n),
+                                     *([] if any(a == "--load-mode" for a in (extra_args or [])) else ["--load-mode", "none"])],
+                                    llama_bin, parallel, auto_fit=False)
+            if last[0]:
+                return last
+            low = last[1].lower()
+            if not any(k in low for k in ("out of memory", "failed to allocate", "unable to allocate")):
+                break
+        return last
+    if auto_fit and not hand_placed:
         # Unlock llama.cpp's native VRAM/RAM auto-fitter (requires omitting explicit -ngl 99)
         cmd.extend(["--fit", "on", "--fit-target", "512"])
+        if not any(a == "--load-mode" for a in (extra_args or [])):
+            # Experts placed in RAM: read them into normal memory instead of mmap. With mmap a model as big as the
+            # RAM (50 GB on a 51 GB T4) is read from disk over and over while loading (measured: > 8 min).
+            cmd.extend(["--load-mode", "none"])
     else:
         cmd.extend(["-ngl", "99"])
     cmd.extend([
@@ -316,7 +552,16 @@ def try_launch_llama(
 
     log(f"Caricamento in VRAM: contesto={ctx} token, kv={cache_k}/{cache_v}...")
     healthy = False
-    for i in range(90):
+    # Big models are read from the VM disk (~200 MB/s): 3 min base + ~6 s per GB of the file (all split parts),
+    # so a 50 GB model is not killed halfway through loading and retried with a smaller context.
+    try:
+        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", os.path.basename(model_path))
+        d = os.path.dirname(model_path)
+        model_gb = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.startswith(stem) and f.endswith(".gguf")) / 1024 ** 3
+    except OSError:
+        model_gb = 0.0
+    wait_steps = int(min(1500, 180 + model_gb * 6) / 2)
+    for i in range(wait_steps):
         if llama_proc.poll() is not None:
             with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
                 tail = f.read()[-2000:]
@@ -482,7 +727,7 @@ def main() -> None:
     PARALLEL_SLOTS = parallel_slots_for(vram_mb)
     _stop_metrics = start_metrics_streamer(1.0)
 
-    for pat in ("ComfyUI/main.py", "gradio_qwen_ui.py", "llama-server", "cloudflared"):
+    for pat in ("ComfyUI/main.py", "gradio_qwen_ui.py", "llama-server", FT_PATTERN, "cloudflared"):
         force_kill_pattern(pat, wait_s=2.0)
     for stale_file in ("/content/comfy_runtime.json", "/content/comfy_cmd.json", "/content/llama_cmd.json", "/content/cf.log"):
         try:
@@ -500,12 +745,24 @@ def main() -> None:
     if MS.get("slots"):
         PARALLEL_SLOTS = max(1, int(MS["slots"]))
     # "Use the RAM too" (model settings): MoE experts that don't fit the GPU go to the machine RAM
-    use_ram = bool(MS.get("useRam")) and not MS.get("cpuMoe")
-    if use_ram:
+    # Motore: "gpu" (llama.cpp, all on the GPU) · "ram" (llama.cpp, experts that don't fit go to the RAM) ·
+    # "freetoken" · nothing = Automatico, which the app resolves for this GPU in AUTO_ENGINE
+    engine = str(MS.get("engine") or "").lower()
+    if not engine and not MS.get("useRam") and not MS.get("cpuMoe"):
+        engine = str(os.environ.get("AUTO_ENGINE") or "").lower()
+    use_ram = (bool(MS.get("useRam")) or engine in ("ram", "freetoken")) and not MS.get("cpuMoe") and engine != "gpu"
+    if engine == "gpu":
+        log("Motore: llama.cpp tutto sulla GPU.")
+    if engine in ("gpu", "ram"):
+        engine = ""  # both are llama.cpp; use_ram tells them apart
+    if engine == "freetoken":
+        log("Motore scelto: FreeToken (esperti MoE nella RAM, i più usati in cache sulla GPU). Se non parte, torno a llama.cpp.")
+    elif use_ram:
         log(f"Uso anche la RAM della macchina: fino a ~{ram_offload_budget_gib(host_ram_gb):.0f} GB di esperti MoE in RAM (più lento, ma entrano modelli e contesti più grandi).")
     if MS:
         log("Impostazioni manuali: " + ", ".join(f"{k}={v}" for k, v in MS.items() if k not in ("id", "updatedAt", "deleted")))
     extra_args: list[str] = []
+    engram_gib = 0.0  # Engram of a downloaded model kept in RAM (custom models only)
     spec_args: list[str] = []
     files_to_download: list[str] = []
     draft_filename: str = ""
@@ -584,12 +841,20 @@ def main() -> None:
             raise RuntimeError("Modello personale non trovato nell'app: aggiungilo di nuovo da Esplora modelli.")
         model_alias = spec.get("alias") or llm_model
         repo_id = spec["repo"]
-        quant = custom_pick_quant(spec.get("quants") or [], vram_mb, host_ram_gb if use_ram else 0.0)
+        engram_map = spec.get("engram") or {}
+        quant = custom_pick_quant(spec.get("quants") or [], vram_mb, host_ram_gb if use_ram else 0.0, engine == "freetoken", engram_map)
+        if engine == "freetoken" and not quant:
+            quant = custom_pick_quant(spec.get("quants") or [], vram_mb, host_ram_gb, False, spec.get("engram") or {})
         if MS.get("quant"):
             forced = next((q for q in (spec.get("quants") or []) if q.get("name") == MS["quant"]), None)
             if forced:
                 quant = forced
                 log(f"Quantizzazione scelta da te: {forced['name']} ({forced['size'] / 1024 ** 3:.1f} GB)")
+        if engine == "freetoken" and quant and quant["size"] * 0.9 / 1024 ** 3 > ram_offload_budget_gib(host_ram_gb):
+            # FreeToken keeps every expert in RAM: when they don't fit, llama.cpp + RAM keeps only the overflow there
+            log(f"FreeToken: gli esperti di {quant['name']} (~{quant['size'] * 0.9 / 1024 ** 3:.0f} GB) non entrano nella RAM di questa macchina "
+                f"(~{ram_offload_budget_gib(host_ram_gb):.0f} GB liberi): uso llama.cpp con la RAM, che tiene in RAM solo gli esperti che non entrano nella GPU.")
+            engine = ""
         if not quant:
             if use_ram:
                 raise RuntimeError(f"{spec.get('name', repo_id)} non entra nemmeno usando la RAM ({vram_mb} MB VRAM · {host_ram_gb:.0f} GB RAM): scegli una GPU più grande.")
@@ -597,6 +862,14 @@ def main() -> None:
         files_to_download = list(quant["files"])
         filename = files_to_download[0]
         custom_quant = quant
+        engram_gib = float((spec.get("engram") or {}).get(quant["name"], 0.0))
+        if engram_gib > 0.05:
+            # like the built-in Qwen4: the Engram embeddings live in the machine RAM, the GPU keeps the rest
+            log(f"Engram (~{engram_gib:.1f} GB) nella RAM della macchina, il resto del modello sulla GPU.")
+            eg = ["-ot", "per_layer_token_embd=CPU"]
+            if host_ram_gb < 30.0:
+                eg = ["--load-mode", "mmap", "--lazy-mode", "on", *eg]  # T4 Standard: read it from disk, not RAM
+            extra_args.extend(eg)
         mmproj_filename = spec.get("mmproj") or ""
         llama_dir = "/content/llama-b13045"
         llama_label = f"llama.cpp b13045 (CUDA 12.8 · {spec.get('name', repo_id)} {quant['name']})"
@@ -751,7 +1024,15 @@ fi
                 mmproj_args.append("--no-mmproj-offload")
         except Exception as mm_exc:
             log(f"Avviso: vision encoder {mmproj_filename} non scaricato ({mm_exc}), continuo in modalità solo testo.")
-    shutil.rmtree("/content/models/.cache", ignore_errors=True)
+    # Keep the small download metadata (.cache/huggingface/download/*.metadata): without it every start downloads
+    # the whole model again (50 GB ≈ 4-5 min). Only leftover partial downloads are removed.
+    for root_c, _, files_c in os.walk("/content/models/.cache"):
+        for fn_c in files_c:
+            if fn_c.endswith((".incomplete", ".lock")):
+                try:
+                    os.remove(os.path.join(root_c, fn_c))
+                except OSError:
+                    pass
     log(f"Modello pronto: {model_path}")
     if llm_model.startswith("custom_"):
         try:
@@ -765,12 +1046,32 @@ fi
                 mm_gib = os.path.getsize(mmproj_args[1]) / 1024 ** 3
             except OSError:
                 mm_gib = 1.0
-        w_gib = custom_quant["size"] / 1024 ** 3
+        w_gib = custom_quant["size"] / 1024 ** 3 - engram_gib  # the Engram is in RAM, not next to the context
         if use_ram:
             # experts beyond the GPU go to RAM: the context is computed for the part that stays on the GPU
             w_gib = min(w_gib, max(1.0, custom_weight_budget_gib(vram_mb / 1024.0)))
         candidates, ctx_info = custom_ctx_candidates(meta, w_gib, mm_gib, vram_mb)
         log(f"Impostazioni calcolate: {ctx_info}")
+        # A model newer than the pinned llama.cpp (unknown architecture): use the newest official release instead
+        try:
+            arch_ok = llama_knows_arch(f"{llama_dir}/llama-server", ldd_env, model_path)
+        except Exception as arch_exc:  # noqa: BLE001
+            arch_ok = True
+            log(f"Controllo architettura saltato ({str(arch_exc)[:120]})")
+        if not arch_ok:
+            arch_name = meta.get("general.architecture", "?") if isinstance(meta, dict) else "?"
+            log(f"L'architettura «{arch_name}» è più nuova della llama.cpp di base: passo all'ultima versione di llama.cpp.")
+            new_dir, new_tag = install_latest_llama()
+            new_env = os.environ.copy()
+            new_env["LD_LIBRARY_PATH"] = f"{new_dir}:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")
+            new_env.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
+            if "not found" in subprocess.check_output(["ldd", f"{new_dir}/llama-server"], env=new_env, text=True):
+                raise RuntimeError(f"llama.cpp {new_tag}: librerie CUDA mancanti")
+            if not llama_knows_arch(f"{new_dir}/llama-server", new_env, model_path):
+                raise RuntimeError(f"L'architettura «{arch_name}» non è supportata nemmeno da llama.cpp {new_tag}: questo modello non si può ancora avviare.")
+            llama_dir, ldd_env = new_dir, new_env
+            llama_label = f"llama.cpp {new_tag} (ultima versione · {spec.get('name', repo_id)} {quant['name']})"
+            log(f"✓ llama.cpp {new_tag} riconosce «{arch_name}».")
 
     try:
         hint = {} if MS else json.loads(os.environ.get("LAUNCH_HINT", "") or "{}")
@@ -824,6 +1125,60 @@ fi
     chosen_mm_cpu = False
     last_err = ""
     llama_bin = f"{llama_dir}/llama-server"
+    ft_ok = False
+    if engine == "freetoken":
+        try:
+            ft_bin = ensure_freetoken()
+            # Ask the installed FreeToken which GGUF architectures it reads (its own table, always current)
+            try:
+                gguf_arch = read_gguf_meta(model_path).get("general.architecture", "")
+            except Exception:
+                gguf_arch = ""
+            if gguf_arch:
+                known = subprocess.run(
+                    [f"{FT_VENV}/bin/python", "-c", "from freetoken.models.gguf.config import GGUF_ARCH_TO_REGISTRY as R; print(' '.join(R))"],
+                    capture_output=True, text=True, timeout=180,
+                ).stdout.split()
+                if known and gguf_arch not in known:
+                    raise RuntimeError(f"FreeToken non supporta ancora l'architettura «{gguf_arch}» di questo modello")
+            mm_path = mmproj_args[1] if len(mmproj_args) > 1 and mmproj_args[0] == "--mmproj" else ""
+            vision_off = MS.get("vision") == "off"
+            ft_ctxs = [c[0] for c in candidates]
+            manual_ctx = bool(MS.get("ctx")) and not MS.get("fallback")  # manual context: exactly that one
+            ft_ctx = ft_ctxs[0] if ft_ctxs else 32768
+            if not manual_ctx:
+                # same cap as the app's estimate: a 1M KV cache leaves the experts no GPU memory (measured on the L4)
+                ft_ctx = min(ft_ctx, 524288 if vram_mb >= 70000 else 262144)
+            for _attempt in range(5):
+                ok_ft, ft_err = try_launch_freetoken(ft_bin, model_path, model_alias, ft_ctx, PARALLEL_SLOTS, mm_path, vision_off)
+                if ok_ft:
+                    ft_ok = True
+                    chosen_ctx, chosen_slots, chosen_mm_cpu = ft_ctx, PARALLEL_SLOTS, False
+                    log(f"Avviato con successo con FreeToken a contesto={ft_ctx} token!")
+                    break
+                log(f"FreeToken non partito a contesto={ft_ctx}: {ft_error_line(ft_err)[:300]} (log completo in /content/freetoken_error.log)")
+                if manual_ctx:
+                    log("Contesto scelto a mano: non lo riduco. Abbassalo nelle impostazioni del modello o attiva «Se il contesto scelto non entra, riducilo da solo».")
+                    break
+                # "cache budget too small: … needs N B > budget M B": the context's KV cache takes the GPU memory the
+                # expert cache needs. Work out the context that leaves ~40% of the budget to the experts.
+                m = re.search(r"needs (\d+) B > budget (\d+) B", ft_err)
+                if m:
+                    need, budget = int(m.group(1)), int(m.group(2))
+                    per_tok = need / max(1, ft_ctx)
+                    nxt = min(int(budget * 0.6 / per_tok), int(ft_ctx * 0.8)) // 4096 * 4096
+                elif any(k in ft_err.lower() for k in ("out of memory", "oom", "not enough", "insufficient")):
+                    nxt = next((c for c in ft_ctxs if c < ft_ctx), 0)
+                else:
+                    break  # not a memory problem: a smaller context would not help
+                if nxt < 8192:
+                    break
+                log(f"Il contesto da {ft_ctx} token non lascia memoria agli esperti sulla GPU: riprovo FreeToken con {nxt} token.")
+                ft_ctx = nxt
+        except Exception as ft_exc:  # noqa: BLE001
+            log(f"FreeToken non disponibile su questa macchina ({str(ft_exc)[:300]})")
+        if not ft_ok:
+            log("Torno a llama.cpp con gli esperti in RAM...")
     mmproj_gpu_only = [a for a in mmproj_args if a != "--no-mmproj-offload"]
     combo_attempts: list[tuple[list[str], list[str]]] = []
     # The vision encoder is tried on the GPU first (T4: a scanned page takes ~2 s instead of ~13 s on the CPU);
@@ -841,6 +1196,8 @@ fi
 
     if MS and MS.get("vision", "auto") in ("off", "cpu", "gpu"):
         combo_attempts = [(mmproj_args, spec_args)]
+    if ft_ok:
+        combo_attempts = []  # FreeToken is serving: llama.cpp is not started
     for active_mmproj, active_spec in combo_attempts:
         for ctx, ck, cv, b_sz, ub_sz in candidates:
             # Several parallel slots first (multi-device chat); if that config fails, retry the SAME context with
@@ -1063,16 +1420,21 @@ def custom_weight_budget_gib(vram_gib: float) -> float:
 
 
 def ram_offload_budget_gib(host_ram_gb: float) -> float:
-    return max(0.0, host_ram_gb * 0.75 - 6.0)  # same formula as hub.rs (app side)
+    return max(0.0, host_ram_gb - 7.0)  # same formula as hub.rs (app side): ~7 GB for the system and engine buffers
 
 
-def custom_pick_quant(quants: list, vram_mb: int, host_ram_gb: float = 0.0):
+def custom_pick_quant(quants: list, vram_mb: int, host_ram_gb: float = 0.0, all_experts_in_ram: bool = False, engram: dict | None = None):
     budget = (custom_weight_budget_gib(vram_mb / 1024.0) + (ram_offload_budget_gib(host_ram_gb) if host_ram_gb else 0.0)) * 1024 ** 3
+    engram = engram or {}
+    # FreeToken keeps every expert (~90% of a MoE file) in RAM: the file must fit there too (same rule as hub.rs)
     def unq(n):
         u = n.upper()
         return u in ("F16", "BF16", "F32") or u.endswith(("-F16", "-BF16", "-F32"))
     has_q = any(not unq(q["name"]) for q in quants)
-    ok = [q for q in quants if 0 < q["size"] <= budget and (not has_q or not unq(q["name"]))]
+    # Engram (per-layer token embeddings) stays in the machine RAM: only the rest counts against the GPU (estimate from the app)
+    on_gpu = lambda q: q["size"] - float(engram.get(q["name"], 0.0)) * 1024 ** 3
+    ok = [q for q in quants if 0 < q["size"] and on_gpu(q) <= budget and (not has_q or not unq(q["name"]))
+          and (not all_experts_in_ram or q["size"] <= ram_offload_budget_gib(host_ram_gb) / 0.9 * 1024 ** 3)]
     def score(q):  # legacy Q4_0/Q4_1/Q5_0/Q5_1 lose to K/IQ quants of similar size (same rule as hub.rs)
         u = q["name"].upper()
         legacy = any(u == l or u.endswith("-" + l) for l in ("Q4_0", "Q4_1", "Q5_0", "Q5_1"))
