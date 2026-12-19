@@ -1302,7 +1302,7 @@ function renderSnapshot(s) {
   const gpuReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
   const api = window.apiTarget; // a model from an API provider chosen in the chat (providers.js)
   const llmReady = gpuReady || !!api;
-  const infoTxt = api ? `${String(api.model).split("/").pop().replace(/:free$/i, "")} · ${api.provider}`
+  const infoTxt = api ? `${String(api.model).split("/").pop().replace(/:free$/i, "")}${window.innerWidth > 600 ? ` · ${api.provider}` : ""}`
     : gpuReady ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
     : "Nessun LLM attivo (avvialo in Server GPU o scegli un modello API)";
   if ($("chatModelTxt")) $("chatModelTxt").textContent = infoTxt; else $("chatModelInfo").textContent = infoTxt;
@@ -3340,7 +3340,24 @@ async function init() {
     if (soundEnabled) SoundFX.click();
   });
   $("btnCompactChat")?.addEventListener("click", () => { closeDropdown(); compactChat(); });
-  $("chatInput")?.addEventListener("input", () => { updateContextMeter(); updateSendButton(); });
+  $("chatInput")?.addEventListener("input", () => { updateContextMeter(); updateSendButton(); fitChatInput(); });
+  // the message box starts at one line and grows with the text (up to a third of the screen), then scrolls
+  window.fitChatInput = () => {
+    const ta = $("chatInput");
+    if (!ta) return;
+    ta.style.height = "auto";
+    const max = Math.round(window.innerHeight * 0.33);
+    ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
+    ta.style.overflowY = ta.scrollHeight > max ? "auto" : "hidden";
+  };
+  // text set from code (send clears it, starters and slash commands fill it) resizes the box too
+  {
+    const ta = $("chatInput");
+    const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+    if (ta && desc) Object.defineProperty(ta, "value", { get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); requestAnimationFrame(fitChatInput); }, configurable: true });
+  }
+  window.addEventListener("resize", () => fitChatInput());
+  fitChatInput();
 
   // Navigation
   document.querySelectorAll(".nav-btn").forEach((btn) => {

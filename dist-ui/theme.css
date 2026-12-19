@@ -296,7 +296,7 @@ body { background: var(--bg); }
 
 /* ---------- phone ---------- */
 @media (max-width: 600px) {
-  .brand-sub { display: none; }
+  .brand-sub { display: block; font-size: 9.5px !important; letter-spacing: .12em; margin-top: 1px; }
   .brand-title { font-size: 15px; white-space: nowrap; }
   .topbar-actions { flex-wrap: nowrap; gap: 6px; }
   .topbar .btn-chip { white-space: nowrap; }
@@ -701,4 +701,39 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
   .st-aspects { grid-template-columns: repeat(var(--cols, 5), minmax(0, 1fr)); }
   .st-size-row .seg { flex-basis: 100%; }
   .st-size-row > .btn-chip { flex: 1 1 0; }
+}
+
+
+/* ---------- phone: less room for the bars, more for the content ---------- */
+@media (max-width: 600px) {
+  .topbar { padding: 5px 10px !important; min-height: 0 !important; }
+  .topbar .icon-btn, .topbar .btn-chip { height: 36px !important; min-height: 36px !important; }
+  .topbar .icon-btn { width: 36px !important; }
+  .brand-dot { width: 26px !important; height: 26px !important; }
+  .chat-header { padding: 3px 10px 4px !important; min-height: 0 !important; gap: 6px !important; }
+  .chat-header .icon-btn, .chat-header .btn-chip, .chat-header .ctx-pill, .chat-header .chat-model-btn { height: 36px !important; min-height: 36px !important; }
+  .chat-header .icon-btn { width: 36px !important; }
+  /* message box: no label, one line that grows while typing */
+  .composer-label { display: none !important; }
+  .composer-wrap { padding: 4px 10px 6px !important; }
+  .composer-card { padding: 8px 8px 8px 10px !important; gap: 4px !important; }
+  #chatInput { min-height: 26px !important; padding: 4px 4px 2px 6px !important; line-height: 1.4; resize: none; }
+  .composer-card .send-circle { width: 38px !important; height: 38px !important; flex: 0 0 38px; }
+  .composer-left .tool-pill, .composer-left .mode-chip { height: 34px !important; min-height: 34px !important; }
+  /* bottom bar: smaller icons and labels */
+  .bottom-nav { margin: 0 10px calc(6px + env(safe-area-inset-bottom, 0px)) !important; padding: 3px 6px !important; }
+  .nav-btn { padding: 3px 2px !important; gap: 1px !important; font-size: 10px !important; line-height: 1.15; }
+  .nav-btn .nav-ic { padding: 3px 14px !important; }
+  .nav-btn .nav-ic svg { width: 19px; height: 19px; }
+}
+@media (max-width: 600px) {
+  .chat-header .chat-model-btn { max-width: none !important; flex: 1 1 auto; min-width: 0; }
+  .chat-header .chat-model-btn > span, .chat-header #chatModelInfo span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (max-width: 600px) {
+  /* context meter: ring + percent only, the arrow is implied */
+  #ctxPill { padding: 0 9px !important; gap: 5px !important; }
+  #ctxPill > svg.ic { display: none !important; }
+  .chat-header-actions { gap: 4px !important; }
+  .chat-header-left { gap: 4px !important; min-width: 0; flex: 1 1 auto; }
 }
