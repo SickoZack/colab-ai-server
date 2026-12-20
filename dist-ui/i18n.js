@@ -115,6 +115,7 @@
     let rec = htmlOrig.get(el);
     if (rec && el.innerHTML !== rec.out) rec = null; // the app replaced the content
     if (!rec) {
+      if (lang === "it") return false; // never translated: nothing to put back
       if (!mixed(el)) return false;
       const cur = el.innerHTML;
       rec = { orig: htmlBack(cur), out: cur };
@@ -134,7 +135,7 @@
   // The app sometimes copies a label that is already translated (e.g. a select's aria-label onto its own
   // button): map a translated exact text (any language) back to its Italian key so it can follow later switches.
   let rev = null, hrev = null;
-  const hmiss = new Set();
+  let hrevSer = null; // serialized HTML (as the browser writes it) -> Italian key
   function back(v) {
     if (!rev) {
       rev = new Map();
@@ -155,13 +156,13 @@
     }
     const n = normHtml(h);
     if (hrev.has(n)) return hrev.get(n);
-    // compare as the browser serializes it
-    const t = document.createElement("template");
-    if (hmiss.has(n)) return h;
-    for (const [o, k] of hrev) { t.innerHTML = o; if (normHtml(t.innerHTML) === n) { hrev.set(n, k); return k; } }
-    if (hmiss.size > 2000) hmiss.clear();
-    hmiss.add(n);
-    return h;
+    // compare as the browser serializes it (built once: every entry parsed a single time)
+    if (!hrevSer) {
+      hrevSer = new Map();
+      const t = document.createElement("template");
+      for (const [o, k] of hrev) { t.innerHTML = o; const s = normHtml(t.innerHTML); if (!hrevSer.has(s)) hrevSer.set(s, k); }
+    }
+    return hrevSer.get(n) ?? h;
   }
 
   const textOrig = new WeakMap(); // text node -> { orig, out }
@@ -170,6 +171,7 @@
   const skipped = (el) => !el || (el.closest && el.closest(SKIP));
 
   function doText(node) {
+    if (lang === "it" && !textOrig.has(node)) return; // already Italian (the source language)
     const p = node.parentElement;
     if (skipped(p)) return;
     const v = node.nodeValue;
@@ -182,6 +184,7 @@
   }
 
   function doAttrs(el) {
+    if (lang === "it" && !attrOrig.has(el)) return;
     if (!el || (el.closest && el.closest(SKIP_ATTR))) return;
     let recs = attrOrig.get(el);
     for (const a of ATTRS) {
@@ -225,6 +228,8 @@
   }
 
   const obs = new MutationObserver((list) => {
+    // in Italian new text is already right: no work at every streamed token (a switch walks the page anyway)
+    if (lang === "it" && !debug.on) return;
     for (const m of list) {
       if (m.type === "characterData") { const p = m.target.parentElement; if (p && htmlOrig.has(p)) { doHtml(p); continue; } doText(m.target); }
       else if (m.type === "attributes") doAttrs(m.target);

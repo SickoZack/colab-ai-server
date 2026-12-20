@@ -22,7 +22,7 @@
     const p = data.providers.find((x) => x.id === pid);
     // context window: from the provider's model list, else the size typed for the provider, else unknown (0)
     const ctx = p && model ? (+(p.ctx || {})[model] || +p.ctxManual || 0) : 0;
-    window.apiTarget = p && model ? { pid, model, provider: p.name, ctx, ctxFromList: !!+(p.ctx || {})[model] } : null;
+    window.apiTarget = p && model ? { pid, model, provider: p.name, ctx, ctxFromList: !!+(p.ctx || {})[model], isImage: (p.img || []).includes(model) } : null;
     if (typeof updateContextMeter === "function") updateContextMeter();
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
     else if (typeof updateSendButton === "function") updateSendButton();
@@ -115,7 +115,8 @@
               const t = `${p.id}|${m}`;
               const free = isFree(m);
               const mctx = +(p.ctx || {})[m] || 0;
-              h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}${mctx ? ` <i class="prov-ctx">${fmtCtx(mctx)}</i>` : ""}</span></button>`;
+              const mimg = (p.img || []).includes(m);
+              h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}${mimg ? ` <i class="prov-img">immagini</i>` : ""}${mctx && !mimg ? ` <i class="prov-ctx">${fmtCtx(mctx)}</i>` : ""}</span></button>`;
               shown++;
             }
             if (list.length > (q ? 60 : 25)) h += `<div class="prov-more">altri ${list.length - (q ? 60 : 25)} di ${esc(k)}: cercali per nome</div>`;
@@ -300,7 +301,17 @@
     load();
     setInterval(load, 60000); // changes synced from the other devices
   }
-  window.Providers = { load, openSheet, count: () => data.providers.length };
+  // picture models of all providers, for Settings → Immagini via API
+  function imageModels() {
+    const out = [];
+    for (const p of data.providers) for (const m of p.img || []) out.push({ target: `${p.id}|${m}`, model: m, provider: p.name });
+    return out;
+  }
+  async function setImageTarget(target) {
+    try { data = await invoke("providers_set_image_target", { target }); } catch (e) { notify(errText(e)); return; }
+    if (typeof scheduleSync === "function") scheduleSync(800);
+  }
+  window.Providers = { load, openSheet, count: () => data.providers.length, imageModels, imageTarget: () => data.imageTarget || "", setImageTarget };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

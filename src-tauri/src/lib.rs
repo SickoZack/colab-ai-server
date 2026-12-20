@@ -18,6 +18,7 @@ pub mod storage;
 pub mod providers;
 pub mod adblock;
 pub mod compact;
+pub mod image_api;
 
 use crate::auth::ColabAuth;
 use crate::catalog::{
@@ -3112,6 +3113,8 @@ pub fn run() {
             providers::providers_put,
             providers::providers_delete,
             providers::providers_set_target,
+            providers::providers_set_image_target,
+            image_api::api_image_generate,
             providers::providers_models,
             adblock::adblock_state,
             adblock::adblock_set,

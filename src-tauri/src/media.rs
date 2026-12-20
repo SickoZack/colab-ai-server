@@ -60,8 +60,67 @@ fn index_path(ctrl: &AppController) -> PathBuf {
     gallery_dir(ctrl).join("index.json")
 }
 
-fn read_index(ctrl: &AppController) -> Vec<Value> {
+pub fn read_index(ctrl: &AppController) -> Vec<Value> {
     crate::storage::read_json_with_backup::<Vec<Value>>(&index_path(ctrl)).unwrap_or_default()
+}
+
+/// Sync id of a gallery entry (shares the tombstones with chats, hence the prefix).
+pub fn gallery_id(name: &str) -> String {
+    format!("gal:{name}")
+}
+
+/// The index as it goes to the other devices: every entry with its id and change time (older entries,
+/// saved before the sync existed, get them from their save time).
+pub fn index_for_sync(ctrl: &AppController) -> Vec<Value> {
+    read_index(ctrl).into_iter().filter_map(|mut v| {
+        let name = v.get("name").and_then(|n| n.as_str())?.to_string();
+        if v.get("id").is_none() {
+            v["id"] = json!(gallery_id(&name));
+        }
+        if v.get("updatedAt").is_none() {
+            v["updatedAt"] = json!(v.get("saved_ts").and_then(|t| t.as_i64()).unwrap_or(0) * 1000);
+        }
+        Some(v)
+    }).collect()
+}
+
+/// After a sync: the merged index is saved, and files of entries deleted on another device are removed.
+pub fn apply_synced_index(ctrl: &AppController, merged: &[Value]) {
+    let keep: std::collections::HashSet<String> = merged.iter().filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(String::from)).collect();
+    let dir = gallery_dir(ctrl);
+    for v in read_index(ctrl) {
+        if let Some(n) = v.get("name").and_then(|n| n.as_str()) {
+            if !keep.contains(n) {
+                let _ = std::fs::remove_file(dir.join(n));
+                let _ = std::fs::remove_file(dir.join("thumbs").join(format!("{n}.jpg")));
+            }
+        }
+    }
+    let _ = write_index(ctrl, merged);
+}
+
+/// Updates one entry in place (Drive ids after an upload), bumping its change time so it syncs.
+pub fn update_entry(ctrl: &AppController, name: &str, f: impl FnOnce(&mut Value)) {
+    let mut idx = read_index(ctrl);
+    if let Some(v) = idx.iter_mut().find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name)) {
+        f(v);
+        v["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+        let _ = write_index(ctrl, &idx);
+    }
+}
+
+pub fn local_paths(ctrl: &AppController, name: &str) -> (PathBuf, PathBuf) {
+    let dir = gallery_dir(ctrl);
+    (dir.join(name), dir.join("thumbs").join(format!("{name}.jpg")))
+}
+
+/// A picture made elsewhere (API provider): written in the gallery, with itself as thumbnail.
+pub fn store_local(ctrl: &AppController, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let name = safe_name(name)?;
+    let (full, thumb) = local_paths(ctrl, &name);
+    std::fs::write(&full, bytes).map_err(|e| format!("Immagine non salvata sul dispositivo: {e}"))?;
+    let _ = std::fs::write(&thumb, bytes);
+    Ok(())
 }
 
 fn write_index(ctrl: &AppController, items: &[Value]) -> Result<(), String> {
@@ -191,8 +250,10 @@ pub async fn save_result(ctrl: &AppController, name: String, meta: Value) -> Res
         }
     }
     let mut item = if meta.is_object() { meta } else { json!({}) };
+    item["id"] = json!(gallery_id(&name));
     item["name"] = json!(name);
     item["saved_ts"] = json!(chrono::Utc::now().timestamp());
+    item["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
     let mut idx = read_index(ctrl);
     idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
     idx.insert(0, item.clone());
@@ -202,14 +263,18 @@ pub async fn save_result(ctrl: &AppController, name: String, meta: Value) -> Res
 
 #[tauri::command]
 pub async fn media_local_list(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    // here, or on Drive (made on another device: thumbnail and file are downloaded when shown)
     let dir = gallery_dir(&ctrl);
     Ok(read_index(&ctrl)
         .into_iter()
-        .filter(|v| {
-            v.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| dir.join(n).is_file())
-                .unwrap_or(false)
+        .filter_map(|mut v| {
+            let n = v.get("name").and_then(|n| n.as_str())?.to_string();
+            let here = dir.join(&n).is_file();
+            if !here && v.get("driveId").is_none() {
+                return None;
+            }
+            v["local"] = json!(here);
+            Some(v)
         })
         .collect())
 }
@@ -224,6 +289,10 @@ pub async fn media_local_read(
     let name = safe_name(&name)?;
     let dir = gallery_dir(&ctrl);
     let t = dir.join("thumbs").join(format!("{name}.jpg"));
+    // made on another device: fetched from Drive the first time it is shown
+    if !(thumb && t.is_file()) && !dir.join(&name).is_file() {
+        crate::sync::gallery_fetch(&ctrl, &name, thumb).await?;
+    }
     let p = if thumb && t.is_file() { t } else { dir.join(&name) };
     let bytes = tokio::fs::read(&p)
         .await
@@ -238,8 +307,17 @@ pub async fn media_local_delete(name: String, ctrl: State<'_, Arc<AppController>
     let _ = std::fs::remove_file(dir.join(&name));
     let _ = std::fs::remove_file(dir.join("thumbs").join(format!("{name}.jpg")));
     let mut idx = read_index(&ctrl);
+    let gone: Vec<Value> = idx.iter().filter(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str())).cloned().collect();
     idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
-    write_index(&ctrl, &idx)
+    write_index(&ctrl, &idx)?;
+    // removed on every device, and from Drive
+    crate::sync::add_tombstone(&ctrl, &gallery_id(&name));
+    let ids: Vec<String> = gone.iter().flat_map(|v| [v.get("driveId"), v.get("driveThumbId")]).flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    if !ids.is_empty() {
+        let c = Arc::clone(&ctrl);
+        tauri::async_runtime::spawn(async move { crate::sync::drive_trash(&c, &ids).await; });
+    }
+    Ok(())
 }
 
 fn is_video_name(name: &str) -> bool {

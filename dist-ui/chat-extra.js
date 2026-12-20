@@ -513,6 +513,7 @@ async function syncChatsNow() {
     }
     renderChatDrawer();
     try { Studio?.reloadLoras?.(); } catch (_) {}
+    try { Studio?.refreshGallery?.(); } catch (_) {} // pictures and videos made on the other devices
     try { await window.applySyncedPrefs?.(); } catch (_) {}
     try { refreshMemoryList(); } catch (_) {}
     if ($("syncState")) { $("syncState").textContent = `Sincronizzate ${new Date().toLocaleTimeString().slice(0, 5)}`; $("syncState").dataset.synced = "1"; }

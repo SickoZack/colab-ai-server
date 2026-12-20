@@ -904,6 +904,7 @@ const Studio = (() => {
 
   async function refreshGallery() {
     try { gallery = await invoke("media_local_list"); } catch (_) { gallery = []; }
+    window.dispatchEvent(new CustomEvent("gallery-changed", { detail: gallery }));
     renderGrid(el("stGallery"), gallery, (it) => openViewer(it));
     el("stGalEmpty").hidden = gallery.length > 0;
     el("stGalCount").textContent = gallery.length ? `${gallery.length}` : "";
@@ -965,6 +966,8 @@ const Studio = (() => {
     el("stVVariant").disabled = !sameFam || mode !== "native";
     const canStart = mode === "native" && !isV && supportsImageMode();
     el("stVStart").hidden = !canStart;
+    el("stVChat").hidden = isV; // the chat takes pictures as attachments
+    el("stVShare").hidden = !(window.AndroidFileBridge && typeof window.AndroidFileBridge.shareFile === "function");
     el("stVStart").disabled = !canStart;
     try {
       const b64 = await invoke("media_local_read", { name: it.name, thumb: false });
@@ -1247,15 +1250,45 @@ const Studio = (() => {
     el("stPickerClose").addEventListener("click", () => { el("stPicker").hidden = true; });
     el("stPicker").addEventListener("click", (e) => { if (e.target === el("stPicker")) el("stPicker").hidden = true; });
 
+    // the viewer opens also from the chat's gallery (left panel): it lives at page level, not in this tab
+    document.body.appendChild(el("stViewer"));
     el("stVClose").addEventListener("click", closeViewer);
     el("stViewer").addEventListener("click", (e) => { if (e.target.classList.contains("st-viewer-img")) closeViewer(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("stViewer").hidden) closeViewer(); });
     el("stVReuse").addEventListener("click", () => { if (viewing) { reuse(viewing, false); closeViewer(); notify("Impostazioni caricate: modifica e premi Genera.", "ok", 3500); } });
     el("stVVariant").addEventListener("click", () => { if (viewing) { reuse(viewing, true); closeViewer(); generate(); } });
     el("stVStart").addEventListener("click", async () => { const it = viewing; if (!it) return; closeViewer(); await useStartFromGallery(it); });
+    // the picture goes to the chat as an attachment (downloaded from Drive first when it was made elsewhere)
+    el("stVChat").addEventListener("click", async () => {
+      const it = viewing;
+      if (!it || isVidName(it.name)) return;
+      try {
+        const b64 = await invoke("media_local_read", { name: it.name, thumb: false });
+        let dataUrl = b64url(b64, mimeOf(it.name));
+        try { if (typeof resizeDataUrl === "function") dataUrl = await resizeDataUrl(dataUrl, 1280); } catch (_) {}
+        pendingAttachments.push({ kind: "image", name: it.name, dataUrl });
+        closeViewer();
+        if (typeof closeChatDrawer === "function") closeChatDrawer();
+        if (typeof switchToTab === "function") switchToTab("chat");
+        if (typeof renderAttachments === "function") renderAttachments();
+        document.getElementById("chatInput")?.focus();
+      } catch (e) { notify(errText(e)); }
+    });
+    el("stVShare").addEventListener("click", async () => {
+      if (!viewing) return;
+      try {
+        const path = await invoke("media_gallery_path", { name: viewing.name }).catch(async () => {
+          await invoke("media_local_read", { name: viewing.name, thumb: false }); // made on another device: fetched first
+          return invoke("media_gallery_path", { name: viewing.name });
+        });
+        const res = String(window.AndroidFileBridge.shareFile(path));
+        if (!res.startsWith("ok")) throw new Error(res.replace(/^err:/, ""));
+      } catch (e) { notify(errText(e)); }
+    });
     el("stVExport").addEventListener("click", async () => {
       if (!viewing) return;
       try {
+        if (viewing.local === false) await invoke("media_local_read", { name: viewing.name, thumb: false });
         if (window.AndroidFileBridge && typeof window.AndroidFileBridge.saveToGallery === "function") {
           const localPath = await invoke("media_gallery_path", { name: viewing.name });
           const res = String(window.AndroidFileBridge.saveToGallery(localPath, isVidName(viewing.name)));
@@ -1270,7 +1303,7 @@ const Studio = (() => {
     el("stVDelete").addEventListener("click", async () => {
       const it = viewing;
       if (!it) return;
-      if (!(await askConfirm(isVidName(it.name) ? "Eliminare questo video dal dispositivo?" : "Eliminare questa immagine dal dispositivo?", "Elimina"))) return;
+      if (!(await askConfirm(isVidName(it.name) ? "Eliminare questo video da tutti i dispositivi (e da Drive)?" : "Eliminare questa immagine da tutti i dispositivi (e da Drive)?", "Elimina"))) return;
       try {
         await invoke("media_local_delete", { name: it.name });
         thumbs.delete(it.name);
@@ -1299,5 +1332,11 @@ const Studio = (() => {
     await loadLoraLib();
     if (info && mode === "native") { fillLoras(); syncForm(); }
   }
-  return { onSnapshot, reload, reloadLoras };
+  // used by the gallery of the chat panel
+  const openByName = async (name) => {
+    let it = gallery.find((g) => g.name === name);
+    if (!it) { await refreshGallery(); it = gallery.find((g) => g.name === name); }
+    if (it) openViewer(it);
+  };
+  return { onSnapshot, reload, reloadLoras, openViewer: openByName, refreshGallery, thumbUrl };
 })();

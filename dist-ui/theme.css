@@ -820,3 +820,31 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 /* interface size in a desktop browser without the app's window zoom (preview): the app area is zoomed;
    its 100% width and height are not multiplied by the zoom, so it still fills the window exactly */
 html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
+
+/* ---------- left panel: Chat | Galleria ---------- */
+.chat-drawer { transition: width .22s ease; }
+.chat-drawer.wide { width: min(440px, 92vw) !important; }
+.drawer-head { gap: 10px; }
+.drawer-tabs { flex: 1; display: grid !important; grid-template-columns: 1fr 1fr; }
+.drawer-pane { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.drawer-pane[hidden] { display: none; }
+.dg-note { font-size: 11.5px; color: var(--muted); padding: 2px 4px 8px; }
+.dg-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 12px; }
+.dg-empty { font-size: 13px; color: var(--muted); padding: 18px 8px; line-height: 1.45; }
+.dg-day { font-family: var(--px-font); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); padding: 10px 4px 6px; }
+.dg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.dg-item { all: unset; position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--surface-2); cursor: pointer; content-visibility: auto; contain-intrinsic-size: 120px; }
+.dg-item img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity .25s ease; }
+.dg-item.ready img { opacity: 1; }
+.dg-item:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+.dg-item:hover img { transform: scale(1.03); transition: transform .3s ease, opacity .25s ease; }
+.dg-badge { position: absolute; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; }
+.dg-badge svg { width: 12px; height: 12px; }
+.dg-play { left: 6px; bottom: 6px; }
+.dg-cloud { right: 6px; top: 6px; }
+.st-viewer { z-index: 950 !important; }
+.prov-img { font-style: normal; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; background: var(--selected); color: var(--on-selected); padding: 1px 6px; border-radius: 6px; margin-left: 6px; vertical-align: 1px; }
+
+/* ---------- lighter long chats: off-screen messages are not laid out or painted ---------- */
+#chatMessages > .msg:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+.drawer-list > .drawer-item { content-visibility: auto; contain-intrinsic-size: auto 52px; }

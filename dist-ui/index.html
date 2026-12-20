@@ -226,11 +226,20 @@
         <div class="drawer-backdrop" id="chatDrawerBackdrop" style="display:none">
           <aside class="chat-drawer">
             <div class="drawer-head">
-              <strong>Chat salvate</strong>
-              <button class="btn-mini" id="btnCloseDrawer">✕</button>
+              <span class="set-seg drawer-tabs" role="tablist" aria-label="Pannello">
+                <button type="button" role="tab" id="drawerTabChats" class="selected" aria-selected="true">Chat</button>
+                <button type="button" role="tab" id="drawerTabGallery" aria-selected="false">Galleria</button>
+              </span>
+              <button class="btn-mini" id="btnCloseDrawer" aria-label="Chiudi">✕</button>
             </div>
-            <button class="drawer-new" id="btnDrawerNewChat"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Nuova chat</button>
-            <div class="drawer-list" id="chatDrawerList"></div>
+            <div class="drawer-pane" id="drawerPaneChats">
+              <button class="drawer-new" id="btnDrawerNewChat"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Nuova chat</button>
+              <div class="drawer-list" id="chatDrawerList"></div>
+            </div>
+            <div class="drawer-pane drawer-gallery" id="drawerPaneGallery" hidden>
+              <div class="dg-note" id="dgNote">Immagini e video generati, su tutti i tuoi dispositivi</div>
+              <div class="dg-scroll" id="dgScroll"><div class="dg-empty" id="dgEmpty" hidden>Ancora niente qui: le immagini e i video che generi (dalla GPU o via API) compaiono in questa galleria.</div></div>
+            </div>
           </aside>
         </div>
 
@@ -447,6 +456,8 @@
             <button class="btn-chip" id="stVReuse">Riusa impostazioni</button>
             <button class="btn-chip" id="stVVariant">Variante</button>
             <button class="btn-chip" id="stVStart">Usa come partenza</button>
+            <button class="btn-chip" id="stVChat">Usa in chat</button>
+            <button class="btn-chip" id="stVShare" hidden>Condividi</button>
             <button class="btn-chip" id="stVExport">Salva sul dispositivo</button>
             <button class="btn-chip st-danger" id="stVDelete">Elimina</button>
             <button class="btn-chip accent" id="stVClose">Chiudi</button>
@@ -925,6 +936,7 @@
   <script src="model-settings.js"></script>
   <script src="providers.js"></script>
   <script src="settings.js"></script>
+  <script src="gallery.js"></script>
     <script src="chat-tools.js"></script>
 </body>
 </html>

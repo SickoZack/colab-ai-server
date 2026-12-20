@@ -976,7 +976,25 @@ async fn media_available(ctrl: &AppController) -> Option<(ModelCategory, String)
             }
         }
     }
-    None
+    // no picture GPU on: the picture model of an API provider chosen in the Settings
+    crate::providers::image_target().map(|(_, _, model, provider)| (ModelCategory::Image, format!("{model} ({provider}, via API)")))
+}
+
+/// true when a Colab session (second or main) runs a picture / video model right now
+async fn gpu_media_on(ctrl: &AppController) -> bool {
+    let mut slots: Vec<&AppController> = vec![];
+    let ms = ctrl.media_slot();
+    if let Some(m) = ms.as_deref() {
+        slots.push(m);
+    }
+    slots.push(ctrl);
+    for c in slots {
+        let st = c.inner.lock().await;
+        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && !model_by_id(&st.snapshot.active_model_id).is_llm() {
+            return true;
+        }
+    }
+    false
 }
 
 pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
@@ -1190,6 +1208,21 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
     let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if prompt.is_empty() {
         return Err("Prompt vuoto".into());
+    }
+    // pictures through an API provider when no picture GPU is on
+    if name == "generate_image" && !gpu_media_on(ctrl).await {
+        let (base, key, model, provider) = crate::providers::image_target().ok_or("Nessun modello immagini attivo (né GPU né API).")?;
+        let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1024);
+        let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(1024);
+        let names = crate::image_api::generate_to_gallery(ctrl, &base, &key, &model, &provider, &prompt, w, h).await?;
+        let out_dir = ws.join("generati");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let lines: Vec<String> = names.iter().map(|n| {
+            let dst = out_dir.join(n);
+            let _ = std::fs::copy(crate::media::gallery_file(ctrl, n), &dst);
+            format!("{} · [gallery:{n}]", dst.display())
+        }).collect();
+        return Ok(format!("Creato con {model} ({provider}) e salvato (galleria + cartella di lavoro):\n{}", lines.join("\n")));
     }
     let body = if name == "generate_video" {
         json!({ "mode": "t2v", "prompt": prompt, "seconds": args.get("seconds").and_then(|v| v.as_u64()).unwrap_or(5).clamp(2, 20), "seed": -1 })

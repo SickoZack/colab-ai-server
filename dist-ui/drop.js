@@ -65,9 +65,12 @@ const Drop = (() => {
     root.querySelectorAll?.(`${SELF}, ${CARD}`).forEach(check);
   }
   // handled in the observer itself (before the browser paints), so a panel never shows one frame of its old fade-in
+  let chatBox = null;
   const mo = new MutationObserver((recs) => {
     const q = new Set();
+    chatBox = chatBox?.isConnected ? chatBox : document.getElementById("chatMessages");
     for (const r of recs) {
+      if (chatBox && chatBox.contains(r.target)) continue; // answers stream in there: no panels inside
       if (r.type === "attributes") {
         const t = r.target;
         if (t.matches?.(SELF) || t.matches?.(CARD) || r.attributeName === "hidden" || r.attributeName === "style") q.add(t);

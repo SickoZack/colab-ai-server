@@ -130,7 +130,16 @@
       row({ id: "search", title: "Ricerca web", sub: "Chiave Brave Search per una ricerca completa (facoltativa)" }) +
       row({ id: "tailscale", title: "Tailscale", sub: "Rete privata tra la GPU e i tuoi dispositivi (nella scheda Server)" });
 
+    // picture model of an API provider, used by the agent (and the chat) when no picture GPU is on
+    const imgModels = window.Providers?.imageModels?.() || [];
+    const imgCur = window.Providers?.imageTarget?.() || "";
+    const imgRow = `<label class="set-row set-static"><span class="set-row-main"><b>Immagini via API</b><small>${imgModels.length
+        ? "Tieni l'LLM in chat e crea le immagini con un modello di un provider (anche senza GPU). Finiscono nella Galleria."
+        : "Nessun modello immagini nei tuoi provider: aggiungi OpenRouter, Google AI Studio o OpenAI in «Provider API» e aggiorna i modelli."}</small></span>
+        ${imgModels.length ? `<select class="set-select" id="setImgModel" aria-label="Modello immagini"><option value="">Nessuno</option>${imgModels.map((m) => `<option value="${esc(m.target)}"${m.target === imgCur ? " selected" : ""}>${esc(m.model.split("/").pop())} · ${esc(m.provider)}</option>`).join("")}</select>` : ""}</label>`;
+
     const chat =
+      imgRow +
       row({ id: "profile", title: "Profilo e istruzioni", sub: "System prompt, temperatura e memoria della chat" }) +
       row({ id: "autocompact", title: "Compattazione automatica", sub: "Riassume la conversazione quando il contesto si riempie, senza perdere i tuoi messaggi", action: toggle(autoC), chevron: false }) +
       row({ id: "adblock", title: "Blocca pubblicità nel browser", sub: "Pagine più veloci per l'agente", action: toggle(adb), chevron: false });
@@ -174,6 +183,7 @@
       try { SoundFX.click(); } catch (_) {}
       render();
     }));
+    el("setImgModel")?.addEventListener("change", (e) => { window.Providers?.setImageTarget?.(e.target.value); });
     el("setIdle")?.addEventListener("change", (e) => {
       const sel = el("selectIdleShutdown");
       if (!sel) return;

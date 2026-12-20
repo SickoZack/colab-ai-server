@@ -102,6 +102,54 @@ fn ctx_of_model(m: &Value) -> Option<u64> {
         .filter(|&n| n >= 1024)
 }
 
+/// true when a model of the list makes pictures: OpenRouter says so ("output_modalities" with "image"),
+/// for the others the usual names (gpt-image, dall-e, imagen, flux, "-image" models such as Gemini's).
+fn makes_images(m: &Value, id: &str) -> bool {
+    let listed = m.pointer("/architecture/output_modalities").and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
+    if let Some(b) = listed {
+        return b;
+    }
+    let l = id.to_lowercase();
+    ["gpt-image", "dall-e", "imagen", "flux", "stable-diffusion", "sdxl", "seedream", "recraft", "ideogram", "-image"].iter().any(|k| l.contains(k))
+}
+
+/// The picture model chosen in Settings → Immagini via API: (base url, key, model, provider name).
+pub fn image_target() -> Option<(String, String, String, String)> {
+    let t = entry().get("imageTarget").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (pid, model) = t.split_once('|')?;
+    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))?;
+    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    (!base.is_empty() && !model.is_empty()).then(|| (base, key, model.to_string(), name))
+}
+
+/// Base url, key and provider name of the API chat model, when it is a picture model (the chat then
+/// makes pictures from the message instead of answering with text).
+pub fn chat_image_target() -> Option<(String, String, String, String)> {
+    let t = entry().get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (pid, model) = t.split_once('|')?;
+    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))?;
+    let is_img = p.get("img").and_then(|v| v.as_array()).map(|a| a.iter().any(|x| x.as_str() == Some(model))).unwrap_or(false);
+    if !is_img {
+        return None;
+    }
+    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
+    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Some((base, key, model.to_string(), name))
+}
+
+/// "" = no picture model; "<provider id>|<model>" = the model the agent (and the chat) use for pictures.
+#[tauri::command]
+pub async fn providers_set_image_target(target: String) -> Result<Value, String> {
+    let mut e = entry();
+    e["imageTarget"] = json!(target);
+    write_entry(e)?;
+    Ok(public_view(&entry()))
+}
+
 /// For the UI: everything but the keys (only whether one is set and its last 4 characters).
 fn public_view(e: &Value) -> Value {
     let list: Vec<Value> = e.get("providers").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|mut p| {
@@ -113,7 +161,7 @@ fn public_view(e: &Value) -> Value {
         }
         p
     }).collect();
-    json!({ "providers": list, "target": e.get("target").cloned().unwrap_or(json!("")) })
+    json!({ "providers": list, "target": e.get("target").cloned().unwrap_or(json!("")), "imageTarget": e.get("imageTarget").cloned().unwrap_or(json!("")) })
 }
 
 #[tauri::command]
@@ -138,9 +186,10 @@ pub async fn providers_put(provider: Value) -> Result<Value, String> {
     let models: Vec<Value> = provider.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     // the context windows read from the model list stay; the typed one comes from the form (0 = none)
     let old_ctx = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("ctx").cloned()).unwrap_or(json!({}));
+    let old_img = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("img").cloned()).unwrap_or(json!([]));
     let ctx_manual = provider.get("ctxManual").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
     list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(&id));
-    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "ctxManual": ctx_manual }));
+    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "img": old_img, "ctxManual": ctx_manual }));
     e["providers"] = json!(list);
     write_entry(e)?;
     Ok(public_view(&entry()))
@@ -192,13 +241,19 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
     let clean = |x: &str| x.strip_prefix("models/").unwrap_or(x).to_string(); // Google AI Studio lists "models/gemini-…"
     let mut ctx = serde_json::Map::new();
     let mut names: Vec<String> = Vec::new();
+    let mut img: Vec<String> = Vec::new();
     for m in &entries {
         let Some(id) = m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()).map(clean) else { continue };
         if let Some(n) = ctx_of_model(m) {
             ctx.insert(id.clone(), json!(n));
         }
+        if makes_images(m, &id) {
+            img.push(id.clone());
+        }
         names.push(id);
     }
+    img.sort();
+    img.dedup();
     // Google's OpenAI-compatible list has no sizes: its own list (same key) has them as "inputTokenLimit"
     if base.contains("generativelanguage.googleapis.com") && !key.is_empty() {
         let native = format!("{}/v1beta/models?pageSize=1000", base.split("/v1beta").next().unwrap_or(&base));
@@ -221,6 +276,7 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
         if q.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
             q["models"] = json!(names);
             q["ctx"] = Value::Object(ctx.clone());
+            q["img"] = json!(img);
         }
     }
     e["providers"] = json!(list);
@@ -249,5 +305,15 @@ mod tests {
         assert_eq!(ctx_of_model(&json!({"name": "models/gemini-3-pro", "inputTokenLimit": 1048576})), Some(1048576));
         assert_eq!(ctx_of_model(&json!({"id": "a", "max_context_length": "128000"})), Some(128000));
         assert_eq!(ctx_of_model(&json!({"id": "a"})), None);
+    }
+    #[test]
+    fn picture_models_are_recognised() {
+        let or_img = json!({"id": "google/gemini-3-pro-image", "architecture": {"output_modalities": ["image", "text"]}});
+        let or_txt = json!({"id": "openai/gpt-image-like-name", "architecture": {"output_modalities": ["text"]}});
+        assert!(makes_images(&or_img, "google/gemini-3-pro-image"));
+        assert!(!makes_images(&or_txt, "openai/gpt-image-like-name")); // OpenRouter's own list wins
+        assert!(makes_images(&json!({"id": "gpt-image-1"}), "gpt-image-1"));
+        assert!(makes_images(&json!({"id": "imagen-4.0-generate-001"}), "imagen-4.0-generate-001"));
+        assert!(!makes_images(&json!({"id": "gemini-3-flash"}), "gemini-3-flash"));
     }
 }

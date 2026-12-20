@@ -75,10 +75,12 @@
     const b = el("btnModelSettings");
     if (!b) return;
     const ok = isLlm() || isMedia();
-    b.hidden = !ok;
-    el("msetState").hidden = !ok;
+    // written only when it changes: this runs every 2 s and every write wakes the page watchers
+    if (b.hidden !== !ok) b.hidden = !ok;
+    if (el("msetState").hidden !== !ok) el("msetState").hidden = !ok;
     const s = current();
-    el("msetState").textContent = s ? `Tue impostazioni: ${summary(s)}` : "Impostazioni automatiche";
+    const txt = s ? `Tue impostazioni: ${summary(s)}` : "Impostazioni automatiche";
+    if (el("msetState").textContent !== txt) el("msetState").textContent = txt;
     el("msetState").classList.toggle("on", !!s);
   }
 
@@ -691,7 +693,7 @@
     el("selectModel")?.addEventListener("change", updateState);
     setTimeout(reload, 1500);
     setInterval(reload, 60000);
-    setInterval(updateState, 2000);
+    setInterval(() => { if (!document.hidden) updateState(); }, 2000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();

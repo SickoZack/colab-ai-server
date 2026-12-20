@@ -585,7 +585,137 @@ async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, body
 /// Returns the merged chat list (JSON) for the UI.
 #[tauri::command]
 pub async fn sync_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
-    sync_core(&ctrl).await
+    let r = sync_core(&ctrl).await;
+    // gallery files go to / come from Drive in the background (big videos must not hold the chat sync)
+    if r.is_ok() {
+        let c = Arc::clone(ctrl.inner());
+        tauri::async_runtime::spawn(async move { gallery_drive_sync(&c).await; });
+    }
+    r
+}
+
+// ---------------------------------------------------------------- gallery on Drive
+// Every generated picture / video is uploaded to the "Daemon - Galleria" folder of the user's Drive (the
+// app's drive.file access: only files it created). The index travels with the chats; other devices get the
+// thumbnails at once and the full file when it is opened.
+
+const GALLERY_FOLDER: &str = "Daemon - Galleria";
+static GALLERY_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn drive_auth(ctrl: &AppController) -> Result<(String, Option<String>), String> {
+    if !ctrl.auth.is_signed_in().await {
+        return Err("Accedi con Google per avere la galleria su tutti i dispositivi.".into());
+    }
+    let token = ctrl.auth.get_valid_access_token().await?;
+    Ok((token, read_quota_project(ctrl)))
+}
+
+async fn gallery_folder(ctrl: &AppController, token: &str, qp: Option<&str>) -> Result<String, String> {
+    let cache = ctrl.data_dir.join("gallery").join("drive_folder.txt");
+    if let Some(id) = std::fs::read_to_string(&cache).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(id);
+    }
+    let q = format!("name='{GALLERY_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+    let r = apply_drive_auth(http().get("https://www.googleapis.com/drive/v3/files").query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id)")]), token, qp)
+        .send().await.map_err(|e| e.to_string())?;
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    let id = match v.pointer("/files/0/id").and_then(|x| x.as_str()) {
+        Some(id) => id.to_string(),
+        None => {
+            let r = apply_drive_auth(http().post("https://www.googleapis.com/drive/v3/files").query(&[("fields", "id")])
+                .json(&json!({ "name": GALLERY_FOLDER, "mimeType": "application/vnd.google-apps.folder" })), token, qp)
+                .send().await.map_err(|e| e.to_string())?;
+            if !r.status().is_success() {
+                return Err(format!("Cartella su Drive non creata ({})", r.status()));
+            }
+            let v: Value = r.json().await.map_err(|e| e.to_string())?;
+            v.get("id").and_then(|x| x.as_str()).ok_or("Cartella su Drive senza id")?.to_string()
+        }
+    };
+    let _ = std::fs::write(&cache, &id);
+    Ok(id)
+}
+
+fn mime_of(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    if n.ends_with(".mp4") { "video/mp4" } else if n.ends_with(".webm") { "video/webm" } else if n.ends_with(".mov") { "video/quicktime" }
+    else if n.ends_with(".jpg") || n.ends_with(".jpeg") { "image/jpeg" } else if n.ends_with(".webp") { "image/webp" } else if n.ends_with(".gif") { "image/gif" } else { "image/png" }
+}
+
+/// Resumable upload (works for any size, also videos over 5 MB): returns the new file id.
+async fn drive_upload_file(token: &str, qp: Option<&str>, folder: &str, name: &str, path: &std::path::Path) -> Result<String, String> {
+    let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+    let mime = mime_of(name);
+    let start = apply_drive_auth(http().post("https://www.googleapis.com/upload/drive/v3/files").query(&[("uploadType", "resumable"), ("fields", "id")])
+        .header("X-Upload-Content-Type", mime).header("X-Upload-Content-Length", bytes.len().to_string())
+        .json(&json!({ "name": name, "parents": [folder], "mimeType": mime })), token, qp)
+        .send().await.map_err(|e| e.to_string())?;
+    if !start.status().is_success() {
+        return Err(format!("Drive ha rifiutato il caricamento ({})", start.status()));
+    }
+    let loc = start.headers().get("location").and_then(|v| v.to_str().ok()).ok_or("Drive non ha dato l'indirizzo di caricamento")?.to_string();
+    let r = http().put(loc).header("Content-Type", mime).body(bytes).timeout(std::time::Duration::from_secs(1800)).send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("Caricamento su Drive non riuscito ({})", r.status()));
+    }
+    let v: Value = r.json().await.map_err(|e| e.to_string())?;
+    v.get("id").and_then(|x| x.as_str()).map(String::from).ok_or("Drive non ha dato l'id del file".into())
+}
+
+async fn drive_download(token: &str, qp: Option<&str>, id: &str) -> Result<Vec<u8>, String> {
+    let r = apply_drive_auth(http().get(format!("https://www.googleapis.com/drive/v3/files/{id}")).query(&[("alt", "media")]), token, qp)
+        .timeout(std::time::Duration::from_secs(1800)).send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("File non scaricato da Drive ({})", r.status()));
+    }
+    r.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+}
+
+/// A gallery file (or its thumbnail) made on another device, downloaded from Drive into this gallery.
+pub async fn gallery_fetch(ctrl: &AppController, name: &str, thumb: bool) -> Result<(), String> {
+    let entry = crate::media::read_index(ctrl).into_iter().find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+        .ok_or("Immagine non trovata sul dispositivo.")?;
+    let key = if thumb && entry.get("driveThumbId").is_some() { "driveThumbId" } else { "driveId" };
+    let id = entry.get(key).and_then(|x| x.as_str()).ok_or("Immagine non trovata sul dispositivo.")?.to_string();
+    let (token, qp) = drive_auth(ctrl).await?;
+    let bytes = drive_download(&token, qp.as_deref(), &id).await?;
+    let (full, th) = crate::media::local_paths(ctrl, name);
+    let dst = if key == "driveThumbId" { th } else { full };
+    tokio::fs::write(&dst, &bytes).await.map_err(|e| format!("File non salvato: {e}"))
+}
+
+/// Files of a deleted gallery entry go to the Drive bin.
+pub async fn drive_trash(ctrl: &AppController, ids: &[String]) {
+    let Ok((token, qp)) = drive_auth(ctrl).await else { return };
+    for id in ids {
+        let _ = apply_drive_auth(http().patch(format!("https://www.googleapis.com/drive/v3/files/{id}")).json(&json!({ "trashed": true })), &token, qp.as_deref()).send().await;
+    }
+}
+
+/// Uploads the gallery files that are not on Drive yet, and fetches the thumbnails of the ones made on the
+/// other devices. One run at a time.
+pub async fn gallery_drive_sync(ctrl: &AppController) {
+    let Ok(_guard) = GALLERY_SYNC.try_lock() else { return };
+    let Ok((token, qp)) = drive_auth(ctrl).await else { return };
+    let Ok(folder) = gallery_folder(ctrl, &token, qp.as_deref()).await else { return };
+    for v in crate::media::read_index(ctrl) {
+        let Some(name) = v.get("name").and_then(|n| n.as_str()).map(String::from) else { continue };
+        let (full, thumb) = crate::media::local_paths(ctrl, &name);
+        if v.get("driveId").is_none() && full.is_file() {
+            let Ok(id) = drive_upload_file(&token, qp.as_deref(), &folder, &name, &full).await else { continue };
+            let tid = if thumb.is_file() && thumb.metadata().map(|m| m.len()).unwrap_or(0) != full.metadata().map(|m| m.len()).unwrap_or(0) {
+                drive_upload_file(&token, qp.as_deref(), &folder, &format!("anteprima_{name}.jpg"), &thumb).await.ok()
+            } else {
+                None
+            };
+            crate::media::update_entry(ctrl, &name, |e| {
+                e["driveId"] = json!(id);
+                if let Some(t) = &tid { e["driveThumbId"] = json!(t); }
+            });
+        } else if v.get("driveId").is_some() && !thumb.is_file() && !full.is_file() {
+            let _ = gallery_fetch(ctrl, &name, true).await;
+        }
+    }
 }
 
 /// The whole sync round (also used by the live test tool).
@@ -625,6 +755,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     let mut remote_prefs: Vec<Value> = vec![];
     let mut remote_memories: Vec<Value> = vec![];
     let mut remote_hints = json!({});
+    let mut remote_gallery: Vec<Value> = vec![];
     if let Some(fid) = &id {
         let v = download(&token, quota_project.as_deref(), fid).await?;
         remote = v.get("chats").and_then(|c| c.as_array()).cloned().unwrap_or_default();
@@ -634,6 +765,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         remote_prefs = v.get("prefs").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         remote_memories = v.get("memories").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         remote_hints = v.get("launchHints").cloned().unwrap_or(json!({}));
+        remote_gallery = v.get("gallery").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         if let Some(rt) = v.get("deleted").and_then(|d| d.as_object()) {
             for (k, t) in rt {
                 let t = t.as_i64().unwrap_or(0);
@@ -653,6 +785,9 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     let _ = crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
     let memories = merge_by_id(&read_memories_dir(&ctrl.data_dir), &remote_memories, &HashMap::new());
     let _ = crate::storage::atomic_write_str(&memory_path_for(&ctrl.data_dir), &serde_json::to_string(&memories).unwrap_or_else(|_| "[]".into()), true);
+    // gallery index (files travel apart, see gallery_drive_sync); newest entry wins, deletions stick
+    let gallery = merge_by_id(&crate::media::index_for_sync(&ctrl), &remote_gallery, &tomb);
+    crate::media::apply_synced_index(&ctrl, &gallery);
     let hints_path = ctrl.data_dir.join("launch_hints.json");
     let local_hints: Value = crate::storage::read_json_with_backup(&hints_path).unwrap_or(json!({}));
     let hints = merge_hints(&local_hints, &remote_hints);
@@ -669,9 +804,10 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         || serde_json::to_string(&remote_custom).unwrap_or_default() != serde_json::to_string(&custom).unwrap_or_default()
         || serde_json::to_string(&remote_prefs).unwrap_or_default() != serde_json::to_string(&prefs).unwrap_or_default()
         || serde_json::to_string(&remote_memories).unwrap_or_default() != serde_json::to_string(&memories).unwrap_or_default()
-        || remote_hints != hints;
+        || remote_hints != hints
+        || serde_json::to_string(&remote_gallery).unwrap_or_default() != serde_json::to_string(&gallery).unwrap_or_default();
     if id.is_none() || changed_remote {
-        upload(&token, quota_project.as_deref(), id.as_deref(), &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints })).await?;
+        upload(&token, quota_project.as_deref(), id.as_deref(), &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
     }
     Ok(merged_json)
 }

@@ -34,14 +34,22 @@
     return h;
   }
 
+  // Updated in place (only what changed), never rebuilt: a tap on a switch or a source must not make the
+  // whole menu flash. One listener on the menu handles every button, also the ones added later.
   function render() {
     const pop = el("toolsPop");
-    pop.innerHTML = popHtml();
-    pop.querySelector('[data-act="attach"]')?.addEventListener("click", () => { close(); el("btnAttach")?.click(); });
-    pop.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", () => { el(b.dataset.toggle)?.click(); setTimeout(render, 30); }));
-    pop.querySelectorAll("[data-focus]").forEach((b) => b.addEventListener("click", () => { if (typeof toggleSearchFocus === "function") toggleSearchFocus(b.dataset.focus); if (typeof SoundFX !== "undefined") SoundFX.click(); render(); }));
-    pop.querySelectorAll("[data-perm]").forEach((b) => b.addEventListener("click", () => { document.querySelector(`#permMenu .dd-item[data-perm="${b.dataset.perm}"]`)?.click(); setTimeout(render, 30); }));
+    const fresh = document.createElement("div");
+    fresh.innerHTML = popHtml();
+    if (pop.childElementCount && typeof morphChildren === "function") morphChildren(pop, fresh);
+    else pop.replaceChildren(...fresh.childNodes);
     sync();
+  }
+  function onPopClick(e) {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.toggle) { el(b.dataset.toggle)?.click(); render(); }
+    else if (b.dataset.focus) { if (typeof toggleSearchFocus === "function") toggleSearchFocus(b.dataset.focus); if (typeof SoundFX !== "undefined") SoundFX.click(); render(); }
+    else if (b.dataset.perm) { document.querySelector(`#permMenu .dd-item[data-perm="${b.dataset.perm}"]`)?.click(); render(); }
   }
 
   function place() {
@@ -110,6 +118,7 @@
     const wrap = document.createElement("div");
     wrap.innerHTML = `<div class="hub-pop-layer" id="toolsLayer" hidden><div class="hub-pop dd-menu open tools-pop" id="toolsPop" role="dialog" aria-label="Allegati e strumenti"></div></div>`;
     document.body.append(...wrap.children);
+    el("toolsPop").addEventListener("click", onPopClick);
     el("btnTools").addEventListener("click", openPop);
     el("modeChip").addEventListener("click", openPop);
     el("toolsLayer").addEventListener("click", (e) => { if (e.target === el("toolsLayer")) close(); });

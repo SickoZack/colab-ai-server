@@ -179,8 +179,10 @@ function enhanceSelect(sel) {
 function enhanceSelects(root = document) {
   root.querySelectorAll?.("select").forEach(enhanceSelect);
 }
+let selChatBox = null;
 new MutationObserver((muts) => {
-  for (const m of muts) for (const n of m.addedNodes) {
+  selChatBox = selChatBox?.isConnected ? selChatBox : document.getElementById("chatMessages");
+  for (const m of muts) for (const n of (selChatBox && selChatBox.contains(m.target) ? [] : m.addedNodes)) {
     if (n.nodeType !== 1) continue;
     if (n.tagName === "SELECT") enhanceSelect(n); else enhanceSelects(n);
   }
@@ -2455,7 +2457,9 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
         const row = document.createElement("details");
         row.className = `tool-step tool-row ${st.done ? "done" : "running"}`;
         const icon = `<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS[st.kind] || TOOL_ICONS.shell}</svg>`;
-        const detClipped = st.detail && st.detail.length > 6000 ? st.detail.slice(0, 6000) + `\n… (${Math.round(st.detail.length / 1000)}k caratteri, mostrati i primi 6k)` : st.detail;
+        // pictures and videos are shown as thumbnails: their gallery tags are not repeated as text
+        const stDetail = st.kind === "image" || st.kind === "video" ? (st.detail || "").replace(/\s*·?\s*\[gallery:[^\]]+\]/g, "").trim() : st.detail;
+        const detClipped = stDetail && stDetail.length > 6000 ? stDetail.slice(0, 6000) + `\n… (${Math.round(stDetail.length / 1000)}k caratteri, mostrati i primi 6k)` : stDetail;
         const detHtml = detClipped
           ? (st.kind === "edit"
             ? `<div class="tool-detail-wrap"><pre class="tool-detail-pre diff-pre">${renderDiffLinesHtml(detClipped)}</pre></div>`
@@ -2982,6 +2986,12 @@ async function regenerateLast() {
     }
     pendingPrevVersions = existing.slice(-8);
   }
+  // picture model in chat: a new picture from the same request (the old one stays in the gallery)
+  if (window.apiTarget?.isImage) {
+    pendingPrevVersions = null;
+    const lastUser = [...chatHistory].reverse().find((m) => m.role === "user");
+    if (lastUser) { await imageTurn(lastUser.content || ""); return; }
+  }
   await triggerAssistantTurn();
 }
 
@@ -3294,7 +3304,38 @@ async function sendChat() {
     isStreaming: false,
   });
 
+  // an API picture model is the chat model: the message is the prompt, the answer is the picture
+  if (window.apiTarget?.isImage) { await imageTurn(text); return; }
   await triggerAssistantTurn();
+}
+
+// One picture made by the API picture model chosen as chat model (image_api.rs), shown like the GPU ones
+// and saved in the gallery (so it reaches the other devices too).
+async function imageTurn(prompt) {
+  const at = window.apiTarget;
+  const msg = {
+    id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true,
+    startedAt: Date.now(), timelineCollapsed: false,
+    toolSteps: [{ id: "img1", kind: "image", label: `Genero l'immagine con ${at.model}…`, done: false }],
+  };
+  chatHistory.push(msg);
+  renderChat(true);
+  try {
+    const r = await invoke("api_image_generate", { prompt, width: null, height: null });
+    const names = r?.names || [];
+    msg.toolSteps[0] = { id: "img1", kind: "image", label: `Immagine creata con ${r.model} (${r.provider})`, done: true, detail: names.map((n) => `[gallery:${n}]`).join("\n") };
+    msg.content = names.length > 1 ? `Ecco ${names.length} immagini. Le trovi anche nella Galleria.` : "Ecco l'immagine. La trovi anche nella Galleria.";
+    if (typeof Studio !== "undefined") Studio.refreshGallery?.();
+    SoundFX.done();
+  } catch (e) {
+    msg.toolSteps[0] = { id: "img1", kind: "image", label: "Immagine non creata", done: true };
+    msg.content = `⚠ ${errText(e)}`;
+    SoundFX.error();
+  }
+  msg.isStreaming = false;
+  msg.workMs = Date.now() - msg.startedAt;
+  renderChat(true);
+  persistChats();
 }
 
 async function init() {
@@ -3340,6 +3381,7 @@ async function init() {
   });
   await listen("chat-delta", (ev) => {
     const d = ev.payload;
+    lastDeltaAt = Date.now();
     const msg = chatHistory.find((m) => m.id === d.messageId);
     if (!msg) return;
     if (!msg.timeline) msg.timeline = [];
@@ -3908,8 +3950,11 @@ async function resyncAfterResume() {
     if (cs.cacheTokens != null) msg.cacheTokens = cs.cacheTokens;
     msg.isStreaming = !cs.done;
     if (changed) {
-      if (cs.done) persistChats();
-      renderChat(true);
+      if (cs.done) { msg._shown = null; persistChats(); renderChat(true); }
+      else { // still answering: only its own message is updated
+        if (msg._shown != null) msg._shown = Math.min(msg._shown, msg.content.length);
+        patchStreamingMessage(msg.id);
+      }
     }
   } catch (_) {
   } finally {
@@ -3922,9 +3967,11 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", () => resyncAfterResume());
 window.addEventListener("online", () => resyncAfterResume());
-// Safety net: a message still marked as streaming must never stay stuck if its final event was lost
+// Safety net: a message still marked as streaming must never stay stuck if its final event was lost.
+// Only when nothing arrived for a while: while the answer flows, a full check would redraw the chat.
+let lastDeltaAt = 0;
 setInterval(() => {
-  if (!document.hidden && chatHistory.some((m) => m.isStreaming)) resyncAfterResume();
+  if (!document.hidden && Date.now() - lastDeltaAt > 8000 && chatHistory.some((m) => m.isStreaming)) resyncAfterResume();
 }, 4000);
 
 applyTheme(appTheme);
