@@ -417,10 +417,21 @@ function wireBrowserPanel() {
 
 // ---------------------------------------------------------------- second GPU session
 let mediaSnap = null;
+let mediaPending = 0; // time of the click on Avvia, until the session answers
 function renderMediaSession(s) {
   mediaSnap = s;
   const card = $("mediaSession");
   if (!card) return;
+  if (s && (s.isStarting || s.isRunning)) mediaPending = 0;
+  // just pressed: "Avvio in corso…" at once, also before the first answer from the session
+  if (mediaPending && Date.now() - mediaPending < 20000 && !(s && (s.isStarting || s.isRunning || s.isStopping))) {
+    $("msBadge").textContent = "Avvio in corso…";
+    $("msBadge").className = "ms-badge warn";
+    $("msStart").hidden = true;
+    $("msStop").hidden = true;
+    return;
+  }
+  mediaPending = 0;
   const busy = s && (s.isStarting || s.isStopping);
   const on = s && (s.isRunning || s.isStarting);
   $("msBadge").textContent = s && s.badgeText ? prettyStatus(s.badgeText) : "Spenta";
@@ -447,6 +458,7 @@ function fillMediaSelectors() {
   if (snap?.isSignedIn && Array.isArray(snap.eligibleGpus) && snap.eligibleGpus.length) {
     updateMediaGpuEligibility(new Set(snap.eligibleGpus.map((x) => String(x).toUpperCase())));
   }
+  updateMediaGpuFit();
 }
 function updateMediaGpuEligibility(elig) {
   const sg = $("msGpu");
@@ -458,6 +470,7 @@ function updateMediaGpuEligibility(elig) {
     const availGpus = elig ? gpus.filter((x) => elig.has(String(x).toUpperCase())) : gpus;
     const available = !elig || availGpus.length > 0;
     opt.disabled = !available;
+    opt.dataset.small = ""; // the label is written again below: the size check adds its note after
     if (idx === 0 && elig && availGpus.length > 0) {
       opt.textContent = `Auto (${availGpus.join(" → ")})`;
     } else {
@@ -469,17 +482,39 @@ function updateMediaGpuEligibility(elig) {
     sg.value = "0";
     localStorage.setItem("msGpu", "0");
   }
+  updateMediaGpuFit();
 }
 window.updateMediaGpuEligibility = updateMediaGpuEligibility;
+// GPUs the chosen model does not fit in (e.g. a big video model on a T4): marked, not choosable
+function updateMediaGpuFit() {
+  const sg = $("msGpu"), sm = $("msModel");
+  if (!sg || !sm || !catalog?.gpus?.length) return;
+  const m = catalog.models.find((x) => x.id === sm.value);
+  const bad = (g) => !!m && ((m.noT4 && String(g).toUpperCase() === "T4") || (m.excludedGpus || []).some((x) => String(x).toUpperCase() === String(g).toUpperCase()));
+  catalog.gpus.forEach((g, idx) => {
+    const opt = sg.options[idx];
+    if (!opt || idx === 0) return;
+    const fits = (g.gpus || []).some((x) => !bad(x));
+    if (opt.dataset.small === "1" && fits) { opt.dataset.small = ""; opt.disabled = /non nel piano/.test(opt.textContent); opt.textContent = opt.textContent.replace(/ · troppo piccola per questo modello$/, ""); }
+    if (!fits && opt.dataset.small !== "1") { opt.dataset.small = "1"; opt.disabled = true; opt.textContent += " · troppo piccola per questo modello"; }
+  });
+  const cur = sg.options[Number(sg.value)];
+  if (cur && cur.disabled) { sg.value = "0"; localStorage.setItem("msGpu", "0"); }
+}
 function wireMediaSession() {
   fillMediaSelectors();
-  $("msModel")?.addEventListener("change", () => localStorage.setItem("msModel", $("msModel").value));
+  $("msModel")?.addEventListener("change", () => { localStorage.setItem("msModel", $("msModel").value); updateMediaGpuFit(); });
+  window.mediaStartFailed = () => { mediaPending = 0; renderMediaSession(mediaSnap); };
   $("msGpu")?.addEventListener("change", () => localStorage.setItem("msGpu", $("msGpu").value));
   $("msStart")?.addEventListener("click", async () => {
+    mediaPending = Date.now();
+    renderMediaSession(mediaSnap);
+    SoundFX.click();
     try {
       await invoke("start_or_switch_server", { modelId: $("msModel").value, gpuIndex: parseInt($("msGpu").value, 10) || 0, slot: "media" });
-      SoundFX.click();
-    } catch (e) { notify(errText(e)); }
+    } catch (e) { mediaPending = 0; renderMediaSession(mediaSnap); notify(errText(e)); }
+    // no answer at all: show the real state again
+    setTimeout(() => { if (mediaPending) invoke("get_media_state").then((st) => { mediaPending = 0; renderMediaSession(st); }).catch(() => {}); }, 20000);
   });
   $("msStop")?.addEventListener("click", async () => {
     try { await invoke("stop_server", { slot: "media" }); } catch (e) { notify(errText(e)); }

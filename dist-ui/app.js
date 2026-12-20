@@ -71,6 +71,14 @@ function applyTheme(theme) {
 }
 
 // --- Animated dropdowns: one open at a time, closed by outside tap / Escape / choosing ---
+// Mouse wheel on an open list: it scrolls the list only. At its top or bottom the page behind stays still
+// (also where the browser engine ignores overscroll-behavior).
+document.addEventListener("wheel", (e) => {
+  const m = e.target.closest?.(".dd-menu.open, .hub-pop");
+  if (!m) return;
+  const up = e.deltaY < 0;
+  if (m.scrollHeight <= m.clientHeight || (up && m.scrollTop <= 0) || (!up && m.scrollTop + m.clientHeight >= m.scrollHeight - 1)) e.preventDefault();
+}, { passive: false });
 // a list wider than its button must never stick out of the screen (it would be cut on the left or right)
 function keepOnScreen(menu) {
   menu.style.translate = "";
@@ -1100,10 +1108,16 @@ function modelById(id) {
   return catalog.models.find((m) => m.id === id) || catalog.models[0];
 }
 
+// A new line is added at the end, without rewriting the whole log. It follows the newest line only while
+// you are already at the bottom: scrolled up to read, it stays where you are (and so does the page).
+const LOG_MAX_LINES = 2000;
 function appendLogLine(line) {
   const box = $("logBox");
-  box.textContent += (box.textContent ? "\n" : "") + line;
-  box.scrollTop = box.scrollHeight;
+  if (!box) return;
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+  box.appendChild(document.createTextNode((box.firstChild ? "\n" : "") + line));
+  while (box.childNodes.length > LOG_MAX_LINES) box.firstChild.remove();
+  if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
 // Visible notices: errors used to land only in the Server tab console (invisible from the chat) or be
@@ -3417,8 +3431,14 @@ async function init() {
   await listen("log", (ev) => {
     const line = String(ev.payload ?? "");
     // failures of the server start must be seen from any tab, not only in the Server console
-    if (/^(Errore avvio|Controllo stato Colab fallito)/.test(line)) notify(line, line.startsWith("Errore") ? "error" : "warn");
-    else appendLogLine(line);
+    // the line starts with the time ("[10:16:13] ") and, for the second session, with "[2ª sessione] "
+    const m = line.match(/^(\[2ª sessione\] )?(?:\[[\d:]+\] )?(Errore avvio|Controllo stato Colab fallito)(.*)$/s);
+    if (m) {
+      const what = m[2] === "Errore avvio" ? "Avvio non riuscito" : m[2];
+      notify(`${m[1] ? "Seconda sessione · " : ""}${what}${m[3].replace(/^:\s*/, ": ")}`, m[2].startsWith("Errore") ? "error" : "warn", 9000);
+      if (m[1]) window.mediaStartFailed?.();
+    }
+    appendLogLine(line); // the log keeps it too
   });
   await listen("state-update", (ev) => renderSnapshot(ev.payload));
   await listen("confirm-close", () => {

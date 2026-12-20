@@ -874,3 +874,7 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
 .dd-menu.dd-flip.open, .hub-pop.tools-pop.open, .dd-up.open { transform: none; }
 .hub-pop-layer.closing .tools-pop { animation-name: hubDropOutUp; transform-origin: bottom left; }
 @keyframes hubDropOutUp { to { opacity: 0; transform: translateY(6px) scale(.97); } }
+
+/* scrolling a list, the log or a box to its end must not carry on and scroll the page behind it */
+.dd-menu, .log-box, .hub-pop, .set-sheet, .drawer-list, .dg-scroll, .thinking-body, .tool-detail-wrap, .code-block pre, .compacted-body { overscroll-behavior: contain; }
+.log-box { overflow-anchor: none; }
