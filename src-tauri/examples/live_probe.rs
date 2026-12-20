@@ -140,6 +140,9 @@ async fn main() {
                 match serde_json::from_slice::<serde_json::Value>(&b) {
                     Ok(j) => {
                         println!("PARSE ok keys={:?}", j.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+                        if let Ok(path) = std::env::var("SYNC_DUMP") {
+                            let _ = std::fs::write(&path, &b); // read-only copy for debugging, never uploaded
+                        }
                         if args.get(1).map(|s| s == "rewrite").unwrap_or(false) {
                             // writes back the SAME content: tests the upload path only
                             let t0 = std::time::Instant::now();
@@ -159,6 +162,54 @@ async fn main() {
                     Err(e) => println!("PARSE ERR {e} head={}", String::from_utf8_lossy(&b[..b.len().min(300)])),
                 }
             }
+        }
+        "mediaaudit" => {
+            // read-only: for each repo, what the app would pick on each GPU, then the real format of that file
+            // (first bytes over HTTP Range). Nothing is downloaded or started.
+            let tok = auth.get_hf_token().await;
+            let list: Vec<String> = if args.len() > 1 { args[1..].to_vec() } else {
+                std::fs::read_to_string(std::env::var("AUDIT_LIST").unwrap_or_default()).unwrap_or_default()
+                    .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+            };
+            let (mut ok, mut bad, mut none) = (0, 0, 0);
+            for line in list {
+                let (repo, kind) = match line.split_once(' ') { Some((r, k)) => (r.to_string(), Some(k.trim().to_string())), None => (line.clone(), None) };
+                let d = match colab_ai_server_lib::hub::inspect_hf_media(&repo, kind, &tok).await {
+                    Ok(d) => d,
+                    Err(e) => { println!("{repo}: ERRORE ISPEZIONE {e}"); none += 1; continue; }
+                };
+                let arch = d["arch"].as_str().unwrap_or("").to_string();
+                let backend = d["backend"].as_str().unwrap_or("");
+                println!("== {repo} [{} · {arch} · {backend}] default={} reason={}", d["kind"].as_str().unwrap_or(""), d["defaultFile"].as_str().unwrap_or(""), d["reason"].as_str().unwrap_or("-").chars().take(60).collect::<String>());
+                if backend == "diffusers" { println!("   diffusers: {}", d["reason"]); continue; }
+                let fams: std::collections::BTreeSet<String> = d["perGpu"].as_array().cloned().unwrap_or_default().iter()
+                    .filter_map(|g| g["file"].as_str().map(colab_ai_server_lib::media_meta::family_key)).collect();
+                if fams.len() > 1 { println!("   FAIL famiglie diverse tra le GPU: {fams:?}"); bad += 1; }
+                for g in d["perGpu"].as_array().cloned().unwrap_or_default() {
+                    let gpu = g["gpu"].as_str().unwrap_or("");
+                    let Some(f) = g["file"].as_str().filter(|_| g["fits"].as_bool() == Some(true)) else { println!("   {gpu}: non entra"); none += 1; continue };
+                    let url = format!("https://huggingface.co/{repo}/resolve/main/{f}");
+                    let verdict = if f.to_ascii_lowercase().ends_with(".gguf") {
+                        let r = colab_ai_server_lib::hub::http().get(&url).header("Range", "bytes=0-3")
+                            .bearer_auth(&tok).send().await;
+                        match r { Ok(r) => { let b = r.bytes().await.unwrap_or_default(); if &b[..b.len().min(4)] == b"GGUF" { "OK gguf".to_string() } else { format!("FAIL non GGUF {:?}", &b[..b.len().min(4)]) } }, Err(e) => format!("? {e}") }
+                    } else if let Some(w) = colab_ai_server_lib::media_meta::unloadable_format(f) {
+                        format!("FAIL {w}")
+                    } else {
+                        match colab_ai_server_lib::media_meta::fetch_safetensors_header(colab_ai_server_lib::hub::http(), &url, &tok).await {
+                            Ok(h) => match colab_ai_server_lib::media_meta::header_unloadable(&h).map(String::from)
+                                .or_else(|| colab_ai_server_lib::media_meta::weight_problem(&h).map(|_| "LoRA/MLX".to_string())) {
+                                Some(w) => format!("FAIL {w}"),
+                                None => "OK safetensors".to_string(),
+                            },
+                            Err(e) => format!("? header: {e}"),
+                        }
+                    };
+                    if verdict.starts_with("OK") { ok += 1 } else if verdict.starts_with("FAIL") { bad += 1 }
+                    println!("   {gpu}: {f} -> {verdict}");
+                }
+            }
+            println!("TOTALE ok={ok} fail={bad} senza_file={none}");
         }
         "status" => {
             match api.get_usage().await {

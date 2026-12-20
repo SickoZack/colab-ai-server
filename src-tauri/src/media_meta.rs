@@ -292,6 +292,9 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
     // Determine exact architecture + kind
     let (arch, kind, confidence) = if is_minimax_h3_text(&hint) {
         ("minimax_h3", "video", "medium")
+    } else if has_hunyuan_vid && ["hunyuanimage", "hunyuan_image", "hunyuan-image"].iter().any(|w| hint.contains(w)) {
+        // HunyuanImage shares HunyuanVideo's block names but is another model: no workflow for it
+        ("sdxl", "image", "unknown")
     } else if has_hunyuan_vid {
         ("hunyuan_video", "video", "high")
     } else if has_wan_patch3d {
@@ -332,9 +335,11 @@ pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFi
             ("sdxl", "image", "medium")
         }
     } else {
-        // Fallback heuristics from hint name
+        // Fallback heuristics from hint name. When even the name says nothing known, the model is of a kind
+        // the app has no workflow for (HiDream, Cosmos, Mochi…): "unknown", never a silent SDXL guess.
         let (a, k) = guess_arch_from_text(&hint, "");
-        (a, k, "low")
+        let named_xl = ["xl", "pony", "illustrious", "noob", "sdxl"].iter().any(|w| hint.contains(w));
+        (a, k, if a == "sdxl" && !named_xl { "unknown" } else { "low" })
     };
 
     let packaging = if has_clip && has_vae {
@@ -1333,14 +1338,198 @@ pub fn estimate_media_vram(
 }
 
 /// Picks the highest-quality compatible variant from `variants` for a given GPU VRAM.
+/// Weight files ComfyUI on Colab can't load: quantized for other runtimes (torchao, bitsandbytes, MLX,
+/// AWQ, GPTQ). Repos often ship them next to usable GGUF / ComfyUI files. Returns the reason.
+/// Same model, different precision: the file name without precision / quantization words
+/// ("wan2.2_t2v_14B_fp8_scaled" and "wan2.2_t2v_14B_bf16" -> "wan2.2-t2v-14b"). A generic file name
+/// (diffusion_pytorch_model, model) takes its folder's name.
+pub fn family_key(file: &str) -> String {
+    let parts: Vec<&str> = file.split('/').collect();
+    let base = parts.last().copied().unwrap_or("");
+    let stem = base.rsplit_once('.').map(|(a, _)| a).unwrap_or(base).to_ascii_lowercase();
+    let stem = if (stem.starts_with("diffusion_pytorch_model") || stem == "model") && parts.len() >= 2 {
+        parts[parts.len() - 2].to_ascii_lowercase()
+    } else {
+        stem
+    };
+    const PREC: &[&str] = &[
+        "fp8", "fp16", "fp32", "bf16", "f16", "f32", "f8", "e4m3fn", "e5m2", "e4m3", "e4m3fnuz", "scaled", "int8", "int4", "nf4",
+        "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed",
+    ];
+    let is_q = |t: &str| {
+        let t = t.trim_start_matches('i');
+        t.len() >= 2 && t.starts_with('q') && t[1..].chars().all(|c| c.is_ascii_digit())
+    };
+    let mut out: Vec<&str> = vec![];
+    let mut after_q = false;
+    for t in stem.split(|c: char| c == '-' || c == '_' || c == ' ').filter(|t| !t.is_empty()) {
+        if PREC.contains(&t) || is_q(t) {
+            after_q = is_q(t);
+            continue;
+        }
+        if after_q && t.len() <= 3 && (["k", "m", "s", "l", "xs", "xxs", "nl", "0", "1"].contains(&t)) {
+            continue;
+        }
+        after_q = false;
+        out.push(t);
+    }
+    out.join("-")
+}
+
+/// In a repo that holds several different models (a "collection" like Comfy-Org/Wan_2.2_ComfyUI_Repackaged),
+/// the automatic choice per GPU stays inside the model the user picked (`anchor`).
+pub fn same_family<'a>(variants: &'a [MediaVariant], anchor: &str) -> Vec<MediaVariant> {
+    if anchor.is_empty() {
+        return variants.to_vec();
+    }
+    let fam = family_key(anchor);
+    let mine: Vec<MediaVariant> = variants.iter().filter(|v| family_key(&v.file) == fam).cloned().collect();
+    if mine.is_empty() { variants.to_vec() } else { mine }
+}
+
+/// The file to propose first. In a collection repo (several models), the family whose name is closest to
+/// the repo's own name wins, and special-purpose models (inpainting, refiner, upscaler, control…) lose.
+pub fn default_media_file(variants: &[MediaVariant], arch: &str, repo: &str) -> Option<String> {
+    let mut fams: Vec<String> = variants.iter().map(|v| family_key(&v.file)).collect();
+    fams.sort();
+    fams.dedup();
+    let pick_in = |pool: &[MediaVariant]| {
+        pick_media_variant(pool, arch, 22.5).or_else(|| pick_media_variant(pool, arch, 40.0)).or_else(|| pick_media_variant(pool, arch, 96.0)).map(|(v, _)| v.file.clone())
+    };
+    if fams.len() <= 1 {
+        return pick_in(variants);
+    }
+    let repo_l = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let repo_toks: Vec<String> = repo_l.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 2).map(String::from).collect();
+    const SPECIAL: &[&str] = &[
+        "fill", "inpaint", "outpaint", "refiner", "sr", "upscale", "upscaler", "redux", "depth", "canny", "control", "controlnet",
+        "vace", "fun", "humo", "animate", "s2v", "chrono", "camera", "flf2v", "lora", "edit", "kontext", "video2world", "e1",
+        "union", "multitalk", "magref", "phantom", "audio", "ovi", "recammaster", "ip", "adapter", "infiniteyou", "pulid", "lightning", "turbo",
+    ];
+    const BASE: &[&str] = &["t2v", "t2i", "dev", "base"];
+    let mut best: Option<(f64, String)> = None;
+    for f in &fams {
+        let toks: Vec<&str> = f.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+        // "flux1" counts as "flux", "hunyuanvideo1" as "hunyuanvideo"
+        let overlap = toks.iter().filter(|t| t.len() >= 3 && repo_toks.iter().any(|r| r.len() >= 3 && (t.starts_with(r.as_str()) || r.starts_with(*t)))).count() as f64;
+        let special = toks.iter().filter(|t| SPECIAL.contains(t) && !repo_toks.iter().any(|r| r == *t)).count() as f64;
+        let base = toks.iter().filter(|t| BASE.contains(t)).count() as f64;
+        let pool: Vec<MediaVariant> = variants.iter().filter(|v| family_key(&v.file) == *f).cloned().collect();
+        let Some(file) = pick_in(&pool) else { continue };
+        // a model that also runs on the smaller GPUs is the better first proposal
+        let fit = if pick_media_variant(&pool, arch, 15.0).is_some() { 1.5 } else if pick_media_variant(&pool, arch, 22.5).is_some() { 1.0 } else { 0.0 };
+        let score = overlap * 2.0 - special * 3.0 + base * 0.5 + fit - toks.len() as f64 * 0.1;
+        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, file));
+        }
+    }
+    best.map(|b| b.1).or_else(|| pick_in(variants))
+}
+
+/// `media_per_gpu` limited to the family of `anchor` (the file the user picked).
+pub fn media_per_gpu_for(variants: &[MediaVariant], arch: &str, anchor: &str) -> Vec<Value> {
+    media_per_gpu(&same_family(variants, anchor), arch)
+}
+
+fn is_partial_shard(l: &str) -> bool {
+    // "...-00001-of-00003.safetensors": one piece of a sharded checkpoint (a single "-of-00001" is whole)
+    let Some(i) = l.find("-of-") else { return false };
+    let total: String = l[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let before: String = l[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+    !total.is_empty() && !before.is_empty() && total.trim_start_matches('0') != "1"
+}
+
+pub fn unloadable_format(file: &str) -> Option<&'static str> {
+    let l = file.to_ascii_lowercase();
+    let has = |k: &str| l.contains(k);
+    if has("torchao") {
+        Some("formato torchao (solo per la libreria Diffusers): ComfyUI non lo carica")
+    } else if has("-bnb") || has("_bnb") || has("bnb-") || has("bnb_") || has("bitsandbytes") {
+        Some("formato bitsandbytes (NF4/INT8): ComfyUI non lo carica")
+    } else if has("mlx") {
+        Some("formato MLX per Mac Apple: sulle GPU Colab non si può usare")
+    } else if has("awq") || has("gptq") {
+        Some("formato AWQ/GPTQ: ComfyUI non lo carica")
+    } else if is_partial_shard(&l) {
+        Some("è solo una parte di un modello diviso in più file (formato Diffusers): ComfyUI non lo carica da sola")
+    } else {
+        None
+    }
+}
+
+/// Quantized formats ComfyUI can't load, from a `.safetensors` header (tensor names + metadata), whatever
+/// the file is called. MLX and LoRA files are told apart by `weight_problem`.
+pub fn header_unloadable(header: &Value) -> Option<&'static str> {
+    let obj = header.as_object()?;
+    let meta = obj.get("__metadata__").map(|m| m.to_string().to_ascii_lowercase()).unwrap_or_default();
+    if meta.contains("torchao") || meta.contains("affinequantized") || meta.contains("float8tensor") {
+        return Some("formato torchao (solo per la libreria Diffusers): ComfyUI non lo carica");
+    }
+    let keys: Vec<&String> = obj.keys().filter(|k| *k != "__metadata__").collect();
+    let ends = |suf: &[&str]| keys.iter().any(|k| suf.iter().any(|s| k.ends_with(s)));
+    if ends(&[".absmax", ".quant_map", ".nested_absmax", ".SCB", ".weight_format"]) || keys.iter().any(|k| k.contains("bitsandbytes")) {
+        return Some("formato bitsandbytes (NF4/INT8): ComfyUI non lo carica");
+    }
+    if ends(&[".qweight", ".qzeros", ".g_idx"]) {
+        return Some("formato AWQ/GPTQ: ComfyUI non lo carica");
+    }
+    None
+}
+
+/// Fixes variants saved by older versions: a file's format comes from its own name (a .safetensors file
+/// next to GGUF files is not GGUF), and files ComfyUI can't load are marked so they are never picked.
+pub fn sanitize_variants(variants: &mut [MediaVariant], fallback_packaging: &str) -> bool {
+    let mut changed = false;
+    for v in variants.iter_mut() {
+        let l = v.file.to_ascii_lowercase();
+        let want = if l.ends_with(".gguf") {
+            "gguf".to_string()
+        } else if v.packaging == "gguf" {
+            if fallback_packaging.is_empty() || fallback_packaging == "gguf" { "unet".to_string() } else { fallback_packaging.to_string() }
+        } else {
+            v.packaging.clone()
+        };
+        if v.packaging != want {
+            v.packaging = want;
+            changed = true;
+        }
+        if !l.ends_with(".gguf") && v.dtype == "gguf" {
+            v.dtype = "unknown".into();
+            changed = true;
+        }
+        if let Some(why) = unloadable_format(&v.file) {
+            if !v.incompatible_quant {
+                v.incompatible_quant = true;
+                v.warning = Some(why.to_string());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// NVFP4 / FP4 weights need a Blackwell GPU (G4 on Colab); elsewhere ComfyUI can't run them well.
+fn needs_blackwell(file: &str) -> bool {
+    let l = file.to_ascii_lowercase();
+    l.contains("nvfp4") || l.contains("mxfp4") || l.contains("-fp4") || l.contains("_fp4")
+}
+
 pub fn pick_media_variant<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib: f64) -> Option<(&'a MediaVariant, Value)> {
+    // first only files that fit the GPU without spilling into CPU RAM (much faster); then any that runs
+    pick_media_variant_pass(variants, arch, vram_gib, false).or_else(|| pick_media_variant_pass(variants, arch, vram_gib, true))
+}
+
+fn pick_media_variant_pass<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib: f64, allow_offload: bool) -> Option<(&'a MediaVariant, Value)> {
     let mut best: Option<(&MediaVariant, Value, f64)> = None;
     for v in variants {
-        if v.incompatible_quant {
+        if v.incompatible_quant || unloadable_format(&v.file).is_some() || (needs_blackwell(&v.file) && vram_gib < 90.0) {
             continue;
         }
         let est = estimate_media_vram(v.size, &v.dtype, arch, &v.packaging, vram_gib, None, None, None);
         if !est.get("fits").and_then(|x| x.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if !allow_offload && est.get("cpuOffload").and_then(|x| x.as_bool()).unwrap_or(false) {
             continue;
         }
         // Score prefers native precision (bf16/fp16) > fp8 > large GGUF > small GGUF, while fitting comfortably
@@ -1351,8 +1540,10 @@ pub fn pick_media_variant<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib
             _ => 0.95,
         };
         let tight_penalty = if est.get("tight").and_then(|x| x.as_bool()).unwrap_or(false) { 0.85 } else { 1.0 };
+        // a file that must spill into CPU RAM is much slower: a smaller one that fits the GPU wins
+        let offload_penalty = if est.get("cpuOffload").and_then(|x| x.as_bool()).unwrap_or(false) { 0.45 } else { 1.0 };
         let size_gib = (v.size as f64 / GIB).max(0.5);
-        let score = size_gib * dtype_bonus * tight_penalty;
+        let score = size_gib * dtype_bonus * tight_penalty * offload_penalty;
         if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
             best = Some((v, est, score));
         }
@@ -1406,7 +1597,7 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
         "mmproj", "imatrix", "controlnet", "ip-adapter", "ip_adapter", "embedding",
         "safety_checker", "upscale", "upscaler", "taesd", "taef", "taehv", "audio_vae",
         "lora", "lycoris", "lightx2v", "rank", "textencoder", "text_encoder", "text-encoder",
-        "qwen3vl", "qwen3_vl", "qwen_2.5_vl",
+        "qwen3vl", "qwen3_vl", "qwen_2.5_vl", "qwen2.5_7b", "_instruct", "-instruct", "llama_3", "llama-3", "siglip", "byt5",
     ];
     let min_bytes: u64 = 500 * 1024 * 1024; // 500 MB minimum for diffusion weights
     let max_bytes: u64 = 65 * 1024u64.pow(3); // up to 65 GiB (G4 96GB can hold huge BF16 models)
@@ -1429,7 +1620,12 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
             continue;
         }
         let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 2 && skip_dirs.contains(&parts[0].to_ascii_lowercase().as_str()) {
+        // a companion folder anywhere in the path (e.g. split_files/text_encoders/…)
+        if parts[..parts.len().saturating_sub(1)].iter().any(|d| {
+            let d = d.to_ascii_lowercase();
+            skip_dirs.contains(&d.as_str())
+                || ["text_encoders", "clip", "audio_encoders", "model_patches", "upscale_models", "latent_upscale_models", "style_models", "vae_approx"].contains(&d.as_str())
+        }) {
             continue;
         }
         let fname = parts.last().copied().unwrap_or("").to_ascii_lowercase();
@@ -1512,6 +1708,7 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
             "unknown".to_string()
         };
 
+        let unloadable = unloadable_format(&path).map(String::from);
         variants.push(MediaVariant {
             name: label,
             file: path,
@@ -1520,8 +1717,8 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
             dtype,
             low_noise_file: low_pair,
             civitai_url: None,
-            warning: None,
-            incompatible_quant: false,
+            incompatible_quant: unloadable.is_some(),
+            warning: unloadable,
             low_noise_civitai_url: None,
         });
     }
@@ -2029,6 +2226,54 @@ mod tests {
         // LTX 2.3: Gemma 3 + embeddings connector
         let c23 = companions_for("ltx2", "gguf", 22.5, "unsloth/LTX-2.3-GGUF", &[]);
         assert!(c23.iter().any(|x| x.role == "clip2" && x.file.contains("connectors")));
+    }
+
+    #[test]
+    fn family_ignores_precision_only() {
+        let same = [
+            ("split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors"),
+            ("qwen-image-2.1-step90000-Q8_0.gguf", "qwen-image-2.1-step90000-BF16/diffusion_pytorch_model.safetensors"),
+            ("flux1-dev-Q4_K_M.gguf", "flux1-dev-Q8_0.gguf"),
+            ("hidream-i1-full-Q4_K_M.gguf", "hidream-i1-full-F16.gguf"),
+        ];
+        for (a, b) in same {
+            assert_eq!(family_key(a), family_key(b), "{a} / {b}");
+        }
+        let diff = [
+            ("split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", "split_files/diffusion_models/wan2.2_fun_vace_high_noise_14B_bf16.safetensors"),
+            ("split_files/diffusion_models/hidream_i1_full_fp16.safetensors", "split_files/diffusion_models/hidream_e1_1_bf16.safetensors"),
+        ];
+        for (a, b) in diff {
+            assert_ne!(family_key(a), family_key(b), "{a} / {b}");
+        }
+        assert!(unloadable_format("transformer/diffusion_pytorch_model-00001-of-00003.safetensors").is_some());
+        assert!(unloadable_format("model-00001-of-00001.safetensors").is_none());
+    }
+
+    #[test]
+    fn mixed_repo_never_loads_safetensors_as_gguf() {
+        // chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized as saved by 1.0.78: every file marked "gguf"
+        let files: [(&str, u64, &str); 8] = [
+            ("qwen-image-2.1-step90000-NF4-bnb/diffusion_pytorch_model.safetensors", 3670960573, "unknown"),
+            ("qwen-image-2.1-step90000-Q4_K_M.gguf", 4474346272, "gguf"),
+            ("qwen-image-2.1-step90000-Q6_K.gguf", 5996878624, "gguf"),
+            ("qwen-image-2.1-step90000-FP8-comfy.safetensors", 7116789419, "fp32"),
+            ("qwen-image-2.1-step90000-FP8-torchao/diffusion_pytorch_model.safetensors", 7121232808, "fp8"),
+            ("qwen-image-2.1-step90000-INT8-bnb/diffusion_pytorch_model.safetensors", 7121153192, "int8"),
+            ("qwen-image-2.1-step90000-Q8_0.gguf", 7687183136, "gguf"),
+            ("qwen-image-2.1-step90000-BF16.gguf", 14230297376, "gguf"),
+        ];
+        let mut vars: Vec<MediaVariant> = files.iter().map(|(f, sz, dt)| MediaVariant { name: f.to_string(), file: f.to_string(), size: *sz,
+            packaging: "gguf".into(), dtype: dt.to_string(), low_noise_file: None, civitai_url: None, warning: None,
+            incompatible_quant: false, low_noise_civitai_url: None }).collect();
+        assert!(sanitize_variants(&mut vars, "unet"));
+        for v in &vars {
+            assert_eq!(v.packaging == "gguf", v.file.ends_with(".gguf"), "{}", v.file);
+        }
+        for vram in [15.0, 22.5, 40.0] {
+            let (v, _) = pick_media_variant(&vars, "qwen_image", vram).expect("a usable file");
+            assert!(unloadable_format(&v.file).is_none(), "{vram}: {}", v.file);
+        }
     }
 
     #[test]

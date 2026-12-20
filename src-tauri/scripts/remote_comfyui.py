@@ -49,6 +49,132 @@ def hf_has_model_index(repo: str) -> bool | None:
         return None
 
 
+# ------------------------------------------------------------------ weight files: format from the content
+# Repos often mix formats (GGUF, ComfyUI safetensors, Diffusers shards, torchao, bitsandbytes, MLX…) and the
+# file name alone can lie. These checks read the first bytes of a file (remote via HTTP Range, or local) and
+# say what it really is and whether ComfyUI can load it.
+def _st_problem(hdr: dict) -> str | None:
+    meta = json.dumps(hdr.get("__metadata__") or {}).lower()
+    keys = [k for k in hdr if k != "__metadata__"]
+    ends = lambda *suf: any(k.endswith(suf) for k in keys)
+    if "mflux" in meta or "mlx" in meta or (ends(".scales") and ends(".biases")):
+        return "formato MLX per Mac Apple: sulle GPU Colab non si può usare"
+    if "torchao" in meta or "affinequantized" in meta or "float8tensor" in meta:
+        return "formato torchao (solo per la libreria Diffusers): ComfyUI non lo carica"
+    if ends(".absmax", ".quant_map", ".nested_absmax", ".SCB", ".weight_format") or any("bitsandbytes" in k for k in keys):
+        return "formato bitsandbytes (NF4/INT8): ComfyUI non lo carica"
+    if ends(".qweight", ".qzeros", ".g_idx"):
+        return "formato AWQ/GPTQ: ComfyUI non lo carica"
+    if keys and sum(1 for k in keys if "lora_" in k or ".lora." in k or "lora_unet" in k) * 2 >= len(keys):
+        return "è una LoRA, non un modello completo: usala dalla sezione LoRA"
+    return None
+
+
+def weight_kind(head: bytes, total: int | None, name: str = "") -> tuple[str, str | None, int]:
+    """(kind, problem, header_len). kind: gguf | safetensors | pickle | short (read more bytes) | other."""
+    if head[:4] == b"GGUF":
+        return "gguf", None, 0
+    if len(head) >= 8:
+        n = int.from_bytes(head[:8], "little")
+        if 2 <= n <= 200_000_000 and head[8:9] == b"{":
+            if len(head) < 8 + n:
+                return "short", None, n
+            try:
+                hdr = json.loads(head[8:8 + n])
+            except Exception:
+                hdr = None
+            if isinstance(hdr, dict):
+                prob = _st_problem(hdr)
+                if total is not None and prob is None:
+                    end = max((int((v.get("data_offsets") or [0, 0])[1]) for k, v in hdr.items() if k != "__metadata__" and isinstance(v, dict)), default=0)
+                    if 8 + n + end > total:
+                        prob = "file incompleto (download interrotto)"
+                return "safetensors", prob, n
+    if head[:2] == b"PK" or head[:2] == b"\x80\x02":
+        return "pickle", None, 0
+    low = head[:64].lstrip().lower()
+    if low.startswith(b"<") or low.startswith(b"{\"error") or b"<html" in low:
+        return "other", "pagina web al posto del file (link scaduto o accesso negato)", 0
+    return "other", f"formato del file non riconosciuto ({os.path.basename(name)})", 0
+
+
+def _range_get(url: str, end: int, headers: dict) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "colab-ai-server", "Range": f"bytes=0-{end}", **headers})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.read(end + 1)
+
+
+def remote_weight_check(repo: str, filename: str) -> tuple[str, str | None]:
+    """Format of a Hugging Face file from its first bytes. ("unknown", None) when it can't be read."""
+    import urllib.parse as _up
+    url = f"https://huggingface.co/{repo}/resolve/main/{_up.quote(filename)}"
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    hd = {"Authorization": f"Bearer {tok}"} if tok else {}
+    try:
+        head = _range_get(url, 262143, hd)
+        kind, prob, n = weight_kind(head, None, filename)
+        if kind == "short" and n <= 64_000_000:
+            head = _range_get(url, 8 + n - 1, hd)
+            kind, prob, n = weight_kind(head, None, filename)
+        return kind, prob
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return "denied", (f"Questo modello è protetto: apri huggingface.co/{repo}, accetta la licenza con lo stesso account "
+                              "del tuo token Hugging Face (inserito nell'app), poi riavvia.")
+        return "unknown", None
+    except Exception:
+        return "unknown", None
+
+
+def local_weight_check(path: str) -> tuple[str, str | None]:
+    try:
+        total = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(262144)
+            kind, prob, n = weight_kind(head, total, path)
+            if kind == "short":
+                f.seek(0)
+                head = f.read(8 + n)
+                kind, prob, n = weight_kind(head, total, path)
+        return kind, prob
+    except Exception as e:
+        return "other", f"file illeggibile: {e}"
+
+
+_PREC = {"fp8", "fp16", "fp32", "bf16", "f16", "f32", "f8", "e4m3fn", "e5m2", "e4m3", "e4m3fnuz", "scaled", "int8", "int4", "nf4",
+         "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed"}
+
+
+def family_key(file: str) -> str:
+    """Same model, different precision (mirror of family_key in media_meta.rs)."""
+    parts = str(file or "").split("/")
+    base = parts[-1]
+    stem = (base.rsplit(".", 1)[0] if "." in base else base).lower()
+    if (stem.startswith("diffusion_pytorch_model") or stem == "model") and len(parts) >= 2:
+        stem = parts[-2].lower()
+    is_q = lambda t: len(t.lstrip("i")) >= 2 and t.lstrip("i")[0] == "q" and t.lstrip("i")[1:].isdigit()
+    out, after_q = [], False
+    for t in [x for x in re.split(r"[-_ ]", stem) if x]:
+        if t in _PREC or is_q(t):
+            after_q = is_q(t)
+            continue
+        if after_q and t in ("k", "m", "s", "l", "xs", "xxs", "nl", "0", "1"):
+            continue
+        after_q = False
+        out.append(t)
+    return "-".join(out)
+
+
+def unique_local_name(repo: str, remote: str) -> str:
+    """Local file name that can't collide with another model's file (many repos use the same names,
+    e.g. diffusion_pytorch_model.safetensors in several folders)."""
+    base = os.path.basename(remote)
+    if "/" not in remote and base.lower() not in ("model.safetensors", "diffusion_pytorch_model.safetensors", "model.gguf"):
+        return base
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.split('/')[-1]}__{remote.replace('/', '__')}")
+    return slug[-180:]
+
+
 def log(msg: str) -> None:
     print(msg, flush=True)
 
@@ -479,16 +605,29 @@ def main() -> None:
                 "Aggiorna l'app: lo riconosce da sola. Altrimenti rimuovilo e aggiungilo di nuovo dalla scheda Modelli scegliendo l'architettura giusta."
             )
         variants = custom_spec.get("variants") or []
+        # files quantized for other runtimes (torchao, bitsandbytes, MLX, AWQ, GPTQ): ComfyUI can't load them
+        def _unloadable(f):
+            l = str(f or "").lower()
+            if any(k in l for k in ("torchao", "-bnb", "_bnb", "bnb-", "bnb_", "bitsandbytes", "mlx", "awq", "gptq")):
+                return True
+            m_sh = re.search(r"-\d+-of-(\d+)", l)
+            if m_sh and int(m_sh.group(1)) > 1:
+                return True  # one piece of a model split in several files
+            # NVFP4 / FP4 need a Blackwell GPU (G4)
+            return vram_mb < 90000 and any(k in l for k in ("nvfp4", "mxfp4", "-fp4", "_fp4"))
         vram_gib = vram_mb / 1024.0
         wanted_file = str(user_settings.get("file") or user_settings.get("quant") or "")
         chosen_v = None
         if wanted_file and variants:
-            chosen_v = next((v for v in variants if v.get("file") == wanted_file or v.get("name") == wanted_file), None)
+            chosen_v = next((v for v in variants if (v.get("file") == wanted_file or v.get("name") == wanted_file) and not _unloadable(v.get("file"))), None)
         if chosen_v is None and variants:
             # Pick best compatible variant for this GPU's actual VRAM
-            usable = [v for v in variants if not v.get("incompatibleQuant")]
+            usable = [v for v in variants if not v.get("incompatibleQuant") and not _unloadable(v.get("file"))]
             if not usable:
                 usable = variants
+            fam0 = family_key(custom_spec.get("file") or "")
+            if fam0 and any(family_key(v.get("file")) == fam0 for v in usable):
+                usable = [v for v in usable if family_key(v.get("file")) == fam0]
             # Prefer perGpu pick from Rust if available
             per_gpu = custom_spec.get("perGpu") or []
             gpu_tag = "G4" if vram_mb >= 85000 else ("H100" if vram_mb >= 70000 else ("A100" if vram_mb >= 35000 else ("L4" if vram_mb >= 20000 else "T4")))
@@ -496,20 +635,65 @@ def main() -> None:
             if pg and pg.get("file"):
                 chosen_v = next((v for v in usable if v.get("file") == pg["file"]), None)
             if chosen_v is None:
-                chosen_v = next((v for v in usable if v.get("file") == custom_spec.get("file")), None) or usable[0]
+                chosen_v = next((v for v in usable if v.get("file") == custom_spec.get("file") and not _unloadable(v.get("file"))), None)
+            if chosen_v is None:
+                # largest GGUF that leaves room for the encoders, else the first usable file
+                fit = [v for v in usable if str(v.get("file", "")).lower().endswith(".gguf") and 0 < int(v.get("size") or 0) < vram_gib * 0.62 * 1024 ** 3]
+                chosen_v = max(fit, key=lambda v: int(v.get("size") or 0)) if fit else usable[0]
+
+        # Read the first bytes of the chosen file on Hugging Face: if it is not something ComfyUI can load
+        # (whatever its name says), take the next best file of the same model, without asking.
+        if variants and custom_backend == "comfyui" and custom_spec.get("source", "hf") != "civitai" and not (chosen_v or {}).get("civitaiUrl"):
+            usable_all = [v for v in variants if not v.get("incompatibleQuant") and not _unloadable(v.get("file"))]
+            # a repo can hold several different models: stay inside the one the user picked
+            fam = family_key((chosen_v or {}).get("file") or custom_spec.get("file") or "")
+            if fam and any(family_key(v.get("file")) == fam for v in usable_all):
+                usable_all = [v for v in usable_all if family_key(v.get("file")) == fam]
+            def _rank(v):
+                f = str(v.get("file", "")).lower()
+                sz = int(v.get("size") or 0) / 1024 ** 3
+                fits = sz == 0 or sz < vram_gib * (0.62 if f.endswith(".gguf") else 0.9)
+                return (0 if fits else 1, -sz if fits else sz)
+            cands = ([chosen_v] if chosen_v else []) + sorted([v for v in usable_all if v is not chosen_v], key=_rank)
+            picked = None
+            skipped = []
+            for v in cands[:8]:
+                vf = str(v.get("file") or "")
+                kind, prob = remote_weight_check(custom_spec["repo"], vf)
+                if kind == "denied":
+                    raise RuntimeError(prob)
+                if prob:
+                    skipped.append(f"{vf}: {prob}")
+                    log(f"Salto {vf}: {prob}")
+                    continue
+                if kind == "gguf":
+                    v["packaging"] = "gguf"
+                elif kind in ("safetensors", "pickle") and v.get("packaging") == "gguf":
+                    v["packaging"] = "unet"
+                picked = v
+                break
+            if picked is None and skipped:
+                raise RuntimeError("Nessun file di questo modello si può usare con ComfyUI:\n- " + "\n- ".join(skipped[:6]))
+            if picked is not None and picked is not chosen_v:
+                log(f"Uso invece {picked.get('file')} (funziona con ComfyUI).")
+                chosen_v = picked
 
         main_file = (chosen_v.get("file") if chosen_v else None) or custom_spec.get("file") or ""
         main_size = int(chosen_v.get("size", 0) if chosen_v else 0)
         main_dtype = str(chosen_v.get("dtype", "unknown") if chosen_v else "unknown")
         if chosen_v and chosen_v.get("packaging"):
             custom_packaging = str(chosen_v["packaging"])
+        # the format is the file's own: a .safetensors next to GGUF files in the same repo is not GGUF
+        if custom_packaging == "gguf" and main_file and not main_file.lower().endswith(".gguf"):
+            custom_packaging = "unet"
         main_civitai_url = (chosen_v.get("civitaiUrl") if chosen_v else None) or custom_spec.get("civitaiUrl") or ""
         main_src = "civitai" if (custom_spec.get("source") == "civitai" or main_civitai_url) else "hf"
 
         if custom_backend == "comfyui":
             if not main_file:
                 raise RuntimeError("Nessun file pesi selezionato per questo modello.")
-            base_fn = os.path.basename(main_file)
+            # unique local name: two models (or two folders of one repo) often share a file name
+            base_fn = os.path.basename(main_file) if main_src == "civitai" else unique_local_name(custom_spec["repo"], main_file)
             if custom_packaging == "checkpoint":
                 ckpt_local = base_fn
                 unet_local = base_fn
@@ -517,11 +701,11 @@ def main() -> None:
                 custom_dl_tasks.append((main_src, main_civitai_url if main_src == "civitai" else custom_spec["repo"], main_file, f"checkpoints/{base_fn}"))
             else:
                 unet_local = base_fn
-                unet_loader = "UnetLoaderGGUF" if (custom_packaging == "gguf" or base_fn.lower().endswith(".gguf")) else "UNETLoader"
+                unet_loader = "UnetLoaderGGUF" if base_fn.lower().endswith(".gguf") else "UNETLoader"
                 custom_dl_tasks.append((main_src, main_civitai_url if main_src == "civitai" else custom_spec["repo"], main_file, f"diffusion_models/{base_fn}"))
                 if chosen_v and chosen_v.get("lowNoiseFile"):
                     lnf = str(chosen_v["lowNoiseFile"])
-                    unet_low_local = os.path.basename(lnf)
+                    unet_low_local = os.path.basename(lnf) if chosen_v.get("lowNoiseCivitaiUrl") else unique_local_name(custom_spec["repo"], lnf)
                     low_url = str(chosen_v.get("lowNoiseCivitaiUrl") or "")
                     if low_url:
                         # CivitAI keeps HIGH and LOW as separate versions: download LOW from its own link
@@ -965,6 +1149,28 @@ wait
             futs = [ex.submit(_dl_one, t) for t in custom_dl_tasks]
             for fut in futs:
                 fut.result()
+        # every downloaded file is checked from its content: an interrupted download is fetched again,
+        # and the loader follows what the main file really is (GGUF or safetensors)
+        for t in custom_dl_tasks:
+            dst = f"{models_dir}/{t[3]}"
+            kind, prob = local_weight_check(dst)
+            if prob:
+                log(f"{os.path.basename(dst)}: {prob}. Lo scarico di nuovo...")
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                _dl_one(t)
+                kind, prob = local_weight_check(dst)
+                if prob:
+                    raise RuntimeError(f"{os.path.basename(t[2])}: {prob}")
+            if t[3].startswith("diffusion_models/") and os.path.basename(dst) in (unet_local, unet_low_local):
+                if kind == "gguf" and unet_loader != "UnetLoaderGGUF":
+                    log(f"{os.path.basename(dst)} è un GGUF: uso il caricatore GGUF.")
+                    unet_loader = "UnetLoaderGGUF"
+                elif kind in ("safetensors", "pickle") and unet_loader == "UnetLoaderGGUF":
+                    log(f"{os.path.basename(dst)} non è un GGUF: uso il caricatore normale.")
+                    unet_loader = "UNETLoader"
     elif model_family == "checkpoint":
         log(f"Download checkpoint {ckpt_local}...")
         _hf_fetch(ckpt_spec["repo"], ckpt_spec["file"], f"{models_dir}/checkpoints/{ckpt_local}")
