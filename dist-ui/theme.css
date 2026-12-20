@@ -885,3 +885,6 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
   overflow: hidden; min-height: 2.15em; line-height: 1.075 !important; overflow-wrap: anywhere;
 }
+
+/* chat menu: picture source above the text models */
+.prov-img-row{display:flex;flex-direction:column;gap:2px;margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid var(--surface-2)}

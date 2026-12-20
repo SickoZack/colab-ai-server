@@ -131,13 +131,13 @@
       row({ id: "search", title: "Ricerca web", sub: "Chiave Brave Search per una ricerca completa (facoltativa)" }) +
       row({ id: "tailscale", title: "Tailscale", sub: "Rete privata tra la GPU e i tuoi dispositivi (nella scheda Server)" });
 
-    // picture model of an API provider, used by the agent (and the chat) when no picture GPU is on
+    // where the chat makes pictures: the Colab GPU, or a picture model of an API provider (also chosen in the chat menu)
     const imgModels = window.Providers?.imageModels?.() || [];
     const imgCur = window.Providers?.imageTarget?.() || "";
-    const imgRow = `<label class="set-row set-static"><span class="set-row-main"><b>Immagini via API</b><small>${imgModels.length
-        ? "Tieni l'LLM in chat e crea le immagini con un modello di un provider (anche senza GPU). Finiscono nella Galleria."
+    const imgRow = `<label class="set-row set-static"><span class="set-row-main"><b>Immagini in chat</b><small>${imgModels.length
+        ? "Chi crea le immagini quando le chiedi in chat: la GPU Colab o un modello di un provider API. Si sceglie anche dal menu del modello in chat. Finiscono nella Galleria."
         : "Nessun modello immagini nei tuoi provider: aggiungi OpenRouter, Google AI Studio o OpenAI in «Provider API» e aggiorna i modelli."}</small></span>
-        ${imgModels.length ? `<select class="set-select" id="setImgModel" aria-label="Modello immagini"><option value="">Nessuno</option>${imgModels.map((m) => `<option value="${esc(m.target)}"${m.target === imgCur ? " selected" : ""}>${esc(m.model.split("/").pop())} · ${esc(m.provider)}</option>`).join("")}</select>` : ""}</label>`;
+        ${imgModels.length ? `<select class="set-select" id="setImgModel" aria-label="Modello immagini"><option value="">GPU Colab</option>${imgModels.map((m) => `<option value="${esc(m.target)}"${m.target === imgCur ? " selected" : ""}>${esc(m.model.split("/").pop())} · ${esc(m.provider)}</option>`).join("")}</select>` : ""}</label>`;
 
     const chat =
       imgRow +

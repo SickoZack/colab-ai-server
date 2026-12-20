@@ -956,11 +956,14 @@ pub struct AppToolHost {
     ctrl: Arc<AppController>,
     workspace: std::path::PathBuf,
     browser: bool,
-    media: Option<(ModelCategory, String)>,
+    /// picture / video makers the chat can use now (GPU sessions and the API picture model)
+    media: Vec<(ModelCategory, String)>,
 }
 
 /// Which media model can the chat use right now (second session first, then the main one)
-async fn media_available(ctrl: &AppController) -> Option<(ModelCategory, String)> {
+async fn media_sources(ctrl: &AppController) -> Vec<(ModelCategory, String)> {
+    let api = crate::providers::image_target();
+    let mut out: Vec<(ModelCategory, String)> = vec![];
     let mut slots: Vec<&AppController> = vec![];
     let ms = ctrl.media_slot();
     if let Some(m) = ms.as_deref() {
@@ -971,17 +974,21 @@ async fn media_available(ctrl: &AppController) -> Option<(ModelCategory, String)
         let st = c.inner.lock().await;
         if st.snapshot.is_running && !st.snapshot.active_url.is_empty() {
             let m = model_by_id(&st.snapshot.active_model_id);
-            if !m.is_llm() {
-                return Some((m.category, m.label.clone()));
+            // pictures go to the API model when the user chose one (chat menu or Settings)
+            let skip = m.is_llm() || (m.category == ModelCategory::Image && api.is_some());
+            if !skip && !out.iter().any(|(c, _)| *c == m.category) {
+                out.push((m.category, m.label.clone()));
             }
         }
     }
-    // no picture GPU on: the picture model of an API provider chosen in the Settings
-    crate::providers::image_target().map(|(_, _, model, provider)| (ModelCategory::Image, format!("{model} ({provider}, via API)")))
+    if let Some((_, _, model, provider)) = api {
+        out.push((ModelCategory::Image, format!("{model} ({provider}, via API)")));
+    }
+    out
 }
 
 /// true when a Colab session (second or main) runs a picture / video model right now
-async fn gpu_media_on(ctrl: &AppController) -> bool {
+async fn gpu_media_on(ctrl: &AppController, cat: ModelCategory) -> bool {
     let mut slots: Vec<&AppController> = vec![];
     let ms = ctrl.media_slot();
     if let Some(m) = ms.as_deref() {
@@ -990,7 +997,7 @@ async fn gpu_media_on(ctrl: &AppController) -> bool {
     slots.push(ctrl);
     for c in slots {
         let st = c.inner.lock().await;
-        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && !model_by_id(&st.snapshot.active_model_id).is_llm() {
+        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model_by_id(&st.snapshot.active_model_id).category == cat {
             return true;
         }
     }
@@ -998,11 +1005,12 @@ async fn gpu_media_on(ctrl: &AppController) -> bool {
 }
 
 pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
-    if !agent_mode && !web {
+    // pictures and videos can be asked for in any chat, also without agent mode or web search
+    let media = media_sources(ctrl).await;
+    if !agent_mode && !web && media.is_empty() {
         return None;
     }
-    let media = if agent_mode { media_available(ctrl).await } else { None };
-    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), workspace, browser: true, media }))
+    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), workspace, browser: agent_mode || web, media }))
 }
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -1033,14 +1041,16 @@ impl ToolHost for AppToolHost {
             v.push(tool("browser_downloads", "Elenca i file scaricati dal browser (dopo un clic su un link di download) con il loro percorso.", json!({}), &[]));
             v.push(tool("preview_app", "Apre nel browser integrato un file HTML locale (es. il sito che hai creato) per provarlo; restituisce la pagina e gli errori JavaScript.", json!({ "path": { "type": "string", "description": "Percorso del file .html" } }), &["path"]));
         }
-        match &self.media {
-            Some((ModelCategory::Image, _)) => v.push(tool("generate_image", "Genera un'immagine con il modello immagini attivo sulla GPU. La salva nella galleria e nella cartella di lavoro (generati/).", json!({
+        for (cat, _) in &self.media {
+            match cat {
+            ModelCategory::Image => v.push(tool("generate_image", "Genera un'immagine con il modello immagini scelto (GPU o API). La salva nella galleria e nella cartella di lavoro (generati/).", json!({
                 "prompt": { "type": "string", "description": "Descrizione dettagliata in inglese" },
                 "width": { "type": "integer" }, "height": { "type": "integer" } }), &["prompt"])),
-            Some((ModelCategory::Video, _)) => v.push(tool("generate_video", "Genera un video con il modello video attivo sulla GPU (alcuni minuti). Lo salva nella galleria e in generati/.", json!({
+            ModelCategory::Video => v.push(tool("generate_video", "Genera un video con il modello video attivo sulla GPU (alcuni minuti). Lo salva nella galleria e in generati/.", json!({
                 "prompt": { "type": "string", "description": "Descrizione dettagliata in inglese" },
                 "seconds": { "type": "integer" } }), &["prompt"])),
             _ => {}
+            }
         }
         v
     }
@@ -1050,9 +1060,9 @@ impl ToolHost for AppToolHost {
         if self.browser {
             l.push("- Browser integrato con mouse e tastiera veri: `browser_open` per pagine dinamiche o che `fetch_url` non legge. Ricevi il testo, gli elementi numerati e (se vedi le immagini) una foto con i numeri disegnati. Usa `browser_click`/`browser_type` con il numero, oppure con x,y della foto per ciò che non ha numero; `browser_key`, `browser_scroll`, `browser_drag` come una persona. I file scaricati con un clic finiscono nei Download (`browser_downloads`); per le immagini di una pagina o di un post usa `browser_save_images`, poi spostale con gli strumenti dei file se servono altrove. Password, codici e captcha: chiedi all'utente di farli nella finestra del browser, poi continua. Per provare un sito che hai creato usa `preview_app`.".to_string());
         }
-        if let Some((cat, name)) = &self.media {
+        for (cat, name) in &self.media {
             l.push(format!(
-                "- Sulla GPU è attivo anche {name}: puoi creare {} con `{}` quando l'utente lo chiede o quando servono (es. immagini per un sito). Mostra il percorso del file creato.",
+                "- È disponibile {name}: puoi creare {} con `{}` quando l'utente lo chiede o quando servono (es. immagini per un sito). Mostra il percorso del file creato.",
                 if *cat == ModelCategory::Video { "video" } else { "immagini" },
                 if *cat == ModelCategory::Video { "generate_video" } else { "generate_image" }
             ));
@@ -1209,8 +1219,8 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
     if prompt.is_empty() {
         return Err("Prompt vuoto".into());
     }
-    // pictures through an API provider when no picture GPU is on
-    if name == "generate_image" && !gpu_media_on(ctrl).await {
+    // pictures through the API picture model when the user chose one, or when no picture GPU is on
+    if name == "generate_image" && (crate::providers::image_target().is_some() || !gpu_media_on(ctrl, ModelCategory::Image).await) {
         let (base, key, model, provider) = crate::providers::image_target().ok_or("Nessun modello immagini attivo (né GPU né API).")?;
         let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1024);
         let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(1024);
@@ -1291,7 +1301,7 @@ async fn hold(tag: &str) {
 pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut media = None;
+        let mut media = vec![];
         if let (Ok(u), Ok(m)) = (std::env::var("COLAB_AB_MEDIA_URL"), std::env::var("COLAB_AB_MEDIA_MODEL")) {
             // pretend the second session runs this media model (isolated data dir, nothing is started)
             let slot = ctrl.media_slot().unwrap_or_else(|| Arc::clone(&ctrl));
@@ -1300,12 +1310,12 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             st.snapshot.active_url = u;
             st.snapshot.active_model_id = m.clone();
             let mm = model_by_id(&m);
-            media = Some((mm.category, mm.label.clone()));
+            media = vec![(mm.category, mm.label.clone())];
         }
         let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
         let _ = std::fs::create_dir_all(&ws);
         let host = AppToolHost { app: app.clone(), ctrl, workspace: ws, browser: true, media };
-        if host.media.is_some() {
+        if !host.media.is_empty() {
             let r = host.call("generate_image", json!({ "prompt": "a wood-fired neapolitan pizza on a rustic table, warm light, photo", "width": 768, "height": 768 })).await;
             let mut rep = format!("===== generate_image =====\n{}\n", match &r { Ok(s) => s.clone(), Err(e) => format!("ERRORE: {e}") });
             rep.push_str(&format!("tools: {:?}\n", host.tools().iter().filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(String::from)).collect::<Vec<_>>()));
@@ -1417,7 +1427,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             crate::permissions::set_mode("full");
             let client = crate::chat::LlmChatClient::new();
             let ws2 = std::env::temp_dir().join("colab-ai-selftest-ws");
-            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: None });
+            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: vec![] });
             client.set_options(crate::chat::ChatOptions { host: Some(host2), ..Default::default() });
             let t0 = std::time::Instant::now();
             let mut lines = Vec::new();

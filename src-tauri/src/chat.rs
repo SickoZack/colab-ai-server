@@ -2074,10 +2074,9 @@ impl LlmChatClient {
                 }}));
             }
         }
-        if agent_mode || web_search {
-            if let Some(h) = self.options().host {
-                defs.extend(h.tools());
-            }
+        // the host exists only for agent mode, web search or a picture / video maker (see build_host)
+        if let Some(h) = self.options().host {
+            defs.extend(h.tools());
         }
         Value::Array(defs)
     }
@@ -3520,10 +3519,8 @@ impl LlmChatClient {
                 how.push("- Puoi delegare sotto-compiti indipendenti a `run_subagent` (istruzioni complete: non vede la chat). Se il lavoro si divide in 2-3 parti indipendenti, usa `run_subagents` per farle IN PARALLELO, poi unisci e controlla i resoconti.".to_string());
             }
         }
-        if agent_mode || effective_web {
-            if let Some(h) = &opts.host {
-                how.extend(h.prompt_lines());
-            }
+        if let Some(h) = &opts.host {
+            how.extend(h.prompt_lines());
         }
         how.push("- Spiegazioni visive: quando un concetto si capisce meglio con un grafico, un diagramma o una piccola simulazione interattiva, aggiungi un blocco ```visual con una pagina HTML autonoma (HTML+CSS+JS inline, niente librerie esterne, sfondo trasparente, colori neutri). L'app la mostra interattiva dentro la risposta. Usalo solo quando aiuta davvero.".to_string());
         how.push("- Rispondi nella lingua dell'utente, in Markdown pulito: prima la risposta, poi i dettagli. Niente preamboli.".to_string());
@@ -3555,7 +3552,7 @@ impl LlmChatClient {
         let mut read_urls: HashSet<String> = HashSet::new();
         let mut step_counter: usize = 0;
 
-        let any_tools = effective_web || agent_mode;
+        let any_tools = effective_web || agent_mode || opts.host.is_some();
         // Like pi / Codex: the model keeps working until it is done; the cap is only a safety net.
         let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
         if !is_sub {

@@ -1429,6 +1429,8 @@ async fn sign_out(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result
 
 /// Release channel shown in the app and in the file names ("alpha 1.0.0"); the number is the Cargo version.
 pub const RELEASE_CHANNEL: &str = "alpha";
+/// Colab answers HTTP 412 to /assign when the account already has as many GPUs on as it may.
+const GPU_LIMIT_MSG: &str = "Il tuo account Colab tiene accesa una sola GPU alla volta e ne hai già una accesa. Spegni l'altra sessione, oppure genera le immagini via API (Impostazioni → Immagini via API).";
 
 #[tauri::command]
 fn app_version() -> String {
@@ -1773,6 +1775,9 @@ async fn start_or_switch_server(
                         }
 
                         let mut acquired: Option<ColabAssignment> = None;
+                        // HTTP 412 on /assign = too many GPUs on at once for this account (as in Google's own client)
+                        let mut only_412 = true;
+                        let mut any_fail = false;
 
                         if is_parallel {
                             ctrl.append_log(
@@ -1870,6 +1875,10 @@ async fn start_or_switch_server(
                                     }
                                 }
                             }
+                            any_fail |= !errs.is_empty();
+                            if errs.iter().any(|e| !e.contains("HTTP 412")) {
+                                only_412 = false;
+                            }
                             if winners.is_empty() && !errs.is_empty() {
                                 ctrl.append_log(&app, format!("Tentativo #{attempt}: {}", errs.join(" | "))).await;
                             }
@@ -1911,6 +1920,10 @@ async fn start_or_switch_server(
                                         break;
                                     }
                                     Err(e) => {
+                                        any_fail = true;
+                                        if e.code != 412 {
+                                            only_412 = false;
+                                        }
                                         if e.code == 412 {
                                             // Session limit hit -> check if a GPU is already active!
                                             let recovered = if ctrl.is_media {
@@ -1953,6 +1966,11 @@ async fn start_or_switch_server(
 
                         if let Some(asg) = acquired {
                             break (asg, is_parallel);
+                        }
+
+                        // Waiting is pointless while another GPU of the account is on: say so at once
+                        if any_fail && only_412 && !ctrl.api.list_assignments().await.unwrap_or_default().is_empty() {
+                            return Err(GPU_LIMIT_MSG.into());
                         }
 
                         // Always queue & retry every 15s (Auto, Auto veloce, Auto parallelo, or single GPU)

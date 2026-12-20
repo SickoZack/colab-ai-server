@@ -76,7 +76,8 @@
     const gpuSub = gpuOn ? `${typeof prettyModelLabel === "function" ? prettyModelLabel(gm.badgeTag) : gm.label} · ${cs.activeHardware || ""}` : "nessun modello acceso";
     const q = filter.trim().toLowerCase();
     const [tPid] = String(data.target || "").split("|");
-    let h = `<div class="dd-title">Modello della chat</div>`;
+    let h = imgHtml();
+    h += `<div class="dd-title">Testo</div>`;
     h += `<button class="dd-item prov-gpu${!data.target ? " selected" : ""}" data-target=""><span>GPU Colab</span><small>${esc(gpuSub)}</small></button>`;
     const total = data.providers.reduce((n, p) => n + (p.models || []).length, 0);
     const freeTotal = data.providers.reduce((n, p) => n + (p.models || []).filter(isFree).length, 0);
@@ -130,11 +131,37 @@
     h += `<button class="dd-item prov-manage" data-manage="1"><span>Gestisci provider API…</span><small>aggiungi OpenRouter, Google AI Studio, DeepSeek, Groq…</small></button>`;
     return h;
   }
+  // Who makes the pictures asked for in the chat: the Colab GPU (main or second session) or an API picture model.
+  // The text model is chosen below on its own, so text can come from an API and pictures from Colab (or the reverse).
+  function gpuMediaSub() {
+    const sn = [typeof snap !== "undefined" ? snap : null, typeof mediaSnap !== "undefined" ? mediaSnap : null];
+    for (const x of sn) {
+      const m = x?.isRunning && x.activeUrl && typeof modelById === "function" ? modelById(x.activeModelId) : null;
+      if (m && m.category !== "llm") return `${m.label} · ${x.activeHardware || ""}`;
+    }
+    return "nessun modello immagini acceso";
+  }
+  function imgHtml() {
+    const list = imageModels();
+    const cur = data.imageTarget || "";
+    let h = `<div class="dd-title">Immagini in chat</div><div class="prov-img-row">`;
+    h += `<button class="dd-item${!cur ? " selected" : ""}" data-img=""><span>GPU Colab</span><small>${esc(gpuMediaSub())}</small></button>`;
+    for (const m of list) h += `<button class="dd-item${cur === m.target ? " selected" : ""}" data-img="${esc(m.target)}" title="${esc(m.model)}"><span>${esc(shortName(m.model))}</span><small>${esc(m.provider)} · API</small></button>`;
+    if (!list.length) h += `<div class="prov-more">Per le immagini via API aggiungi un provider con modelli immagini (OpenRouter, Google AI Studio, OpenAI).</div>`;
+    return h + `</div>`;
+  }
+  async function chooseImg(target) {
+    await setImageTarget(target);
+    renderPop();
+    const m = imageModels().find((x) => x.target === target);
+    notify(m ? `Immagini in chat con ${shortName(m.model)} (${m.provider})` : "Immagini in chat con la GPU Colab", "ok", 2500);
+  }
   let popOpen = false;
   function renderPop() {
     const pop = el("provPop");
     pop.innerHTML = popHtml();
     pop.querySelectorAll("[data-target]").forEach((b) => b.addEventListener("click", () => choose(b.dataset.target)));
+    pop.querySelectorAll("[data-img]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); chooseImg(b.dataset.img); }));
     pop.querySelectorAll("[data-load]").forEach((b) => b.addEventListener("click", () => loadModels(b.dataset.load, true)));
     pop.querySelectorAll("[data-fold]").forEach((b) => b.addEventListener("click", () => {
       const id = b.dataset.fold;
