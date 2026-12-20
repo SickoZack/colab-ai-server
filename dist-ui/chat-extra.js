@@ -115,12 +115,32 @@ function slashKeydown(e) {
 function parseTodo(st) {
   try { return JSON.parse(st.detail || "[]"); } catch (_) { return []; }
 }
-function todoHtml(items) {
+function todoHtml(items, open = true) {
   const done = items.filter((i) => i.status === "completed").length;
-  return `<div class="todo-head"><span>To-do</span><span class="todo-count">${done}/${items.length} completati</span></div>` +
-    items.map((i) => `<div class="todo-item ${i.status}"><span class="todo-box"></span><span>${escapeHtml(i.content || "")}</span></div>`).join("");
+  // the step to keep in view when the list is folded: the running one, else the next to do, else the last
+  const cur = Math.max(0, items.findIndex((i) => i.status === "in_progress") >= 0
+    ? items.findIndex((i) => i.status === "in_progress")
+    : (items.findIndex((i) => i.status !== "completed") >= 0 ? items.findIndex((i) => i.status !== "completed") : items.length - 1));
+  return `<button type="button" class="todo-head" aria-expanded="${open}" title="${open ? "Comprimi" : "Mostra tutto"}"><span>To-do</span><span class="todo-count">${done}/${items.length} completati</span><svg class="ic todo-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>` +
+    items.map((i, k) => `<div class="todo-item ${i.status}${k === cur ? " current" : ""}"><span class="todo-box"></span><span>${escapeHtml(i.content || "")}</span></div>`).join("");
 }
-// the live plan pinned above the composer while the agent works (like Claude Code)
+// folds / unfolds a to-do card when its head is tapped; `save` remembers the choice
+function wireTodoFold(card, isOpen, save) {
+  card.classList.toggle("collapsed", !isOpen);
+  card.addEventListener("click", (e) => {
+    const head = e.target.closest(".todo-head");
+    if (!head) return;
+    e.stopPropagation();
+    const open = card.classList.contains("collapsed");
+    card.classList.toggle("collapsed", !open);
+    head.setAttribute("aria-expanded", String(open));
+    head.title = open ? "Comprimi" : "Mostra tutto";
+    save(open);
+    try { SoundFX.click(); } catch (_) {}
+  });
+}
+// the live plan pinned above the composer while the agent works (like Claude Code); folded by default
+// so it never covers the chat, it shows the running step and opens with a tap
 function renderPinnedTodo() {
   const box = $("todoPinned");
   if (!box) return;
@@ -128,18 +148,14 @@ function renderPinnedTodo() {
   const st = last?.isStreaming ? (last.toolSteps || []).find((s) => s.kind === "todo") : null;
   if (!st) { box.hidden = true; return; }
   const items = parseTodo(st);
-  const html = todoHtml(items);
+  const open = localStorage.getItem("todoCollapsed") === "0";
+  const html = todoHtml(items, open);
   if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; } // no flashing while streaming
-  box.classList.toggle("collapsed", localStorage.getItem("todoCollapsed") === "1");
+  box.classList.toggle("collapsed", !open);
   box.hidden = !items.length;
   if (!box.dataset.wired) {
     box.dataset.wired = "1";
-    box.addEventListener("click", (e) => {
-      if (!e.target.closest(".todo-head")) return;
-      const c = localStorage.getItem("todoCollapsed") === "1" ? "0" : "1";
-      localStorage.setItem("todoCollapsed", c);
-      box.classList.toggle("collapsed", c === "1");
-    });
+    wireTodoFold(box, open, (o) => { localStorage.setItem("todoCollapsed", o ? "0" : "1"); box.dataset.html = ""; });
   }
 }
 

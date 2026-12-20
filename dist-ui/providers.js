@@ -62,6 +62,9 @@
     return n.replace(/:free$/i, "");
   }
   const openProv = JSON.parse(localStorage.getItem("provOpen") || "{}");
+  // free models (OpenRouter marks them ":free") can be listed on their own and come first in each group
+  const isFree = (m) => /:free$/i.test(m);
+  let freeOnly = localStorage.getItem("provFreeOnly") === "1";
   function popHtml() {
     const cs = typeof chatSnap === "function" ? chatSnap() : null;
     const gm = cs && typeof modelById === "function" ? modelById(cs.activeModelId) : null;
@@ -72,16 +75,24 @@
     let h = `<div class="dd-title">Modello della chat</div>`;
     h += `<button class="dd-item prov-gpu${!data.target ? " selected" : ""}" data-target=""><span>GPU Colab</span><small>${esc(gpuSub)}</small></button>`;
     const total = data.providers.reduce((n, p) => n + (p.models || []).length, 0);
-    if (total > 8) h += `<input class="prov-filter" id="provFilter" type="search" placeholder="Cerca tra ${total} modelli…" value="${esc(filter)}">`;
+    const freeTotal = data.providers.reduce((n, p) => n + (p.models || []).filter(isFree).length, 0);
+    if (!freeTotal) freeOnly = false;
+    if (total > 8 || freeTotal) {
+      h += `<div class="prov-tools">`;
+      if (total > 8) h += `<input class="prov-filter" id="provFilter" type="search" placeholder="Cerca tra ${total} modelli…" value="${esc(filter)}">`;
+      if (freeTotal) h += `<button type="button" class="prov-free-chip${freeOnly ? " selected" : ""}" id="provFreeOnly" aria-pressed="${freeOnly}" title="Mostra solo i modelli gratuiti">Solo gratis <em>${freeTotal}</em></button>`;
+      h += `</div>`;
+    }
     for (const p of data.providers) {
       const all = p.models || [];
-      const models = all.filter((m) => !q || m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q));
-      if (q && !models.length) continue;
-      const isOpen = !!q || (openProv[p.id] ?? (p.id === tPid || data.providers.length === 1));
+      const models = all.filter((m) => (!freeOnly || isFree(m)) && (!q || m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q)));
+      if ((q || freeOnly) && !models.length) continue;
+      const isOpen = !!q || freeOnly || (openProv[p.id] ?? (p.id === tPid || data.providers.length === 1));
+      const nFree = all.filter(isFree).length;
       const keyTxt = p.hasKey ? `chiave …${esc(p.keyEnd || "")}` : "senza chiave";
       const active = p.id === tPid;
       h += `<div class="prov-sec-tile${isOpen ? " open" : ""}${active ? " active" : ""}">`;
-      h += `<button class="prov-head" data-fold="${esc(p.id)}" aria-expanded="${isOpen}"><span class="prov-head-main"><b>${esc(p.name)}</b><small>${keyTxt} · ${all.length ? `${all.length} modelli` : "modelli da caricare"}</small></span><span class="activity-chev">›</span></button>`;
+      h += `<button class="prov-head" data-fold="${esc(p.id)}" aria-expanded="${isOpen}"><span class="prov-head-main"><b>${esc(p.name)}</b><small>${keyTxt} · ${all.length ? `${all.length} modelli${nFree ? ` · ${nFree} gratis` : ""}` : "modelli da caricare"}</small></span><span class="activity-chev">›</span></button>`;
       if (isOpen) {
         h += `<div class="prov-body">`;
         if (!all.length) {
@@ -93,11 +104,12 @@
           let shown = 0;
           for (const k of order) {
             if (shown >= 120) break;
-            const list = groups.get(k);
-            if (groups.size > 1) h += `<div class="prov-group">${esc(k)} <em>${list.length}</em></div>`;
+            const list = groups.get(k).slice().sort((a, b) => isFree(b) - isFree(a));
+            const gFree = list.filter(isFree).length;
+            if (groups.size > 1) h += `<div class="prov-group">${esc(k)} <em>${list.length}</em>${gFree && !freeOnly ? ` <i class="prov-free">${gFree} gratis</i>` : ""}</div>`;
             for (const m of list.slice(0, q ? 60 : 25)) {
               const t = `${p.id}|${m}`;
-              const free = /:free$/i.test(m);
+              const free = isFree(m);
               h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}</span></button>`;
               shown++;
             }
@@ -108,7 +120,7 @@
       }
       h += `</div>`;
     }
-    if (q && !data.providers.some((p) => (p.models || []).some((m) => m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q)))) h += `<div class="prov-more">nessun modello con «${esc(filter)}»</div>`;
+    if (q && !data.providers.some((p) => (p.models || []).some((m) => (!freeOnly || isFree(m)) && (m.toLowerCase().includes(q) || makerOf(m).toLowerCase().includes(q))))) h += `<div class="prov-more">nessun modello${freeOnly ? " gratis" : ""} con «${esc(filter)}»</div>`;
     h += `<button class="dd-item prov-manage" data-manage="1"><span>Gestisci provider API…</span><small>aggiungi OpenRouter, Google AI Studio, DeepSeek, Groq…</small></button>`;
     return h;
   }
@@ -126,6 +138,13 @@
       renderPop();
     }));
     pop.querySelector("[data-manage]")?.addEventListener("click", () => { closePop(); openSheet(); });
+    el("provFreeOnly")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      freeOnly = !freeOnly;
+      localStorage.setItem("provFreeOnly", freeOnly ? "1" : "0");
+      if (typeof SoundFX !== "undefined") SoundFX.click();
+      renderPop();
+    });
     const f = el("provFilter");
     f?.addEventListener("input", () => { filter = f.value; const pos = f.selectionStart; renderPop(); const g = el("provFilter"); g?.focus(); g?.setSelectionRange(pos, pos); });
   }

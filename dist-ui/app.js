@@ -2336,6 +2336,14 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
     const wrap = document.createElement("div");
     wrap.className = "work-timeline" + (working ? " live" : "");
     if (!msg.openThinks) msg.openThinks = {};
+    if (!msg.openSteps) msg.openSteps = {};
+    // the chat is redrawn at every token while the agent works (and the redraw only patches what changed,
+    // copying the "open" attribute too): what the user opened is kept in the message and drawn open again.
+    // Taps are caught once on the chat list (see wireChatFolds), since patched nodes lose their listeners.
+    const keepOpen = (det, key, def = false) => {
+      det.open = key in msg.openSteps ? msg.openSteps[key] : def;
+      det.dataset.openKey = key;
+    };
     // what is drawn: no prompt-reading steps; while working only the latest thought and the last 4 steps
     const stepOf = (item) => item.t === "step" ? steps.find((x) => x.id === item.id) : null;
     let shown = tl.map((item, i) => ({ item, i })).filter(({ item }) => {
@@ -2348,11 +2356,14 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
       const lastThink = shown.map((x) => x.item.t).lastIndexOf("think");
       shown = shown.filter((x, k) => x.item.t !== "think" || k === lastThink);
       const stepIdx = shown.map((x, k) => (x.item.t === "step" && stepOf(x.item).kind !== "approval" ? k : -1)).filter((k) => k >= 0);
-      const hide = new Set(stepIdx.slice(0, Math.max(0, stepIdx.length - 4)));
-      if (hide.size) {
-        const more = document.createElement("div");
+      const hidden = stepIdx.slice(0, Math.max(0, stepIdx.length - 4)).length;
+      const hide = new Set(msg.showAllSteps ? [] : stepIdx.slice(0, Math.max(0, stepIdx.length - 4)));
+      if (hidden) {
+        const more = document.createElement("button");
+        more.type = "button";
         more.className = "work-more";
-        more.textContent = hide.size === 1 ? "1 passo precedente" : `${hide.size} passi precedenti`;
+        more.textContent = msg.showAllSteps ? "Mostra solo gli ultimi passi" : (hidden === 1 ? "1 passo precedente · mostra" : `${hidden} passi precedenti · mostra`);
+        more.dataset.action = "more-steps";
         wrap.appendChild(more);
       }
       shown = shown.filter((_, k) => !hide.has(k));
@@ -2378,6 +2389,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
       const list = names.length > 4 ? names.slice(0, 4).join(" · ") + ` · +${names.length - 4}` : names.join(" · ");
       det.innerHTML = `<summary>${icon}<span>${escapeHtml(GROUP[g.kind][0].replace("{0}", sts.length))}</span><span class="tool-group-names">${escapeHtml(list)}</span></summary>` +
         `<div class="tool-group-body">${sts.map((st) => `<div class="tool-group-item">${escapeHtml(st.label)}</div>`).join("")}</div>`;
+      keepOpen(det, "g:" + g.items[0].item.id);
       flat.push({ node: det });
     }
     flat.forEach(({ item, i, node }) => {
@@ -2387,15 +2399,13 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
         const det = document.createElement("details");
         const live = working && isLast && !msg.content;
         det.className = "think-block" + (live ? " live" : "");
-        det.open = !!msg.openThinks[i];
+        keepOpen(det, "t:" + i, !!msg.openThinks[i]);
         const first = (item.text || "").trim().split("\n").find((x) => x.trim()) || "";
         det.innerHTML = `<summary><span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span><span class="think-preview">${escapeHtml(first.slice(0, 110))}</span><span class="activity-chev">›</span></summary>`;
         const body = document.createElement("div");
         body.className = "thinking-body";
         body.textContent = item.text;
         det.appendChild(body);
-        det.addEventListener("toggle", () => { if (det.dataset.built) msg.openThinks[i] = det.open; });
-        requestAnimationFrame(() => { det.dataset.built = "1"; });
         wrap.appendChild(det);
       } else if (item.t === "step") {
         const st = steps.find((x) => x.id === item.id);
@@ -2404,7 +2414,8 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
           // the plan is shown once, at its latest state, where it was first written
           const card = document.createElement("div");
           card.className = working ? "todo-card" : "todo-card stopped";
-          card.innerHTML = todoHtml(parseTodo(st));
+          card.innerHTML = todoHtml(parseTodo(st), !!msg.todoOpen);
+          card.classList.toggle("collapsed", !msg.todoOpen);
           wrap.appendChild(card);
           return;
         }
@@ -2435,8 +2446,9 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
           : "";
         row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         if ((st.kind === "write" || st.kind === "edit") && st.done) refreshUndoBtn();
-        if ((st.kind === "image" || st.kind === "video") && st.done) {
-          row.open = true;
+        const isMedia = (st.kind === "image" || st.kind === "video") && st.done;
+        if (detHtml || isMedia) keepOpen(row, "s:" + st.id, isMedia);
+        if (isMedia) {
           row.insertAdjacentHTML("beforeend", galleryThumbsHtml(st.detail));
           fillGalleryThumbs(row);
         }
@@ -2642,6 +2654,39 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
   }
 }
 
+// One listener on the chat list for the folds inside answers (steps, thoughts, to-do, "N passi precedenti"):
+// it survives the patch-only redraws of a streaming answer, where per-node listeners get lost.
+function wireChatFolds() {
+  const list = $("chatMessages");
+  if (!list || list.dataset.folds) return;
+  list.dataset.folds = "1";
+  list.addEventListener("click", (e) => {
+    const host = e.target.closest("[data-msg-id]");
+    const msg = host && chatHistory.find((m) => m.id === host.dataset.msgId);
+    if (!msg) return;
+    const det = e.target.closest("summary")?.parentElement;
+    if (det?.dataset.openKey) {
+      if (!msg.openSteps) msg.openSteps = {};
+      msg.openSteps[det.dataset.openKey] = !det.open; // read before the browser flips it
+      return;
+    }
+    const head = e.target.closest(".todo-card .todo-head");
+    if (head) {
+      const card = head.closest(".todo-card");
+      msg.todoOpen = card.classList.contains("collapsed");
+      card.classList.toggle("collapsed", !msg.todoOpen);
+      head.setAttribute("aria-expanded", String(msg.todoOpen));
+      head.title = msg.todoOpen ? "Comprimi" : "Mostra tutto";
+      try { SoundFX.click(); } catch (_) {}
+      return;
+    }
+    if (e.target.closest('[data-action="more-steps"]')) {
+      msg.showAllSteps = !msg.showAllSteps;
+      if (msg.isStreaming) patchStreamingMessage(msg.id); else renderChat(true);
+    }
+  });
+}
+
 function patchStreamingMessage(msgId) {
   const snap = chatSnap();
   const idx = chatHistory.findIndex((m) => m.id === msgId);
@@ -2726,12 +2771,14 @@ function renderChat(preserveScroll = false) {
   }
 
   container.innerHTML = "";
+  wireChatFolds();
   const activeModel = snap ? modelById(snap.activeModelId) : null;
   const assistantLabel = activeModel?.badgeTag || "AI Assistant";
 
   chatHistory.forEach((msg, idx) => {
     const el = document.createElement("div");
     el.className = `msg ${msg.role}`;
+    if (!msg.id && msg.role === "assistant") msg.id = `old-${idx}-${Date.now().toString(36)}`; // chats saved before ids existed
     if (msg.id) el.dataset.msgId = msg.id;
 
     if (msg.role === "assistant") {
@@ -3345,6 +3392,8 @@ async function init() {
   window.fitChatInput = () => {
     const ta = $("chatInput");
     if (!ta) return;
+    // hidden (app opened on another tab): measuring now would give 0 and squash the box until the next key
+    if (!ta.clientWidth) { ta.style.height = ""; return; }
     ta.style.height = "auto";
     const max = Math.round(window.innerHeight * 0.33);
     ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
@@ -3357,6 +3406,14 @@ async function init() {
     if (ta && desc) Object.defineProperty(ta, "value", { get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); requestAnimationFrame(fitChatInput); }, configurable: true });
   }
   window.addEventListener("resize", () => fitChatInput());
+  // re-measure when the box gets a width: tab shown, window resized, side panels opened
+  if (window.ResizeObserver && $("chatInput")) {
+    let lastW = -1;
+    new ResizeObserver(([e]) => {
+      const w = Math.round(e.contentRect.width);
+      if (w !== lastW) { lastW = w; fitChatInput(); }
+    }).observe($("chatInput"));
+  }
   fitChatInput();
 
   // Navigation

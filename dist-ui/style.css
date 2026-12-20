@@ -2133,10 +2133,6 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .composer-wrap > .goal-bar, .composer-wrap > .todo-pinned, .composer-wrap > .steer-queue { max-width: 800px; margin-left: auto; margin-right: auto; width: 100%; box-sizing: border-box; }
 .slash-menu { max-width: 800px; margin: 0 auto; }
 .todo-pinned { max-height: min(40vh, 230px); }
-.todo-pinned .todo-head { cursor: pointer; user-select: none; }
-.todo-pinned .todo-head::after { content: "▾"; margin-left: 6px; color: var(--muted); }
-.todo-pinned.collapsed .todo-head::after { content: "▸"; }
-.todo-pinned.collapsed .todo-item:not(.in_progress) { display: none; }
 
 .hub-filters { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin:8px 0; font-size:13px; }
 .hub-filters select { margin-left:6px; }
