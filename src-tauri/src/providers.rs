@@ -84,6 +84,24 @@ pub fn chat_target() -> Option<(String, String)> {
     (!base.is_empty() && !model.is_empty()).then(|| (base, model.to_string()))
 }
 
+/// The context window of an API model, in tokens: read from the provider's model list ("ctx", saved by
+/// providers_models), else the size the user typed for that provider ("ctxManual"). None = unknown.
+pub fn ctx_for(url: &str, model: &str) -> Option<u64> {
+    let p = provider_for(url)?;
+    p.pointer(&format!("/ctx/{}", model.replace('~', "~0").replace('/', "~1"))).and_then(|v| v.as_u64()).filter(|&n| n > 0)
+        .or_else(|| p.get("ctxManual").and_then(|v| v.as_u64()).filter(|&n| n > 0))
+}
+
+/// The context window in one entry of a /models list. Every provider names it differently: OpenRouter and
+/// Together "context_length", Groq "context_window", Mistral "max_context_length", vLLM "max_model_len",
+/// Google's own list "inputTokenLimit".
+fn ctx_of_model(m: &Value) -> Option<u64> {
+    ["context_length", "context_window", "max_context_length", "max_model_len", "inputTokenLimit", "max_input_tokens"]
+        .iter().find_map(|k| m.get(*k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))))
+        .or_else(|| m.pointer("/top_provider/context_length").and_then(|v| v.as_u64()))
+        .filter(|&n| n >= 1024)
+}
+
 /// For the UI: everything but the keys (only whether one is set and its last 4 characters).
 fn public_view(e: &Value) -> Value {
     let list: Vec<Value> = e.get("providers").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|mut p| {
@@ -118,8 +136,11 @@ pub async fn providers_put(provider: Value) -> Result<Value, String> {
     let old_key = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("key").and_then(|v| v.as_str())).unwrap_or("").to_string();
     let new_key = provider.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let models: Vec<Value> = provider.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    // the context windows read from the model list stay; the typed one comes from the form (0 = none)
+    let old_ctx = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("ctx").cloned()).unwrap_or(json!({}));
+    let ctx_manual = provider.get("ctxManual").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
     list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(&id));
-    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models }));
+    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "ctxManual": ctx_manual }));
     e["providers"] = json!(list);
     write_entry(e)?;
     Ok(public_view(&entry()))
@@ -167,10 +188,30 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
         return Err(format!("Il provider ha risposto con errore HTTP {code}."));
     }
     let v: Value = resp.json().await.map_err(|e| format!("Risposta non valida: {e}"))?;
-    let mut names: Vec<String> = v.get("data").or_else(|| v.get("models")).and_then(|d| d.as_array()).cloned().unwrap_or_default()
-        .iter().filter_map(|m| m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()))
-        .map(|x| x.strip_prefix("models/").unwrap_or(x).to_string()) // Google AI Studio lists "models/gemini-…"
-        .collect();
+    let entries = v.get("data").or_else(|| v.get("models")).and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let clean = |x: &str| x.strip_prefix("models/").unwrap_or(x).to_string(); // Google AI Studio lists "models/gemini-…"
+    let mut ctx = serde_json::Map::new();
+    let mut names: Vec<String> = Vec::new();
+    for m in &entries {
+        let Some(id) = m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()).map(clean) else { continue };
+        if let Some(n) = ctx_of_model(m) {
+            ctx.insert(id.clone(), json!(n));
+        }
+        names.push(id);
+    }
+    // Google's OpenAI-compatible list has no sizes: its own list (same key) has them as "inputTokenLimit"
+    if base.contains("generativelanguage.googleapis.com") && !key.is_empty() {
+        let native = format!("{}/v1beta/models?pageSize=1000", base.split("/v1beta").next().unwrap_or(&base));
+        if let Ok(r) = http.get(native).header("x-goog-api-key", &key).send().await {
+            if let Ok(g) = r.json::<Value>().await {
+                for m in g.get("models").and_then(|d| d.as_array()).cloned().unwrap_or_default() {
+                    if let (Some(id), Some(n)) = (m.get("name").and_then(|x| x.as_str()).map(clean), ctx_of_model(&m)) {
+                        ctx.insert(id, json!(n));
+                    }
+                }
+            }
+        }
+    }
     names.sort();
     names.dedup();
     // remember them, so the model list is there on the other devices too
@@ -179,6 +220,7 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
     for q in list.iter_mut() {
         if q.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
             q["models"] = json!(names);
+            q["ctx"] = Value::Object(ctx.clone());
         }
     }
     e["providers"] = json!(list);
@@ -198,5 +240,14 @@ mod tests {
         assert_eq!(normalize_base("https://api.groq.com/openai/v1"), "https://api.groq.com/openai");
         assert_eq!(normalize_base("https://api.deepseek.com"), "https://api.deepseek.com");
         assert_eq!(normalize_base("https://x.dev/v1/chat/completions"), "https://x.dev");
+    }
+    #[test]
+    fn model_context_windows_are_read() {
+        assert_eq!(ctx_of_model(&json!({"id": "a", "context_length": 262144})), Some(262144));
+        assert_eq!(ctx_of_model(&json!({"id": "a", "top_provider": {"context_length": 131072}})), Some(131072));
+        assert_eq!(ctx_of_model(&json!({"id": "a", "context_window": 32768})), Some(32768));
+        assert_eq!(ctx_of_model(&json!({"name": "models/gemini-3-pro", "inputTokenLimit": 1048576})), Some(1048576));
+        assert_eq!(ctx_of_model(&json!({"id": "a", "max_context_length": "128000"})), Some(128000));
+        assert_eq!(ctx_of_model(&json!({"id": "a"})), None);
     }
 }

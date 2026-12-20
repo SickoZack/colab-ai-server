@@ -779,6 +779,7 @@ function updateSoundButton() {
 
 function fmtTok(n) {
   if (!n || n <= 0) return "0";
+  if (n >= 1e6) return `${+(n / 1e6).toFixed(2)}M`; // 1048576 → "1.05M", 2000000 → "2M"
   if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
   return String(Math.round(n));
 }
@@ -829,6 +830,15 @@ function chatSnap() {
   return snap;
 }
 
+// The context window of the chat model: the API model's (from its provider's list, or typed by the user),
+// else the one llama.cpp reports for the GPU model. `known` false = an estimate (shown with "~").
+function chatCtxInfo() {
+  const at = window.apiTarget;
+  if (at) return at.ctx > 0 ? { max: at.ctx, known: true } : { max: 131072, known: false };
+  const s = chatSnap();
+  return s?.activeCtx > 0 ? { max: s.activeCtx, known: true } : { max: 131072, known: false };
+}
+
 function updateContextMeter(hintText = null) {
   const snap = chatSnap();
   const lbl = $("ctxLabel");
@@ -841,8 +851,9 @@ function updateContextMeter(hintText = null) {
     ? 0
     : estimateHistoryTokens();
   const used = Math.max(est, chatHistory.length > 0 ? lastRealContextTokens : 0);
-  const maxCtx = snap?.activeCtx && snap.activeCtx > 0 ? snap.activeCtx : 131072;
-  const maxStr = snap?.activeCtx && snap.activeCtx > 0 ? fmtTok(maxCtx) : `~${fmtTok(maxCtx)}`;
+  const ci = chatCtxInfo();
+  const maxCtx = ci.max;
+  const maxStr = ci.known ? fmtTok(maxCtx) : `~${fmtTok(maxCtx)}`;
   const pct = Math.min(100, Math.round((used / maxCtx) * 100));
 
   lbl.textContent = `${fmtTok(used)} / ${maxStr} token usati (${pct}%)`;
@@ -888,8 +899,7 @@ function updateContextMeter(hintText = null) {
 }
 
 function contextPct() {
-  const snap = chatSnap();
-  const maxCtx = snap?.activeCtx && snap.activeCtx > 0 ? snap.activeCtx : 131072;
+  const maxCtx = chatCtxInfo().max;
   const used = Math.max(estimateHistoryTokens(), chatHistory.length > 0 ? lastRealContextTokens : 0);
   return (used / maxCtx) * 100;
 }
@@ -919,15 +929,22 @@ async function compactChat(auto = false) {
     const toCompact = keepTail > 0 ? chatHistory.slice(0, -keepTail) : chatHistory.slice();
     const tail = keepTail > 0 ? chatHistory.slice(-keepTail) : [];
 
-    const transcript = toCompact
+    // the last summary is updated, not summarised again; the user's messages are kept word for word by the
+    // app; a long transcript is read in chunks on the Rust side (nothing is cut here)
+    const previous = toCompact.filter((m) => m.role === "compacted").map((m) => m.content || "").pop() || "";
+    const lastCmp = toCompact.map((m) => m.role).lastIndexOf("compacted");
+    const fresh = toCompact.slice(lastCmp + 1);
+    const userMessages = fresh.filter((m) => m.role === "user" && (m.content || "").trim()).map((m) => m.content.trim());
+    const transcript = fresh
+      .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => {
-        const who = m.role === "user" ? "Utente" : m.role === "compacted" ? "Riassunto precedente" : "Assistente";
-        return `${who}:\n${m.content || ""}`;
+        const who = m.role === "user" ? "Utente" : "Assistente";
+        const files = (m.files || []).map((f) => f.name || f.path).filter(Boolean);
+        return `[${who}]${files.length ? ` (allegati: ${files.join(", ")})` : ""}\n${m.content || ""}`;
       })
-      .join("\n\n---\n\n")
-      .slice(0, 60000);
+      .join("\n\n");
 
-    const summary = await invoke("compact_chat_context", { transcript });
+    const summary = await invoke("compact_chat_context", { transcript, previous, userMessages });
     chatHistory = [
       {
         id: `cmp-${Date.now()}`,
@@ -1400,7 +1417,7 @@ function attachmentTokens(a) {
 // Tokens an attachment may still use: at most ~45% of the model context for all attachments together,
 // and always leaving room for the conversation and the answer. Bigger GPUs (bigger context) read more pages.
 function attachmentBudgetLeft(self) {
-  const maxCtx = snap?.activeCtx > 0 ? snap.activeCtx : 131072;
+  const maxCtx = chatCtxInfo().max;
   const others = pendingAttachments.filter((a) => a !== self).reduce((t, a) => t + attachmentTokens(a), 0);
   const mine = attachmentTokens(self);
   const historyAndDraft = estimateHistoryTokens() - others - mine;
@@ -2469,6 +2486,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
     el.appendChild(wrap);
   }
   if (typeof renderPinnedTodo === "function") renderPinnedTodo();
+  if (msg.isStreaming) window.noteBrowserSteps?.(msg); // the globe shows when the agent is browsing
   // live status while nothing is being written yet
   if (working && !msg.content) {
     const last = tl[tl.length - 1];
@@ -2490,7 +2508,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
   const mdDiv = document.createElement("div");
   mdDiv.className = "md-body";
   if (msg.content) {
-    renderMarkdownInto(mdDiv, msg.content);
+    renderMarkdownInto(mdDiv, shownContent(msg));
     linkCitations(mdDiv, msg.sources || []);
   }
   if (msg.isStreaming && msg.content) {
@@ -2668,6 +2686,7 @@ function wireChatFolds() {
     if (det?.dataset.openKey) {
       if (!msg.openSteps) msg.openSteps = {};
       msg.openSteps[det.dataset.openKey] = !det.open; // read before the browser flips it
+      if (!det.open && msg.isStreaming) requestAnimationFrame(() => followThinking(det));
       return;
     }
     const head = e.target.closest(".todo-card .todo-head");
@@ -2684,6 +2703,43 @@ function wireChatFolds() {
       msg.showAllSteps = !msg.showAllSteps;
       if (msg.isStreaming) patchStreamingMessage(msg.id); else renderChat(true);
     }
+  });
+}
+
+// Open thought boxes follow the text as it streams, like the chat itself. Touching, scrolling or clicking
+// inside one pauses it so it can be read; it starts following again a few seconds after the last touch
+// (or at once when scrolled back to the end). State lives in a WeakMap: the patch-only redraw keeps the
+// same box element but rewrites its attributes.
+const THINK_RESUME_MS = 4000;
+const thinkPause = new WeakMap(); // box -> { until, holding }
+function wireThinkFollow() {
+  const list = $("chatMessages");
+  if (!list || list.dataset.thinkFollow) return;
+  list.dataset.thinkFollow = "1";
+  const boxOf = (e) => e.target.closest?.(".think-block .thinking-body");
+  const pause = (box, holding) => {
+    const p = thinkPause.get(box) || {};
+    p.until = Date.now() + THINK_RESUME_MS;
+    if (holding !== undefined) p.holding = holding;
+    thinkPause.set(box, p);
+  };
+  for (const ev of ["wheel", "pointerdown", "keydown"]) list.addEventListener(ev, (e) => { const b = boxOf(e); if (b) pause(b); }, { passive: true });
+  list.addEventListener("touchstart", (e) => { const b = boxOf(e); if (b) pause(b, true); }, { passive: true });
+  list.addEventListener("touchmove", (e) => { const b = boxOf(e); if (b) pause(b, true); }, { passive: true });
+  for (const ev of ["touchend", "touchcancel"]) list.addEventListener(ev, (e) => { const b = boxOf(e); if (b) pause(b, false); }, { passive: true });
+  // scrolled by hand back to the end: follow again right away
+  list.addEventListener("scroll", (e) => {
+    const b = e.target.closest?.(".think-block .thinking-body");
+    const p = b && thinkPause.get(b);
+    if (p && !p.holding && b.scrollHeight - b.scrollTop - b.clientHeight < 6) p.until = 0;
+  }, { capture: true, passive: true });
+}
+function followThinking(el) {
+  const now = Date.now();
+  el.querySelectorAll(".think-block[open] .thinking-body").forEach((b) => {
+    const p = thinkPause.get(b);
+    if (p && (p.holding || p.until > now)) return;
+    if (b.scrollHeight > b.clientHeight) b.scrollTop = b.scrollHeight;
   });
 }
 
@@ -2708,6 +2764,8 @@ function patchStreamingMessage(msgId) {
   const fresh = el.cloneNode(false);
   buildAssistantInner(fresh, msg, idx, assistantLabel, prevThinkingState, el);
   morphChildren(el, fresh);
+  wireThinkFollow();
+  followThinking(el);
   chatStickToBottom(scroller);
   updateJumpButton();
   updateContextMeter();
@@ -2718,6 +2776,39 @@ function patchStreamingMessage(msgId) {
 let lastStreamPatch = 0;
 let lastPatchCost = 0;
 let streamTimer = null;
+// Smooth writing: the model sends text in bursts (several words per packet, uneven gaps); the chat shows it
+// letter by letter at the screen's frame rate (60/120/144 Hz) catching up with a short delay, so it flows
+// instead of jumping. Off in the Settings ("Testo fluido"); "Frequenza fissa" draws at most 60 times a second.
+const SMOOTH_CATCHUP_MS = 160;
+let smoothRaf = null, smoothLast = 0;
+const smoothOn = () => localStorage.getItem("smoothText") !== "0";
+function shownContent(msg) {
+  const c = msg.content || "";
+  if (!msg.isStreaming || msg._shown == null || msg._shown >= c.length || !smoothOn()) return c;
+  let n = msg._shown;
+  const code = c.charCodeAt(n - 1);
+  if (code >= 0xd800 && code <= 0xdbff) n++; // never split an emoji
+  return c.slice(0, n);
+}
+function smoothText(msg) {
+  if (!smoothOn()) { msg._shown = null; return; }
+  if (smoothRaf != null) return;
+  const tick = (now) => {
+    smoothRaf = null;
+    const fixed = localStorage.getItem("refreshMode") === "60";
+    if (fixed && now - smoothLast < 15.5) { smoothRaf = requestAnimationFrame(tick); return; }
+    const dt = smoothLast ? Math.min(100, now - smoothLast) : 16.7;
+    smoothLast = now;
+    const m = chatHistory.find((x) => x.isStreaming && x._shown != null && x._shown < (x.content || "").length);
+    if (!m) { smoothLast = 0; return; }
+    const backlog = m.content.length - m._shown;
+    m._shown += Math.max(1, Math.ceil(backlog * dt / SMOOTH_CATCHUP_MS));
+    if (m.id) scheduleStreamingRender(m.id);
+    smoothRaf = requestAnimationFrame(tick);
+  };
+  smoothRaf = requestAnimationFrame(tick);
+}
+
 function scheduleStreamingRender(msgId) {
   pendingStreamMsgId = msgId;
   if (streamRafId != null || streamTimer != null) return;
@@ -3292,8 +3383,11 @@ async function init() {
     if (d.replaceContent != null) {
       if (d.keepAsNote && (msg.content || "").trim()) tl.push({ t: "note", text: msg.content });
       msg.content = d.replaceContent;
+      msg._shown = Math.min(msg._shown ?? 0, msg.content.length);
     } else if (d.contentDelta) {
+      if (msg._shown == null) msg._shown = (msg.content || "").length;
       msg.content += d.contentDelta;
+      smoothText(msg);
     }
     // time spent working before the answer started (shown as "Ha lavorato per X s")
     if (msg.workMs == null && msg.startedAt && (msg.content || d.done)) msg.workMs = Date.now() - msg.startedAt;
@@ -3308,6 +3402,7 @@ async function init() {
     if (d.done) {
       cancelPendingStreamFrame();
       msg.isStreaming = false;
+      msg._shown = null; // the whole answer at once
       // nothing keeps spinning once the answer is over (stopped, failed or finished)
       for (const st of msg.toolSteps || []) if (!st.done && st.kind !== "approval") st.done = true;
       if (!d.error && !(msg.content || "").trim() && !(msg.timeline || []).some((x) => x.t === "note")) msg.statusNote = "Fermata prima della risposta: premi Rigenera per riprovare.";

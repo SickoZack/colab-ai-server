@@ -17,6 +17,7 @@ pub mod tailscale;
 pub mod storage;
 pub mod providers;
 pub mod adblock;
+pub mod compact;
 
 use crate::auth::ColabAuth;
 use crate::catalog::{
@@ -2611,6 +2612,8 @@ async fn get_chat_stream_state(
 #[tauri::command]
 async fn compact_chat_context(
     transcript: String,
+    previous: Option<String>,
+    user_messages: Option<Vec<String>>,
     ctrl_state: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
     let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
@@ -2618,7 +2621,7 @@ async fn compact_chat_context(
     };
     ctrl_state
         .chat
-        .compact_conversation(&url, &alias, &transcript)
+        .compact_conversation(&url, &alias, previous.as_deref().unwrap_or(""), &transcript, &user_messages.unwrap_or_default())
         .await
 }
 

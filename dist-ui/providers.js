@@ -20,7 +20,10 @@
     const [pid, ...rest] = String(data.target || "").split("|");
     const model = rest.join("|");
     const p = data.providers.find((x) => x.id === pid);
-    window.apiTarget = p && model ? { pid, model, provider: p.name } : null;
+    // context window: from the provider's model list, else the size typed for the provider, else unknown (0)
+    const ctx = p && model ? (+(p.ctx || {})[model] || +p.ctxManual || 0) : 0;
+    window.apiTarget = p && model ? { pid, model, provider: p.name, ctx, ctxFromList: !!+(p.ctx || {})[model] } : null;
+    if (typeof updateContextMeter === "function") updateContextMeter();
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
     else if (typeof updateSendButton === "function") updateSendButton();
   }
@@ -61,6 +64,7 @@
     const n = id.includes("/") ? id.split("/").slice(1).join("/") : id;
     return n.replace(/:free$/i, "");
   }
+  const fmtCtx = (n) => n >= 1e6 ? `${+(n / 1e6).toFixed(n >= 1048576 && n % 1048576 === 0 ? 0 : 1)}M` : `${Math.round(n / 1000)}k`;
   const openProv = JSON.parse(localStorage.getItem("provOpen") || "{}");
   // free models (OpenRouter marks them ":free") can be listed on their own and come first in each group
   const isFree = (m) => /:free$/i.test(m);
@@ -110,7 +114,8 @@
             for (const m of list.slice(0, q ? 60 : 25)) {
               const t = `${p.id}|${m}`;
               const free = isFree(m);
-              h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}</span></button>`;
+              const mctx = +(p.ctx || {})[m] || 0;
+              h += `<button class="dd-item${data.target === t ? " selected" : ""}" data-target="${esc(t)}" title="${esc(m)}"><span>${esc(shortName(m))}${free ? ` <i class="prov-free">gratis</i>` : ""}${mctx ? ` <i class="prov-ctx">${fmtCtx(mctx)}</i>` : ""}</span></button>`;
               shown++;
             }
             if (list.length > (q ? 60 : 25)) h += `<div class="prov-more">altri ${list.length - (q ? 60 : 25)} di ${esc(k)}: cercali per nome</div>`;
@@ -180,6 +185,7 @@
     try {
       await invoke("providers_models", { id });
       data = await invoke("providers_get");
+      setTarget(); // the chosen model may now have its context window
       if (typeof scheduleSync === "function") scheduleSync(1500);
     } catch (e) { notify(errText(e)); return; }
     if (reopen && popOpen) renderPop();
@@ -215,6 +221,11 @@
     el("provName").value = p?.name || "";
     el("provBase").value = p?.base || "";
     el("provKey").value = "";
+    el("provCtx").value = p?.ctxManual ? String(p.ctxManual) : "";
+    const known = p ? Object.keys(p.ctx || {}).length : 0;
+    el("provCtxHint").textContent = known
+      ? `Il provider indica la finestra di ${known} modelli: questa vale solo per gli altri.`
+      : "Il provider non indica la finestra dei modelli: se la conosci scrivila qui (es. 128000), così la pillola del contesto e la compattazione automatica la usano.";
     el("provKey").placeholder = p?.hasKey ? `lascia vuoto per tenere ••••${p.keyEnd}` : "incolla qui la chiave API";
     el("provFormTitle").textContent = p ? `Modifica ${p.name}` : "Nuovo provider";
     el("provName").focus();
@@ -233,10 +244,13 @@
     el("provSheet").hidden = false;
   }
   async function saveForm() {
-    const provider = { id: editing || "", name: el("provName").value.trim(), base: el("provBase").value.trim(), key: el("provKey").value.trim() };
+    const ctxTxt = el("provCtx").value.trim().toLowerCase().replace(/[\s.,_]/g, "");
+    const ctxManual = /^\d+k$/.test(ctxTxt) ? +ctxTxt.slice(0, -1) * 1000 : /^\d+m$/.test(ctxTxt) ? +ctxTxt.slice(0, -1) * 1000000 : (+ctxTxt || 0);
+    const provider = { id: editing || "", name: el("provName").value.trim(), base: el("provBase").value.trim(), key: el("provKey").value.trim(), ctxManual };
     const old = data.providers.find((x) => x.id === editing);
     if (old) provider.models = old.models || [];
     try { data = await invoke("providers_put", { provider }); } catch (e) { notify(errText(e)); return; }
+    setTarget();
     el("provKey").value = "";
     el("provForm").hidden = true;
     if (typeof scheduleSync === "function") scheduleSync(800);
@@ -261,6 +275,8 @@
             <label class="prov-field"><span>Nome</span><input id="provName" placeholder="es. OpenRouter"></label>
             <label class="prov-field"><span>Indirizzo</span><input id="provBase" placeholder="https://…/v1" inputmode="url" autocapitalize="off" spellcheck="false"></label>
             <label class="prov-field"><span>Chiave API</span><input id="provKey" type="password" autocomplete="off" spellcheck="false"></label>
+            <label class="prov-field"><span>Contesto (token)</span><input id="provCtx" inputmode="numeric" placeholder="automatico (es. 128000 o 128k)" autocomplete="off" spellcheck="false"></label>
+            <div class="prov-hint" id="provCtxHint"></div>
             <div class="prov-actions"><button class="btn-mini" id="provCancel">Annulla</button><button class="btn primary" id="provSave">Salva e carica i modelli</button></div>
           </div>
           <div class="prov-note">Le chiavi restano nell'app e nel tuo Google Drive (per averle anche sugli altri dispositivi): non vengono mai mostrate. I messaggi della chat vanno al provider che scegli.</div>
@@ -284,7 +300,7 @@
     load();
     setInterval(load, 60000); // changes synced from the other devices
   }
-  window.Providers = { load, openSheet };
+  window.Providers = { load, openSheet, count: () => data.providers.length };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

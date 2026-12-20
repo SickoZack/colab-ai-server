@@ -27,7 +27,6 @@ import java.io.File
 import android.annotation.SuppressLint
 import android.view.Gravity
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -97,20 +96,72 @@ class MainActivity : TauriActivity() {
       },
     )
     ViewCompat.requestApplyInsets(root)
+    preferHighRefresh()
   }
+
+  override fun onResume() {
+    super.onResume()
+    preferHighRefresh() // the display may have changed (external screen, power saving turned off)
+  }
+
+  private fun preferHighRefresh() = applyRefreshMode(this)
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    // the page's viewport tag is followed (interface size in the Settings scales the page like a browser zoom);
+    // with the default tag ("width=device-width, scale 1") nothing changes
+    webView.settings.useWideViewPort = true
+    webView.settings.loadWithOverviewMode = false
     webView.addJavascriptInterface(FileBridge(this), "AndroidFileBridge")
     webView.addJavascriptInterface(PowerBridge(this), "AndroidPowerBridge")
-    webView.addJavascriptInterface(AgentBrowserBridge(this, webView), "AndroidAgentBrowser")
+    val browser = AgentBrowserBridge(this, webView)
+    webView.addJavascriptInterface(browser, "AndroidAgentBrowser")
+    // Back while the agent's browser is in front: hide it (it keeps working behind the app)
+    onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        if (browser.hideIfShown()) return
+        isEnabled = false
+        onBackPressedDispatcher.onBackPressed()
+        isEnabled = true
+      }
+    })
   }
+}
+
+/**
+ * Refresh rate of the app window. "auto" (default): the display's fastest mode at the current resolution,
+ * so the app follows the phone (90/120/144 Hz) instead of staying at 60 Hz. "60": the mode closest to 60 Hz
+ * (saves battery). Battery saver or the system can still lower it; on a 60 Hz phone nothing changes.
+ * The choice is kept in the app's preferences (Settings → Fluidità).
+ */
+fun applyRefreshMode(activity: Activity) {
+  try {
+    val mode = activity.getSharedPreferences("daemon", Context.MODE_PRIVATE).getString("refreshMode", "auto") ?: "auto"
+    val d = if (Build.VERSION.SDK_INT >= 30) activity.display else @Suppress("DEPRECATION") activity.windowManager.defaultDisplay
+    d ?: return
+    val cur = d.mode
+    val same = d.supportedModes.filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+    val pick = if (mode == "60") same.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) } else same.maxByOrNull { it.refreshRate }
+    pick ?: return
+    val lp = activity.window.attributes
+    if (lp.preferredDisplayModeId != pick.modeId) {
+      lp.preferredDisplayModeId = pick.modeId
+      activity.window.attributes = lp
+    }
+  } catch (_: Exception) {}
 }
 
 /** Lets the web UI keep the app alive (foreground service + locks) while work is in progress. */
 class PowerBridge(private val activity: Activity) {
   private var busy = false
   private var askedNotif = false
+
+  /** "auto" = follow the screen's highest refresh rate, "60" = fixed 60 Hz. */
+  @JavascriptInterface
+  fun setRefreshMode(mode: String) {
+    activity.getSharedPreferences("daemon", Context.MODE_PRIVATE).edit().putString("refreshMode", if (mode == "60") "60" else "auto").apply()
+    activity.runOnUiThread { applyRefreshMode(activity) }
+  }
 
   @JavascriptInterface
   fun setBusy(isBusy: Boolean, label: String): String {
@@ -339,6 +390,54 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   private var panel: LinearLayout? = null
   private var web: WebView? = null
   private var titleView: TextView? = null
+  private var hostView: TextView? = null
+  private var dotView: View? = null
+  private var headView: LinearLayout? = null
+  private var hideBtn: TextView? = null
+  private var cardView: FrameLayout? = null
+  // the browser is on screen only when the user asks (globe button); the agent works on it while it is
+  // hidden: then it stays full size *behind* the app (screenshots and touches need a laid-out page)
+  @Volatile private var userShown = false
+  @Volatile private var busy = false
+  @Volatile private var dark = true
+
+  private fun dp(n: Int): Int = (n * dens()).toInt()
+  private fun col(hex: String) = Color.parseColor(hex)
+  private fun round(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+
+  /** Colours of the app theme (Blockit style): canvas, tiles, selected, orange, text, muted. */
+  private fun applyTheme() {
+    val canvas = col(if (dark) "#1d1a19" else "#e9e9e9")
+    val tile = col(if (dark) "#2b2726" else "#ffffff")
+    val sel = col(if (dark) "#bfb3af" else "#4a4545")
+    val onSel = col(if (dark) "#1d1a19" else "#ffffff")
+    val text = col(if (dark) "#f3ece8" else "#1d1a19")
+    val muted = col(if (dark) "#a39893" else "#7a7372")
+    val orange = col(if (dark) "#f2a48c" else "#f4511e")
+    panel?.setBackgroundColor(canvas)
+    headView?.background = round(tile, 18)
+    cardView?.background = round(tile, 18)
+    titleView?.setTextColor(text)
+    hostView?.setTextColor(muted)
+    hideBtn?.background = round(sel, 12)
+    hideBtn?.setTextColor(onSel)
+    dotView?.background = android.graphics.drawable.GradientDrawable().apply {
+      shape = android.graphics.drawable.GradientDrawable.OVAL
+      setColor(if (busy) orange else muted)
+    }
+    hostView?.text = (if (busy) "L'agente sta navigando · " else "In pausa · ") + (web?.url?.let { android.net.Uri.parse(it).host } ?: "")
+  }
+
+  /** Front (user wants to see it) or behind the app (hidden, still usable by the agent). */
+  private fun applyMode() {
+    val p = panel ?: return
+    p.visibility = View.VISIBLE
+    p.z = if (userShown) 10f else -10f
+    p.importantForAccessibility = if (userShown) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    p.isClickable = userShown
+    val js = "window.__abShown && window.__abShown(" + userShown + ")"
+    appView.evaluateJavascript(js, null)
+  }
 
   private fun reply(req: Long, ok: Boolean, data: String) {
     val js = "window.__abDone && window.__abDone(" + req + "," + ok + "," + JSONObject.quote(data) + ")"
@@ -351,33 +450,55 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
     val root = activity.findViewById<FrameLayout>(android.R.id.content)
     val box = LinearLayout(activity).apply {
       orientation = LinearLayout.VERTICAL
-      setBackgroundColor(Color.parseColor("#1d1914"))
-      isClickable = true
+      setPadding(dp(10), dp(8), dp(10), dp(10))
     }
+    // header tile: status dot · page title / "sta navigando" + site · Nascondi
     val bar = LinearLayout(activity).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      setPadding(24, 8, 8, 8)
+      setPadding(dp(14), dp(8), dp(8), dp(8))
     }
+    val dot = View(activity)
+    bar.addView(dot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(11) })
+    val texts = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     val t = TextView(activity).apply {
-      setTextColor(Color.parseColor("#f4eee5"))
-      textSize = 13f
+      textSize = 14f
       maxLines = 1
+      ellipsize = android.text.TextUtils.TruncateAt.END
+      typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
       text = "Browser dell'agente"
     }
-    bar.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-    val close = Button(activity).apply {
+    val host = TextView(activity).apply {
+      textSize = 11.5f
+      maxLines = 1
+      ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+    texts.addView(t)
+    texts.addView(host)
+    bar.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    val close = TextView(activity).apply {
       text = "Nascondi"
-      setOnClickListener { box.visibility = View.GONE }
+      textSize = 13f
+      typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+      gravity = Gravity.CENTER
+      setPadding(dp(16), dp(9), dp(16), dp(9))
+      isClickable = true
+      isFocusable = true
+      setOnClickListener { userShown = false; applyMode() }
     }
     bar.addView(close)
+    // the page sits in a rounded tile like the rest of the app
+    val card = FrameLayout(activity).apply {
+      clipToOutline = true
+      outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+    }
     val w = WebView(activity)
     w.settings.javaScriptEnabled = true
     w.settings.domStorageEnabled = true
     w.settings.allowFileAccess = true
     w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     w.webViewClient = object : WebViewClient() {
-      override fun onPageFinished(view: WebView?, url: String?) { t.text = view?.title ?: url ?: "" }
+      override fun onPageFinished(view: WebView?, url: String?) { t.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }
       override fun shouldInterceptRequest(view: WebView?, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
         if (request != null && isBlocked(request.url?.host)) {
           return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
@@ -403,12 +524,20 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
         dls.add(JSONObject().put("id", -1L).put("url", url).put("path", "").put("error", e.message ?: "errore"))
       }
     }
+    card.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     box.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-    box.addView(w, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+    box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
     root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     panel = box
     web = w
     titleView = t
+    hostView = host
+    dotView = dot
+    headView = bar
+    hideBtn = close
+    cardView = card
+    applyTheme()
+    applyMode()
     return w
   }
 
@@ -417,7 +546,7 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
     activity.runOnUiThread {
       try {
         val w = ensure()
-        panel?.visibility = View.VISIBLE
+        applyMode() // never brought to the front by the agent: only the user's globe button shows it
         w.loadUrl(url)
         reply(req, true, "ok")
       } catch (e: Exception) {
@@ -449,7 +578,7 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   private fun visibleWeb(req: Long): WebView? {
     val w = web
     if (w == null) { reply(req, false, "Il browser non è aperto: usa prima browser_open."); return null }
-    if (panel?.visibility != View.VISIBLE) panel?.visibility = View.VISIBLE
+    if (panel?.visibility != View.VISIBLE) applyMode() // laid out (behind the app when hidden), not shown
     if (w.width < 10 || w.height < 10) { reply(req, false, "Il browser non è visibile"); return null }
     return w
   }
@@ -629,8 +758,31 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   @JavascriptInterface
   fun show(visible: Boolean) {
     activity.runOnUiThread {
+      userShown = visible
       if (visible) ensure()
-      panel?.visibility = if (visible) View.VISIBLE else View.GONE
+      applyMode()
     }
+  }
+
+  /** The app tells whether the agent is browsing now (orange dot) or the browser is idle. */
+  @JavascriptInterface
+  fun setBusy(isBusy: Boolean) {
+    busy = isBusy
+    activity.runOnUiThread { applyTheme() }
+  }
+
+  /** Light or dark theme of the app. */
+  @JavascriptInterface
+  fun setTheme(isDark: Boolean) {
+    dark = isDark
+    activity.runOnUiThread { applyTheme() }
+  }
+
+  /** Back button while the browser is in front: hide it (true = handled). */
+  fun hideIfShown(): Boolean {
+    if (!userShown || panel == null) return false
+    userShown = false
+    applyMode()
+    return true
   }
 }

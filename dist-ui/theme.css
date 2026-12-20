@@ -761,3 +761,62 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .prov-free-chip.selected { background: var(--selected); color: var(--on-selected); }
 .prov-free-chip:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
 .prov-group .prov-free { font-size: 9px; padding: 0 5px; letter-spacing: .04em; }
+.prov-ctx { font-style: normal; font-size: 10px; font-weight: 600; color: var(--muted); margin-left: 6px; letter-spacing: .02em; }
+.dd-item.selected .prov-ctx { color: var(--on-selected); opacity: .75; }
+.prov-hint { font-size: 11.5px; color: var(--muted); margin: -2px 2px 4px; line-height: 1.4; }
+
+/* Globe button: tells whether the agent is browsing, even with the browser hidden */
+#btnBrowser { position: relative; }
+#btnBrowser::after { content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--muted); box-shadow: 0 0 0 2px var(--surface); opacity: 0; transform: scale(.4); transition: opacity .2s, transform .2s, background .2s; }
+#btnBrowser.br-idle::after { opacity: 1; transform: scale(1); }
+#btnBrowser.br-live::after { opacity: 1; transform: scale(1); background: var(--orange); animation: brPulse 1.4s ease-in-out infinite; }
+#btnBrowser.br-live { color: var(--orange); }
+#btnBrowser.br-live .ic { animation: brSpin 6s linear infinite; }
+#btnBrowser.br-shown { background: var(--selected) !important; color: var(--on-selected) !important; }
+@keyframes brPulse { 0%, 100% { box-shadow: 0 0 0 2px var(--surface), 0 0 0 0 color-mix(in srgb, var(--orange) 60%, transparent); }
+  50% { box-shadow: 0 0 0 2px var(--surface), 0 0 0 5px color-mix(in srgb, var(--orange) 0%, transparent); } }
+@keyframes brSpin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #btnBrowser.br-live::after, #btnBrowser.br-live .ic { animation: none; } }
+
+
+/* ---------- Settings page ---------- */
+.set-sheet { position: fixed; inset: 0; z-index: 900; display: flex; justify-content: flex-end; background: color-mix(in srgb, #000 38%, transparent); opacity: 0; transition: opacity .18s ease; }
+.set-sheet.open { opacity: 1; }
+.set-sheet[hidden] { display: none; }
+.set-panel { width: min(520px, 100%); height: 100%; background: var(--bg); display: flex; flex-direction: column; transform: translateX(24px); transition: transform .2s ease; box-shadow: -8px 0 30px rgba(0,0,0,.18); }
+.set-sheet.open .set-panel { transform: none; }
+.set-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 10px; }
+.set-title { font-family: var(--px-font); font-size: 17px; letter-spacing: .04em; text-transform: uppercase; color: var(--text); }
+.set-subtitle { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.set-body { flex: 1; overflow-y: auto; padding: 4px 12px 24px; display: flex; flex-direction: column; gap: 14px; overscroll-behavior: contain; }
+.set-sec-head { display: flex; align-items: center; gap: 8px; padding: 0 6px 6px; font-family: var(--px-font); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.set-sec-body { background: var(--surface); border-radius: 18px; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.set-row { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 12px; border-radius: 14px; cursor: pointer; color: var(--text); }
+.set-row:not(.set-static):hover { background: var(--surface-2); }
+.set-row:focus-visible { outline: 2px solid var(--orange); outline-offset: -2px; }
+.set-static { cursor: default; flex-wrap: wrap; }
+.set-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.set-row-main b { font-size: 14.5px; font-weight: 600; }
+.set-row-main small { font-size: 12px; color: var(--muted); line-height: 1.35; }
+.set-row-val { font-size: 12.5px; color: var(--muted); max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.set-chev { color: var(--muted); display: inline-flex; }
+.set-seg { display: inline-flex; background: var(--surface-2); border-radius: 12px; padding: 3px; gap: 2px; }
+.set-seg button { all: unset; box-sizing: border-box; cursor: pointer; padding: 7px 12px; border-radius: 9px; font-size: 13px; font-weight: 600; color: var(--text); text-align: center; }
+.set-seg button.selected { background: var(--selected); color: var(--on-selected); }
+.set-seg button:focus-visible { outline: 2px solid var(--orange); }
+.set-scale .set-seg-wide { width: 100%; display: grid; grid-template-columns: repeat(6, 1fr); margin-top: 6px; }
+.set-scale .set-seg-wide button { padding: 8px 0; }
+.set-switch { flex: 0 0 auto; width: 42px; height: 24px; border-radius: 12px; background: var(--surface-2); position: relative; transition: background .18s; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 35%, transparent); }
+.set-switch i { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--muted); transition: transform .18s, background .18s; }
+.set-switch.on { background: var(--orange); box-shadow: none; }
+.set-switch.on i { transform: translateX(18px); background: #fff; }
+.set-select { flex: 0 0 auto; background: var(--surface-2); color: var(--text); border: none; border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 13px; }
+@media (max-width: 600px) {
+  .set-panel { width: 100%; box-shadow: none; }
+  .set-head { padding: 12px 12px 8px; }
+}
+
+/* interface size in a desktop browser without the app's window zoom (preview): the app area is zoomed;
+   its 100% width and height are not multiplied by the zoom, so it still fills the window exactly */
+html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }

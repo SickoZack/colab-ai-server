@@ -250,12 +250,65 @@ function startEditMessage(idx, el) {
   });
 }
 
+// ---------------------------------------------------------------- browser status on the globe button
+// "live": the agent used the browser in the last seconds of a running answer (orange, pulsing);
+// "idle": a browser is open but nobody is using it now (grey dot); nothing: no browser yet.
+// So the browser can stay hidden and the globe still tells whether the agent is browsing.
+const BR_HOLD_MS = 7000; // the model thinks between two browser actions: stay "live" across those pauses
+let brOpened = false, brShown = false, brLastAct = 0, brLive = null, brTimer = null;
+function updateBrowserBtn() {
+  const btn = $("btnBrowser");
+  if (!btn) return;
+  const streaming = chatHistory.some((m) => m.role === "assistant" && m.isStreaming);
+  const live = streaming && Date.now() - brLastAct < BR_HOLD_MS;
+  const open = brShown || bpOpen || bpDetached;
+  btn.classList.toggle("br-live", live);
+  btn.classList.toggle("br-idle", !live && brOpened);
+  btn.classList.toggle("br-shown", open);
+  btn.title = live ? (open ? "L'agente sta navigando" : "L'agente sta navigando: tocca per guardare")
+    : brOpened ? (open ? "Browser in pausa: tocca per nasconderlo" : "Browser in pausa: tocca per aprirlo")
+    : "Browser integrato (l'agente lo usa per siti dinamici e per provare le app)";
+  btn.setAttribute("aria-label", btn.title);
+  if (live !== brLive) {
+    brLive = live;
+    try { window.AndroidAgentBrowser?.setBusy?.(live); } catch (_) {}
+  }
+  clearTimeout(brTimer);
+  if (live) brTimer = setTimeout(updateBrowserBtn, BR_HOLD_MS - (Date.now() - brLastAct) + 50);
+}
+function noteBrowserUse(open) {
+  brLastAct = Date.now();
+  if (open) brOpened = true;
+  updateBrowserBtn();
+}
+// called on every streaming redraw: a running browser step means the agent is browsing
+window.noteBrowserSteps = (msg) => {
+  const st = (msg?.toolSteps || []).filter((x) => x.kind === "browser");
+  if (!st.length) { if (brLive) updateBrowserBtn(); return; }
+  if (st.some((x) => !x.done)) noteBrowserUse(true);
+  else { brOpened = true; updateBrowserBtn(); }
+};
+// straight from the agent's events too, so the globe reacts even before the chat is redrawn
+if (typeof listen === "function") listen("chat-delta", (ev) => {
+  const st = ev?.payload?.toolStep;
+  if (st?.kind !== "browser") return;
+  brOpened = true;
+  brLastAct = Date.now();
+  setTimeout(updateBrowserBtn, 0); // after the app has marked the answer as running
+});
+window.__abShown = (v) => { brShown = !!v; if (v) brOpened = true; updateBrowserBtn(); };
+// the native Android browser follows the app's light / dark theme
+function syncBrowserTheme() {
+  try { window.AndroidAgentBrowser?.setTheme?.(document.documentElement.dataset.theme !== "light"); } catch (_) {}
+}
+
 // ---------------------------------------------------------------- in-app browser bridge (Android)
 window.__abDone = (req, ok, data) => { invoke("agent_browser_reply", { req, ok: !!ok, data: String(data ?? "") }).catch(() => {}); };
 function wireAgentBrowser() {
   listen("agent-browser", (ev) => {
     const { req, op, arg } = ev.payload || {};
     const br = window.AndroidAgentBrowser;
+    if (br && op !== "downloads") noteBrowserUse(op === "open");
     if (!br) { window.__abDone(req, false, "Browser non disponibile su questo dispositivo"); return; }
     try {
       if (op === "open") br.open(req, arg);
@@ -267,7 +320,7 @@ function wireAgentBrowser() {
   });
   $("btnBrowser")?.addEventListener("click", async () => {
     const br = window.AndroidAgentBrowser;
-    if (br) { br.show(true); return; }
+    if (br) { br.show(!brShown); return; } // the globe shows the browser, or hides it when it is in front
     try {
       if (bpOpen) await invoke("agent_browser_dock", { action: "close" });
       else if (bpDetached) { bpDetached = false; await invoke("agent_browser_dock", { action: "attach" }); }
@@ -275,6 +328,9 @@ function wireAgentBrowser() {
     } catch (e) { notify(errText(e)); }
   });
   wireBrowserPanel();
+  syncBrowserTheme();
+  new MutationObserver(syncBrowserTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  updateBrowserBtn();
 }
 
 // ---------------------------------------------------------------- docked browser panel (Linux)
@@ -285,10 +341,13 @@ function bpReport() {
   if (!panel || !slot) return;
   const r = slot.getBoundingClientRect();
   const visible = bpOpen && !panel.hidden && !bpCovered && !document.hidden && r.width > 20 && r.height > 20;
-  invoke("agent_browser_bounds", { x: r.left, y: r.top, w: r.width, h: r.height, visible }).catch(() => {});
+  const z = window.uiNativeZoom || 1; // page zoom (interface size): CSS pixels → window pixels
+  invoke("agent_browser_bounds", { x: r.left * z, y: r.top * z, w: r.width * z, h: r.height * z, visible }).catch(() => {});
 }
 function setBrowserOpen(open, url) {
   bpOpen = open;
+  if (open) brOpened = true;
+  setTimeout(updateBrowserBtn, 0);
   $("browserPanel").hidden = !open;
   document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
   if (url) $("bpUrl").textContent = url;

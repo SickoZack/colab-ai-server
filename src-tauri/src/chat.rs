@@ -156,6 +156,11 @@ pub fn parse_ctx_size(props: &Value) -> u64 {
 }
 
 pub async fn fetch_ctx_size(http: &Client, base_url: &str, model_alias: &str) -> u64 {
+    // API models: the size read from the provider's model list (or typed by the user); 0 = unknown, and the
+    // agent then compacts only when the provider says the context is full
+    if crate::providers::is_external(base_url) {
+        return crate::providers::ctx_for(base_url, model_alias).unwrap_or(0);
+    }
     let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
     if let Some(v) = CTX_SIZES.lock().unwrap().get(&key) {
         return *v;
@@ -2512,7 +2517,12 @@ impl LlmChatClient {
     /// The context is nearly full in the middle of a task: the older steps become a summary (made by the model
     /// itself, or a plain list of the steps if that fails) appended to the system prompt; the request and the
     /// latest steps stay word for word. Returns false when there is nothing left to shorten.
-    async fn compact_agent_messages(&self, base_url: &str, model_alias: &str, messages: &mut Vec<Value>, keep_tail: usize) -> bool {
+    /// Frees context in the agent loop without losing information (see compact.rs): old tool results go to
+    /// files first; if that is not enough, the old chat and steps become an anchored, sectioned summary in the
+    /// system prompt. The current request and the last `keep_tail` messages stay as they are.
+    /// Returns what was done (for the timeline), None when there was nothing to free.
+    async fn compact_agent_messages(&self, base_url: &str, model_alias: &str, messages: &mut Vec<Value>, keep_tail: usize, workspace: &std::path::Path) -> Option<String> {
+        use crate::compact;
         // [0] system · [1..=req] the chat so far, ending with the current request · then the agent's steps
         let req = messages.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().unwrap_or("").starts_with('[')).unwrap_or(1).max(1);
         let steps_start = req + 1;
@@ -2521,53 +2531,58 @@ impl LlmChatClient {
         while tail < messages.len() && messages[tail]["role"] != "assistant" {
             tail += 1;
         }
+        let dir = workspace.join(".daemon").join("contesto");
+        let ctx = fetch_ctx_size(&self.http, base_url, model_alias).await as usize;
+        // layer 1: old tool results to files (nothing is lost: the agent can read them back)
+        let freed = compact::clear_old_tool_results(messages, steps_start, tail, &dir, 1200);
+        let enough = if ctx > 0 { compact::approx_tokens(messages) < ctx * 55 / 100 } else { freed > 24_000 };
+        if freed > 0 && enough {
+            return Some(format!("Risultati vecchi salvati in file ({} caratteri liberati): continuo", freed));
+        }
         let old_chat: Vec<Value> = messages[1..req].to_vec();
         let old_steps: Vec<Value> = messages[steps_start..tail].to_vec();
         if old_chat.is_empty() && old_steps.is_empty() {
-            // nothing old to summarise: shorten the big tool results of the tail instead
-            let mut cut = false;
-            for m in messages.iter_mut().skip(steps_start) {
-                if m["role"] == "tool" || (m["role"] == "user" && m["content"].as_str().unwrap_or("").starts_with("Risultato dello strumento")) {
-                    if let Some(c) = m["content"].as_str() {
-                        if c.chars().count() > 6000 {
-                            let short: String = c.chars().take(6000).collect();
-                            m["content"] = json!(format!("{short}\n[… risultato accorciato: il contesto stava finendo]"));
-                            cut = true;
-                        }
-                    }
-                }
-            }
-            return cut;
+            // nothing old to summarise: the big results of the recent steps go to files too
+            let end = messages.len();
+            let more = compact::clear_old_tool_results(messages, steps_start, end, &dir, 6000);
+            return (freed + more > 0).then(|| format!("Risultati lunghi salvati in file ({} caratteri liberati): continuo", freed + more));
         }
-        let as_text = |m: &Value| -> String {
-            let role = m["role"].as_str().unwrap_or("");
-            let c = match &m["content"] {
-                Value::String(t) => t.clone(),
-                Value::Array(a) => a.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" "),
-                _ => String::new(),
-            };
-            let calls = m.get("tool_calls").and_then(|t| t.as_array()).map(|a| a.iter().map(|c| format!("{}({})", c.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or("?"), c.pointer("/function/arguments").and_then(|n| n.as_str()).unwrap_or("").chars().take(300).collect::<String>())).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-            let body: String = c.chars().take(1500).collect();
-            format!("[{role}] {}{body}", if calls.is_empty() { String::new() } else { format!("chiama {calls} ") })
-        };
-        let transcript: String = old_chat.iter().chain(old_steps.iter()).map(as_text).collect::<Vec<_>>().join("\n");
-        let transcript: String = if transcript.chars().count() > 60_000 {
-            let v: Vec<char> = transcript.chars().collect();
-            format!("{}\n[…]\n{}", v[..20_000].iter().collect::<String>(), v[v.len() - 40_000..].iter().collect::<String>())
-        } else {
-            transcript
-        };
-        let summary = match self.compact_conversation(base_url, model_alias, &transcript).await {
-            Ok(t) if !t.trim().is_empty() => t,
-            _ => old_steps.iter().map(|m| as_text(m).chars().take(240).collect::<String>()).collect::<Vec<_>>().join("\n"),
-        };
+        let transcript: String = old_chat.iter().chain(old_steps.iter()).map(|m| compact::message_text(m, 4000)).collect::<Vec<_>>().join("\n");
+        // the user's own words in the compacted part, kept word for word
+        let users: Vec<String> = old_chat.iter().chain(old_steps.iter()).filter(|m| m["role"] == "user").filter_map(|m| {
+            let t = m["content"].as_str().unwrap_or("");
+            if t.starts_with("Risultato dello strumento") { return None; }
+            Some(t.strip_prefix("[Messaggio aggiunto dall'utente mentre lavoravi]\n").unwrap_or(t).trim().to_string())
+        }).filter(|t| !t.is_empty() && !t.starts_with('[')).collect();
         let sys = messages[0]["content"].as_str().unwrap_or("").to_string();
-        let sys = match sys.find("\n\n[Riassunto automatico") { Some(i) => sys[..i].to_string(), None => sys };
-        let mut out = vec![json!({ "role": "system", "content": format!("{sys}\n\n[Riassunto automatico della conversazione e dei passi già fatti: il contesto stava finendo]\n{summary}") })];
+        const MARK: &str = "\n\n[Riassunto automatico";
+        let (sys_base, previous) = match sys.find(MARK) {
+            Some(i) => {
+                let prev = sys[i..].splitn(2, "]\n").nth(1).unwrap_or("");
+                // the to-do list is appended after the summary (keep_todo_in_system): not part of it
+                let prev = prev.split("\n\n[Lista dei passi attuale").next().unwrap_or("");
+                (sys[..i].to_string(), prev.to_string())
+            }
+            None => (sys, String::new()),
+        };
+        let summary = match self.compact_conversation(base_url, model_alias, &previous, &transcript, &users).await {
+            Ok(t) => t,
+            Err(_) => {
+                // the model could not summarise: keep the previous summary, the user's words, the references
+                // and one line per step, so the essentials survive anyway
+                let (body, pu, pr) = compact::split_summary(&previous);
+                let lines = old_steps.iter().map(|m| compact::message_text(m, 240)).collect::<Vec<_>>().join("\n");
+                let mut refs = pr;
+                for a in compact::anchors(&transcript) { if !refs.contains(&a) { refs.push(a); } }
+                refs.truncate(60);
+                compact::join_summary(&format!("{body}\n\n## Passi fatti (elenco breve)\n{lines}"), &[pu, users].concat(), &refs)
+            }
+        };
+        let mut out = vec![json!({ "role": "system", "content": format!("{sys_base}{MARK} della conversazione e dei passi già fatti: il contesto stava finendo. I risultati lunghi degli strumenti sono salvati in {} e si possono rileggere]\n{summary}", dir.display()) })];
         out.push(messages[req].clone());
         out.extend(messages[tail..].iter().cloned());
         *messages = out;
-        true
+        Some("Passi vecchi riassunti (messaggi tuoi e riferimenti tenuti interi): continuo".into())
     }
 
     /// One answer without streaming or tools (planning steps), reasoning off.
@@ -2592,68 +2607,91 @@ impl LlmChatClient {
     }
 
     /// Compacts a long chat transcript into a dense, lossless Italian context summary using the active LLM.
-    pub async fn compact_conversation(
-        &self,
-        base_url: &str,
-        model_alias: &str,
-        transcript: &str,
-    ) -> Result<String, String> {
-        let endpoint = crate::providers::api_url(base_url, "chat/completions");
+
+    /// One summary request; `user` already holds the sections and the text.
+    async fn summary_request(&self, endpoint: &str, model_alias: &str, system: &str, user: &str) -> Result<String, String> {
         let mut body = json!({
             "model": model_alias,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Sei un motore di compattazione contesto ad alta fedeltà. Riassumi in italiano in modo compatto, strutturato a punti e SENZA perdere fatti tecnici, codice chiave, URL, decisioni prese, preferenze dell'utente o obiettivi aperti."
-                },
-                {
-                    "role": "user",
-                    "content": format!("Compatta la seguente conversazione mantenendo tutte le informazioni essenziali per continuare senza perdere il filo:\n\n{transcript}")
-                }
-            ],
+            "messages": [ { "role": "system", "content": system }, { "role": "user", "content": user } ],
             "stream": false,
             "temperature": 0.2,
-            "max_tokens": 1200,
+            "max_tokens": 3000,
         });
         apply_reasoning_params(&mut body, "off");
-
         let resp = tokio::time::timeout(
-            Duration::from_secs(90),
+            Duration::from_secs(150),
             self.http
-                .post(&endpoint)
-                .header("Authorization", format!("Bearer {}", auth_for(&endpoint)))
+                .post(endpoint)
+                .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
                 .header("Content-Type", "application/json")
-                .json(&body_for(&endpoint, &body))
+                .json(&body_for(endpoint, &body))
                 .send(),
         )
         .await
         .map_err(|_| "Timeout durante la compattazione del contesto.".to_string())?
         .map_err(|e| format!("Errore rete compattazione: {e}"))?;
-
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             let err_txt = resp.text().await.unwrap_or_default();
             let preview: String = err_txt.chars().take(180).collect();
             return Err(format!("Compattazione fallita HTTP {code}: {preview}"));
         }
-        let j: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Risposta JSON compattazione non valida: {e}"))?;
-        let text = j
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let j: Value = resp.json().await.map_err(|e| format!("Risposta JSON compattazione non valida: {e}"))?;
+        let text = j.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        // models that think out loud: keep only the answer
+        let text = match text.rfind("</think>") { Some(i) => text[i + 8..].trim().to_string(), None => text };
         if text.is_empty() {
             return Err("Il modello ha restituito un riassunto vuoto.".into());
         }
         Ok(text)
+    }
+
+    /// Anchored, sectioned summary (see compact.rs). `previous` = the summary of the last compaction ("" the
+    /// first time), updated with `transcript`; a transcript too long for the model is read in chunks, each one
+    /// updating the summary. `users` = the user's messages in `transcript`, kept word for word. The paths,
+    /// URLs and errors of the transcript that the summary leaves out are appended to it.
+    pub async fn compact_conversation(
+        &self,
+        base_url: &str,
+        model_alias: &str,
+        previous: &str,
+        transcript: &str,
+        users: &[String],
+    ) -> Result<String, String> {
+        use crate::compact;
+        let endpoint = crate::providers::api_url(base_url, "chat/completions");
+        let (prev_body, prev_users, prev_refs) = compact::split_summary(previous);
+        // each chunk takes at most ~40% of the model's context (about 3 characters a token), the rest is for
+        // the previous summary and the answer
+        let ctx = fetch_ctx_size(&self.http, base_url, model_alias).await as usize;
+        let size = if ctx > 0 { (ctx * 6 / 5).clamp(12_000, 240_000) } else { 40_000 };
+        let mut parts = compact::chunks(transcript, size);
+        if parts.len() > 12 {
+            // very long: the oldest chunks are merged and clipped, the recent ones read in full
+            let extra = parts.len() - 11;
+            let head: String = parts.drain(..extra).collect::<Vec<_>>().join("");
+            let v: Vec<char> = head.chars().collect();
+            let keep = size.min(v.len());
+            parts.insert(0, format!("{}\n[… parte più vecchia omessa …]\n{}", v[..keep / 2].iter().collect::<String>(), v[v.len() - keep / 2..].iter().collect::<String>()));
+        }
+        let mut running = prev_body.clone();
+        let mut done = 0usize;
+        for part in &parts {
+            let (sys, user) = compact::prompt(&running, part);
+            match self.summary_request(&endpoint, model_alias, &sys, &user).await {
+                Ok(t) => { running = compact::split_summary(&t).0; done += 1; }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break, // keep what was summarised so far; the references below still carry the rest
+            }
+        }
+        let all_users = [prev_users, users.to_vec()].concat();
+        let mut refs = prev_refs;
+        for a in compact::anchors(transcript) {
+            if !refs.contains(&a) { refs.push(a); }
+        }
+        let user_text = all_users.join("\n");
+        let missing = compact::missing(&refs, &format!("{running}\n{user_text}"), 40);
+        Ok(compact::join_summary(&running, &all_users, &missing))
     }
 
     /// Several searches at once; results interleaved so every query contributes its best hits first.
@@ -3620,11 +3658,11 @@ impl LlmChatClient {
                 step_counter += 1;
                 let sid = format!("compact_{step_counter}");
                 on_event(step_event(&message_id, &sid, "compact", "Contesto quasi pieno: riassumo i passi più vecchi".into(), None, false, None));
-                let ok = self.compact_agent_messages(base_url, model_alias, &mut messages, 6).await;
+                let done = self.compact_agent_messages(base_url, model_alias, &mut messages, 6, &workspace_dir).await;
                 compactions += 1;
                 keep_todo_in_system(&mut messages, &todo_state);
                 last_prompt_tokens = Some(0);
-                on_event(step_event(&message_id, &sid, "compact", if ok { "Passi vecchi riassunti: continuo".into() } else { "Niente da riassumere".into() }, None, true, None));
+                on_event(step_event(&message_id, &sid, "compact", done.unwrap_or_else(|| "Niente da riassumere".into()), None, true, None));
             }
             // the user wrote while we were working: show it in the timeline and let the model read it now
             if turn > 0 && allow_steer {
@@ -3675,10 +3713,11 @@ impl LlmChatClient {
                 step_counter += 1;
                 let sid = format!("compact_{step_counter}");
                 on_event(step_event(&message_id, &sid, "compact", "Il contesto è pieno: riassumo i passi più vecchi e riprovo".into(), None, false, None));
-                let ok = self.compact_agent_messages(base_url, model_alias, &mut messages, 4).await;
+                let done = self.compact_agent_messages(base_url, model_alias, &mut messages, 4, &workspace_dir).await;
+                let ok = done.is_some();
                 compactions += 1;
                 keep_todo_in_system(&mut messages, &todo_state);
-                on_event(step_event(&message_id, &sid, "compact", if ok { "Passi vecchi riassunti: riprovo".into() } else { "Non c'è più niente da riassumere".into() }, None, true, None));
+                on_event(step_event(&message_id, &sid, "compact", done.map(|d| d.replace(": continuo", ": riprovo")).unwrap_or_else(|| "Non c'è più niente da riassumere".into()), None, true, None));
                 if ok {
                     continue;
                 }
