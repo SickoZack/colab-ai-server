@@ -60,8 +60,11 @@ function applyTheme(theme) {
   try {
     const pb = window.AndroidPowerBridge;
     if (pb?.setThemeColor) {
-      const m = getComputedStyle(document.body || document.documentElement).backgroundColor.match(/\d+/g) || [];
-      const hex = m.length >= 3 ? "#" + m.slice(0, 3).map((n) => (+n).toString(16).padStart(2, "0")).join("") : "";
+      // the theme's own colour, not the page's: the page fades to it, so right now it is still the old one
+      const v = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+      const m = v.startsWith("#") ? null : v.match(/\d+/g);
+      const hex = v.startsWith("#") ? (v.length === 4 ? "#" + [...v.slice(1)].map((c) => c + c).join("") : v.slice(0, 7))
+        : m && m.length >= 3 ? "#" + m.slice(0, 3).map((n) => (+n).toString(16).padStart(2, "0")).join("") : "";
       pb.setThemeColor(valid, hex);
     } else pb?.setTheme?.(valid);
   } catch (_) {}
