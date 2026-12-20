@@ -56,10 +56,30 @@ function applyTheme(theme) {
   try { localStorage.setItem("appTheme", valid); } catch (_) {}
   const b = $("btnThemeToggle");
   if (b) b.setAttribute("aria-label", valid === "dark" ? "Passa al tema chiaro" : "Passa al tema scuro");
-  try { window.AndroidPowerBridge?.setTheme?.(valid); } catch (_) {}
+  // Android paints the camera cut-out and the gesture bar: same colour as the page, so no frame shows
+  try {
+    const pb = window.AndroidPowerBridge;
+    if (pb?.setThemeColor) {
+      const m = getComputedStyle(document.body || document.documentElement).backgroundColor.match(/\d+/g) || [];
+      const hex = m.length >= 3 ? "#" + m.slice(0, 3).map((n) => (+n).toString(16).padStart(2, "0")).join("") : "";
+      pb.setThemeColor(valid, hex);
+    } else pb?.setTheme?.(valid);
+  } catch (_) {}
 }
 
 // --- Animated dropdowns: one open at a time, closed by outside tap / Escape / choosing ---
+// a list wider than its button must never stick out of the screen (it would be cut on the left or right)
+function keepOnScreen(menu) {
+  menu.style.translate = "";
+  menu.style.maxWidth = `${window.innerWidth - 16}px`;
+  // layout box, not the drawn one: the opening animation scales the list
+  const op = menu.offsetParent;
+  if (!op) return;
+  const left = op.getBoundingClientRect().left + menu.offsetLeft;
+  const right = left + menu.offsetWidth;
+  const shift = left < 8 ? 8 - left : right > window.innerWidth - 8 ? window.innerWidth - 8 - right : 0;
+  if (shift) menu.style.translate = `${Math.round(shift)}px 0`;
+}
 let openDropdown = null;
 function closeDropdown() {
   if (!openDropdown) return;
@@ -79,6 +99,7 @@ function setupDropdown(btnId, menuId, onOpen) {
     if (wasOpen) return;
     if (onOpen) onOpen();
     menu.classList.add("open");
+    keepOnScreen(menu);
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("is-open");
     openDropdown = { btn, menu };
@@ -163,6 +184,7 @@ function enhanceSelect(sel) {
     const r = btn.getBoundingClientRect();
     menu.classList.toggle("dd-flip", window.innerHeight - r.bottom < 240 && r.top > window.innerHeight - r.bottom);
     menu.classList.add("open");
+    keepOnScreen(menu);
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("is-open");
     openDropdown = { btn, menu };

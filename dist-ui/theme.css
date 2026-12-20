@@ -848,3 +848,29 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
 /* ---------- lighter long chats: off-screen messages are not laid out or painted ---------- */
 #chatMessages > .msg:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 260px; }
 .drawer-list > .drawer-item { content-visibility: auto; contain-intrinsic-size: auto 52px; }
+
+/* ---------- phone turned sideways (little height): the tabs become a rail on the left, slimmer top bar ---------- */
+@media (orientation: landscape) and (max-height: 560px) {
+  .app-shell { display: grid !important; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .topbar { grid-column: 1 / -1; grid-row: 1; padding: 4px 12px !important; min-height: 0 !important; }
+  .topbar .icon-btn, .topbar .btn-chip { height: 34px !important; min-height: 34px !important; }
+  .topbar .icon-btn { width: 34px !important; }
+  .brand-dot { width: 24px !important; height: 24px !important; }
+  .main-area { grid-column: 2; grid-row: 2; min-height: 0; }
+  .bottom-nav {
+    grid-column: 1; grid-row: 2; flex-direction: column; justify-content: flex-start; align-self: start;
+    margin: 2px 0 8px 8px !important; padding: 8px 4px !important; gap: 2px; border-radius: 26px !important;
+    max-height: calc(100% - 10px); overflow-y: auto; scrollbar-width: none;
+  }
+  .nav-btn { flex: 0 0 auto !important; width: 72px; padding: 4px 2px !important; font-size: 10px !important; text-align: center; }
+  .nav-btn .nav-ic { margin: 0 auto; }
+  .hub-title { font-size: 20px !important; }
+  .app-shell.browser-open { grid-template-columns: auto minmax(0, 1fr) var(--bw, 45%); }
+}
+
+/* menus that open upwards (above their button) grow from the bottom, never slide down from the top */
+.dd-menu.dd-flip, .hub-pop.tools-pop, .dd-up { transform: translateY(10px) scale(.97); transform-origin: bottom left; }
+.dd-menu.dd-flip { transform-origin: bottom center; }
+.dd-menu.dd-flip.open, .hub-pop.tools-pop.open, .dd-up.open { transform: none; }
+.hub-pop-layer.closing .tools-pop { animation-name: hubDropOutUp; transform-origin: bottom left; }
+@keyframes hubDropOutUp { to { opacity: 0; transform: translateY(6px) scale(.97); } }

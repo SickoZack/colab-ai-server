@@ -18,7 +18,8 @@ const Drop = (() => {
     if (reduce() || el.dataset.dropping) return;
     const a = anchor && anchor.isConnected ? anchor : trigger && trigger.isConnected ? trigger : null;
     const r = el.getBoundingClientRect();
-    if (!r.width || !r.height) return;
+    // not laid out yet (just shown): try again on the next frame instead of falling back to the plain fade
+    if (!r.width || !r.height) { if (!el.__dropRetry) { el.__dropRetry = 1; requestAnimationFrame(() => { open(el, anchor); el.__dropRetry = 0; }); } return; }
     let ox = r.width / 2, oy = 0;
     if (a && !el.contains(a)) {
       const b = a.getBoundingClientRect();

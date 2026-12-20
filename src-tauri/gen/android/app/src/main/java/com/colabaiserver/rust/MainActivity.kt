@@ -53,13 +53,13 @@ import java.io.ByteArrayOutputStream
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
-      statusBarStyle = SystemBarStyle.dark(Color.parseColor("#262624")),
-      navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#262624")),
+      statusBarStyle = SystemBarStyle.dark(Color.parseColor("#1d1a19")),
+      navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#1d1a19")),
     )
     super.onCreate(savedInstanceState)
 
     val root: View = findViewById(android.R.id.content)
-    root.setBackgroundColor(Color.parseColor("#262624"))
+    root.setBackgroundColor(Color.parseColor("#1d1a19"))
     // The keyboard slides the page (and the message box) up and down with it, frame by frame, instead of a jump:
     // while the IME animation runs its progress sets the bottom padding; the final insets apply when it ends.
     val barTypes = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -190,9 +190,13 @@ class PowerBridge(private val activity: Activity) {
   }
 
   @JavascriptInterface
-  fun setTheme(theme: String): String {
+  fun setTheme(theme: String): String = setThemeColor(theme, "")
+
+  /** Bars and the camera cut-out get the page's own background colour (no frame around the app). */
+  @JavascriptInterface
+  fun setThemeColor(theme: String, color: String): String {
     val light = theme == "light"
-    val bg = Color.parseColor(if (light) "#faf9f5" else "#262624")
+    val bg = try { Color.parseColor(color) } catch (_: Exception) { Color.parseColor(if (light) "#e9e9e9" else "#1d1a19") }
     activity.runOnUiThread {
       val root: View = activity.findViewById(android.R.id.content)
       root.setBackgroundColor(bg)
