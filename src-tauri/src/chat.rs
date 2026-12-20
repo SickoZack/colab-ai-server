@@ -3122,6 +3122,9 @@ impl LlmChatClient {
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut approx_tokens: u64 = 0;
         let mut final_tps: Option<f64> = None;
+        // live speed = tokens of the last few seconds (the server's own figure only once the answer is
+        // over: a value sent early on stayed on screen while the real speed changed)
+        let mut tps_window: std::collections::VecDeque<(std::time::Instant, u64)> = std::collections::VecDeque::new();
         let mut final_total_tokens: Option<u64> = None;
         let mut final_prompt_tokens: Option<u64> = None;
         let mut final_cache_tokens: Option<u64> = None;
@@ -3324,16 +3327,12 @@ impl LlmChatClient {
                                     approx_tokens += 1;
                                     turn_content.push_str(&content_delta);
 
-                                    let live_tps = final_tps.or_else(|| {
-                                        first_token_at.and_then(|t0| {
-                                            let s = t0.elapsed().as_secs_f64();
-                                            if s > 0.15 && approx_tokens > 1 {
-                                                Some(approx_tokens as f64 / s)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    });
+                                    let live_tps = if finished && final_tps.is_some() {
+                                        final_tps
+                                    } else {
+                                        let n = approx_tokens.max(final_total_tokens.unwrap_or(0));
+                                        live_rate(&mut tps_window, std::time::Instant::now(), n)
+                                    };
                                     let tok_count = final_total_tokens.or(Some(approx_tokens));
 
                                     // Compute visible content cleanly without leaking raw <tool_use>/<tool_call> tags
@@ -3394,11 +3393,12 @@ impl LlmChatClient {
             on_event(prefill_step("Prompt letto".into(), true));
         }
 
+        // whole answer: the server's measure, else tokens over the time since the first one
         let live_tps = final_tps.or_else(|| {
             first_token_at.and_then(|t0| {
                 let s = t0.elapsed().as_secs_f64();
                 if s > 0.05 && approx_tokens > 0 {
-                    Some(approx_tokens as f64 / s)
+                    Some(approx_tokens.max(final_total_tokens.unwrap_or(0)) as f64 / s)
                 } else {
                     None
                 }
@@ -4886,6 +4886,35 @@ impl LlmChatClient {
         });
         let mut guard = self.cancel_tx.lock().await;
         *guard = None;
+    }
+}
+
+/// Tokens per second over the last ~3 s (at least 1 s of samples): follows the real speed while the
+/// answer streams, also when it slows down (long context, another chat on the same GPU).
+fn live_rate(win: &mut std::collections::VecDeque<(std::time::Instant, u64)>, now: std::time::Instant, n: u64) -> Option<f64> {
+    win.push_back((now, n));
+    while win.len() > 2 && now.duration_since(win[1].0).as_secs_f64() >= 3.0 {
+        win.pop_front();
+    }
+    let (t0, n0) = *win.front()?;
+    let dt = now.duration_since(t0).as_secs_f64();
+    (dt >= 1.0 && n > n0).then(|| (n - n0) as f64 / dt)
+}
+
+#[cfg(test)]
+mod live_rate_tests {
+    use super::live_rate;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn follows_a_slowdown() {
+        let mut w = std::collections::VecDeque::new();
+        let t = Instant::now();
+        let mut n = 0;
+        let mut last = None;
+        for i in 1..=100 { n += 4; last = live_rate(&mut w, t + Duration::from_millis(i * 100), n); } // 40 tok/s for 10 s
+        assert!((last.unwrap() - 40.0).abs() < 1.5, "{last:?}");
+        for i in 101..=200 { if i % 5 == 0 { n += 1; } last = live_rate(&mut w, t + Duration::from_millis(i * 100), n); } // then 2 tok/s
+        assert!((last.unwrap() - 2.0).abs() < 0.6, "{last:?}");
     }
 }
 
