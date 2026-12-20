@@ -793,6 +793,35 @@ const SoundFX = (() => {
   };
 })();
 
+// Haptic feedback on the phone (Android system vibration, light like the keyboard's). Switch in Settings →
+// Aspetto. Buttons tap, sending and finishing confirm, errors buzz; while an answer streams, every piece of
+// text that arrives gives a tiny tick, so the rhythm follows the model's speed (at most ~22 ticks a second).
+const Haptic = (() => {
+  const bridge = () => (typeof window.AndroidPowerBridge?.haptic === "function" ? window.AndroidPowerBridge : null);
+  const on = () => localStorage.getItem("haptics") !== "0";
+  let lastTick = 0;
+  function fire(kind) {
+    if (!on() || document.hidden) return;
+    try { bridge()?.haptic(kind); } catch (_) {}
+  }
+  return {
+    available: () => !!bridge(),
+    fire,
+    tick() {
+      const t = performance.now();
+      if (t - lastTick < 45) return;
+      lastTick = t;
+      fire("tick");
+    },
+  };
+})();
+window.Haptic = Haptic;
+// every interface sound also gives its touch (also with the sounds off)
+for (const [k, kind] of Object.entries({ click: "tap", send: "send", search: "tap", done: "done", ready: "done", compact: "tap", error: "error" })) {
+  const play = SoundFX[k];
+  SoundFX[k] = (...a) => { Haptic.fire(kind); return play(...a); };
+}
+
 function updateSoundButton() {
   const b = $("btnSoundToggle");
   if (!b) return;
@@ -3452,6 +3481,7 @@ async function init() {
       if (msg._shown == null) msg._shown = (msg.content || "").length;
       msg.content += d.contentDelta;
       smoothText(msg);
+      if (msg.id === chatHistory[chatHistory.length - 1]?.id) Haptic.tick(); // the answer being watched
     }
     // time spent working before the answer started (shown as "Ha lavorato per X s")
     if (msg.workMs == null && msg.startedAt && (msg.content || d.done)) msg.workMs = Date.now() - msg.startedAt;

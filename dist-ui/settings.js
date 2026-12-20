@@ -120,7 +120,8 @@
         <span class="set-seg" role="radiogroup" aria-label="Frequenza di aggiornamento"><button type="button" data-refresh="auto" class="${refresh === "auto" ? "selected" : ""}" aria-pressed="${refresh === "auto"}">Automatica</button><button type="button" data-refresh="60" class="${refresh === "60" ? "selected" : ""}" aria-pressed="${refresh === "60"}">60 Hz</button></span></div>` +
       row({ id: "smooth", title: "Testo fluido", sub: "Le risposte compaiono lettera per lettera, alla frequenza dello schermo, invece che a scatti", action: toggle(localStorage.getItem("smoothText") !== "0"), chevron: false }) +
       row({ id: "lang", title: "Lingua", sub: "Lingua dell'interfaccia", value: txt("langLabel") }) +
-      row({ id: "sound", title: "Suoni", sub: "Effetti sonori dell'interfaccia", action: toggle(soundOn), chevron: false });
+      row({ id: "sound", title: "Suoni", sub: "Effetti sonori dell'interfaccia", action: toggle(soundOn), chevron: false }) +
+      (window.Haptic?.available() ? row({ id: "haptic", title: "Vibrazione", sub: "Piccoli tocchi quando premi un pulsante e mentre arriva la risposta, al ritmo dei token", action: toggle(localStorage.getItem("haptics") !== "0"), chevron: false }) : "");
 
     const keys =
       row({ id: "google", title: "Account Google", sub: s.isSignedIn ? "Collegato: serve per le GPU Colab e per sincronizzare i dati" : "Non collegato: accedi per usare le GPU Colab", value: s.isSignedIn ? "Esci" : "Accedi" }) +
@@ -197,6 +198,12 @@
     switch (a) {
       case "lang": return click("btnLang");
       case "sound": el("btnSoundToggle")?.click(); return setTimeout(render, 30);
+      case "haptic": {
+        const nowOn = localStorage.getItem("haptics") === "0";
+        localStorage.setItem("haptics", nowOn ? "1" : "0");
+        if (nowOn) window.Haptic?.fire("done"); // feel it right away
+        return render();
+      }
       case "smooth": localStorage.setItem("smoothText", localStorage.getItem("smoothText") === "0" ? "1" : "0"); return render();
       case "google": return click("btnAuth");
       case "providers": close(); return setTimeout(() => window.Providers?.openSheet(), 60);

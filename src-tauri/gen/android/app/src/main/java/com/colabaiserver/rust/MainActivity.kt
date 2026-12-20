@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
+import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
@@ -191,6 +192,22 @@ class PowerBridge(private val activity: Activity) {
 
   @JavascriptInterface
   fun setTheme(theme: String): String = setThemeColor(theme, "")
+
+  /** Light haptic feedback through the system (no permission, follows the phone's touch-vibration setting).
+   *  "tick" = one streamed piece of text, "tap" = a button, "send", "done", "error". */
+  @JavascriptInterface
+  fun haptic(kind: String) {
+    val c = when (kind) {
+      "tick" -> if (Build.VERSION.SDK_INT >= 27) HapticFeedbackConstants.TEXT_HANDLE_MOVE else HapticFeedbackConstants.CLOCK_TICK
+      "send", "done" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+      "error" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+      else -> HapticFeedbackConstants.KEYBOARD_TAP
+    }
+    activity.runOnUiThread {
+      @Suppress("DEPRECATION")
+      activity.window.decorView.performHapticFeedback(c, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+    }
+  }
 
   /** Bars and the camera cut-out get the page's own background colour (no frame around the app). */
   @JavascriptInterface
