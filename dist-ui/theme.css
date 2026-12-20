@@ -878,3 +878,10 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
 /* scrolling a list, the log or a box to its end must not carry on and scroll the page behind it */
 .dd-menu, .log-box, .hub-pop, .set-sheet, .drawer-list, .dg-scroll, .thinking-body, .tool-detail-wrap, .code-block pre, .compacted-body { overscroll-behavior: contain; }
 .log-box { overflow-anchor: none; }
+
+/* resource tiles keep the same height whatever the numbers say (a value wrapping to a second line used to
+   make the whole Server page jump at every update while a model runs): room for two lines, never more */
+.metric-head span:last-child {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden; min-height: 2.15em; line-height: 1.075 !important; overflow-wrap: anywhere;
+}
