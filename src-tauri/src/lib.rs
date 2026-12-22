@@ -3359,7 +3359,8 @@ mod tests {
         ] {
             let p = dir.join(name);
             std::fs::write(&p, code).unwrap();
-            let out = std::process::Command::new("python3")
+            let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+                .env("PYTHONUTF8", "1")
                 .args(["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"])
                 .arg(&p)
                 .output();
