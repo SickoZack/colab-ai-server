@@ -46,16 +46,19 @@ const SLASH = [
   { cmd: "/web", desc: "Accende/spegne la ricerca web", run: () => $("btnWebSearch")?.click() },
   { cmd: "/sottoagenti", desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; localStorage.setItem("subagentsEnabled", String(subagentsEnabled)); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
   { cmd: "/esporta", desc: "Esporta la chat in Markdown", run: () => $("btnExportChat")?.click() },
+  { cmd: "/skill", desc: "Crea, modifica o importa le skill", run: () => window.Addons?.open("skill") },
+  { cmd: "/plugin", desc: "Collega o gestisci i plugin", run: () => window.Addons?.open("plugin") },
   { cmd: "/aiuto", desc: "Elenco dei comandi", run: () => showSlashMenu("/", true) },
 ];
 
 // returns true when the text was a command (handled here)
 function handleSlash(text) {
-  const m = text.match(/^(\/[a-zà-ù]+)\s*([\s\S]*)$/i);
+  const m = text.match(/^(\/[a-zà-ù0-9-]+)\s*([\s\S]*)$/i);
   if (!m) return false;
-  const c = SLASH.find((x) => x.cmd === m[1].toLowerCase());
+  const c = SLASH.find((x) => x.cmd === m[1].toLowerCase()) || window.Addons?.slash().find((x) => x.cmd === m[1].toLowerCase());
   if (!c) return false;
   const arg = m[2].trim();
+  if (c.skill) { $("chatInput").value = Addons.use(c.skill, arg); hideSlashMenu(); return false; }
   if (c.run && (!c.send || !arg)) { c.run(arg); $("chatInput").value = ""; hideSlashMenu(); return true; }
   if (c.send) {
     if (!arg) { notify(`Scrivi cosa dopo ${c.cmd}`, "info", 2500); return true; }
@@ -73,7 +76,7 @@ function showSlashMenu(prefix, all) {
   const box = $("slashMenu");
   if (!box) return;
   const q = (prefix || "").toLowerCase();
-  const items = SLASH.filter((x) => all || x.cmd.startsWith(q.split(/\s/)[0]));
+  const items = [...SLASH, ...(window.Addons?.slash() || [])].filter((x) => all || x.cmd.startsWith(q.split(/\s/)[0]));
   if (!items.length || (!all && /\s/.test(q))) { hideSlashMenu(); return; }
   slashSel = Math.min(slashSel, items.length - 1);
   box.innerHTML = items.map((x, i) => `<button class="slash-item${i === slashSel ? " sel" : ""}" data-cmd="${x.cmd}"><b>${x.cmd}</b>${x.args ? ` <i>${escapeHtml(x.args)}</i>` : ""}<span>${escapeHtml(x.desc)}</span></button>`).join("");
@@ -540,6 +543,8 @@ async function syncChatsNow() {
     try { lastStamp = await invoke("sync_remote_stamp"); } catch (_) {}
     if (!Array.isArray(merged) || snap?.isChatStreaming) return;
     savedChats = merged;
+    await window.ChatFolders?.load();
+    window.Addons?.load();
     const cur = merged.find((c) => c.id === currentChatId);
     const shownLast = chatHistory[chatHistory.length - 1]?.id;
     const curLast = cur?.messages?.[cur.messages.length - 1]?.id;

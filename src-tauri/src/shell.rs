@@ -235,7 +235,7 @@ mod desktop {
             let done: Vec<u32> = l.iter().filter(|j| !j.alive()).map(|j| j.id).collect();
             if done.len() > 20 {
                 let drop = &done[..done.len() - 20];
-                l.retain(|j| !drop.contains(&j.id) || { let _ = &j.log; false });
+                l.retain(|j| !drop.contains(&j.id));
             }
             l.push(job.clone());
         }
@@ -359,6 +359,41 @@ mod desktop {
         for j in &l { j.group.ask(); }
         std::thread::sleep(Duration::from_millis(400));
         for j in &l { j.group.kill(); }
+    }
+
+    /// A program that stays open and talks through its pipes (a plugin): it closes with everything it started.
+    pub struct Owned(Group);
+    impl Owned {
+        pub fn stop(&self) {
+            self.0.kill();
+        }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+    pub fn spawn_owned(command: &str, env: &[(String, String)]) -> Result<(tokio::process::Child, Owned), String> {
+        #[cfg(target_os = "linux")]
+        let mut c = shell_command(command);
+        // npx, uvx and the like are .cmd files: cmd.exe finds them, and leaves the pipes alone
+        #[cfg(windows)]
+        let mut c = {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.raw_arg(format!("/D /S /C \"{command}\""));
+            c.creation_flags(crate::CREATE_NO_WINDOW);
+            c
+        };
+        let child = c
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Il programma del plugin non parte: {e}"))?;
+        let group = Group::of(&child);
+        Ok((child, Owned(group)))
     }
 
     // ---------------------------------------------------------------- the group of processes of a command

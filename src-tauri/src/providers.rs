@@ -13,11 +13,15 @@ pub fn init(data_dir: &std::path::Path) {
     let _ = DATA_DIR.set(data_dir.to_path_buf());
 }
 
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    DATA_DIR.get().cloned()
+}
+
 fn prefs_path() -> Option<std::path::PathBuf> {
     DATA_DIR.get().map(|d| d.join("prefs.json"))
 }
 
-fn read_prefs() -> Vec<Value> {
+pub fn read_prefs() -> Vec<Value> {
     prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
@@ -26,11 +30,16 @@ fn entry() -> Value {
 }
 
 fn write_entry(mut e: Value) -> Result<(), String> {
-    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
     e["id"] = json!(PREF_ID);
+    put_pref(e)
+}
+
+/// Stores one synced preference (it needs its `id`), in place of the previous one.
+pub fn put_pref(mut e: Value) -> Result<(), String> {
+    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
     let mut all = read_prefs();
-    all.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(PREF_ID));
+    all.retain(|x| x["id"] != e["id"]);
     all.push(e);
     crate::storage::atomic_write_str(&path, &serde_json::to_string(&all).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
 }

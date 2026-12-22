@@ -120,6 +120,14 @@ pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
     }
 }
 
+/// Prompt tokens reused from the cache, as the services report them: OpenAI, OpenRouter and Gemini;
+/// DeepSeek; Anthropic. None = the service does not say.
+fn cached_from_usage(usage: &Value) -> Option<u64> {
+    ["/prompt_tokens_details/cached_tokens", "/prompt_cache_hit_tokens", "/cache_read_input_tokens"]
+        .iter()
+        .find_map(|k| usage.pointer(k).and_then(Value::as_u64))
+}
+
 /// Reasoning levels the model's chat template accepts, as llama-server reports them in `/props`
 /// (`chat_template_caps.reasoning_effort_levels`). Empty = unknown (any level is sent as is).
 pub fn parse_reasoning_levels(props: &Value) -> Vec<String> {
@@ -3458,6 +3466,7 @@ impl LlmChatClient {
                                 if let Some(p) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
                                     final_prompt_tokens = Some(p);
                                 }
+                                final_cache_tokens = cached_from_usage(usage).or(final_cache_tokens);
                             }
                             if let Some(delta) = j
                                 .get("choices")
@@ -5478,5 +5487,20 @@ mod reliability_tests {
         b["_no_reasoning"] = json!(true);
         let d = body_for_api("https://openrouter.ai/api/v1/chat/completions", &b);
         assert!(d.get("reasoning").is_none() && d.get("_no_reasoning").is_none());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::cached_from_usage;
+    use serde_json::json;
+
+    #[test]
+    fn cache_reported_by_each_service() {
+        assert_eq!(cached_from_usage(&json!({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}})), Some(80));
+        assert_eq!(cached_from_usage(&json!({"prompt_tokens": 100, "prompt_cache_hit_tokens": 64})), Some(64));
+        assert_eq!(cached_from_usage(&json!({"cache_read_input_tokens": 12})), Some(12));
+        assert_eq!(cached_from_usage(&json!({"prompt_tokens_details": {"cached_tokens": 0}})), Some(0));
+        assert_eq!(cached_from_usage(&json!({"prompt_tokens": 100, "prompt_tokens_details": null})), None);
     }
 }

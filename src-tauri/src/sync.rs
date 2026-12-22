@@ -5,7 +5,7 @@
 
 use crate::AppController;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::State;
 
@@ -57,11 +57,34 @@ fn updated(c: &Value) -> i64 {
     c.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
-/// Pure merge, unit tested
-pub fn merge(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>) -> Vec<Value> {
+/// The newest chats kept, besides every pinned one and every one in a folder (same number in chat-folders.js).
+const KEEP_CHATS: usize = 100;
+
+/// Pure merge, unit tested. `kept` = chats pinned or put in a folder: they are never dropped for their age.
+pub fn merge(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>, kept: &HashSet<String>) -> Vec<Value> {
+    let mut n = 0;
     let mut out = merge_by_id(local, remote, tomb);
-    out.truncate(60);
+    out.retain(|c| {
+        c["id"].as_str().is_some_and(|id| kept.contains(id)) || {
+            n += 1;
+            n <= KEEP_CHATS
+        }
+    });
     out
+}
+
+/// Chats pinned or inside a folder that still exists.
+fn kept_chats(prefs: &[Value]) -> HashSet<String> {
+    let folders: HashSet<&str> = prefs
+        .iter()
+        .filter(|p| p["deleted"] != true)
+        .filter_map(|p| p["id"].as_str()?.strip_prefix("chatFolder:"))
+        .collect();
+    prefs
+        .iter()
+        .filter(|p| p["pinned"] == true || p["folder"].as_str().is_some_and(|f| folders.contains(f)))
+        .filter_map(|p| p["id"].as_str()?.strip_prefix("chatPlace:").map(String::from))
+        .collect()
 }
 
 /// Newest copy of each `id` wins (no size limit). Used for chats and for the LoRA library.
@@ -175,7 +198,9 @@ fn read_prefs(ctrl: &AppController) -> Vec<Value> {
 
 #[tauri::command]
 pub async fn prefs_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
-    Ok(read_prefs(&ctrl))
+    // skills and plugins have their own commands; a plugin's key never reaches the page
+    let own = |p: &Value| p["id"].as_str().is_some_and(|i| i.starts_with("plugin:") || i.starts_with("skill:"));
+    Ok(read_prefs(&ctrl).into_iter().filter(|p| !own(p)).collect())
 }
 
 #[tauri::command]
@@ -774,7 +799,6 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
             }
         }
     }
-    let merged = merge(&local, &remote, &tomb);
     let loras = merge_by_id(&read_loras(&ctrl), &remote_loras, &HashMap::new());
     let _ = crate::storage::atomic_write_str(&lora_path(&ctrl), &serde_json::to_string(&loras).unwrap_or_else(|_| "[]".into()), true);
     let msettings = merge_by_id(&read_settings(&ctrl), &remote_settings, &HashMap::new());
@@ -782,6 +806,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     let custom = merge_by_id(&crate::hub::sync_values(), &remote_custom, &tomb);
     crate::hub::sync_apply(&custom);
     let prefs = merge_by_id(&read_prefs(&ctrl), &remote_prefs, &HashMap::new());
+    let merged = merge(&local, &remote, &tomb, &kept_chats(&prefs));
     let _ = crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
     let memories = merge_by_id(&read_memories_dir(&ctrl.data_dir), &remote_memories, &HashMap::new());
     let _ = crate::storage::atomic_write_str(&memory_path_for(&ctrl.data_dir), &serde_json::to_string(&memories).unwrap_or_else(|_| "[]".into()), true);
@@ -837,6 +862,22 @@ mod tests {
         assert_eq!(m[0]["id"], "custom_b");
     }
     #[test]
+    fn old_chats_stay_when_pinned_or_in_a_folder() {
+        let chats: Vec<Value> = (0..130).map(|i| json!({"id": format!("c{i}"), "updatedAt": 1000 - i})).collect();
+        let prefs = [
+            json!({"id": "chatFolder:f1", "name": "Lavoro"}),
+            json!({"id": "chatFolder:f2", "name": "Via", "deleted": true}),
+            json!({"id": "chatPlace:c120", "folder": "f1"}),
+            json!({"id": "chatPlace:c121", "folder": "f2"}),
+            json!({"id": "chatPlace:c129", "folder": "", "pinned": true}),
+        ];
+        let m = merge(&chats, &[], &HashMap::new(), &kept_chats(&prefs));
+        let has = |id: &str| m.iter().any(|c| c["id"] == id);
+        assert_eq!(m.len(), KEEP_CHATS + 2);
+        assert!(has("c99") && has("c120") && has("c129") && !has("c121") && !has("c100"));
+    }
+
+    #[test]
     fn newest_copy_wins_and_deletions_stick() {
         let a = json!({"id": "a", "updatedAt": 10, "title": "old"});
         let a2 = json!({"id": "a", "updatedAt": 20, "title": "new"});
@@ -845,7 +886,7 @@ mod tests {
         let mut tomb = HashMap::new();
         tomb.insert("b".to_string(), 7);
         tomb.insert("c".to_string(), 40); // edited again after deletion on another device: kept
-        let m = merge(&[a, b], &[a2, c], &tomb);
+        let m = merge(&[a, b], &[a2, c], &tomb, &HashSet::new());
         let ids: Vec<&str> = m.iter().map(|c| c["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["c", "a"]);
         assert_eq!(m[1]["title"], "new");

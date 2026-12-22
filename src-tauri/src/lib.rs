@@ -5,7 +5,9 @@ pub mod colab_api;
 pub mod desktop_hooks;
 pub mod harness;
 pub mod journal;
+pub mod mcp;
 pub mod shell;
+pub mod skills;
 pub mod steplog;
 #[cfg(test)]
 mod agent_e2e;
@@ -2767,6 +2769,28 @@ async fn set_workspace_dir(
     Ok(norm)
 }
 
+/// The folders inside `path`, for the menu that chooses where the agent works (PC). Empty path = the drives (Windows).
+#[tauri::command]
+fn list_folders(path: String) -> Result<Value, String> {
+    let entry = |name: String, p: &std::path::Path| serde_json::json!({ "name": name, "path": p.to_string_lossy() });
+    if path.trim().is_empty() {
+        let roots: Vec<_> = if cfg!(windows) { ('A'..='Z').map(|c| format!("{c}:\\")).collect() } else { vec!["/".to_string()] };
+        let dirs: Vec<_> = roots.iter().map(std::path::Path::new).filter(|p| p.is_dir()).map(|p| entry(p.to_string_lossy().into(), p)).collect();
+        return Ok(serde_json::json!({ "path": "", "parent": null, "dirs": dirs }));
+    }
+    let dir = std::path::PathBuf::from(path.trim());
+    let list = std::fs::read_dir(&dir).map_err(|e| format!("Non riesco ad aprire la cartella {}: {e}", dir.display()))?;
+    let mut names: Vec<_> = list
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .filter(|(n, _)| !n.starts_with(['.', '$']))
+        .collect();
+    names.sort_by_key(|(n, _)| n.to_lowercase());
+    let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or_else(|| cfg!(windows).then(String::new));
+    Ok(serde_json::json!({ "path": dir.to_string_lossy(), "parent": parent, "dirs": names.into_iter().take(500).map(|(n, p)| entry(n, &p)).collect::<Vec<_>>() }))
+}
+
 #[tauri::command]
 async fn open_local_file(path: String, app: AppHandle) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
@@ -3233,6 +3257,16 @@ pub fn run() {
             extract_zip_attachment,
             get_workspace_dir,
             set_workspace_dir,
+            list_folders,
+            skills::skills_list,
+            skills::skill_put,
+            skills::skill_delete,
+            skills::skill_import,
+            mcp::plugins_list,
+            mcp::plugin_put,
+            mcp::plugin_set,
+            mcp::plugin_delete,
+            mcp::plugin_test,
             open_local_file,
             read_file_preview,
             open_deepseek_harness,
@@ -3258,6 +3292,7 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|_app, ev| {
             if let tauri::RunEvent::Exit = ev {
+                mcp::stop_all();
                 #[cfg(any(target_os = "linux", windows))]
                 shell::kill_all_now();
             }
@@ -3965,3 +4000,21 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod folder_tests {
+    #[test]
+    fn folders_listed_without_files_and_hidden_ones() {
+        let d = std::env::temp_dir().join(format!("daemon-cartelle-{}", std::process::id()));
+        for n in ["b", "A", ".nascosta"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        std::fs::write(d.join("file.txt"), "x").unwrap();
+        let v = super::list_folders(d.to_string_lossy().into()).unwrap();
+        let names: Vec<_> = v["dirs"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["A", "b"]);
+        assert_eq!(v["parent"].as_str().unwrap(), d.parent().unwrap().to_string_lossy());
+        assert!(super::list_folders(d.join("non-esiste").to_string_lossy().into()).is_err());
+        assert!(!super::list_folders(String::new()).unwrap()["dirs"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

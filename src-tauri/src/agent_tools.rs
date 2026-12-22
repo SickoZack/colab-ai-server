@@ -1139,6 +1139,9 @@ pub struct AppToolHost {
     browser: bool,
     /// picture / video makers the chat can use now (GPU sessions and the API picture model)
     media: Vec<(ModelCategory, String)>,
+    /// agent mode: skills and plugins are available
+    agent: bool,
+    plugins: Vec<Arc<crate::mcp::Conn>>,
 }
 
 /// Which media model can the chat use right now (second session first, then the main one)
@@ -1191,7 +1194,8 @@ pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, workspace: s
     if !agent_mode && !web && media.is_empty() {
         return None;
     }
-    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), workspace, browser: agent_mode || web, media }))
+    let plugins = if agent_mode { crate::mcp::ready(Duration::from_secs(20)).await } else { vec![] };
+    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
 }
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -1233,6 +1237,10 @@ impl ToolHost for AppToolHost {
             _ => {}
             }
         }
+        if self.agent {
+            v.extend(crate::skills::tool_defs());
+        }
+        v.extend(crate::mcp::tool_defs(&self.plugins));
         v
     }
 
@@ -1248,6 +1256,11 @@ impl ToolHost for AppToolHost {
                 if *cat == ModelCategory::Video { "generate_video" } else { "generate_image" }
             ));
         }
+        if self.agent {
+            l.push(crate::skills::prompt_line());
+        }
+        l.push(crate::mcp::prompt_line(&self.plugins));
+        l.retain(|x| !x.is_empty());
         l
     }
 
@@ -1270,7 +1283,12 @@ impl ToolHost for AppToolHost {
             "preview_app" => ("browser".into(), format!("Provo l'app: {}", s("path"))),
             "generate_image" => ("image".into(), format!("Genero immagine: {}", s("prompt"))),
             "generate_video" => ("video".into(), format!("Genero video: {}", s("prompt"))),
-            other => ("shell".into(), other.to_string()),
+            "skill_read" => ("skill".into(), format!("Leggo la skill {}", s("name"))),
+            "skill_save" => ("skill".into(), format!("Salvo la skill {}", s("name"))),
+            other => match crate::mcp::info(other) {
+                Some(i) => ("plugin".into(), format!("{}: {}", i.plugin, i.tool)),
+                None => ("shell".into(), other.to_string()),
+            },
         }
     }
 
@@ -1279,8 +1297,18 @@ impl ToolHost for AppToolHost {
         let ctrl = Arc::clone(&self.ctrl);
         let ws = self.workspace.clone();
         let name = name.to_string();
+        let plugins = self.plugins.clone();
         Box::pin(async move {
+            if let Some(r) = crate::mcp::call(&plugins, &name, args.clone()).await {
+                return r;
+            }
             match name.as_str() {
+                "skill_read" => crate::skills::tool_read(args["name"].as_str().unwrap_or(""), args["file"].as_str().unwrap_or("")),
+                "skill_save" => {
+                    let r = crate::skills::tool_save(&args)?;
+                    let _ = app.emit("skills-changed", ());
+                    Ok(r)
+                }
                 "browser_open" => {
                     let url = normalize_url(args.get("url").and_then(|v| v.as_str()).unwrap_or(""));
                     b_open(&app, &url).await?;
@@ -1495,7 +1523,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
         }
         let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
         let _ = std::fs::create_dir_all(&ws);
-        let host = AppToolHost { app: app.clone(), ctrl, workspace: ws, browser: true, media };
+        let host = AppToolHost { app: app.clone(), ctrl, workspace: ws, browser: true, media, agent: false, plugins: vec![] };
         if !host.media.is_empty() {
             let r = host.call("generate_image", json!({ "prompt": "a wood-fired neapolitan pizza on a rustic table, warm light, photo", "width": 768, "height": 768 })).await;
             let mut rep = format!("===== generate_image =====\n{}\n", match &r { Ok(s) => s.clone(), Err(e) => format!("ERRORE: {e}") });
@@ -1608,7 +1636,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             crate::permissions::set_mode("full");
             let client = crate::chat::LlmChatClient::new();
             let ws2 = std::env::temp_dir().join("colab-ai-selftest-ws");
-            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: vec![] });
+            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: vec![], agent: false, plugins: vec![] });
             client.set_options(crate::chat::ChatOptions { host: Some(host2), ..Default::default() });
             let t0 = std::time::Instant::now();
             let mut lines = Vec::new();

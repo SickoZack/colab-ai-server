@@ -30,6 +30,10 @@
       h += `<div class="dd-title">Permessi dell'agente</div><div class="tools-chips">`;
       for (const [k, v] of Object.entries(PERM_SHORT)) h += `<button class="btn-chip${k === cur ? " selected" : ""}" aria-pressed="${k === cur}" data-perm="${k}">${esc(v)}</button>`;
       h += `</div><div class="tools-hint">${esc(document.querySelector(`#permMenu .dd-item[data-perm="${cur}"] small`)?.textContent || "")}</div>`;
+      const dir = String(activeWorkspaceDir || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+      h += `<button class="dd-item" data-folder><span>Cartella dell'agente</span><small data-no-i18n>${esc(dir)}</small></button>`;
+      const n = window.Addons?.counts() || { skills: 0, plugins: 0 };
+      h += `<button class="dd-item" data-addons><span>Skill e plugin</span><small>${n.skills} skill · ${n.plugins} plugin</small></button>`;
     }
     return h;
   }
@@ -47,6 +51,8 @@
   function onPopClick(e) {
     const b = e.target.closest("button");
     if (!b) return;
+    if (b.dataset.folder != null) { close(); window.ChatStatus?.openMenu(); return; }
+    if (b.dataset.addons != null) { close(); window.Addons?.open(); return; }
     if (b.dataset.toggle) { el(b.dataset.toggle)?.click(); render(); }
     else if (b.dataset.focus) { if (typeof toggleSearchFocus === "function") toggleSearchFocus(b.dataset.focus); if (typeof SoundFX !== "undefined") SoundFX.click(); render(); }
     else if (b.dataset.perm) { document.querySelector(`#permMenu .dd-item[data-perm="${b.dataset.perm}"]`)?.click(); render(); }

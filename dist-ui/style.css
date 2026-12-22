@@ -716,15 +716,6 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   color: var(--muted);
   margin-top: 2px;
 }
-.drawer-del {
-  background: transparent;
-  color: var(--muted);
-  padding: 3px 6px;
-  font-size: 12px;
-}
-.drawer-del:hover {
-  color: var(--danger);
-}
 
 #tab-dsh {
   padding: 0;

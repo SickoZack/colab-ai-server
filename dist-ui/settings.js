@@ -142,6 +142,7 @@
     const chat =
       imgRow +
       row({ id: "profile", title: "Profilo e istruzioni", sub: "System prompt, temperatura e memoria della chat" }) +
+      row({ id: "addons", title: "Skill e plugin", sub: "Guide per il modello e strumenti esterni per l'agente" }) +
       row({ id: "autocompact", title: "Compattazione automatica", sub: "Riassume la conversazione quando il contesto si riempie, senza perdere i tuoi messaggi", action: toggle(autoC), chevron: false }) +
       row({ id: "adblock", title: "Blocca pubblicità nel browser", sub: "Pagine più veloci per l'agente", action: toggle(adb), chevron: false });
 
@@ -206,6 +207,7 @@
       }
       case "smooth": localStorage.setItem("smoothText", localStorage.getItem("smoothText") === "0" ? "1" : "0"); return render();
       case "google": return click("btnAuth");
+      case "addons": close(); return setTimeout(() => window.Addons?.open(), 60);
       case "providers": close(); return setTimeout(() => window.Providers?.openSheet(), 60);
       case "hf": return click("btnHf");
       case "civitai": return click("btnCivitai");

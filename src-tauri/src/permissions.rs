@@ -75,7 +75,9 @@ pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
                 | "browser_save_images"
                 | "generate_image"
                 | "generate_video"
+                | "skill_save"
         )
+        || mode == Mode::Plan && crate::mcp::info(name).is_some_and(|i| !i.read_only)
 }
 
 /// Answer from the UI to a question; unknown ids (already answered / stopped) are ignored.
@@ -490,7 +492,20 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
         "generate_image" | "generate_video" if ask => {
             return Some(Question { label: format!("Posso generare {} sulla GPU?", if name == "generate_video" { "un video" } else { "un'immagine" }), detail: clip(&s("prompt"), 600) });
         }
-        _ => {}
+        // it will steer every future chat: the user reads it first, in Auto too
+        "skill_save" => {
+            return Some(Question {
+                label: format!("Posso salvare la skill «{}»?", crate::skills::slug(&s("name"))),
+                detail: format!("Quando si usa:\n{}\n\nIstruzioni:\n{}", clip(&s("description"), 500), clip(&s("instructions"), 12_000)),
+            });
+        }
+        _ => {
+            if let Some(i) = crate::mcp::info(name) {
+                if !i.trust && (ask || !i.read_only) {
+                    return Some(Question { label: format!("Posso usare «{}» del plugin {}?", i.tool, i.plugin), detail: clip(&serde_json::to_string_pretty(args).unwrap_or_default(), 1500) });
+                }
+            }
+        }
     }
     None
 }

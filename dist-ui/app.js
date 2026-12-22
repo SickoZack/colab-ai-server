@@ -249,6 +249,26 @@ function askConfirm(message, okLabel = "Conferma", danger = true) {
   });
 }
 window.askConfirm = askConfirm;
+/** One line of text in the same small window: null = cancelled or empty. */
+function askText(message, value = "", okLabel = "Salva", max = 80) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "confirm-back";
+    back.innerHTML = `<form class="confirm-card" role="dialog" aria-modal="true"><label class="confirm-msg" for="askTextIn"></label><input type="text" id="askTextIn" maxlength="${max}" autocomplete="off" /><div class="confirm-actions"><button type="button" class="btn-chip" data-r="0">Annulla</button><button type="submit" class="btn-chip accent"></button></div></form>`;
+    back.querySelector(".confirm-msg").textContent = message;
+    back.querySelector('[type="submit"]').textContent = okLabel;
+    const input = back.querySelector("input");
+    input.value = value;
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    back.addEventListener("click", (e) => { if (e.target === back || e.target.closest('[data-r="0"]')) done(null); });
+    back.querySelector("form").addEventListener("submit", (e) => { e.preventDefault(); done(input.value.trim() || null); });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(back);
+    input.focus();
+    input.select();
+  });
+}
 // LoRA ↔ model compatibility (same rule as media_meta::lora_compatible in Rust)
 const LORA_BASE_LABELS = { qwen_image: "Qwen-Image", ltx2: "LTX-2", minimax_h3: "MiniMax H3", ltxv1: "LTX-Video 0.9", wan14: "Wan 2.x 14B", wan5b: "Wan 2.2 5B", wan1_3b: "Wan 2.1 1.3B", hunyuan_video: "HunyuanVideo", chroma: "Chroma", flux: "Flux", sd3: "SD 3.5", lumina2: "Lumina 2", sdxl: "SDXL / Pony / Illustrious", sd15: "SD 1.5", sd20: "SD 2.x", qwen_image21: "Qwen-Image 2.1", z_image: "Z-Image", flux2_klein4b: "Flux.2 Klein 4B", flux2_klein9b: "Flux.2 Klein 9B", flux2_dev: "Flux.2 Dev", flux3: "Flux 3 Klein", krea2: "Krea 2", anima: "Anima", moss_image: "MOSS-Image", ideogram46: "Ideogram 4.6", ernie_image: "ERNIE-Image", longcat_image: "LongCat-Image", chroma_radiance: "Chroma Radiance", minimax_h3_image: "MiniMax H3 Image", hunyuan_video15: "HunyuanVideo 1.5" };
 function loraFits(loraBase, modelBase) { return !!loraBase && !!modelBase && (loraBase === modelBase || (modelBase === "chroma" && loraBase === "flux")); }
@@ -949,6 +969,7 @@ function updateContextMeter(hintText = null) {
     ring.classList.toggle("danger", pct >= 88);
   }
   if ($("ctxPillTxt")) $("ctxPillTxt").textContent = `${pct}%`;
+  window.ChatStatus?.sync();
   $("ctxPill")?.classList.toggle("pulse-warn", pct >= 70);
   bar.classList.remove("warn", "danger");
   if (pct >= 88) bar.classList.add("danger");
@@ -1611,8 +1632,15 @@ async function setWorkspace(path) {
   try {
     activeWorkspaceDir = await invoke("set_workspace_dir", { path });
     if ($("workspaceDirInput")) $("workspaceDirInput").value = activeWorkspaceDir;
+    if (path) window.ChatStatus?.remember(activeWorkspaceDir);
+    window.ChatStatus?.sync();
     notify("Cartella di lavoro dell'agente cambiata.", "ok", 3000);
   } catch (e) { notify(`Cartella di lavoro non valida: ${errText(e)}`); }
+}
+async function pickPhoneFolder() {
+  if (!window.AndroidFileBridge.hasFolderAccess() &&
+    !(await askConfirm("Per lavorare in una cartella del telefono, Android vuole l'\u201cAccesso a tutti i file\u201d: si apre la sua pagina, attivalo per Daemon e torna qui. Fuori dalla cartella scelta l'agente ti chiede sempre il permesso, anche solo per leggere.", "Continua", false))) return;
+  window.AndroidFileBridge.pickFolder();
 }
 // Android "Share with Daemon": the text goes in the message box, the files among the attachments
 async function takeShared() {
@@ -2221,6 +2249,8 @@ const TOOL_ICONS = {
   shell: '<path d="M4 17l6-6-6-6M12 19h8"/>',
   net: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
   approval: '<path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
+  skill: '<path d="M5 4h10l4 4v12H5zM15 4v4h4M9 13h6M9 16.5h4"/>',
+  plugin: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
   browser: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
@@ -2725,10 +2755,6 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
       const parts = [];
       if (msg.tps != null) parts.push(`${msg.tps.toFixed(1)} token/s`);
       if (msg.totalTokens != null) parts.push(`${msg.totalTokens} token`);
-      if (msg.cacheTokens != null && msg.promptTokens) {
-        const pc = Math.round((msg.cacheTokens / msg.promptTokens) * 100);
-        parts.push(`<span title="Token del contesto riusati dalla cache del server: non ricalcolati">cache ${fmtTok(msg.cacheTokens)} / ${fmtTok(msg.promptTokens)} (${pc}%)</span>`);
-      }
       meta.innerHTML = parts.join(" · ");
       footer.appendChild(meta);
     }
@@ -3115,7 +3141,7 @@ async function persistChats() {
   } else {
     savedChats.unshift(entry);
   }
-  savedChats = savedChats.slice(0, 40);
+  if (window.ChatFolders) savedChats = ChatFolders.trim(savedChats);
   renderChatDrawer();
   try {
     await invoke("save_chats", { jsonData: JSON.stringify(savedChats) });
@@ -3142,65 +3168,7 @@ function closeChatDrawer() {
   drawerHideTimer = setTimeout(() => { bd.style.display = "none"; }, 260);
 }
 
-function renderChatDrawer() {
-  const list = $("chatDrawerList");
-  if (!list) return;
-  if (savedChats.length === 0) {
-    list.innerHTML = `<div class="empty-state" style="padding:16px;font-size:12px">Nessuna chat salvata.</div>`;
-    return;
-  }
-  list.innerHTML = "";
-  for (const chat of savedChats) {
-    const item = document.createElement("div");
-    item.className = `drawer-item ${chat.id === currentChatId ? "active" : ""}`;
-    const main = document.createElement("div");
-    main.className = "drawer-item-main";
-    const dt = new Date(chat.updatedAt || Date.now()).toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
-    main.innerHTML = `<div class="drawer-item-title">${escapeHtml(chat.title || "Chat")}</div><div class="drawer-item-meta">${chat.messages?.length || 0} msg · ${dt}</div>`;
-    main.addEventListener("click", async () => {
-      if (snap?.isChatStreaming) {
-        // Finish the running answer cleanly before switching, so it is saved in its own chat
-        try { await invoke("stop_chat_stream"); } catch (_) {}
-        const streaming = chatHistory.find((m) => m.isStreaming);
-        if (streaming) streaming.isStreaming = false;
-        await persistChats();
-      }
-      cancelPendingStreamFrame();
-      currentChatId = chat.id;
-      lastRealContextTokens = 0;
-      chatHistory = (chat.messages || []).map((m) => ({ ...m, isStreaming: false }));
-      closeChatDrawer();
-      renderChatDrawer();
-      renderChat();
-      setRewound(chat.rewound || null);
-      updateContextMeter("");
-    });
-    const del = document.createElement("button");
-    del.className = "drawer-del";
-    del.textContent = "🗑";
-    del.title = "Elimina chat";
-    del.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      savedChats = savedChats.filter((c) => c.id !== chat.id);
-      if (currentChatId === chat.id) {
-        currentChatId = null;
-        chatHistory = [];
-        setRewound(null);
-        renderChat();
-      }
-      renderChatDrawer();
-      try {
-        await invoke("save_chats", { jsonData: JSON.stringify(savedChats) });
-    if (typeof scheduleSync === "function") scheduleSync();
-      } catch (e) {
-        notify(`Eliminazione chat non salvata su disco: ${errText(e)}`, "warn");
-      }
-    });
-    item.appendChild(main);
-    item.appendChild(del);
-    list.appendChild(item);
-  }
-}
+function renderChatDrawer() { window.ChatFolders?.render(); }
 
 function startNewChat() {
   if (snap?.isChatStreaming) {
@@ -3894,11 +3862,7 @@ async function init() {
   if (typeof window.AndroidFileBridge?.pickFolder === "function") {
     $("phoneFolderRow").hidden = false;
     $("btnOpenWorkspace").hidden = true;
-    $("btnPickFolder").addEventListener("click", async () => {
-      if (!window.AndroidFileBridge.hasFolderAccess() &&
-        !(await askConfirm("Per lavorare in una cartella del telefono, Android vuole l'\u201cAccesso a tutti i file\u201d: si apre la sua pagina, attivalo per Daemon e torna qui. Fuori dalla cartella scelta l'agente ti chiede sempre il permesso, anche solo per leggere.", "Continua", false))) return;
-      window.AndroidFileBridge.pickFolder();
-    });
+    $("btnPickFolder").addEventListener("click", pickPhoneFolder);
     $("btnAppFolder").addEventListener("click", () => setWorkspace(""));
     window.onFolderPicked = (path, error) => { if (path) setWorkspace(path); else if (error) notify(error, "warn"); };
     window.onSharedToDaemon = (lost) => { takeShared(); if (lost > 0) notify(lost === 1 ? "1 file condiviso non si può leggere (massimo 60 MB)." : `${lost} file condivisi non si possono leggere (massimo 60 MB).`, "warn"); };
@@ -3934,6 +3898,8 @@ async function init() {
     if (wsVal) {
       try {
         activeWorkspaceDir = await invoke("set_workspace_dir", { path: wsVal });
+        window.ChatStatus?.remember(activeWorkspaceDir);
+        window.ChatStatus?.sync();
       } catch (e) {
         notify(`Cartella di lavoro non valida: ${errText(e)}`);
       }
@@ -3968,6 +3934,7 @@ async function init() {
     const parsed = JSON.parse(rawChats);
     if (Array.isArray(parsed)) savedChats = parsed;
   } catch (_) {}
+  await window.ChatFolders?.load();
   renderChatDrawer();
   renderChat();
   invoke("refresh_status").catch(() => {});
