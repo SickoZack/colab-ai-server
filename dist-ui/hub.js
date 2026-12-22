@@ -24,6 +24,14 @@ const Hub = (() => {
     const d = (Date.now() - Date.parse(iso)) / 86400000;
     return d < 1 ? "oggi" : d < 2 ? "ieri" : d < 31 ? `${Math.floor(d)} giorni fa` : d < 365 ? `${Math.floor(d / 30)} mesi fa` : `${Math.floor(d / 365)} anni fa`;
   };
+  // small line icons for the model rows (no text symbols: every font draws those differently)
+  const mini = (d) => `<svg class="ic mini" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+  const MINI = {
+    down: mini('<path d="M6 9l6 6 6-6"/>'),
+    dl: mini('<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>'),
+    like: mini('<path d="M12 20s-7-4.6-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.4-7 10-7 10z"/>'),
+  };
+  const stats = (m) => `${m.downloads ? `<span>${MINI.dl}${kfmt(m.downloads)}</span>` : ""}${m.likes ? `<span>${MINI.like}${kfmt(m.likes)}</span>` : ""}<span>${ago(m.updated)}</span>`;
   const fitsText = (perGpu) => {
     const ok = (perGpu || []).filter((g) => g.quant || g.fits).map((g) => g.gpu);
     return ok.length ? `Gira su: ${ok.join(", ")}` : "Troppo grande per Colab";
@@ -391,6 +399,7 @@ const Hub = (() => {
         b.dataset.pop = popName;
         b.setAttribute("aria-haspopup", "menu");
         b.setAttribute("aria-expanded", String(popOpen === popName));
+        b.insertAdjacentHTML("beforeend", MINI.down);
       }
       if (onRemove) {
         b.setAttribute("aria-label", `Togli il filtro ${label}`);
@@ -407,7 +416,7 @@ const Hub = (() => {
     };
     let n = 0;
     if (kind !== "llm") n++;
-    tag(`${KIND_LABEL[kind] || "Chat"} ▾`, "ghost", null, "kind");
+    tag(`${KIND_LABEL[kind] || "Chat"}`, "ghost", null, "kind");
     if (isMediaKind() && source === "civitai") { n++; tag("CivitAI", "", () => setSource("hf")); }
     const gl = [...selectedFitGpus];
     if (gl.length) n++;
@@ -415,7 +424,7 @@ const Hub = (() => {
     if (el("hubUncensored")?.checked) { n++; tag("Solo uncensored", "unc", () => { el("hubUncensored").checked = false; search(); }); }
     if (!isMediaKind() && el("hubVisionOnly")?.checked) { n++; tag("Vede le immagini", "", () => { el("hubVisionOnly").checked = false; refilter(); }); }
     if (el("hubFitComfort")?.checked) { n++; tag("Solo comodi", "", () => { el("hubFitComfort").checked = false; refilter(); }); }
-    tag(`${SORT_LABEL[sort] || ""} ▾`, "ghost", null, "sort");
+    tag(`${SORT_LABEL[sort] || ""}`, "ghost", null, "sort");
     el("hubFilterN").textContent = n ? ` · ${n}` : "";
     el("hubFilterBtn").classList.toggle("on", n > 0);
   }
@@ -525,14 +534,14 @@ const Hub = (() => {
       if (m.vision) badges.push('<span class="hub-badge">Vede le immagini</span>');
       if (m.gated) badges.push('<span class="hub-badge muted">Richiede accesso</span>');
       const chips = (m.fit || []).map((f) => `<span class="fit-chip ${f.fit}" title="${f.fit === "ok" ? "entra comodo" : f.fit === "tight" ? "entra solo in versione molto compressa" : "non entra"}">${esc(f.gpu)}</span>`).join("");
-      const size = m.params ? ` · ${m.params >= 1e9 ? (m.params / 1e9).toFixed(m.params >= 1e10 ? 0 : 1).replace(".", ",") + " B" : Math.round(m.params / 1e6) + " M"} parametri` : "";
+      const size = m.params ? `${m.params >= 1e9 ? (m.params / 1e9).toFixed(m.params >= 1e10 ? 0 : 1).replace(".", ",") + " B" : Math.round(m.params / 1e6) + " M"} parametri` : "";
       const fitsNone = (m.fit || []).length > 0 && (m.fit || []).every((f) => f.fit === "no");
       const addLabel = m.added ? "Aggiunto" : fitsNone ? "Non entra" : "Aggiungi";
       b.innerHTML = `<div class="hub-item-main"><div class="hub-item-name"></div><div class="hub-item-meta"></div>
-        ${badges.length ? `<div class="hub-badges">${badges.join("")}</div>` : ""}${chips ? `<div class="fit-row">${chips}</div>` : ""}</div>
+        ${chips || badges.length ? `<div class="fit-row">${chips}${badges.join("")}</div>` : ""}</div>
         <div class="hub-item-side"><button class="btn-chip accent" data-act="add"${m.added || fitsNone ? " disabled" : ""}>${addLabel}</button><button class="btn-chip" data-act="info">Info</button></div>`;
       b.querySelector(".hub-item-name").textContent = m.name;
-      b.querySelector(".hub-item-meta").textContent = `${m.author} · ↓ ${kfmt(m.downloads)} · ♥ ${kfmt(m.likes)} · ${ago(m.updated)}${size}`;
+      b.querySelector(".hub-item-meta").innerHTML = `<span>${esc(m.author)}</span>${stats(m)}${size ? `<span>${size}</span>` : ""}`;
       const info = () => {
         SoundFX.click();
         if (isMedia) openMediaSheet(m.repo, m.source || source, m.kind || kind);
@@ -675,9 +684,10 @@ const Hub = (() => {
     const fitList = Array.isArray(d.gpuFit) && d.gpuFit.length ? d.gpuFit : null;
     el("hubSheetBody").innerHTML = `
       <div class="hub-info">
-        <div class="hub-info-meta">${esc(d.repo.split("/")[0])} · aggiornato ${ago(d.updated)} · ↓ ${kfmt(d.downloads)} · ♥ ${kfmt(d.likes)}${lic}</div>
+        <div class="hub-info-meta hub-item-meta"><span>${esc(d.repo.split("/")[0])}</span>${stats(d)}${lic ? `<span>${lic.replace(/^ · /, "")}</span>` : ""}</div>
         <div class="hub-badges">${badges.join("")}</div>
         ${resolvedBox}${visWarn}
+        ${d.blocked || d.warning ? `<div class="hub-note">⚠ ${esc(d.blocked || d.warning)}</div>` : ""}
         ${d.gated ? '<div class="hub-note">⚠ Questo modello richiede di accettare la licenza su Hugging Face e il tuo token HF (menu ••• → Token Hugging Face).</div>' : ""}
         ${fitList ? `<div class="hub-flab">Su quale GPU lo vuoi usare</div>
         <div class="hub-info-gpus" id="hubInfoGpus" role="radiogroup" aria-label="GPU"></div>
@@ -694,7 +704,7 @@ const Hub = (() => {
     el("hubSheetBody").querySelectorAll(".hub-alt-repo").forEach((b) => {
       b.addEventListener("click", () => { SoundFX.click(); openSheet(b.dataset.repo); });
     });
-    el("hubSheetAdd").disabled = !(d.gpuFit || []).some((g) => g.best || g.bestRam) && !d.perGpu.some((g) => g.quant);
+    el("hubSheetAdd").disabled = !!d.blocked || !(d.gpuFit || []).some((g) => g.best || g.bestRam) && !d.perGpu.some((g) => g.quant);
     el("hubSheetAdd").textContent = d.added ? "Aggiorna nei miei modelli" : "Aggiungi ai miei modelli";
   }
 
@@ -790,7 +800,7 @@ const Hub = (() => {
     const badges = [
       `<span class="hub-badge">${esc(d.archLabel || d.arch)}</span>`,
       `<span class="hub-badge muted">${d.backend === "diffusers" ? "Motore Diffusers" : `ComfyUI · ${esc((d.packaging || "checkpoint").toUpperCase())}`}</span>`,
-      d.headerInspected ? '<span class="hub-badge ok">✓ Header verificato</span>' : '<span class="hub-badge muted">⚙ Selezione assistita</span>',
+      d.headerInspected ? '<span class="hub-badge ok">Header verificato</span>' : '<span class="hub-badge muted">Selezione assistita</span>',
     ];
     const warns = [];
     if (d.gated) warns.push("⚠ Modello con accesso protetto su Hugging Face: serve il tuo Token HF (menu ••• → Token Hugging Face).");
@@ -818,7 +828,7 @@ const Hub = (() => {
     const openManual = d.confidence === "manual" || (d.variants || []).length > 1 || warns.length > 0;
 
     el("hubSheetBody").innerHTML = `
-      <div class="hub-item-meta">${d.downloads ? `↓ ${kfmt(d.downloads)} download · ` : ""}${d.likes ? `♥ ${kfmt(d.likes)} · ` : ""}${ago(d.updated)}</div>
+      <div class="hub-item-meta">${stats(d)}</div>
       <div class="hub-badges">${badges.join("")}</div>
       ${warns.map((w) => `<div class="hub-warn">${w}</div>`).join("")}
       ${!d.supported ? `<div class="hub-warn">${esc(d.reason || "Nessun file pesi rilevato automaticamente.")}</div>` : ""}
@@ -832,7 +842,7 @@ const Hub = (() => {
         <label class="hub-manual-row"><span>Text Encoder personalizzato (opzionale · lascia vuoto per Auto)</span><input id="hubMedEnc" type="text" placeholder="autore/repo/file_encoder.safetensors"></label>
         <label class="hub-manual-row"><span>VAE personalizzato (opzionale · lascia vuoto per Auto)</span><input id="hubMedVae" type="text" placeholder="autore/repo/vae.safetensors"></label>
       </details>
-      <div class="hub-note">Dopo l'aggiunta potrai sempre aprire <b>⚙ Impostazioni del modello</b> nella tab Server per cambiare GPU, precisione, offload, encoder o parametri predefiniti.</div>`;
+      <div class="hub-note">Dopo l'aggiunta potrai sempre aprire <b>Impostazioni del modello</b> nella tab Server per cambiare GPU, precisione, offload, encoder o parametri predefiniti.</div>`;
 
     el("hubSheetAdd").disabled = !d.supported && !d.isLora;
     el("hubSheetAdd").textContent = d.isLora ? `Aggiungi ai LoRA (${d.loraLabel || "LoRA"})` : d.added ? "Aggiorna nei miei modelli" : "Aggiungi ai miei modelli";

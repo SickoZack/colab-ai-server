@@ -250,7 +250,7 @@ function askConfirm(message, okLabel = "Conferma", danger = true) {
 }
 window.askConfirm = askConfirm;
 // LoRA ↔ model compatibility (same rule as media_meta::lora_compatible in Rust)
-const LORA_BASE_LABELS = { qwen_image: "Qwen-Image", ltx2: "LTX-2", minimax_h3: "MiniMax H3", ltxv1: "LTX-Video 0.9", wan14: "Wan 2.x 14B", wan5b: "Wan 2.2 5B", wan1_3b: "Wan 2.1 1.3B", hunyuan_video: "HunyuanVideo", chroma: "Chroma", flux: "Flux", sd3: "SD 3.5", lumina2: "Lumina 2", sdxl: "SDXL / Pony / Illustrious", sd15: "SD 1.5" };
+const LORA_BASE_LABELS = { qwen_image: "Qwen-Image", ltx2: "LTX-2", minimax_h3: "MiniMax H3", ltxv1: "LTX-Video 0.9", wan14: "Wan 2.x 14B", wan5b: "Wan 2.2 5B", wan1_3b: "Wan 2.1 1.3B", hunyuan_video: "HunyuanVideo", chroma: "Chroma", flux: "Flux", sd3: "SD 3.5", lumina2: "Lumina 2", sdxl: "SDXL / Pony / Illustrious", sd15: "SD 1.5", sd20: "SD 2.x", qwen_image21: "Qwen-Image 2.1", z_image: "Z-Image", flux2_klein4b: "Flux.2 Klein 4B", flux2_klein9b: "Flux.2 Klein 9B", flux2_dev: "Flux.2 Dev", flux3: "Flux 3 Klein", krea2: "Krea 2", anima: "Anima", moss_image: "MOSS-Image", ideogram46: "Ideogram 4.6", ernie_image: "ERNIE-Image", longcat_image: "LongCat-Image", chroma_radiance: "Chroma Radiance", minimax_h3_image: "MiniMax H3 Image", hunyuan_video15: "HunyuanVideo 1.5" };
 function loraFits(loraBase, modelBase) { return !!loraBase && !!modelBase && (loraBase === modelBase || (modelBase === "chroma" && loraBase === "flux")); }
 window.loraFits = loraFits;
 window.LORA_BASE_LABELS = LORA_BASE_LABELS;
@@ -1305,7 +1305,8 @@ function renderSnapshot(s) {
   if (s.isStarting) {
     btnStart.textContent = "Avvio in corso…";
   } else if (s.isRunning && uiModelId !== s.activeModelId) {
-    btnStart.textContent = "Cambia modello (stessa GPU)";
+    btnStart.textContent = "Cambia modello";
+    btnStart.title = "Cambia modello (stessa GPU)";
   } else if (s.isRunning) {
     btnStart.textContent = "Riavvia modello";
   } else {
@@ -1317,62 +1318,28 @@ function renderSnapshot(s) {
   btnStop.title = s.stopBtnLabel || "Spegni la GPU (0 crediti)";
   btnStop.disabled = s.isStopping || (!s.isRunning && !s.isStarting && !s.activeEndpoint);
 
-  // Metrics
+  // Metrics: percentage in large, the detail on its own fixed line, so the tiles never change height
   const m = s.metrics || {};
-  if (m.vramUsedMb != null && m.vramTotalMb) {
-    const pct = Math.min(100, Math.round((m.vramUsedMb / m.vramTotalMb) * 100));
-    $("mVramText").textContent = `${(m.vramUsedMb / 1024).toFixed(1)} / ${(m.vramTotalMb / 1024).toFixed(1)} GB (${pct}%)`;
-    $("mVramBar").style.width = `${pct}%`;
-  } else {
-    $("mVramText").textContent = "—";
-    $("mVramBar").style.width = "0%";
-  }
-
-  if (m.gpuUtil != null) {
-    const temp = m.gpuTempC != null ? ` · ${m.gpuTempC}°C` : "";
-    $("mGpuText").textContent = `${m.gpuUtil}%${temp}`;
-    $("mGpuBar").style.width = `${Math.min(100, m.gpuUtil)}%`;
-  } else {
-    $("mGpuText").textContent = "—";
-    $("mGpuBar").style.width = "0%";
-  }
-
-  if (m.cpuPct != null) {
-    $("mCpuText").textContent = `${Math.round(m.cpuPct)}%`;
-    $("mCpuBar").style.width = `${Math.min(100, Math.round(m.cpuPct))}%`;
-  } else {
-    $("mCpuText").textContent = "—";
-    $("mCpuBar").style.width = "0%";
-  }
-  if (m.ramUsedGb != null && m.ramTotalGb) {
-    const rp = Math.round((m.ramUsedGb / m.ramTotalGb) * 100);
-    $("mRamText").textContent = `${m.ramUsedGb.toFixed(1)} / ${m.ramTotalGb.toFixed(0)} GB (${rp}%)`;
-    $("mRamBar").style.width = `${Math.min(100, rp)}%`;
-  } else {
-    $("mRamText").textContent = "—";
-    $("mRamBar").style.width = "0%";
-  }
+  const gauge = (id, pct, sub = "") => {
+    const p = pct == null ? null : Math.max(0, Math.min(100, Math.round(pct)));
+    $(`${id}Text`).textContent = p == null ? "—" : `${p}%`;
+    $(`${id}Sub`).textContent = p == null ? "" : sub;
+    $(`${id}Bar`).style.width = `${p || 0}%`;
+  };
+  const vram = m.vramUsedMb != null && m.vramTotalMb;
+  gauge("mVram", vram ? (m.vramUsedMb / m.vramTotalMb) * 100 : null, vram ? `${(m.vramUsedMb / 1024).toFixed(1)} / ${(m.vramTotalMb / 1024).toFixed(1)} GB` : "");
+  gauge("mGpu", m.gpuUtil, m.gpuTempC != null ? `${m.gpuTempC} °C` : "");
+  gauge("mCpu", m.cpuPct);
+  const ram = m.ramUsedGb != null && m.ramTotalGb;
+  gauge("mRam", ram ? (m.ramUsedGb / m.ramTotalGb) * 100 : null, ram ? `${m.ramUsedGb.toFixed(1)} / ${m.ramTotalGb.toFixed(0)} GB` : "");
   // disk activity: how busy the disk is + read/write speed (not the free space)
-  if (m.diskBusyPct != null) {
-    const mbs = (v) => (v == null ? "—" : v >= 100 ? `${Math.round(v)}` : v.toFixed(1));
-    $("mIoText").textContent = `${Math.round(m.diskBusyPct)}% · ↓ ${mbs(m.diskReadMbs)} ↑ ${mbs(m.diskWriteMbs)} MB/s`;
-    $("mIoBar").style.width = `${Math.min(100, Math.round(m.diskBusyPct))}%`;
-  } else {
-    $("mIoText").textContent = "—";
-    $("mIoBar").style.width = "0%";
-  }
-
-  if (m.diskUsedGb != null && m.diskTotalGb != null) {
-    const pct = m.diskPct != null ? Math.round(m.diskPct) : Math.round((m.diskUsedGb / m.diskTotalGb) * 100);
-    $("mSsdText").textContent = `${m.diskUsedGb.toFixed(1)} / ${m.diskTotalGb.toFixed(0)} GB (${pct}%)`;
-    $("mSsdBar").style.width = `${Math.min(100, pct)}%`;
-  } else {
-    $("mSsdText").textContent = "—";
-    $("mSsdBar").style.width = "0%";
-  }
+  const mbs = (v) => (v == null ? "—" : v >= 100 ? `${Math.round(v)}` : v.toFixed(1));
+  gauge("mIo", m.diskBusyPct, `↓ ${mbs(m.diskReadMbs)}  ↑ ${mbs(m.diskWriteMbs)} MB/s`);
+  const ssd = m.diskUsedGb != null && m.diskTotalGb != null;
+  gauge("mSsd", ssd ? (m.diskPct != null ? m.diskPct : (m.diskUsedGb / m.diskTotalGb) * 100) : null, ssd ? `${m.diskUsedGb.toFixed(1)} / ${m.diskTotalGb.toFixed(0)} GB` : "");
 
   const eta = m.genEtaSec != null ? ` · ETA ${m.genEtaSec}s` : "";
-  $("mGenText").textContent = m.genActive ? `${m.genStage || "Generazione"} ${m.genPct}%${eta}` : (m.genStage || "In attesa");
+  $("mGenText").textContent = m.genActive ? `${m.genStage && m.genStage !== "Generazione" ? `${m.genStage} ` : ""}${m.genPct}%${eta}` : (m.genStage || "In attesa");
   $("mGenBar").style.width = m.genActive ? `${Math.min(100, m.genPct)}%` : "0%";
   // resource bars take a colour from how full they are: calm, then amber from 70%, red from 90%
   for (const id of ["mVramBar", "mGpuBar", "mCpuBar", "mRamBar", "mIoBar", "mSsdBar"]) {
@@ -1445,7 +1412,7 @@ function renderMediaTab() {
     }
   } else {
     $("mediaStatus").textContent = "Nessun generatore Immagini/Video attivo";
-    $("mediaEmpty").style.display = "block";
+    $("mediaEmpty").style.display = "";
     $("mediaFrame").style.display = "none";
     if (loadedMediaUrl) {
       loadedMediaUrl = "";
@@ -2914,16 +2881,19 @@ function renderChat(preserveScroll = false) {
       : "Avvia un modello LLM nella tab Server GPU per iniziare a chattare qui con ricerca web, lettura siti e allegati.";
     container.innerHTML = `
       <div class="chat-welcome">
-        <h2>Come posso aiutarti oggi?</h2>
-        <p>${escapeHtml(subtitle)}</p>
+        <div class="welcome-top">
+          <div class="logo" data-logo aria-hidden="true"></div>
+          <div><h2>Come posso aiutarti oggi?</h2><p>${escapeHtml(subtitle)}</p></div>
+        </div>
         <div class="starter-grid">
-          <button class="starter-card" data-prompt="Cerca le ultime notizie AI e tech di oggi sul web e riassumile con le fonti">Ultime notizie AI di oggi<span>Ricerca live multi-sito</span></button>
-          <button class="starter-card" data-prompt="Cerca su X (Twitter) le discussioni tech più recenti di oggi">Cerca novità su X<span>Ricerca mirata su siti</span></button>
-          <button class="starter-card" data-prompt="Scrivimi uno script Python pulito ed efficiente per organizzare file per estensione">Aiuto programmazione<span>Codice con copia rapida</span></button>
-          <button class="starter-card" data-prompt="Spiegami in modo semplice e chiaro la differenza tra quantizzazione Q4 e Q8 negli LLM">Spiegazione chiara<span>Ragionamento strutturato</span></button>
+          <button class="starter-card" data-prompt="Cerca le ultime notizie AI e tech di oggi sul web e riassumile con le fonti"><i data-px="news"></i>Ultime notizie AI di oggi<span>Ricerca live multi-sito</span></button>
+          <button class="starter-card" data-prompt="Cerca su X (Twitter) le discussioni tech più recenti di oggi"><i data-px="search"></i>Cerca novità su X<span>Ricerca mirata su siti</span></button>
+          <button class="starter-card" data-prompt="Scrivimi uno script Python pulito ed efficiente per organizzare file per estensione"><i data-px="code"></i>Aiuto programmazione<span>Codice con copia rapida</span></button>
+          <button class="starter-card" data-prompt="Spiegami in modo semplice e chiaro la differenza tra quantizzazione Q4 e Q8 negli LLM"><i data-px="bulb"></i>Spiegazione chiara<span>Ragionamento strutturato</span></button>
         </div>
       </div>
     `;
+    window.Pixel?.fill(container);
     container.querySelectorAll(".starter-card").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("chatInput").value = btn.dataset.prompt;
@@ -3635,6 +3605,9 @@ async function init() {
       switchToTab(btn.dataset.tab);
     });
   });
+  document.querySelectorAll("[data-go]").forEach((btn) => {
+    btn.addEventListener("click", () => { SoundFX.click(); switchToTab(btn.dataset.go); });
+  });
 
   for (const sel of [selModel, selGpu]) {
     sel.addEventListener("focus", () => lockSelection(60000));
@@ -3698,8 +3671,8 @@ async function init() {
       await invoke("prefs_put", { entry: { id: "idle_shutdown", minutes } });
       if (typeof scheduleSync === "function") scheduleSync(800);
       appendLogLine(minutes > 0
-        ? `⏱ Spegnimento automatico per inattività impostato a ${minutes} min (salva crediti GPU).`
-        : "⏱ Spegnimento automatico per inattività disattivato.");
+        ? `Spegnimento automatico per inattività impostato a ${minutes} min (salva crediti GPU).`
+        : "Spegnimento automatico per inattività disattivato.");
     } catch (e) {
       notify(`Impostazione non salvata: ${errText(e)}`);
     }
@@ -3707,8 +3680,9 @@ async function init() {
 
   $("btnCopyUrl").addEventListener("click", () => {
     if (snap?.activeUrl && navigator.clipboard) {
-      navigator.clipboard.writeText(snap.activeUrl);
-      appendLogLine("URL copiato negli appunti.");
+      navigator.clipboard.writeText(snap.activeUrl)
+        .then(() => appendLogLine("URL copiato negli appunti."))
+        .catch((e) => notify(String(e?.message || e)));
     }
   });
   $("btnOpenUrl").addEventListener("click", () => openExternal(snap?.activeUrl));

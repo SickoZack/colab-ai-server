@@ -41,13 +41,13 @@
       <!-- TAB 1: SERVER GPU -->
       <section class="tab-panel active" id="tab-server">
         <div class="card status-card">
-          <div class="status-row">
-            <span class="badge idle" id="statusBadge">● CONTROLLO IN CORSO...</span>
-            <span class="usage-text" id="usageText">N/D</span>
-          </div>
-          <div class="session-row" id="sessionRow" style="display:none">
-            <span id="sessionCostText"></span>
-            <span id="activeHwText" class="mono"></span>
+          <div class="logo" data-logo aria-hidden="true"></div>
+          <div class="st-main">
+            <div class="badge idle" id="statusBadge">Controllo in corso…</div>
+            <div class="st-meta">
+              <span class="usage-text" id="usageText">N/D</span>
+              <span class="session-row" id="sessionRow" style="display:none"><span id="sessionCostText"></span><span id="activeHwText"></span></span>
+            </div>
           </div>
           <div class="url-row" id="urlRow" style="display:none">
             <code id="activeUrlText"></code>
@@ -76,10 +76,9 @@
             </div>
           </div>
           <div class="mset-row">
-            <button class="btn-chip" id="btnModelSettings" title="Versione, contesto e memoria del modello">⚙ Impostazioni del modello</button>
-            <small id="msetState">Automatiche</small>
-            <div class="idle-wrap" title="Spegne automaticamente la GPU Colab dopo questo tempo senza richieste, azzerando il consumo di crediti">
-              <label for="selectIdleShutdown" class="idle-label">⏱ Inattività</label>
+            <button class="set-line" id="btnModelSettings" title="Versione, contesto e memoria del modello"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Impostazioni del modello</span><small id="msetState">Automatiche</small><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+            <div class="set-line idle-wrap" title="Spegne automaticamente la GPU Colab dopo questo tempo senza richieste, azzerando il consumo di crediti">
+              <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/></svg><label for="selectIdleShutdown" class="idle-label">Spegnimento automatico</label>
               <select id="selectIdleShutdown" class="idle-select" aria-label="Spegnimento automatico per inattività">
                 <option value="0">Spento</option>
                 <option value="15">15 min</option>
@@ -92,10 +91,10 @@
             <button class="btn-primary" id="btnStart">Avvia server</button>
             <button class="btn-danger" id="btnStop">Spegni</button>
           </div>
-          <div class="btn-row" id="dshInstallRow" style="display:none; margin-top:8px">
+          <div class="btn-row" id="dshInstallRow" style="display:none">
             <button class="btn-chip full-w" id="btnInstallDsh" title="Scarica e configura DeepSeek Harness (serve Node.js)">Installa DeepSeek Harness</button>
           </div>
-          <div class="btn-row" id="dshRowServer" style="display:none; margin-top:8px">
+          <div class="btn-row" id="dshRowServer" style="display:none">
             <button class="btn-chip accent full-w" id="btnOpenDshServer">Apri DeepSeek Harness</button>
           </div>
         </div>
@@ -103,11 +102,9 @@
         <div class="card ts-card" id="tsCard">
           <div class="ms-head">
             <div><div class="card-title">Collegamento Tailscale</div><div class="ms-sub">Rete privata tra la GPU e i tuoi dispositivi: più veloce e stabile di Cloudflare, che resta di riserva.</div></div>
-            <div class="ts-head-right">
-              <span class="ms-badge" id="tsState">Spento</span>
-              <input type="checkbox" id="chkTailscale" aria-label="Usa Tailscale" />
-            </div>
+            <span class="ms-badge" id="tsState">Spento</span>
           </div>
+          <label class="set-line ts-switch"><span>Usa Tailscale</span><input type="checkbox" id="chkTailscale" aria-label="Usa Tailscale" /></label>
           <div class="ts-steps" id="tsSteps" hidden>
             <div class="ts-step" id="tsStepDevice">
               <span class="ts-num">1</span>
@@ -148,31 +145,37 @@
           <div class="card-title">Risorse in tempo reale</div>
           <div class="metrics-grid">
             <div class="metric-item">
-              <div class="metric-head"><span>VRAM</span><span id="mVramText">—</span></div>
-              <div class="bar"><div class="bar-fill cyan" id="mVramBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>VRAM</span><b id="mVramText">—</b></div>
+              <small id="mVramSub"></small>
+              <div class="bar"><div class="bar-fill" id="mVramBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item">
-              <div class="metric-head"><span>GPU · temperatura</span><span id="mGpuText">—</span></div>
-              <div class="bar"><div class="bar-fill indigo" id="mGpuBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>GPU</span><b id="mGpuText">—</b></div>
+              <small id="mGpuSub"></small>
+              <div class="bar"><div class="bar-fill" id="mGpuBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item">
-              <div class="metric-head"><span>CPU</span><span id="mCpuText">—</span></div>
-              <div class="bar"><div class="bar-fill emerald" id="mCpuBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>CPU</span><b id="mCpuText">—</b></div>
+              <small id="mCpuSub"></small>
+              <div class="bar"><div class="bar-fill" id="mCpuBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item">
-              <div class="metric-head"><span>RAM</span><span id="mRamText">—</span></div>
-              <div class="bar"><div class="bar-fill emerald" id="mRamBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>RAM</span><b id="mRamText">—</b></div>
+              <small id="mRamSub"></small>
+              <div class="bar"><div class="bar-fill" id="mRamBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item">
-              <div class="metric-head"><span>Disco · attività</span><span id="mIoText">—</span></div>
-              <div class="bar"><div class="bar-fill amber" id="mIoBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>Disco</span><b id="mIoText">—</b></div>
+              <small id="mIoSub"></small>
+              <div class="bar"><div class="bar-fill" id="mIoBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item">
-              <div class="metric-head"><span>Disco · spazio</span><span id="mSsdText">—</span></div>
-              <div class="bar"><div class="bar-fill amber" id="mSsdBar" style="width:0%"></div></div>
+              <div class="metric-head"><span>Spazio disco</span><b id="mSsdText">—</b></div>
+              <small id="mSsdSub"></small>
+              <div class="bar"><div class="bar-fill" id="mSsdBar" style="width:0%"></div></div>
             </div>
             <div class="metric-item full">
-              <div class="metric-head"><span>Generazione</span><span id="mGenText">In attesa</span></div>
+              <div class="metric-head"><span>Generazione</span><b id="mGenText">In attesa</b></div>
               <div class="bar"><div class="bar-fill pink" id="mGenBar" style="width:0%"></div></div>
             </div>
           </div>
@@ -253,7 +256,6 @@
           <div class="steer-queue" id="steerQueue" style="display:none"></div>
           <div class="slash-menu" id="slashMenu" hidden></div>
           <div class="composer-card">
-            <span class="composer-label" aria-hidden="true">Messaggio</span>
             <div class="attach-preview" id="attachPreview" style="display:none"></div>
             <input type="file" id="fileAttach" multiple style="display:none" />
             <textarea id="chatInput" rows="1" placeholder="Scrivi un messaggio…" aria-label="Messaggio"></textarea>
@@ -317,8 +319,13 @@
         </div>
         <div class="media-body" id="mediaBody">
           <div class="empty-state" id="mediaEmpty">
-            Aggiungi un modello <strong>Immagini</strong> o <strong>Video</strong> dalla scheda <strong>Modelli</strong> e avvialo nella tab <strong>Server GPU</strong>.<br><br>
-            L'interfaccia Gradio si aprirà automaticamente qui dentro.
+            <div class="logo" data-logo aria-hidden="true"></div>
+            <h2>Nessun modello acceso</h2>
+            <p>Avvia un modello di immagini o video nella scheda Server: qui trovi i comandi e la galleria.</p>
+            <div class="empty-actions">
+              <button class="btn-primary" data-go="server">Apri Server</button>
+              <button class="btn-chip" data-go="hub">Cerca un modello</button>
+            </div>
           </div>
           <iframe id="mediaFrame" style="display:none" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
           <div class="studio" id="imgStudio" hidden>
@@ -485,8 +492,10 @@
               </label>
               <button class="hub-filter-btn" id="hubFilterBtn" aria-haspopup="dialog">Filtri<span id="hubFilterN"></span></button>
             </div>
-            <div class="hub-active" id="hubActive"></div>
-            <small class="hub-count" id="hubCount"></small>
+            <div class="hub-bar">
+              <div class="hub-active" id="hubActive"></div>
+              <small class="hub-count" id="hubCount"></small>
+            </div>
             <div class="hub-list" id="hubResults"></div>
             <div class="st-gal-empty" id="hubResultsMsg" hidden></div>
             <button class="btn-chip hub-more" id="hubMore" hidden>Carica altri modelli</button>
@@ -583,7 +592,7 @@
       <button class="nav-btn" data-tab="chat"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span><span>Chat</span></button>
       <button class="nav-btn" id="navDsh" data-tab="dsh" style="display:none"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3a3 3 0 0 0-3 3v.5A3.5 3.5 0 0 0 4 13a3.5 3.5 0 0 0 3 5.5A3 3 0 0 0 12 20V5a2 2 0 0 0-3-2z"/><path d="M15 3a3 3 0 0 1 3 3v.5a3.5 3.5 0 0 1 2 6.5 3.5 3.5 0 0 1-3 5.5A3 3 0 0 1 12 20"/></svg></span><span>DeepSeek</span></button>
       <button class="nav-btn" data-tab="hub"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6M11 8v6"/></svg></span><span>Modelli</span></button>
-      <button class="nav-btn" data-tab="media"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Immagini e video</span></button>
+      <button class="nav-btn" data-tab="media" title="Immagini e video"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Immagini</span></button>
     </nav>
   </div>
 
@@ -929,6 +938,7 @@
   <script src="i18n-data.js"></script>
   <script src="i18n.js"></script>
   <script src="drop.js"></script>
+  <script src="pixel.js"></script>
   <script src="app.js"></script>
   <script src="chat-extra.js"></script>
   <script src="studio.js"></script>

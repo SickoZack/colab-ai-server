@@ -260,7 +260,7 @@
     wrap.innerHTML = `
       <div class="set-sheet" id="setSheet" hidden role="dialog" aria-modal="true" aria-labelledby="setTitle">
         <div class="set-panel">
-          <div class="set-head"><div><div class="set-title" id="setTitle">Impostazioni</div><div class="set-subtitle">Tutto in un posto</div></div><button class="btn-mini" id="setClose">Chiudi</button></div>
+          <div class="set-head"><div><div class="set-title" id="setTitle">Impostazioni</div></div><button class="btn-mini" id="setClose">Chiudi</button></div>
           <div class="set-body" id="setBody"></div>
         </div>
       </div>`;

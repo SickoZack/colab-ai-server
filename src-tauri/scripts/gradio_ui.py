@@ -647,8 +647,43 @@ def _build_checkpoint_workflow(
     return g
 
 
-_VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "diffusers_video")
+_VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15", "diffusers_video")
 _AV_ARCHS = ("ltx2", "minimax_h3")  # video + audio in one latent
+_FPS24_ARCHS = ("wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15")
+_FLUX2_ARCHS = ("flux2_klein4b", "flux2_klein9b", "flux2_dev")
+# Empty latent of each image family, as in ComfyUI's official workflows (EmptyLatentImage for the others)
+_LATENT_CLASS = {
+    **{a: "EmptySD3LatentImage" for a in ("flux_dev", "flux_schnell", "chroma", "sd3", "qwen_image", "lumina2", "z_image", "longcat_image")},
+    **{a: "EmptyFlux2LatentImage" for a in (*_FLUX2_ARCHS, "flux3", "moss_image", "ideogram46", "ernie_image")},
+    "chroma_radiance": "EmptyChromaRadianceLatentImage",
+}
+# Families where the negative prompt is a zeroed conditioning when CFG is 1 (it would have no effect)
+_ZERO_NEG_ARCHS = ("z_image", *_FLUX2_ARCHS, "flux3", "krea2", "anima", "ernie_image", "longcat_image", "ideogram46", "minimax_h3_image")
+# VAEs that decode the whole picture (no tiles)
+_NO_TILE_ARCHS = ("minimax_h3", "minimax_h3_image", "chroma_radiance")
+_QWEN21_TURBO_SIGMAS = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
+
+
+def _custom_video_modes() -> list[str]:
+    """What the loaded video model accepts: from text, from a picture, or both."""
+    arch = str(CFG.get("arch") or "")
+    repo = str(CFG.get("repo") or CFG.get("unet_name") or "").lower()
+    if arch == "wan_i2v":
+        return ["i2v"]
+    if arch in ("wan_t2v", "hunyuan_video"):
+        return ["t2v"]
+    if arch == "hunyuan_video15":  # two separate models, same structure: only the name tells them apart
+        name = f"{repo} {str(CFG.get('unet_name') or '').lower()}"
+        return ["i2v"] if ("i2v" in name and "t2v" not in name) else ["t2v"]
+    if arch in ("wan22_5b", *_AV_ARCHS):
+        return ["t2v", "i2v"]
+    if arch == "ltxv":
+        if "i2v" in repo and "t2v" not in repo:
+            return ["i2v"]
+        return ["t2v"] if ("t2v" in repo and "i2v" not in repo) else ["t2v", "i2v"]
+    if CFG.get("backend") == "diffusers":
+        return ["i2v"] if (any(k in repo for k in ("i2v", "image-to-video", "img2vid")) and "t2v" not in repo) else ["t2v"]
+    return (CFG.get("defaults") or {}).get("modes") or ["t2v"]
 _LTX2_DISTILLED_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
 
 
@@ -799,7 +834,9 @@ def _build_custom_media_workflow(
     if vae_tiling is None:
         vae_tiling = CFG.get("vae_tiling")
     if vae_tiling is None:
-        vae_tiling = (_VRAM < 20000) or (arch in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video"))
+        vae_tiling = (_VRAM < 20000) or (arch in _VIDEO_ARCHS)
+    if arch in _NO_TILE_ARCHS:
+        vae_tiling = False
 
     sampler = str(opts.get("sampler") or udflts.get("defaultSampler") or dflts.get("sampler") or "euler")
     scheduler = str(opts.get("scheduler") or udflts.get("defaultScheduler") or dflts.get("scheduler") or "simple")
@@ -822,7 +859,7 @@ def _build_custom_media_workflow(
             prompt = ", ".join(missing) + ", " + prompt
 
     # 1) Full checkpoint SD 1.5 / SDXL / SDXL v-pred
-    if u_loader == "CheckpointLoaderSimple" and arch in ("sd15", "sdxl", "sdxl_vpred"):
+    if u_loader == "CheckpointLoaderSimple" and arch in ("sd15", "sd20", "sdxl", "sdxl_vpred"):
         g = _build_checkpoint_workflow(prompt, negative_prompt, width, height, seed, cfg, steps, image_name, {**opts, "sampler": sampler, "scheduler": scheduler})
         if arch == "sdxl_vpred" or dflts.get("vpred"):
             orig_model = g["9"]["inputs"]["model"]
@@ -880,7 +917,10 @@ def _build_custom_media_workflow(
         clip_src = ["2", 0]
 
     # 4) External VAE
-    if v_name:
+    if arch == "chroma_radiance":  # works on pixels: ComfyUI's built-in "VAE"
+        g["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": "pixel_space"}}
+        vae_src = ["3", 0]
+    elif v_name:
         g["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": v_name}}
         vae_src = ["3", 0]
 
@@ -892,29 +932,61 @@ def _build_custom_media_workflow(
         g["16"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_src, "lora_name": opts["lora"], "strength_model": lora_str}}
         model_src = ["16", 0]
 
-    # Optional sampling shift (Chroma / Lumina2 / Qwen / SD3 / Wan / Hunyuan)
-    if arch in ("chroma", "lumina2", "qwen_image") and shift_val is not None:
+    # Optional sampling shift
+    if arch in ("chroma", "chroma_radiance", "lumina2", "qwen_image", "z_image") and shift_val is not None:
         g["4"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_src, "shift": float(shift_val)}}
         model_src = ["4", 0]
-    elif arch in ("sd3", "wan_t2v", "wan_i2v", "hunyuan_video") and shift_val is not None:
+    elif arch in ("sd3", "wan_t2v", "wan_i2v", "wan22_5b", "hunyuan_video", "hunyuan_video15") and shift_val is not None:
         g["4"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": model_src, "shift": float(shift_val)}}
         model_src = ["4", 0]
+    elif arch == "sdxl_vpred":
+        g["4"] = {"class_type": "ModelSamplingDiscrete", "inputs": {"model": model_src, "sampling": "v_prediction", "zsnr": True}}
+        model_src = ["4", 0]
+    # Model options the official workflows add
+    if arch == "chroma_radiance":
+        g["22"] = {"class_type": "ChromaRadianceOptions", "inputs": {"model": model_src, "preserve_wrapper": True, "start_sigma": 1.0, "end_sigma": 0.0, "nerf_tile_size": -1, "force_sequential_txt_ids": False}}
+        g["23"] = {"class_type": "T5TokenizerOptions", "inputs": {"clip": clip_src, "min_padding": 0, "min_length": 0}}
+        model_src, clip_src = ["22", 0], ["23", 0]
+    elif arch == "longcat_image":
+        g["22"] = {"class_type": "CFGNorm", "inputs": {"model": model_src, "strength": 1.0}}
+        model_src = ["22", 0]
+    elif arch == "moss_image":
+        g["22"] = {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {"model": model_src, "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 0.5}}
+        model_src = ["22", 0]
 
     # Prompt encoding
-    g["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": prompt}}
-    g["6"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": negative_prompt}}
-    pos_src, neg_src = ["5", 0], ["6", 0]
+    eff_cfg = float(cfg)
+    lat_src = None
+    if arch == "qwen_image21":
+        g["5"] = {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": clip_src, "prompt": prompt, "negative_prompt": negative_prompt or "", "resolution": 1024}}
+        pos_src, neg_src = ["5", 0], ["5", 1]
+    elif arch == "minimax_h3_image":
+        g["5"] = {"class_type": "MiniMaxH3ImageConditioning", "inputs": {"clip": clip_src, "vae": vae_src, "prompt": prompt, "width": int(width), "height": int(height)}}
+        pos_src, lat_src = ["5", 0], ["5", 1]
+        g["6"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": pos_src}}
+        neg_src = ["6", 0]
+    else:
+        g["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": prompt}}
+        pos_src = ["5", 0]
+        if arch in _ZERO_NEG_ARCHS and eff_cfg <= 1.0:
+            g["6"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": pos_src}}
+        else:
+            g["6"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": negative_prompt}}
+        neg_src = ["6", 0]
 
-    if arch in ("flux_dev", "flux_schnell", "hunyuan_video"):
+    if arch in ("flux_dev", "flux_schnell", "flux2_dev", "hunyuan_video"):
+        # guidance is an input of these models: the real CFG stays 1
         g["7"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": pos_src, "guidance": float(cfg if arch != "flux_schnell" else 1.0)}}
         pos_src = ["7", 0]
         eff_cfg = 1.0
-    else:
-        eff_cfg = float(cfg)
+    elif arch == "longcat_image":
+        g["7"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": pos_src, "guidance": 4.0}}
+        g["7n"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": neg_src, "guidance": 4.0}}
+        pos_src, neg_src = ["7", 0], ["7n", 0]
 
     # 5) Video graphs (Wan / LTX / HunyuanVideo)
-    if arch in ("wan_t2v", "wan_i2v", "ltxv", "hunyuan_video"):
-        fps = int(udflts.get("defaultFps") or dflts.get("fps") or (24 if arch in ("ltxv", "hunyuan_video") else 16))
+    if arch in _VIDEO_ARCHS:
+        fps = int(udflts.get("defaultFps") or dflts.get("fps") or (24 if arch in _FPS24_ARCHS else 16))
         if arch == "ltxv":
             frames = ((max(9, min(257, int(frames))) - 1) // 8) * 8 + 1
         else:
@@ -940,6 +1012,27 @@ def _build_custom_media_workflow(
             else:
                 g["8"] = {"class_type": "EmptyLTXVLatentVideo", "inputs": {"width": width, "height": height, "length": int(frames), "batch_size": 1}}
                 lat_src = ["8", 0]
+        elif arch == "wan22_5b":
+            ti2v: dict = {"vae": vae_src, "width": int(width), "height": int(height), "length": int(frames), "batch_size": 1}
+            if image_name:
+                g["17"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+                ti2v["start_image"] = ["17", 0]
+            g["8"] = {"class_type": "Wan22ImageToVideoLatent", "inputs": ti2v}
+            lat_src = ["8", 0]
+        elif arch == "hunyuan_video15" and _custom_video_modes() == ["i2v"]:
+            if not image_name:
+                raise gr.Error("Scegli un'immagine di partenza per questo modello Image-to-Video.")
+            g["17"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+            hy_in: dict = {"positive": pos_src, "negative": neg_src, "vae": vae_src, "width": int(width), "height": int(height), "length": int(frames), "batch_size": 1, "start_image": ["17", 0]}
+            if cv_name:
+                g["18"] = {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": cv_name}}
+                g["19"] = {"class_type": "CLIPVisionEncode", "inputs": {"clip_vision": ["18", 0], "image": ["17", 0], "crop": "center"}}
+                hy_in["clip_vision_output"] = ["19", 0]
+            g["8"] = {"class_type": "HunyuanVideo15ImageToVideo", "inputs": hy_in}
+            pos_src, neg_src, lat_src = ["8", 0], ["8", 1], ["8", 2]
+        elif arch == "hunyuan_video15":
+            g["8"] = {"class_type": "EmptyHunyuanVideo15Latent", "inputs": {"width": int(width), "height": int(height), "length": int(frames), "batch_size": 1}}
+            lat_src = ["8", 0]
         else:
             g["8"] = {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": width, "height": height, "length": int(frames), "batch_size": 1}}
             lat_src = ["8", 0]
@@ -955,24 +1048,53 @@ def _build_custom_media_workflow(
         g["16s"] = {"class_type": "SaveVideo", "inputs": {"video": ["15", 0], "filename_prefix": "video/custom_colab", "format": "mp4", "codec": "h264"}}
         return g
 
-    # 6) Image graphs (Flux / Chroma / SD3 / Qwen-Image / Lumina2 / standalone SDXL UNET)
+    # 6) Image graphs
     if image_name:
         g["17"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
         g["18"] = {"class_type": "ImageScale", "inputs": {"image": ["17", 0], "upscale_method": "lanczos", "width": width, "height": height, "crop": "center"}}
         g["19"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["18", 0], "vae": vae_src}}
         g["20"] = {"class_type": "RepeatLatentBatch", "inputs": {"samples": ["19", 0], "amount": batch}}
         lat_src = ["20", 0]
+    elif lat_src is not None:  # made by the prompt node
+        if batch > 1:
+            g["20"] = {"class_type": "RepeatLatentBatch", "inputs": {"samples": lat_src, "amount": batch}}
+            lat_src = ["20", 0]
     else:
-        lat_cls = "EmptySD3LatentImage" if arch in ("flux_dev", "flux_schnell", "chroma", "sd3", "qwen_image", "lumina2") else "EmptyLatentImage"
-        g["8"] = {"class_type": lat_cls, "inputs": {"width": width, "height": height, "batch_size": batch}}
+        g["8"] = {"class_type": _LATENT_CLASS.get(arch, "EmptyLatentImage"), "inputs": {"width": width, "height": height, "batch_size": batch}}
         lat_src = ["8", 0]
 
-    g["9"] = {
-        "class_type": "KSampler",
-        "inputs": {"model": model_src, "seed": int(seed), "steps": int(steps), "cfg": eff_cfg,
-                   "sampler_name": sampler, "scheduler": scheduler, "positive": pos_src, "negative": neg_src,
-                   "latent_image": lat_src, "denoise": denoise},
-    }
+    # Families with their own noise schedule (another scheduler picked by the user wins)
+    sigmas = None
+    if scheduler == str(dflts.get("scheduler") or "simple"):
+        if arch in _FLUX2_ARCHS:
+            sigmas = {"class_type": "Flux2Scheduler", "inputs": {"steps": int(steps), "width": int(width), "height": int(height)}}
+        elif arch == "ideogram46":
+            sigmas = {"class_type": "Ideogram4Scheduler", "inputs": {"steps": int(steps), "width": int(width), "height": int(height), "mu": 1.25, "std": 2.25, "alpha": 0.25}}
+        elif arch == "chroma_radiance":
+            sigmas = {"class_type": "BetaSamplingScheduler", "inputs": {"model": model_src, "steps": int(steps), "alpha": 0.4, "beta": 0.4}}
+        elif arch == "qwen_image21" and dflts.get("distilled") and int(steps) == 8:
+            sigmas = {"class_type": "ManualSigmas", "inputs": {"sigmas": _QWEN21_TURBO_SIGMAS}}
+    if sigmas:
+        g["13"] = sigmas
+        sig_src = ["13", 0]
+        if denoise < 1.0:
+            g["13d"] = {"class_type": "SplitSigmasDenoise", "inputs": {"sigmas": sig_src, "denoise": denoise}}
+            sig_src = ["13d", 1]
+        g["11"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}}
+        g["12"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}}
+        if arch in ("flux2_dev", "ideogram46"):
+            g["10"] = {"class_type": "BasicGuider", "inputs": {"model": model_src, "conditioning": pos_src}}
+            g.pop("6", None)  # no negative prompt in this graph
+        else:
+            g["10"] = {"class_type": "CFGGuider", "inputs": {"model": model_src, "positive": pos_src, "negative": neg_src, "cfg": eff_cfg}}
+        g["9"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["10", 0], "sampler": ["12", 0], "sigmas": sig_src, "latent_image": lat_src}}
+    else:
+        g["9"] = {
+            "class_type": "KSampler",
+            "inputs": {"model": model_src, "seed": int(seed), "steps": int(steps), "cfg": eff_cfg,
+                       "sampler_name": sampler, "scheduler": scheduler, "positive": pos_src, "negative": neg_src,
+                       "latent_image": lat_src, "denoise": denoise},
+        }
     if vae_tiling:
         g["14"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["9", 0], "vae": vae_src, "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}}
     else:
@@ -1010,7 +1132,7 @@ def _build_workflow(
 
 
 def _apply_vae_tiling(wf: dict, opts: dict | None) -> dict:
-    if not (opts or {}).get("vae_tiling") or CFG.get("arch") == "minimax_h3":  # MiniMax VAE decodes whole clips
+    if not (opts or {}).get("vae_tiling") or CFG.get("arch") in _NO_TILE_ARCHS:
         return wf
     for nid, nd in list(wf.items()):
         if isinstance(nd, dict) and nd.get("class_type") == "VAEDecode":
@@ -1192,11 +1314,14 @@ _LOAD_CLASSES = {
     "BasicScheduler", "EmptyLatentImage", "EmptySD3LatentImage", "EmptyHunyuanLatentVideo", "CFGGuider",
     "LatentUpscaleModelLoader", "EmptyLTXVLatentVideo", "LTXVEmptyLatentAudio", "LTXVConcatAVLatent", "LTXVDualCFGGuider",
     "CLIPLoaderGGUFAny", "UnetLoaderGGUFAny", "LTXVAudioVAELoader", "LTXAVTextEncoderLoader", "BasicGuider", "LTXVScheduler",
-    "CheckpointLoaderSimple",
+    "CheckpointLoaderSimple", "TripleCLIPLoader", "ModelSamplingDiscrete", "EmptyFlux2LatentImage", "EmptyChromaRadianceLatentImage",
+    "EmptyHunyuanVideo15Latent", "ChromaRadianceOptions", "CFGNorm", "SkipLayerGuidanceDiTSimple", "Flux2Scheduler", "Ideogram4Scheduler",
+    "BetaSamplingScheduler", "SplitSigmasDenoise",
 }
 _ENCODE_CLASSES = {"CLIPTextEncode", "TextEncodeQwenImage21", "WanImageToVideo",
                    "VAEEncode", "CLIPVisionEncode", "LTXVConditioning", "LTXVPreprocess", "LTXVImgToVideoInplace",
-                   "MiniMaxH3ImageToVideo"}
+                   "MiniMaxH3ImageToVideo", "MiniMaxH3ImageConditioning", "ConditioningZeroOut", "FluxGuidance", "RepeatLatentBatch",
+                   "Wan22ImageToVideoLatent", "HunyuanVideo15ImageToVideo", "LTXVImgToVideo"}
 _SAMPLER_CLASSES = {"SamplerCustomAdvanced", "KSamplerAdvanced", "KSampler"}
 _DECODE_CLASSES = {"VAEDecode", "VAEDecodeTiled", "LTXVAudioVAEDecode", "VAEDecodeAudio", "LTXVSeparateAVLatent"}
 _SAVE_CLASSES = {"SaveImage", "SaveVideo", "CreateVideo"}
@@ -1212,6 +1337,12 @@ def _sampler_units(node: dict, fp_sections: int, wf: dict | None = None) -> int:
     sig = inp.get("sigmas")
     if wf and isinstance(sig, list) and sig:
         sn = wf.get(str(sig[0])) or {}
+        part = 1.0
+        if sn.get("class_type") == "SplitSigmasDenoise":
+            part = float(sn["inputs"].get("denoise", 1.0))
+            sn = wf.get(str(sn["inputs"]["sigmas"][0])) or {}
+        if sn.get("class_type") in ("Flux2Scheduler", "Ideogram4Scheduler", "BetaSamplingScheduler"):
+            return max(1, round(int(sn["inputs"].get("steps", 8)) * part))
         if sn.get("class_type") == "BasicScheduler":
             return max(1, int(sn["inputs"].get("steps", 8)))
         if sn.get("class_type") == "ManualSigmas":
@@ -1651,7 +1782,7 @@ def _run_generation_core(
     if not prompt or not prompt.strip():
         yield fail("Scrivi un prompt prima di generare.")
         return
-    if fam == "custom_media" and CFG.get("arch") == "wan_i2v" and not ref_img:
+    if fam == "custom_media" and CFG.get("arch") in ("wan_i2v", "hunyuan_video15") and _custom_video_modes() == ["i2v"] and not ref_img:
         yield fail("Carica l'immagine di partenza (Start Frame) per questo modello video.")
         return
     try:
@@ -1975,7 +2106,7 @@ def run_chroma(p, n, r, s, c, st):
 def run_custom_video(img, p, n, r, dur, st, c, lora_name, lora_str, s):
     d = dict(CFG.get("defaults") or {})
     u = dict(CFG.get("user_defaults") or {})
-    fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
+    fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in _FPS24_ARCHS else 16))
     frames = max(17, int(round(float(dur))) * fps + 1)
     yield from run_generation(p, n, r, s, float(c), img or None, int(st), frames, True, float(dur), True, lora_name, float(lora_str))
 
@@ -2282,11 +2413,10 @@ with gr.Blocks(title=_TITLE) as demo:
         if _IS_CUSTOM_VIDEO:
             cv_d = dict(CFG.get("defaults") or {})
             cv_u = dict(CFG.get("user_defaults") or {})
-            _cv_repo_low = str(CFG.get("repo") or CFG.get("unet_name") or "").lower()
-            _cv_is_diff = CFG.get("backend") == "diffusers"
-            cv_need_img = (_ARCH == "wan_i2v") or (_ARCH == "ltxv" and "i2v" in _cv_repo_low and "t2v" not in _cv_repo_low) or (_cv_is_diff and any(k in _cv_repo_low for k in ("i2v", "image-to-video", "img2vid")) and "t2v" not in _cv_repo_low)
-            cv_opt_img = ((_ARCH == "ltxv") and not cv_need_img and not ("t2v" in _cv_repo_low and "i2v" not in _cv_repo_low)) or _ARCH in _AV_ARCHS
-            cv_fps = int(cv_u.get("defaultFps") or cv_d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
+            _cv_modes = _custom_video_modes()
+            cv_need_img = _cv_modes == ["i2v"]
+            cv_opt_img = len(_cv_modes) > 1
+            cv_fps = int(cv_u.get("defaultFps") or cv_d.get("fps") or (24 if _ARCH in _FPS24_ARCHS else 16))
             cv_steps_def = int(cv_u.get("defaultSteps") or cv_d.get("steps") or 20)
             cv_cfg_def = float(cv_u.get("defaultCfg") or cv_d.get("cfg") or 4.0)
             with gr.Column(scale=5, min_width=320, elem_classes="cx-card"):
@@ -2433,7 +2563,9 @@ def _api_item(path: str) -> dict:
 
 def _native_px() -> int:
     """Pixels the model was trained at (width × height): the app builds every aspect ratio around it."""
-    return {"sd15": 512 * 512, "qwen_image": 1328 * 1328, "sd3": 1024 * 1024}.get(_ARCH, 1024 * 1024)
+    if _ARCH == "sd20":
+        return int((CFG.get("defaults") or {}).get("width") or 768) ** 2
+    return {"sd15": 512 * 512, "minimax_h3_image": 2048 * 2048, "qwen_image": 1328 * 1328, "sd3": 1024 * 1024}.get(_ARCH, 1024 * 1024)
 
 
 def _api_max_side() -> int:
@@ -2507,7 +2639,7 @@ def _api_info(x_api_key: str = Header(default="")):
         "unet": CFG.get("unet_name", ""), "caps": caps, "max_side": _api_max_side(),
         # what the app needs to offer model-specific choices: the architecture, its native size and size step
         "arch": _ARCH if _FAM != "checkpoint" else (_ARCH or "sdxl"),
-        "native_px": _native_px(), "size_step": 64 if _ARCH in ("sd15", "sdxl", "sdxl_vpred") else 16,
+        "native_px": _native_px(), "size_step": 64 if _ARCH in ("sd15", "sd20", "sdxl", "sdxl_vpred") else (32 if _ARCH in ("minimax_h3_image", "chroma_radiance") else 16),
         "samplers": _comfy_choices("KSamplerSelect", "sampler_name", _SAMPLERS_FALLBACK),
         "schedulers": _comfy_choices("BasicScheduler", "scheduler", _SCHEDULERS_FALLBACK),
         "loras": [x for x in _list_loras() if x != "Nessun LoRA"],
@@ -2532,7 +2664,7 @@ _VIDEO_TIER_NAMES = ("360p", "480p", "720p")
 
 
 def _video_step() -> int:
-    return 32 if _ARCH in ("ltxv", "ltx2") else 16
+    return 32 if _ARCH in ("ltxv", "ltx2", "wan22_5b") else 16
 
 
 def _video_sizes() -> list[tuple[str, int, int]]:
@@ -2568,29 +2700,14 @@ def _video_caps() -> dict:
         d = dict(CFG.get("defaults") or {})
         u = dict(CFG.get("user_defaults") or {})
         is_diff = CFG.get("backend") == "diffusers"
-        fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in ("ltxv", "ltx2", "minimax_h3", "hunyuan_video") else 16))
+        fps = int(u.get("defaultFps") or d.get("fps") or (24 if _ARCH in _FPS24_ARCHS else 16))
         d_steps = int(u.get("defaultSteps") or d.get("steps") or 20)
         d_cfg = float(u.get("defaultCfg") or d.get("cfg") or 4.0)
         d_sec = int(d.get("seconds") or (3 if t4 else 4))
         d_sampler = str(u.get("defaultSampler") or d.get("sampler") or "euler")
         d_sched = str(u.get("defaultScheduler") or d.get("scheduler") or "simple")
         d_shift = u.get("defaultShift", d.get("shift"))
-        repo_low = str(CFG.get("repo") or CFG.get("unet_name") or "").lower()
-        if _ARCH == "wan_i2v":
-            modes = ["i2v"]
-        elif _ARCH in ("wan_t2v", "hunyuan_video"):
-            modes = ["t2v"]
-        elif _ARCH == "ltxv":
-            if ("i2v" in repo_low) and ("t2v" not in repo_low):
-                modes = ["i2v"]
-            elif ("t2v" in repo_low) and ("i2v" not in repo_low):
-                modes = ["t2v"]
-            else:
-                modes = ["t2v", "i2v"]
-        elif is_diff:
-            modes = ["i2v"] if (any(k in repo_low for k in ("i2v", "image-to-video", "img2vid")) and "t2v" not in repo_low) else ["t2v"]
-        else:
-            modes = d.get("modes") or ["t2v"]
+        modes = _custom_video_modes()
         c.update({
             "modes": modes,
             "seconds": [1, 6 if t4 else 10, d_sec],

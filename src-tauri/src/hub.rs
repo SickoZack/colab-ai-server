@@ -4,6 +4,7 @@
 //! down by itself when memory runs out.
 
 use crate::catalog::{AiModelOption, ModelCategory};
+use crate::media_family;
 use crate::media_meta::{self, CompanionFile, MediaVariant};
 use crate::AppController;
 use serde::{Deserialize, Serialize};
@@ -348,6 +349,15 @@ pub fn checkpoint_json(m: &CustomModel) -> String {
     json!({"id": m.id, "name": m.name, "repo": m.repo, "file": m.file, "arch": m.arch}).to_string()
 }
 
+/// The repo the files of a model really come from (its own, or the ComfyUI copy of an official model).
+fn weights_repo(m: &CustomModel) -> &str {
+    m.media_spec.as_ref().and_then(|s| s.get("weightsRepo")).and_then(|v| v.as_str()).filter(|r| !r.is_empty()).unwrap_or(&m.repo)
+}
+
+fn license_message(repo: &str) -> String {
+    format!("Questo modello è protetto: apri huggingface.co/{repo}, accetta la licenza con lo stesso account del tuo token Hugging Face (inserito nell'app), poi aggiungilo di nuovo.")
+}
+
 /// JSON handed to the VM in CUSTOM_MEDIA_SPEC (universal image & video models).
 pub fn custom_media_json(m: &CustomModel) -> String {
     let mut base = json!({
@@ -361,6 +371,8 @@ pub fn custom_media_json(m: &CustomModel) -> String {
         "packaging": if m.packaging.is_empty() { "checkpoint" } else { m.packaging.as_str() },
         "file": m.file,
     });
+    // official weights prepared for ComfyUI in another repo: the files are downloaded from there
+    base["repo"] = json!(weights_repo(m));
     if let Some(spec) = &m.media_spec {
         if let (Some(dst), Some(src)) = (base.as_object_mut(), spec.as_object()) {
             for (k, v) in src {
@@ -393,22 +405,31 @@ pub fn http() -> &'static reqwest::Client {
 }
 
 async fn hf_get(url: &str, token: &str) -> Result<Value, String> {
-    let mut req = http().get(url);
-    if !token.is_empty() {
-        req = req.bearer_auth(token);
+    for wait in [2u64, 6, 15, 0] {
+        let mut req = http().get(url);
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(_) if wait == 2 => {
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                continue; // a dropped connection: one more try
+            }
+            Err(_) => return Err("Hugging Face non raggiungibile: controlla la connessione.".into()),
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            // too many requests in a short time (or a momentary fault): wait and ask again
+            429 | 500..=599 if wait > 0 => tokio::time::sleep(std::time::Duration::from_secs(wait)).await,
+            429 => return Err("Hugging Face sta limitando le richieste: riprova tra qualche minuto.".into()),
+            404 => return Err("Modello non trovato su Hugging Face.".into()),
+            401 | 403 => return Err("Hugging Face nega l'accesso: il modello è privato o richiede di accettare la licenza (serve il token HF).".into()),
+            _ if !status.is_success() => return Err(format!("Errore di Hugging Face (HTTP {}).", status.as_u16())),
+            _ => return resp.json::<Value>().await.map_err(|_| "Risposta di Hugging Face non leggibile.".into()),
+        }
     }
-    let resp = req.send().await.map_err(|_| "Hugging Face non raggiungibile: controlla la connessione.".to_string())?;
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Err("Modello non trovato su Hugging Face.".into());
-    }
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err("Hugging Face nega l'accesso: il modello è privato o richiede di accettare la licenza (serve il token HF).".into());
-    }
-    if !status.is_success() {
-        return Err(format!("Errore di Hugging Face (HTTP {}).", status.as_u16()));
-    }
-    resp.json::<Value>().await.map_err(|_| "Risposta di Hugging Face non leggibile.".into())
+    Err("Hugging Face non risponde: riprova tra qualche minuto.".into())
 }
 
 fn split_suffix(path: &str) -> (String, bool) {
@@ -494,11 +515,41 @@ pub fn drop_quant(model_id: &str, quant: &str) -> bool {
 fn drop_patch_quants(models: &mut [CustomModel]) {
     for m in models.iter_mut() {
         m.quants.retain(|q| !q.files.iter().any(|f| is_patch_file(f)));
+        if m.kind.is_empty() || m.kind == "llm" {
+            drop_helpers(&mut m.quants);
+        }
     }
 }
 
 /// Groups the GGUF files of a repo into quantizations (split files summed) and finds the vision projector.
+/// Removes from the versions what is not the model itself: helpers next to it (LoRA adapters, speculative drafts,
+/// MTP heads, n-gram tables, steering vectors). They are much smaller, so on a small GPU they would even look like
+/// "the version that fits". True if something was removed.
+fn drop_helpers(quants: &mut Vec<Quant>) -> bool {
+    const HELPERS: &[&str] = &["lora", "adapter", "draft", "mtp", "ple", "dflash", "dflash2", "eagle", "eagle3", "cvector", "direction"];
+    let helper_words = |q: &Quant| -> Vec<String> {
+        let low = q.files.first().map(|f| f.rsplit('/').next().unwrap_or("").to_ascii_lowercase()).unwrap_or_default();
+        low.split(|c: char| matches!(c, '-' | '_' | '.' | ' ')).filter(|w| HELPERS.contains(w)).map(String::from).collect()
+    };
+    let before = quants.len();
+    if let Some(big) = quants.iter().max_by_key(|q| q.size) {
+        // a word the model itself has in its name ("…-MTP-Q8_0.gguf") does not make its small versions helpers;
+        // below 1/25 of the full size not even a 1-bit version is possible, whatever the name says
+        let (own, size) = (helper_words(big), big.size);
+        quants.retain(|q| q.size >= size / 25 && (q.size >= size / 4 || helper_words(q).iter().all(|w| own.contains(w))));
+    }
+    quants.len() != before
+}
+
+/// "Model-00001-of-00003.gguf" -> Some(3)
+fn split_total(path: &str) -> Option<usize> {
+    let stem = path.trim_end_matches(".gguf");
+    regex_lite_split(stem)?;
+    stem.rsplit("-of-").next()?.parse().ok()
+}
+
 pub fn group_files(tree: &[Value]) -> (Vec<Quant>, Option<String>) {
+    let mut ngrams: Vec<(String, u64)> = vec![];
     let mut groups: BTreeMap<String, Quant> = BTreeMap::new();
     let mut mmproj: Vec<(String, u64)> = vec![];
     for f in tree {
@@ -528,19 +579,42 @@ pub fn group_files(tree: &[Value]) -> (Vec<Quant>, Option<String>) {
         if lower.contains("imatrix") || lower.contains("dspark") || lower.rsplit('/').next().unwrap_or("").starts_with("draft") {
             continue;
         }
-        let (base, _) = split_suffix(path);
+        // Qwen4's shared n-gram table: the last part of every version, kept once in its own folder
+        let words: Vec<&str> = lower.split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ' ')).collect();
+        if words.contains(&"ngram") {
+            ngrams.push((path.to_string(), size));
+            continue;
+        }
+        let (base, split) = split_suffix(path);
         let label = quant_label(&base);
-        let g = groups.entry(base.clone()).or_insert(Quant { name: label, files: vec![], size: 0 });
+        // the same version can be there twice, whole and split: two different entries
+        let key = if split { format!("{base}|{}", split_total(path).unwrap_or(0)) } else { base.clone() };
+        let g = groups.entry(key).or_insert(Quant { name: label, files: vec![], size: 0 });
         g.files.push(path.to_string());
         g.size += size;
     }
+    ngrams.sort_by_key(|(_, s)| *s);
     let mut quants: Vec<Quant> = groups
         .into_values()
-        .map(|mut q| {
+        .filter_map(|mut q| {
             q.files.sort();
-            q
+            if let Some(total) = split_total(&q.files[0]) {
+                let has_first = q.files[0].contains("-00001-of-");
+                if has_first && q.files.len() + 1 == total && !q.files.last()?.contains(&format!("-{total:05}-of-")) {
+                    // the missing last part is the shared table (remote_start.py links it under the part's name)
+                    if let Some((f, sz)) = ngrams.first() {
+                        q.files.push(f.clone());
+                        q.size += sz;
+                    }
+                }
+                if !has_first || q.files.len() != total {
+                    return None; // a piece is missing from the repo: llama.cpp can't open it
+                }
+            }
+            Some(q)
         })
         .collect();
+    drop_helpers(&mut quants);
     // same label twice (e.g. two variants): keep the names unique
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for q in quants.iter_mut() {
@@ -1086,7 +1160,13 @@ pub async fn hub_inspect(repo: String, ctrl: State<'_, Arc<AppController>>) -> R
         }
     }
     let card = info.get("cardData").cloned().unwrap_or(json!({}));
+    let (blocked, warning) = match llm_file_check(&active_repo, &quants, &token).await {
+        Ok(w) => (None, w),
+        Err(e) => (Some(e), None),
+    };
     Ok(json!({
+        "blocked": blocked,
+        "warning": warning,
         "repo": active_repo,
         "resolvedFrom": resolved_from,
         "ggufAlternatives": gguf_alternatives,
@@ -1191,25 +1271,61 @@ fn slug_video(repo: &str) -> String {
 }
 
 fn supported_archs_json() -> Value {
-    json!([
-        {"id": "sd15", "label": "SD 1.5", "kind": "image"},
-        {"id": "sdxl", "label": "SDXL / Pony / Illustrious", "kind": "image"},
-        {"id": "sdxl_vpred", "label": "SDXL v-prediction", "kind": "image"},
-        {"id": "flux_dev", "label": "Flux.1 Dev", "kind": "image"},
-        {"id": "flux_schnell", "label": "Flux.1 Schnell", "kind": "image"},
-        {"id": "chroma", "label": "Chroma", "kind": "image"},
-        {"id": "sd3", "label": "Stable Diffusion 3 / 3.5", "kind": "image"},
-        {"id": "qwen_image", "label": "Qwen-Image", "kind": "image"},
-        {"id": "lumina2", "label": "Lumina 2 / Z-Image", "kind": "image"},
-        {"id": "diffusers_image", "label": "Diffusers (Immagini universale)", "kind": "image"},
-        {"id": "wan_t2v", "label": "Wan Video T2V (Testo → Video)", "kind": "video"},
-        {"id": "wan_i2v", "label": "Wan Video I2V (Immagine → Video)", "kind": "video"},
-        {"id": "ltxv", "label": "LTX-Video 0.9 (T2V / I2V)", "kind": "video"},
-        {"id": "ltx2", "label": "LTX-2 / 2.3 / 2.5 (video + audio)", "kind": "video"},
-        {"id": "minimax_h3", "label": "MiniMax H3 (video + audio)", "kind": "video"},
-        {"id": "hunyuan_video", "label": "HunyuanVideo", "kind": "video"},
-        {"id": "diffusers_video", "label": "Diffusers (Video universale)", "kind": "video"}
-    ])
+    const ARCHS: &[&str] = &[
+        "sd15", "sd20", "sdxl", "sdxl_vpred", "flux_dev", "flux_schnell", "flux2_klein4b", "flux2_klein9b", "flux2_dev", "flux3", "chroma", "chroma_radiance",
+        "sd3", "qwen_image", "qwen_image21", "z_image", "lumina2", "krea2", "anima", "moss_image", "ideogram46", "ernie_image", "longcat_image",
+        "minimax_h3_image", "diffusers_image", "wan_t2v", "wan_i2v", "wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15", "diffusers_video",
+    ];
+    json!(ARCHS
+        .iter()
+        .map(|a| json!({"id": a, "label": media_meta::arch_label(a), "kind": if media_meta::is_video_arch(a) { "video" } else { "image" }}))
+        .collect::<Vec<_>>())
+}
+
+/// Architectures of llama.cpp (December 2026). One that is not here may still start: the GPU falls back to the
+/// newest llama.cpp, so it is only a warning.
+const LLAMA_ARCHS: &[&str] = &[
+    "afmoe", "aion", "apertus", "arcee", "arctic", "arwkv7", "baichuan", "bailingmoe", "bailingmoe2", "bailingmoe3", "beam", "bert", "bienenelfe1",
+    "bitnet", "bloom", "chameleon", "chatglm", "clef", "clef-omni", "clef2", "clover_moe", "codeshell", "cogvlm", "cohere2", "cohere2moe",
+    "cohere_asr_v2", "command-r", "dbrx", "deci", "deepseek", "deepseek2", "deepseek2-ocr", "deepseek32", "deepseek4", "deepseek41", "dflash",
+    "domynedge", "dots1", "dots3note", "dream", "eagle3", "ergo", "ernie4_5", "ernie4_5-moe", "eurobert", "exaone", "exaone-moe", "exaone4", "falcon",
+    "falcon-h1", "flint", "gemma", "gemma-embedding", "gemma-embedding2", "gemma2", "gemma3", "gemma3n", "gemma4", "gemma4-assistant", "glm-dsa",
+    "glm4", "glm4moe", "glm5-next", "gpt-oss", "gpt2", "gptj", "gptneox", "granite", "granite_swa", "granitehybrid", "granitemoe", "graniteswitch",
+    "grok", "grovemoe", "hrm_text", "hunyuan-dense", "hunyuan-moe", "hunyuan_vl", "hy_v3", "hy_v4", "hy_v4_flash", "inkling2", "inkling2_loop",
+    "internlm2", "jais", "jais2", "jamba", "jina-bert-v2", "jina-bert-v3", "k2-horizon", "kimi-k3", "kimi-k31", "kimi-linear", "kokoro", "kolibri1",
+    "laguna", "lfm2", "lfm2moe", "lfm3", "limite", "llada", "llada-moe", "llama", "llama-embed", "llama4", "maincoder", "maion-coder", "mamba",
+    "mamba2", "maple", "mellum", "metis16", "mimo2", "minicpm", "minicpm3", "minicpm5_moe", "minimax-01", "minimax-m2", "minimax-m3",
+    "mistral-large4", "mistral3", "mistral4", "modern-bert", "moshi", "mpt", "muse-glimmer", "muse-spark", "nanbeige", "nemochonk", "nemotron",
+    "nemotron_h", "nemotron_h_moe", "neo-bert", "nomic-bert", "nomic-bert-moe", "olmo", "olmo2", "olmoe", "openelm", "orion", "paddleocr",
+    "pangu-embedded", "phi2", "phi3", "phimoe", "plamo", "plamo2", "plamo3", "plm", "pockettts", "quark", "qwen", "qwen2", "qwen2moe", "qwen2vl",
+    "qwen3", "qwen35", "qwen35moe", "qwen3moe", "qwen3next", "qwen3tts", "qwen3vl", "qwen3vlmoe", "qwen4exp", "raon1", "refact", "ricursive", "rnd1",
+    "rwkv6", "rwkv6qwen2", "rwkv7", "seed_oss", "sensenova_u1", "smallthinker", "smollm3", "spark2_5", "stablelm", "starcoder", "starcoder2",
+    "step35", "t5", "t5encoder", "talkie", "tiny-voca", "vllm-decision2", "wavtokenizer-dec", "xing4_0", "xverse", "zaya1", "zonos3",
+];
+
+/// Reads the first bytes of an LLM file. Err = it can't be started (license not accepted, not a model);
+/// Ok(Some) = a warning to show; Ok(None) = fine, or not checkable right now.
+pub async fn llm_file_check(repo: &str, quants: &[Quant], token: &str) -> Result<Option<String>, String> {
+    let Some(q) = quants.first() else { return Ok(None) };
+    let mut req = http().get(format!("https://huggingface.co/{repo}/resolve/main/{}", q.files[0])).header("Range", "bytes=0-65535");
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let Ok(resp) = req.send().await else { return Ok(None) };
+    match resp.status().as_u16() {
+        401 | 403 => return Err(license_message(repo)),
+        s if s >= 400 => return Ok(None),
+        _ => {}
+    }
+    let Ok(b) = resp.bytes().await else { return Ok(None) };
+    if !b.starts_with(b"GGUF") {
+        return Err("Il file di questo repository non è un vero GGUF: non si può avviare.".into());
+    }
+    Ok(match media_meta::parse_gguf_arch_bytes(&b).as_deref() {
+        Some("controlvector" | "clip" | "imatrix" | "adapter") => return Err("Questo repository contiene solo un componente (non un modello con cui chattare).".into()),
+        Some(a) if !LLAMA_ARCHS.contains(&a) => Some(format!("Il tipo di modello «{a}» non è ancora in llama.cpp: potrebbe non partire.")),
+        _ => None,
+    })
 }
 
 /// JSON returned by the inspection when the file is a LoRA / MLX file instead of a full model.
@@ -1247,12 +1363,6 @@ fn problem_json(repo: &str, source: &str, external_url: &str, name: &str, kind: 
         "perGpu": [],
         "supportedArchs": supported_archs_json(),
     })
-}
-
-/// Reads only the header of a `.safetensors` file and tells whether it is a LoRA / MLX file.
-async fn probe_problem(url: &str, bearer: &str) -> Option<media_meta::WeightProblem> {
-    let hdr = media_meta::fetch_safetensors_header(http(), url, bearer).await.ok()?;
-    media_meta::weight_problem(&hdr)
 }
 
 async fn inspect_civitai_media(model_id: u64, ver_hint: Option<u64>, ctrl: &AppController) -> Result<Value, String> {
@@ -1361,22 +1471,37 @@ async fn inspect_civitai_media(model_id: u64, ver_hint: Option<u64>, ctrl: &AppC
     // Best-effort Range header peek on the primary CivitAI file (if token present or public download)
     if let Some(first) = variants.first_mut() {
         if let Some(url) = first.civitai_url.clone() {
-            if first.file.to_ascii_lowercase().ends_with(".safetensors") {
+            {
                 let probe_url = if !token.is_empty() && !url.contains("token=") {
                     format!("{url}{}token={token}", if url.contains('?') { "&" } else { "?" })
                 } else {
                     url
                 };
-                if let Ok(hdr) = media_meta::fetch_safetensors_header(http(), &probe_url, "").await {
+                if let Ok(hdr) = media_meta::fetch_model_header(http(), &probe_url, "").await {
                     if let Some(p) = media_meta::weight_problem(&hdr) {
                         let lora_url = first.civitai_url.clone().unwrap_or_default();
                         return Ok(problem_json(&repo_id, "civitai", &format!("https://civitai.com/models/{model_id}"), &name, &kind, &p, &first.file, &lora_url, added_any));
                     }
-                    let fp = media_meta::fingerprint_safetensors(&hdr, &format!("{name} {}", first.file));
-                    arch = fp.arch;
+                    let fp = media_meta::fingerprint_safetensors(&hdr, &format!("{name} {} {base_model}", first.file));
+                    if let Some(why) = fp.problem {
+                        let p = media_meta::WeightProblem::Lora { base: String::new() };
+                        let mut j = problem_json(&repo_id, "civitai", &format!("https://civitai.com/models/{model_id}"), &name, &kind, &p, &first.file, "", added_any);
+                        j["reason"] = json!(why);
+                        j["archLabel"] = json!("");
+                        for k in ["loraFamily", "loraLabel", "loraUrl", "loraFile", "loraBase"] {
+                            j[k] = Value::Null;
+                        }
+                        j["isLora"] = json!(false);
+                        return Ok(j);
+                    }
+                    if !media_family::same_group(&arch, &fp.arch) || fp.arch == "sdxl_vpred" {
+                        arch = fp.arch;
+                    }
                     kind = fp.kind;
-                    packaging = fp.packaging.clone();
-                    first.packaging = fp.packaging;
+                    if first.packaging != "gguf" {
+                        first.packaging = fp.packaging;
+                    }
+                    packaging = first.packaging.clone();
                     if fp.dtype != "unknown" {
                         first.dtype = fp.dtype;
                     }
@@ -1390,9 +1515,13 @@ async fn inspect_civitai_media(model_id: u64, ver_hint: Option<u64>, ctrl: &AppC
             }
         }
     }
+    // header not readable (no CivitAI key): only Stable Diffusion files are full checkpoints by habit
+    if !header_inspected && packaging == "checkpoint" && !["sd15", "sd20", "sdxl", "sdxl_vpred"].contains(&arch.as_str()) {
+        packaging = "unet".into();
+    }
     // Synchronize detected packaging across non-gguf variants
     for v in variants.iter_mut() {
-        if v.packaging != "gguf" {
+        if v.packaging != "gguf" && packaging != "gguf" {
             v.packaging = packaging.clone();
         }
     }
@@ -1464,14 +1593,35 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
     let repo = valid_repo(repo)?;
     let token = token.to_string();
     let info = hf_get(&format!("https://huggingface.co/api/models/{repo}"), &token).await?;
-    let tree_val = hf_get(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"), &token).await?;
+    let gated = info.get("gated").map(|g| g != &json!(false)).unwrap_or(false);
+    let tree_of = |r: String| {
+        let token = token.clone();
+        async move { hf_get(&format!("https://huggingface.co/api/models/{r}/tree/main?recursive=true"), &token).await }
+    };
+    // Official repos keep the weights split in many files, which ComfyUI can't load: take the same weights
+    // from the copy prepared for ComfyUI. (Never for a model behind a license page.)
+    let mut src = repo.clone();
+    let mut tree_val = Value::Null;
+    let mut variants: Vec<MediaVariant> = vec![];
+    if let Some((copy, family)) = media_family::comfy_copy(&repo).filter(|_| !gated) {
+        if let Ok(t) = tree_of(copy.to_string()).await {
+            variants = media_meta::collect_media_variants(t.as_array().map(|v| v.as_slice()).unwrap_or(&[]), false, copy);
+            variants.retain(|v| media_meta::family_key(&v.file) == family);
+            if !variants.is_empty() {
+                src = copy.to_string();
+                tree_val = t;
+            }
+        }
+    }
+    if variants.is_empty() {
+        tree_val = tree_of(repo.clone()).await?;
+    }
     let tree = tree_val.as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+    let has_model_index = src == repo && tree.iter().any(|f| f.get("path").and_then(|p| p.as_str()) == Some("model_index.json"));
+    if variants.is_empty() {
+        variants = media_meta::collect_media_variants(tree, has_model_index, &repo);
+    }
 
-    let has_model_index = tree
-        .iter()
-        .any(|f| f.get("path").and_then(|p| p.as_str()) == Some("model_index.json"));
-
-    let mut variants = media_meta::collect_media_variants(tree, has_model_index, &repo);
     let card = info.get("cardData").cloned().unwrap_or(json!({}));
     let tags_str = info
         .get("tags")
@@ -1495,71 +1645,14 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
     });
     let mut packaging = String::new();
     let mut backend = "comfyui".to_string();
-    let mut confidence = "medium".to_string();
+    let mut confidence = "manual".to_string();
     let mut header_inspected = false;
     let mut diffusers_class = String::new();
+    let mut access_denied = false;
+    let mut reason: Option<String> = None;
+    let mut default_file = String::new();
 
-    if !variants.is_empty() && variants[0].packaging != "diffusers" {
-        // Peek up to 3 candidate headers (starting with the mid-sized or primary variant) via HTTP Range
-        let probe_indices: Vec<usize> = {
-            let mut idxs = Vec::new();
-            let n = variants.len();
-            if n <= 3 {
-                idxs.extend(0..n);
-            } else {
-                idxs.push(0);
-                idxs.push(n / 2);
-                idxs.push(n - 1);
-            }
-            idxs
-        };
-
-        for &idx in &probe_indices {
-            let fpath = variants[idx].file.clone();
-            let raw_url = format!("https://huggingface.co/{repo}/resolve/main/{fpath}");
-            if fpath.to_ascii_lowercase().ends_with(".safetensors") {
-                if let Ok(hdr) = media_meta::fetch_safetensors_header(http(), &raw_url, &token).await {
-                    let fp = media_meta::fingerprint_safetensors(&hdr, &format!("{hint_text} {fpath}"));
-                    variants[idx].packaging = fp.packaging.clone();
-                    if fp.dtype != "unknown" {
-                        variants[idx].dtype = fp.dtype.clone();
-                    }
-                    if let Some(w) = fp.incompatible_quant {
-                        variants[idx].warning = Some(w);
-                        variants[idx].incompatible_quant = true;
-                    }
-                    if !header_inspected || (confidence != "high" && fp.confidence == "high") {
-                        arch = fp.arch;
-                        kind = fp.kind;
-                        packaging = fp.packaging;
-                        confidence = fp.confidence;
-                        header_inspected = true;
-                    }
-                }
-            } else if fpath.to_ascii_lowercase().ends_with(".gguf") {
-                let ga = media_meta::fetch_gguf_arch_hint(http(), &raw_url, &token).await;
-                let (a, k, c) = media_meta::fingerprint_gguf_media(ga.as_deref(), &format!("{hint_text} {fpath}"));
-                if !header_inspected || (confidence != "high" && c == "high") {
-                    arch = a;
-                    kind = k;
-                    packaging = "gguf".into();
-                    confidence = c;
-                    header_inspected = ga.is_some();
-                }
-            }
-        }
-        // Propagate detected packaging to sibling safetensors variants that were not individually probed
-        // (never "gguf" onto a .safetensors file: repos often hold both kinds)
-        if !packaging.is_empty() {
-            let st_pack = if packaging == "gguf" { String::new() } else { packaging.clone() };
-            for v in variants.iter_mut() {
-                if v.packaging != "gguf" && v.packaging != "diffusers" && !st_pack.is_empty() {
-                    v.packaging = st_pack.clone();
-                }
-            }
-        }
-        media_meta::sanitize_variants(&mut variants, "unet");
-    } else if has_model_index {
+    if variants.first().map(|v| v.packaging == "diffusers").unwrap_or(false) {
         let mi = hf_get(&format!("https://huggingface.co/{repo}/raw/main/model_index.json"), &token).await.ok();
         let sc = hf_get(&format!("https://huggingface.co/{repo}/raw/main/scheduler/scheduler_config.json"), &token).await.ok();
         if let Some(ref miv) = mi {
@@ -1572,126 +1665,141 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
             confidence = "high".into();
             header_inspected = true;
         }
-    }
-
-    // Manual assisted fallback: if no standard variant was found, expose ALL weights > 50 MB
-    if variants.is_empty() {
-        let min_any = 50 * 1024 * 1024u64;
-        for f in tree {
-            if f.get("type").and_then(|t| t.as_str()) != Some("file") {
-                continue;
+        // the license may cover the weights only: ask for the first bytes of the biggest file, as the GPU will do
+        let biggest = tree
+            .iter()
+            .filter_map(|f| Some((f.pointer("/lfs/size").or_else(|| f.get("size"))?.as_u64()?, f.get("path")?.as_str()?)))
+            .filter(|(_, p)| p.ends_with(".safetensors"))
+            .max();
+        if let Some((_, f)) = biggest.filter(|_| gated) {
+            let r = media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{f}"), &token).await;
+            access_denied = matches!(&r, Err(e) if e.contains("401") || e.contains("403"));
+        }
+        default_file = "model_index.json".into();
+    } else if !variants.is_empty() {
+        // What each model in the repo really is, from the header of one of its files (a repo can hold several
+        // models, and components that look like models: encoders, VAE, ControlNet…).
+        let guess = media_meta::guess_arch_from_text(&hint_text, "").0;
+        let first = media_meta::default_media_file(&variants, guess, &repo).unwrap_or_default();
+        let mut fams: Vec<String> = vec![media_meta::family_key(&first)];
+        for v in &variants {
+            let k = media_meta::family_key(&v.file);
+            if !fams.contains(&k) {
+                fams.push(k);
             }
-            let path = f.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            let low = path.to_ascii_lowercase();
-            if !(low.ends_with(".safetensors") || low.ends_with(".gguf") || low.ends_with(".ckpt")) {
-                continue;
+        }
+        fams.truncate(12);
+        let probes = fams.iter().filter_map(|fam| {
+            let files: Vec<&MediaVariant> = variants.iter().filter(|v| media_meta::family_key(&v.file) == *fam && !v.incompatible_quant).collect();
+            let v = files.iter().find(|v| v.packaging != "gguf").or_else(|| files.first())?;
+            let (fam, file, token, src) = (fam.clone(), v.file.clone(), token.clone(), src.clone());
+            Some(async move {
+                let h = media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{src}/resolve/main/{file}"), &token).await;
+                (fam, file, h)
+            })
+        });
+        let read: Vec<(String, String, Result<Value, String>)> = {
+            use futures_util::StreamExt;
+            futures_util::stream::iter(probes.collect::<Vec<_>>()).buffered(3).collect().await
+        };
+        let mut loras: Vec<(String, media_meta::WeightProblem)> = vec![];
+        let mut found: BTreeMap<String, media_meta::SafetensorsFingerprint> = BTreeMap::new();
+        let mut why_not: Option<String> = None;
+        for (fam, file, res) in read {
+            let of_fam = |v: &MediaVariant| media_meta::family_key(&v.file) == fam;
+            match res {
+                Ok(h) => {
+                    header_inspected = true;
+                    if let Some(p) = media_meta::weight_problem(&h) {
+                        variants.retain(|v| !of_fam(v));
+                        loras.push((file, p));
+                        continue;
+                    }
+                    let mut fp = media_meta::fingerprint_safetensors(&h, &format!("{hint_text} {file}"));
+                    if let Some(why) = fp.problem.take() {
+                        // a component is dropped; a real model the app can't run stays visible, with the reason
+                        if matches!(media_family::detect(&h, ""), media_family::Found::NotModel(_)) {
+                            variants.retain(|v| !of_fam(v));
+                        } else {
+                            for v in variants.iter_mut().filter(|v| of_fam(v)) {
+                                v.incompatible_quant = true;
+                                v.warning = Some(media_meta::header_unloadable(&h).map(String::from).unwrap_or_else(|| why.clone()));
+                            }
+                        }
+                        why_not.get_or_insert(why);
+                        continue;
+                    }
+                    for v in variants.iter_mut().filter(|v| of_fam(v)) {
+                        if v.packaging != "gguf" {
+                            v.packaging = fp.packaging.clone();
+                        }
+                        if v.file == file && v.packaging != "gguf" {
+                            if fp.dtype != "unknown" {
+                                v.dtype = fp.dtype.clone();
+                            }
+                            if let Some(w) = fp.incompatible_quant.take() {
+                                v.warning = Some(w);
+                                v.incompatible_quant = true;
+                            }
+                        }
+                    }
+                    found.insert(fam, fp);
+                }
+                Err(e) if e.contains("401") || e.contains("403") => access_denied = true,
+                Err(_) => {}
             }
-            let size = f.pointer("/lfs/size").and_then(|s| s.as_u64()).or_else(|| f.get("size").and_then(|s| s.as_u64())).unwrap_or(0);
-            if size < min_any {
-                continue;
-            }
-            variants.push(MediaVariant {
-                name: path.rsplit('/').next().unwrap_or(path).to_string(),
-                file: path.to_string(),
-                size,
-                packaging: if low.ends_with(".gguf") { "gguf".into() } else { "checkpoint".into() },
-                dtype: if low.ends_with(".gguf") { "gguf".into() } else { "unknown".into() },
-                low_noise_file: None,
-                civitai_url: None,
-                warning: None,
-                incompatible_quant: false,
-                low_noise_civitai_url: None,
+        }
+        if found.is_empty() && !loras.is_empty() && why_not.is_none() {
+            let (file, p) = loras.remove(0);
+            let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
+            return Ok(problem_json(&repo, "hf", &format!("https://huggingface.co/{repo}"), &display_name(&repo), &kind, &p, &file, &format!("{repo}::{file}"), added));
+        }
+        media_meta::sanitize_variants(&mut variants, "unet");
+        if variants.iter().any(|v| media_meta::wan_expert(&v.file) == Some(true) && v.low_noise_file.is_none()) && found.values().any(|f| f.arch.starts_with("wan")) {
+            // HIGH/LOW files in different folders (the tree grouping only matches same-stem pairs)
+            variants = media_meta::pair_wan_variants(variants, &mut BTreeMap::new());
+        }
+        // propose the model the repo is about, among those that were recognised
+        let known: Vec<MediaVariant> = variants.iter().filter(|v| !v.incompatible_quant && found.contains_key(&media_meta::family_key(&v.file))).cloned().collect();
+        let pool = if known.is_empty() { &variants } else { &known };
+        let anchor = media_meta::default_media_file(pool, guess, &repo).or_else(|| pool.first().map(|v| v.file.clone())).unwrap_or_default();
+        if let Some(fp) = found.get(&media_meta::family_key(&anchor)) {
+            arch = fp.arch.clone();
+            kind = fp.kind.clone();
+            packaging = variants.iter().find(|v| v.file == anchor).map(|v| v.packaging.clone()).unwrap_or_else(|| fp.packaging.clone());
+            confidence = "high".into();
+        } else if !header_inspected && !access_denied {
+            // headers not readable now: the name is all there is, the user confirms by hand
+            arch = if guess.starts_with("diffusers_") { String::new() } else { guess.to_string() };
+            packaging = variants.first().map(|v| v.packaging.clone()).unwrap_or_default();
+        }
+        if !arch.is_empty() {
+            verify_media_picks(&src, &token, &arch, &mut variants, &anchor).await;
+        }
+        default_file = media_meta::default_media_file(&variants.iter().filter(|v| media_meta::family_key(&v.file) == media_meta::family_key(&anchor)).cloned().collect::<Vec<_>>(), &arch, &repo).unwrap_or(anchor);
+        if !variants.iter().any(|v| !v.incompatible_quant) {
+            let split = variants.iter().filter_map(|v| v.warning.clone()).find(|w| w.contains("diviso in più file"));
+            reason = Some(match split {
+                Some(_) => "I pesi di questo modello sono divisi in più file (formato originale), che ComfyUI non carica: cerca lo stesso modello in versione ComfyUI o GGUF.".into(),
+                None => why_not
+                    .or_else(|| variants.iter().find_map(|v| v.warning.clone()).map(|w| format!("Nessun file utilizzabile: {w}.")))
+                    .unwrap_or_else(|| "In questo repository non c'è un modello che si può avviare.".into()),
             });
         }
-        variants.sort_by_key(|v| v.size);
-        confidence = "manual".into();
-    }
-
-    if arch.is_empty() {
-        let (ga, gk) = media_meta::guess_arch_from_text(&hint_text, "");
-        arch = ga.into();
-        if kind.is_empty() {
-            kind = gk.into();
-        }
-        if packaging.is_empty() {
-            packaging = variants.first().map(|v| v.packaging.clone()).unwrap_or_else(|| "checkpoint".into());
-        }
-        if confidence == "medium" {
-            confidence = "manual".into();
-        }
-    }
-    // only a repo with model_index.json is a Diffusers pipeline: anything else sent to Diffusers fails
-    // with "404 model_index.json". Unknown GGUF / safetensors bundles need the architecture picked by hand.
-    let mut reason_unknown: Option<String> = None;
-    if confidence == "unknown" {
-        // the weights don't match any model family the app can run: say so instead of guessing SDXL
-        reason_unknown = Some("Non riconosco il tipo di questo modello (non è SDXL, Flux, Qwen-Image, SD3, Lumina/Z-Image, Chroma, Wan, LTX o HunyuanVideo): l'app non ha ancora un flusso per lui. Se sai che è uno di questi, sceglilo nella configurazione manuale.".into());
-        arch = String::new();
-        confidence = "manual".into();
-    }
-    if !has_model_index && arch.starts_with("diffusers_") {
-        reason_unknown = Some("Non riconosco il tipo di questo modello (non è una pipeline Diffusers): scegli l'architettura giusta nella configurazione manuale.".into());
-        arch = String::new();
-        confidence = "manual".into();
     }
     if media_meta::is_video_arch(&arch) {
         kind = "video".into();
     }
 
-    // LoRA adapters and Apple MLX files look like weights but are not runnable models
-    if backend != "diffusers" {
-        let mut probed = 0usize;
-        let mut bad: Vec<(String, media_meta::WeightProblem)> = Vec::new();
-        for v in variants.iter().filter(|v| v.file.to_ascii_lowercase().ends_with(".safetensors")).take(3) {
-            probed += 1;
-            let url = format!("https://huggingface.co/{repo}/resolve/main/{}", v.file);
-            if let Some(p) = probe_problem(&url, &token).await {
-                bad.push((v.file.clone(), p));
-            }
-        }
-        if probed > 0 && bad.len() == probed {
-            let (file, p) = bad.remove(0);
-            let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
-            return Ok(problem_json(&repo, "hf", &format!("https://huggingface.co/{repo}"), &display_name(&repo), &kind, &p, &file, &format!("{repo}::{file}"), added));
-        }
-        if !bad.is_empty() {
-            variants.retain(|v| !bad.iter().any(|(f, _)| *f == v.file));
-        }
-    }
-    if arch.starts_with("wan") {
-        // HF repos with HIGH/LOW files in different folders (the tree grouping only matches same-stem pairs)
-        let mut low_urls = BTreeMap::new();
-        if variants.iter().any(|v| media_meta::wan_expert(&v.file) == Some(true) && v.low_noise_file.is_none()) {
-            variants = media_meta::pair_wan_variants(variants, &mut low_urls);
-        }
-    }
-
-    let mut access_denied = false;
-    if backend != "diffusers" {
-        let anchor = media_meta::default_media_file(&variants, &arch, &repo).unwrap_or_default();
-        verify_media_picks(&repo, &token, &arch, &mut variants, &anchor).await;
-        // a gated repo whose license this token hasn't accepted: the download on the GPU would fail
-        if let Some(f) = variants.iter().find(|v| v.file == anchor).map(|v| v.file.clone()) {
-            if f.to_ascii_lowercase().ends_with(".safetensors") {
-                if let Err(e) = media_meta::fetch_safetensors_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{f}"), &token).await {
-                    if e.contains("401") || e.contains("403") {
-                        access_denied = true;
-                    }
-                }
-            }
-        }
-    }
-    let companions_l4 = if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, 22.5, &repo, tree) };
-    let companions_t4 = if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, 15.0, &repo, tree) };
-    let defaults = media_meta::default_params_for(&arch, &hint_text, trigger_words);
-    let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
-    let default_file = media_meta::default_media_file(&variants, &arch, &repo)
-        .or_else(|| variants.first().map(|v| v.file.clone()))
-        .unwrap_or_default();
+    let supported = !variants.is_empty() && !access_denied && reason.is_none();
+    let companions = |vram: f64| if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, vram, &src, tree) };
+    let defaults = media_meta::default_params_for(&arch, &format!("{hint_text} {default_file}"), trigger_words);
     let per_gpu = media_meta::media_per_gpu_for(&variants, &arch, &default_file);
+    let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
 
     Ok(json!({
         "repo": repo,
+        "weightsRepo": if src != repo { json!(src) } else { Value::Null },
         "source": "hf",
         "externalUrl": format!("https://huggingface.co/{repo}"),
         "name": display_name(&repo),
@@ -1703,13 +1811,20 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
         "diffusersClass": diffusers_class,
         "confidence": confidence,
         "headerInspected": header_inspected,
-        "supported": !variants.is_empty() && !access_denied,
-        "reason": if variants.is_empty() { Some("Nessun file pesi (.safetensors / .gguf / model_index.json) trovato in questo repository.".to_string()) }
-            else if access_denied { Some(format!("Questo modello è protetto: apri huggingface.co/{repo}, accetta la licenza con lo stesso account del tuo token Hugging Face (inserito nell'app), poi aggiungilo di nuovo.")) }
-            else { reason_unknown },
+        "supported": supported,
+        "reason": if access_denied { Some(license_message(&repo)) }
+            else if variants.is_empty() && reason.is_none() {
+                let any = tree.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str())).any(|p| p.ends_with(".safetensors") || p.ends_with(".gguf"));
+                Some(if any {
+                    "In questo repository non c'è un modello completo: contiene solo LoRA o componenti (encoder, VAE…).".to_string()
+                } else {
+                    "Nessun modello in un formato supportato (.safetensors, .gguf o Diffusers) in questo repository.".to_string()
+                })
+            }
+            else { reason },
         "requiresCivitai": false,
         "added": added,
-        "gated": info.get("gated").map(|g| g != &json!(false)).unwrap_or(false),
+        "gated": gated,
         "license": card.get("license"),
         "baseModel": card.get("base_model"),
         "downloads": info.get("downloads"),
@@ -1717,17 +1832,18 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
         "updated": info.get("lastModified"),
         "defaultFile": default_file,
         "variants": variants,
-        "companions": companions_l4,
-        "companionsT4": companions_t4,
+        "companions": companions(22.5),
+        "companionsT4": companions(15.0),
         "defaults": defaults,
         "perGpu": per_gpu,
         "supportedArchs": supported_archs_json(),
     }))
 }
 
+
 /// Adds a custom Image or Video model (auto-detected or manually adjusted) to "I miei modelli".
 #[tauri::command]
-pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     if spec.get("isLora").and_then(|x| x.as_bool()) == Some(true) || spec.get("supported").and_then(|x| x.as_bool()) == Some(false) {
         return Err(spec.get("reason").and_then(|x| x.as_str()).unwrap_or("Questo file non è un modello completo.").to_string());
     }
@@ -1736,7 +1852,31 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
         return Err("Repository del modello mancante.".into());
     }
     let source = spec.get("source").and_then(|x| x.as_str()).unwrap_or("hf").to_string();
-    let arch = spec.get("arch").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut arch = spec.get("arch").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // the chosen file decides (a repo can hold several models): same reading ComfyUI will do on the GPU
+    let mut read_packaging: Option<String> = None;
+    let mut arch_corrected = false;
+    let weights = spec.get("weightsRepo").and_then(|x| x.as_str()).filter(|r| !r.is_empty()).unwrap_or(&repo).to_string();
+    let main_file = spec.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let main_low = main_file.to_ascii_lowercase();
+    if source != "civitai" && (main_low.ends_with(".safetensors") || main_low.ends_with(".gguf")) {
+        let token = ctrl.auth.get_hf_token().await;
+        match media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{weights}/resolve/main/{main_file}"), &token).await {
+            Ok(h) => {
+                let fp = media_meta::fingerprint_safetensors(&h, &format!("{repo} {main_file}"));
+                if let Some(why) = media_meta::header_unloadable(&h).map(String::from).or(fp.problem) {
+                    return Err(why);
+                }
+                if !media_family::same_group(&arch, &fp.arch) {
+                    arch = fp.arch;
+                    arch_corrected = true;
+                }
+                read_packaging = Some(if main_low.ends_with(".gguf") { "gguf".into() } else { fp.packaging });
+            }
+            Err(e) if e.contains("401") || e.contains("403") => return Err(license_message(&weights)),
+            Err(_) => {} // offline: keep what the inspection found
+        }
+    }
     if arch.is_empty() {
         return Err("Scegli l'architettura del modello nella configurazione manuale.".into());
     }
@@ -1748,7 +1888,7 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
     } else {
         "image".to_string()
     };
-    let backend = if arch.starts_with("diffusers_") || spec.get("backend").and_then(|x| x.as_str()) == Some("diffusers") {
+    let backend = if read_packaging.is_none() && (arch.starts_with("diffusers_") || spec.get("backend").and_then(|x| x.as_str()) == Some("diffusers")) {
         "diffusers".to_string()
     } else {
         "comfyui".to_string()
@@ -1759,11 +1899,8 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     let chosen_v = variants.iter().find(|v| v.file == file).or_else(|| variants.first());
-    let packaging = spec
-        .get("packaging")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    let packaging = read_packaging
+        .or_else(|| spec.get("packaging").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from))
         .or_else(|| chosen_v.map(|v| v.packaging.clone()))
         .unwrap_or_else(|| if backend == "diffusers" { "diffusers".into() } else { "checkpoint".into() });
     let name = spec
@@ -1777,20 +1914,23 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
     let companions: Vec<CompanionFile> = spec
         .get("companions")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .filter(|c: &Vec<CompanionFile>| !c.is_empty())
+        .filter(|c: &Vec<CompanionFile>| !c.is_empty() && !arch_corrected)
         .unwrap_or_else(|| {
-            if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, 22.5, &repo, &[]) }
+            if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, 22.5, &weights, &[]) }
         });
     let companions_t4: Vec<CompanionFile> = if backend == "diffusers" {
         vec![]
     } else {
-        media_meta::companions_for(&arch, &packaging, 15.0, &repo, &[])
+        spec.get("companionsT4")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|c: &Vec<CompanionFile>| !c.is_empty() && !arch_corrected && spec.get("companions").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false))
+            .unwrap_or_else(|| media_meta::companions_for(&arch, &packaging, 15.0, &weights, &[]))
     };
     let defaults = spec
         .get("defaults")
         .cloned()
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::to_value(media_meta::default_params_for(&arch, &name, vec![])).unwrap_or(json!({})));
+        .filter(|v| v.is_object() && !arch_corrected)
+        .unwrap_or_else(|| serde_json::to_value(media_meta::default_params_for(&arch, &format!("{repo} {main_file}"), vec![])).unwrap_or(json!({})));
     // the GPUs only switch between files of the model the user picked (collections hold several models)
     let anchor_file = if !file.is_empty() { file.clone() } else { chosen_v.map(|v| v.file.clone()).unwrap_or_default() };
     let per_gpu = media_meta::media_per_gpu_for(&variants, &arch, &anchor_file);
@@ -1809,6 +1949,8 @@ pub async fn hub_add_media(spec: Value, _ctrl: State<'_, Arc<AppController>>) ->
         "customEncoder": spec.get("customEncoder").cloned().unwrap_or(Value::Null),
         "customVae": spec.get("customVae").cloned().unwrap_or(Value::Null),
         "externalUrl": spec.get("externalUrl").cloned().unwrap_or(Value::Null),
+        "weightsRepo": if weights != repo { json!(weights) } else { Value::Null },
+        "checked": if source == "civitai" { json!(MEDIA_CHECK_VERSION - 1) } else { json!(MEDIA_CHECK_VERSION) },
     });
 
     let id = if kind == "video" { slug_video(&repo) } else { slug_image(&repo) };
@@ -1958,8 +2100,9 @@ pub async fn add_repo_with_mmproj(repo: &str, token: &str, mmproj_override: Opti
         }
     }
     if quants.is_empty() {
-        return Err("In questo repository non ci sono file GGUF.".into());
+        return Err("In questo repository non ci sono file GGUF completi.".into());
     }
+    llm_file_check(&repo, &quants, token).await?;
     // big MoE models may still run with the experts in the machine RAM ("use the RAM too" / FreeToken)
     if GPUS.iter().all(|(g, v)| pick_quant_ram(&quants, *v, host_ram_gib(g)).is_none()) {
         return Err("Questo modello è troppo grande anche per le GPU più potenti di Colab.".into());
@@ -2003,12 +2146,42 @@ pub async fn hub_add(
     Ok(json!({"model": to_option(&m), "models": crate::catalog::all_models()}))
 }
 
-const MEDIA_CHECK_VERSION: i64 = 5;
+const MEDIA_CHECK_VERSION: i64 = 6;
 
 /// Video models added before LTX-2 / MiniMax H3 support were filed under the wrong engine
 /// (Diffusers -> "404 model_index.json", or LTX-Video 0.9 -> T5 encoder and the audio VAE used as video VAE).
 fn needs_arch_fix(m: &CustomModel) -> bool {
-    m.arch.starts_with("diffusers_") || m.arch == "ltxv"
+    m.arch.starts_with("diffusers_") || m.backend == "diffusers"
+}
+
+/// v6: reads the model's own file again with ComfyUI's rules. Corrects family, packaging and settings when they
+/// were wrong, and always refreshes encoders and VAE (some old ones are no longer downloadable).
+/// Err = why the file can't be started.
+fn recheck_file(m: &mut CustomModel, spec: &mut Value, header: &Value) -> Result<(), String> {
+    let fp = media_meta::fingerprint_safetensors(header, &format!("{} {} {}", m.repo, m.name, m.file));
+    if let Some(why) = media_meta::header_unloadable(header).map(String::from).or(fp.problem) {
+        return Err(why);
+    }
+    let changed = !media_family::same_group(&m.arch, &fp.arch);
+    if changed {
+        m.arch = fp.arch;
+        m.kind = fp.kind;
+        spec["defaults"] = json!(media_meta::default_params_for(&m.arch, &format!("{} {} {}", m.repo, m.name, m.file), vec![]));
+    }
+    if !m.file.to_ascii_lowercase().ends_with(".gguf") {
+        m.packaging = fp.packaging;
+    }
+    // LTX and MiniMax H3 bundles bring their own encoders: those stay as they were found
+    if changed || !matches!(m.arch.as_str(), "ltxv" | "ltx2" | "minimax_h3") {
+        let src = weights_repo(m).to_string();
+        spec["companions"] = json!(media_meta::companions_for(&m.arch, &m.packaging, 22.5, &src, &[]));
+        spec["companionsT4"] = json!(media_meta::companions_for(&m.arch, &m.packaging, 15.0, &src, &[]));
+    }
+    let vars: Vec<MediaVariant> = spec.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if !vars.is_empty() {
+        spec["perGpu"] = json!(media_meta::media_per_gpu_for(&vars, &m.arch, &m.file));
+    }
+    Ok(())
 }
 
 /// Takes architecture, engine, companions and defaults from a fresh inspection when it found a better match.
@@ -2021,7 +2194,8 @@ fn apply_arch_fix(m: &mut CustomModel, spec: &mut Value, d: &Value) {
         }
         return;
     }
-    if new_arch == m.arch || !(was_diffusers || matches!(new_arch, "ltx2" | "minimax_h3")) {
+    let new_backend = d.get("backend").and_then(|x| x.as_str()).unwrap_or("comfyui");
+    if new_arch == m.arch && new_backend == m.backend {
         return;
     }
     m.arch = new_arch.to_string();
@@ -2030,7 +2204,7 @@ fn apply_arch_fix(m: &mut CustomModel, spec: &mut Value, d: &Value) {
     if let Some(p) = d.get("packaging").and_then(|x| x.as_str()).filter(|p| !p.is_empty()) {
         m.packaging = p.to_string();
     }
-    for k in ["companions", "companionsT4", "defaults", "perGpu"] {
+    for k in ["companions", "companionsT4", "defaults", "perGpu", "weightsRepo"] {
         if let Some(v) = d.get(k) {
             spec[k] = v.clone();
         }
@@ -2059,14 +2233,18 @@ pub async fn verify_media_picks(repo: &str, token: &str, arch: &str, variants: &
                 let pool = media_meta::same_family(variants, anchor);
                 media_meta::pick_media_variant(&pool, arch, *vram).map(|(v, _)| v.file.clone())
             })
-            .find(|f| !checked.contains(f) && f.to_ascii_lowercase().ends_with(".safetensors"));
+            .find(|f| !checked.contains(f));
         let Some(f) = next else { break };
         checked.insert(f.clone());
         let url = format!("https://huggingface.co/{repo}/resolve/main/{f}");
-        let Ok(hdr) = media_meta::fetch_safetensors_header(http(), &url, token).await else { continue };
+        let Ok(hdr) = media_meta::fetch_model_header(http(), &url, token).await else { continue };
         let why = media_meta::header_unloadable(&hdr)
             .map(String::from)
-            .or_else(|| media_meta::weight_problem(&hdr).map(|p| media_meta::problem_message(&p, &f).0));
+            .or_else(|| media_meta::weight_problem(&hdr).map(|p| media_meta::problem_message(&p, &f).0))
+            .or_else(|| {
+                let fp = media_meta::fingerprint_safetensors(&hdr, &f);
+                fp.problem.or(fp.incompatible_quant)
+            });
         if let Some(w) = why {
             if let Some(v) = variants.iter_mut().find(|v| v.file == f) {
                 v.incompatible_quant = true;
@@ -2095,13 +2273,21 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
     let hf_tok = ctrl.auth.get_hf_token().await;
     let mut updated: Vec<CustomModel> = Vec::new();
     for mut m in todo {
+        let before = serde_json::to_string(&m).unwrap_or_default();
+        let mut version = MEDIA_CHECK_VERSION;
         let mut spec = m.media_spec.clone().unwrap_or_else(|| json!({}));
         let mut problem: Option<(media_meta::WeightProblem, String)> = None;
         // v5: per-file format and files ComfyUI can't load (torchao, bnb…), no network needed
         let mut vars: Vec<MediaVariant> = spec.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        // v6: INT8 files made for ComfyUI were refused by older versions: judged again from their header
+        for v in vars.iter_mut().filter(|v| v.incompatible_quant && v.warning.as_deref().unwrap_or("").contains("INT8")) {
+            v.incompatible_quant = false;
+            v.warning = None;
+        }
         let mut fixed = !vars.is_empty() && media_meta::sanitize_variants(&mut vars, "unet");
         if !vars.is_empty() && m.source != "civitai" && m.backend != "diffusers" {
-            fixed |= verify_media_picks(&m.repo, &hf_tok, &m.arch, &mut vars, &m.file).await;
+            let src = weights_repo(&m).to_string();
+            fixed |= verify_media_picks(&src, &hf_tok, &m.arch, &mut vars, &m.file).await;
         }
         if fixed {
             if media_meta::unloadable_format(&m.file).is_some() || !vars.iter().any(|v| v.file == m.file && !v.incompatible_quant) {
@@ -2124,8 +2310,14 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
                         }
                     }
                     Ok(d) => {
-                        if needs_arch_fix(&m) {
+                        if d["headerInspected"] == true && !media_family::same_group(&m.arch, d["arch"].as_str().unwrap_or("")) {
                             apply_arch_fix(&mut m, &mut spec, &d);
+                        } else {
+                            for (k, v) in [("companions", 22.5), ("companionsT4", 15.0)] {
+                                if !matches!(m.arch.as_str(), "ltxv" | "ltx2" | "minimax_h3") {
+                                    spec[k] = json!(media_meta::companions_for(&m.arch, &m.packaging, v, &m.repo, &[]));
+                                }
+                            }
                         }
                         // Wan: take the paired variant of the file the user picked (or the best one)
                         let vars: Vec<MediaVariant> = d.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -2156,20 +2348,39 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
                 Ok(d) => apply_arch_fix(&mut m, &mut spec, &d),
                 Err(_) => continue, // offline: try again next time
             }
-        } else if m.backend != "diffusers" && m.file.to_ascii_lowercase().ends_with(".safetensors") {
-            let url = format!("https://huggingface.co/{}/resolve/main/{}", m.repo, m.file);
-            match media_meta::fetch_safetensors_header(http(), &url, &hf_tok).await {
+        } else if m.backend != "diffusers" && !m.file.is_empty() {
+            let url = format!("https://huggingface.co/{}/resolve/main/{}", weights_repo(&m), m.file);
+            match media_meta::fetch_model_header(http(), &url, &hf_tok).await {
                 Ok(h) => {
                     if let Some(p) = media_meta::weight_problem(&h) {
                         problem = Some((p, format!("{}::{}", m.repo, m.file)));
+                    } else {
+                        spec["problem"] = recheck_file(&mut m, &mut spec, &h).err().map(|why| json!(why)).unwrap_or(Value::Null);
                     }
+                }
+                Err(e) if e.contains("401") || e.contains("403") => {
+                    // license not accepted yet: the name corrects at least the recent families, the file is read
+                    // again at the next start
+                    if let Some(a) = media_meta::new_family_from_text(&format!("{} {}", m.repo, m.file)).filter(|a| !media_family::same_group(&m.arch, a)) {
+                        m.arch = a.into();
+                        m.kind = if media_meta::is_video_arch(a) { "video" } else { "image" }.into();
+                        if m.packaging == "checkpoint" {
+                            m.packaging = "unet".into();
+                        }
+                        spec["defaults"] = json!(media_meta::default_params_for(a, &format!("{} {}", m.repo, m.file), vec![]));
+                        spec["companions"] = json!(media_meta::companions_for(a, &m.packaging, 22.5, &m.repo, &[]));
+                        spec["companionsT4"] = json!(media_meta::companions_for(a, &m.packaging, 15.0, &m.repo, &[]));
+                        let vars: Vec<MediaVariant> = spec.get("variants").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                        spec["perGpu"] = json!(media_meta::media_per_gpu_for(&vars, a, &m.file));
+                    }
+                    version -= 1;
                 }
                 Err(_) => continue,
             }
         } else if m.backend == "diffusers" && m.file.to_ascii_lowercase().ends_with(".safetensors") {
             // a single .safetensors file can't be a Diffusers pipeline: check what it really is
             let url = format!("https://huggingface.co/{}/resolve/main/{}", m.repo, m.file);
-            if let Ok(h) = media_meta::fetch_safetensors_header(http(), &url, &hf_tok).await {
+            if let Ok(h) = media_meta::fetch_model_header(http(), &url, &hf_tok).await {
                 if let Some(p) = media_meta::weight_problem(&h) {
                     problem = Some((p, format!("{}::{}", m.repo, m.file)));
                 }
@@ -2183,9 +2394,14 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
             spec["loraUrl"] = json!(lora_url);
             spec["loraFile"] = json!(m.file.rsplit('/').next().unwrap_or(&m.file));
         }
-        spec["checked"] = json!(MEDIA_CHECK_VERSION);
+        spec["checked"] = json!(version);
         m.media_spec = Some(spec);
-        updated.push(m);
+        if serde_json::to_string(&m).unwrap_or_default() != before {
+            updated.push(m);
+        }
+    }
+    if updated.is_empty() {
+        return 0;
     }
     let n = updated.len();
     let mut moved: Vec<String> = Vec::new();
@@ -2295,7 +2511,7 @@ async fn lora_probe(url: &str, ctrl: &AppController) -> Option<(String, Option<b
     };
     let info = hf_get(&format!("https://huggingface.co/api/models/{repo}"), &hf).await.ok();
     let hint = info.as_ref().map(|i| format!("{} {}", i.pointer("/cardData/base_model").map(|v| v.to_string()).unwrap_or_default(), i.get("tags").map(|t| t.to_string()).unwrap_or_default())).unwrap_or_default();
-    let hdr = media_meta::fetch_safetensors_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{file}"), &hf).await.ok();
+    let hdr = media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{file}"), &hf).await.ok();
     let is_lora = hdr.as_ref().map(|h| matches!(media_meta::weight_problem(h), Some(media_meta::WeightProblem::Lora { .. })));
     let mut base = hdr.as_ref().map(media_meta::lora_base_from_header).unwrap_or("");
     if base.is_empty() {
@@ -2602,6 +2818,35 @@ mod tests {
         assert_eq!(pick_quant(&q, 80.0).unwrap().name, "Q8_0");
         let o = to_option(&CustomModel { id: "custom_x".into(), name: "X".into(), repo: "a/b".into(), quants: q, ..Default::default() });
         assert!(o.gpu_incompatible("T4") && !o.gpu_incompatible("L4"));
+    }
+
+    #[test]
+    fn split_files_must_be_complete() {
+        let tree = vec![
+            f("M-Q4_K_M.gguf", 30.0),
+            f("M-Q4_K_M-00001-of-00002.gguf", 20.0),
+            f("M-Q4_K_M-00002-of-00002.gguf", 10.0),
+            f("M-Q8_0-00001-of-00003.gguf", 20.0),
+            f("M-LoRA.gguf", 0.1),
+            f("M-MTP-draft.gguf", 1.0),
+        ];
+        let (q, _) = group_files(&tree);
+        assert_eq!(q.iter().map(|x| x.files.len()).collect::<Vec<_>>(), vec![1, 2], "{q:?}");
+        // small versions of a model whose own name has such a word stay
+        let (q, _) = group_files(&[f("M-MTP-Q2_K.gguf", 5.0), f("M-MTP-BF16.gguf", 60.0), f("mtp-M-Q4_0.gguf", 1.0)]);
+        assert_eq!(q.len(), 2, "{q:?}");
+        let (q, _) = group_files(&[f("M-Q2_K.gguf", 35.0), f("mtp-M-Q4_0.gguf", 2.0), f("DFlash2/M-DFlash2-Q4_K_M.gguf", 0.6)]);
+        assert_eq!(q.len(), 1, "{q:?}");
+        // the last part is the table shared by all versions
+        let shared = vec![
+            f("M-IQ2_S-00001-of-00002.gguf", 12.0),
+            f("ngram/M-ngram-BF16.gguf", 38.0),
+            f("ngram/M-ngram-Q8_0.gguf", 20.0),
+        ];
+        let (q, _) = group_files(&shared);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].files, vec!["M-IQ2_S-00001-of-00002.gguf", "ngram/M-ngram-Q8_0.gguf"]);
+        assert_eq!(q[0].size, 32 * 1024u64.pow(3));
     }
 
     #[test]

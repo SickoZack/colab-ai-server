@@ -196,7 +196,7 @@ async fn main() {
                     } else if let Some(w) = colab_ai_server_lib::media_meta::unloadable_format(f) {
                         format!("FAIL {w}")
                     } else {
-                        match colab_ai_server_lib::media_meta::fetch_safetensors_header(colab_ai_server_lib::hub::http(), &url, &tok).await {
+                        match colab_ai_server_lib::media_meta::fetch_model_header(colab_ai_server_lib::hub::http(), &url, &tok).await {
                             Ok(h) => match colab_ai_server_lib::media_meta::header_unloadable(&h).map(String::from)
                                 .or_else(|| colab_ai_server_lib::media_meta::weight_problem(&h).map(|_| "LoRA/MLX".to_string())) {
                                 Some(w) => format!("FAIL {w}"),

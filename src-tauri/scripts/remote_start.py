@@ -998,6 +998,15 @@ fi
     for f_part in files_to_download:
         downloaded_paths.append(hf_download(repo_id, f_part, "/content/models"))
     model_path = downloaded_paths[0]
+    # Qwen4 repos that keep the last part once for all versions (ngram/…): llama.cpp looks for it by the part's name
+    m_split = re.search(r"-00001-of-(\d{5})\.gguf$", os.path.basename(model_path))
+    shared = [p for p in downloaded_paths[1:] if "ngram" in os.path.basename(p).lower()]
+    if m_split and shared:
+        last = os.path.join(os.path.dirname(model_path), os.path.basename(model_path).replace("-00001-of-", f"-{m_split.group(1)}-of-"))
+        if not os.path.exists(last):
+            if os.path.islink(last):
+                os.remove(last)  # link to a file freed from the disk
+            os.symlink(shared[0], last)
     if draft_filename and len(downloaded_paths) > 1 and os.path.basename(downloaded_paths[-1]) == os.path.basename(draft_filename):
         spec_args = [
             "-md", downloaded_paths[-1],

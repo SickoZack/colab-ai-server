@@ -6,6 +6,7 @@
 //! repos — never downloading multi-gigabyte weights onto the user's PC or phone.
 
 use crate::hub::GPUS;
+use crate::media_family::{self, Found};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -88,7 +89,9 @@ pub struct SafetensorsFingerprint {
     pub dtype: String,
     pub incompatible_quant: Option<String>,
     pub tensor_count: usize,
-    pub confidence: String, // "high" | "medium" | "low"
+    pub confidence: String, // "high" | "unknown"
+    /// Why this file can't be started (another kind of model, or a component), if so.
+    pub problem: Option<String>,
 }
 
 /// Parses a raw `.safetensors` byte prefix (8-byte LE header length + JSON header).
@@ -112,260 +115,77 @@ pub fn parse_safetensors_header(bytes: &[u8]) -> Result<(Value, usize), String> 
     Ok((val, needed))
 }
 
-/// Deterministically fingerprints a `.safetensors` header JSON by tensor names, shapes, dtypes and `__metadata__`.
+/// What a `.safetensors` file is, from its header: family (same rules as ComfyUI), format, packaging.
 pub fn fingerprint_safetensors(header: &Value, hint_name: &str) -> SafetensorsFingerprint {
-    let obj = match header.as_object() {
-        Some(o) => o,
-        None => {
-            return SafetensorsFingerprint {
-                arch: "sdxl".into(),
-                kind: "image".into(),
-                packaging: "checkpoint".into(),
-                has_clip: false,
-                has_vae: false,
-                vpred: false,
-                dtype: "unknown".into(),
-                incompatible_quant: None,
-                tensor_count: 0,
-                confidence: "low".into(),
-            }
-        }
-    };
-
-    let meta_str = obj
-        .get("__metadata__")
-        .map(|v| v.to_string().to_ascii_lowercase())
-        .unwrap_or_default();
-    let hint = hint_name.to_ascii_lowercase();
-
+    let empty = serde_json::Map::new();
+    let obj = header.as_object().unwrap_or(&empty);
+    let meta_str = obj.get("__metadata__").map(|v| v.to_string().to_ascii_lowercase()).unwrap_or_default();
     let mut has_clip = false;
     let mut has_vae = false;
-    let mut has_vpred_key = false;
-    let mut has_double_blocks = false;
-    let mut has_distilled_guidance = false;
-    let mut has_guidance_in = false;
-    let mut has_joint_blocks = false;
-    let mut has_wan_patch3d = false;
-    let mut wan_in_ch: u64 = 0;
-    let mut has_ltx_keys = false;
-    let mut has_ltx_audio = false;
-    let mut has_hunyuan_vid = false;
-    let mut has_lumina = false;
-    let mut has_qwen_img = false;
-    let mut has_sd_unet = false;
-    let mut sd_cross_attn_dim: u64 = 0;
-    let mut sd3_hidden_dim: u64 = 0;
-    let mut has_comfy_quant = false;
-    let mut has_int8_tensor = false;
+    let mut has_vpred_key = meta_str.contains("v_prediction");
+    let mut comfy_quant = meta_str.contains("_quantization_metadata");
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tensor_count = 0usize;
-
     for (k, v) in obj {
         if k == "__metadata__" {
             continue;
         }
         tensor_count += 1;
-        if let Some(dt) = v.get("dtype").and_then(|d| d.as_str()) {
-            let dtu = dt.to_ascii_uppercase();
-            if dtu == "I8" {
-                has_int8_tensor = true;
-            }
-            *dtype_counts.entry(dtu).or_insert(0) += 1;
-        }
-        let shape: Vec<u64> = v
-            .get("shape")
-            .and_then(|s| s.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
-            .unwrap_or_default();
-
-        if k.ends_with(".comfy_quant") || k.contains("weight_scale_inv") && k.contains("int8") {
-            has_comfy_quant = true;
-        }
-        if k == "v_pred" || k == "edm_vpred.sigma_max" || k.contains("v_prediction") {
-            has_vpred_key = true;
-        }
-        if k.starts_with("first_stage_model.") || k.starts_with("vae.") {
-            has_vae = true;
-        }
-        if k.starts_with("cond_stage_model.")
-            || k.starts_with("conditioner.embedders.")
-            || k.starts_with("text_encoders.")
-        {
-            has_clip = true;
-        }
-
-        // Strip common ComfyUI/diffusers prefixes for architecture checks
-        let norm = k
-            .strip_prefix("model.diffusion_model.")
-            .or_else(|| k.strip_prefix("diffusion_model."))
-            .unwrap_or(k);
-
-        if norm.starts_with("double_blocks.") {
-            has_double_blocks = true;
-        }
-        if norm.starts_with("distilled_guidance_layer.") {
-            has_distilled_guidance = true;
-        }
-        if norm.starts_with("guidance_in.") {
-            has_guidance_in = true;
-        }
-        if norm.starts_with("joint_blocks.") {
-            has_joint_blocks = true;
-            if norm.contains("x_embedder.proj.weight") && !shape.is_empty() {
-                sd3_hidden_dim = shape[0];
+        // only the weights count: a quantized file is full of small float scales
+        if k.ends_with(".weight") {
+            if let Some(dt) = v.get("dtype").and_then(|d| d.as_str()) {
+                *dtype_counts.entry(dt.to_ascii_uppercase()).or_insert(0) += 1;
             }
         }
-        if norm.starts_with("patch_embedding.weight") && shape.len() == 5 {
-            has_wan_patch3d = true;
-            wan_in_ch = shape[1];
-        }
-        if norm.starts_with("blocks.") && norm.contains("cross_attn.k_img.") {
-            has_wan_patch3d = true;
-            if wan_in_ch < 36 {
-                wan_in_ch = 36;
-            }
-        }
-        if norm.starts_with("transformer_blocks.") && (norm.contains("scale_shift_table") || norm.contains("caption_projection")) {
-            has_ltx_keys = true;
-        }
-        if norm.contains("audio_patchify") || norm.contains("audio_attn") || norm.contains("audio_to_video") {
-            has_ltx_audio = true;
-        }
-        if norm.starts_with("txt_in.") && norm.contains("individual_token_refiner") {
-            has_hunyuan_vid = true;
-        }
-        if norm.starts_with("img_in.proj.weight") && shape.len() == 5 {
-            has_hunyuan_vid = true;
-        }
-        if norm.starts_with("layers.") && norm.contains("attention.qkv.weight") && (norm.contains("cap_embedder") || meta_str.contains("lumina") || hint.contains("lumina") || hint.contains("z-image")) {
-            has_lumina = true;
-        }
-        if norm.starts_with("cap_embedder.") || norm.starts_with("context_refiner.") {
-            has_lumina = true;
-        }
-        if norm.starts_with("transformer_blocks.") && (norm.contains("img_mod.") || norm.contains("txt_mod.")) {
-            has_qwen_img = true;
-        }
-        if norm.starts_with("input_blocks.") || norm.starts_with("down_blocks.") {
-            has_sd_unet = true;
-            if (norm.contains("attn2.to_k.weight") || norm.contains("transformer_blocks.0.attn2.to_k.weight"))
-                && shape.len() == 2
-            {
-                sd_cross_attn_dim = sd_cross_attn_dim.max(shape[1]);
-            }
-        }
+        comfy_quant |= k.ends_with(".comfy_quant");
+        has_vpred_key |= k == "v_pred" || k == "edm_vpred.sigma_max";
+        has_vae |= k.starts_with("first_stage_model.") || k.starts_with("vae.");
+        has_clip |= k.starts_with("cond_stage_model.") || k.starts_with("conditioner.embedders.") || k.starts_with("text_encoders.");
     }
-
-    // Dominant dtype
-    let dtype = {
-        let mut best = ("unknown".to_string(), 0usize);
-        for (dt, cnt) in &dtype_counts {
-            if *cnt > best.1 {
-                best = (dt.clone(), *cnt);
-            }
-        }
-        match best.0.as_str() {
-            "BF16" => "bf16".into(),
-            "F16" => "fp16".into(),
-            "F8_E4M3" | "F8_E5M2" => "fp8".into(),
-            "I8" | "U8" => "int8".into(),
-            "F32" => "fp32".into(),
-            _ => "unknown".into(),
-        }
-    };
-
-    // Detect custom INT8 quantization incompatible with ComfyUI UNETLoader (like Chroma convrot INT8)
-    let incompatible_quant = if ((dtype == "int8" || has_int8_tensor) && has_double_blocks)
-        || (has_comfy_quant && (meta_str.contains("int8") || meta_str.contains("convrot") || dtype == "int8" || has_int8_tensor))
-    {
-        Some("Questo file usa una quantizzazione INT8 custom non supportata da UNETLoader standard. Scegli una variante BF16, FP8 o GGUF.".into())
+    let has_int8 = dtype_counts.contains_key("I8");
+    let top = dtype_counts.iter().max_by_key(|(_, n)| **n).map(|(d, _)| d.as_str()).unwrap_or("");
+    let dtype = if has_int8 || comfy_quant && dtype_counts.contains_key("U8") {
+        "int8"
+    } else if dtype_counts.keys().any(|d| d.starts_with("F8_")) {
+        "fp8"
     } else {
-        None
-    };
-
-    let vpred = has_vpred_key
-        || meta_str.contains("v_prediction")
-        || hint.contains("vpred")
-        || hint.contains("v-pred")
-        || hint.contains("v_pred");
-
-    // Determine exact architecture + kind
-    let (arch, kind, confidence) = if is_minimax_h3_text(&hint) {
-        ("minimax_h3", "video", "medium")
-    } else if has_hunyuan_vid && ["hunyuanimage", "hunyuan_image", "hunyuan-image"].iter().any(|w| hint.contains(w)) {
-        // HunyuanImage shares HunyuanVideo's block names but is another model: no workflow for it
-        ("sdxl", "image", "unknown")
-    } else if has_hunyuan_vid {
-        ("hunyuan_video", "video", "high")
-    } else if has_wan_patch3d {
-        let a = if wan_in_ch >= 32 || hint.contains("i2v") {
-            "wan_i2v"
-        } else {
-            "wan_t2v"
-        };
-        (a, "video", "high")
-    } else if has_ltx_audio || (has_ltx_keys && is_ltx2_text(&hint)) || (!has_ltx_keys && is_ltx2_text(&hint)) {
-        ("ltx2", "video", if has_ltx_keys || has_ltx_audio { "high" } else { "medium" })
-    } else if has_ltx_keys || hint.contains("ltx-video") || hint.contains("ltxv") {
-        ("ltxv", "video", if has_ltx_keys { "high" } else { "medium" })
-    } else if has_qwen_img {
-        ("qwen_image", "image", "high")
-    } else if has_distilled_guidance {
-        ("chroma", "image", "high")
-    } else if has_double_blocks {
-        let a = if has_guidance_in && !hint.contains("schnell") {
-            "flux_dev"
-        } else if hint.contains("chroma") {
-            "chroma"
-        } else {
-            "flux_schnell"
-        };
-        (a, "image", "high")
-    } else if has_joint_blocks {
-        let _ = sd3_hidden_dim;
-        ("sd3", "image", "high")
-    } else if has_lumina {
-        ("lumina2", "image", "high")
-    } else if has_sd_unet {
-        if sd_cross_attn_dim >= 1536 || hint.contains("xl") || hint.contains("pony") || hint.contains("illustrious") || hint.contains("noob") {
-            (if vpred { "sdxl_vpred" } else { "sdxl" }, "image", "high")
-        } else if sd_cross_attn_dim > 0 {
-            ("sd15", "image", "high")
-        } else {
-            ("sdxl", "image", "medium")
+        match top {
+            "BF16" => "bf16",
+            "F16" => "fp16",
+            "F32" => "fp32",
+            "U8" => "int8",
+            _ => "unknown",
         }
-    } else {
-        // Fallback heuristics from hint name. When even the name says nothing known, the model is of a kind
-        // the app has no workflow for (HiDream, Cosmos, Mochi…): "unknown", never a silent SDXL guess.
-        let (a, k) = guess_arch_from_text(&hint, "");
-        let named_xl = ["xl", "pony", "illustrious", "noob", "sdxl"].iter().any(|w| hint.contains(w));
-        (a, k, if a == "sdxl" && !named_xl { "unknown" } else { "low" })
     };
-
-    let packaging = if has_clip && has_vae {
-        "checkpoint"
-    } else if (arch == "ltxv" || arch == "ltx2") && has_vae {
-        // LTX official checkpoints embed VAE (loaded via CheckpointLoaderSimple + separate T5)
+    // INT8 / W4A8 written by ComfyUI's tools says so in the file, and ComfyUI loads it; any other INT8 it can't
+    let incompatible_quant = (has_int8 && !comfy_quant).then(|| "Questo file è in un formato INT8 che ComfyUI non legge. Scegli una variante BF16, FP8 o GGUF.".to_string());
+    let vpred_hint = if has_vpred_key { " vpred" } else { "" };
+    let found = media_family::detect(header, &format!("{hint_name}{vpred_hint}"));
+    let (arch, confidence) = match &found {
+        Found::Model(a) => (*a, "high"),
+        _ => ("", "unknown"),
+    };
+    let packaging = if has_vae && (has_clip || arch == "ltxv" || arch == "ltx2") {
+        // LTX official checkpoints embed the VAE only (the text encoder is separate)
         "checkpoint"
     } else {
         "unet"
     };
-
     SafetensorsFingerprint {
         arch: arch.into(),
-        kind: kind.into(),
+        kind: if is_video_arch(arch) { "video" } else { "image" }.into(),
         packaging: packaging.into(),
         has_clip,
         has_vae,
-        vpred,
-        dtype,
+        vpred: arch == "sdxl_vpred",
+        dtype: dtype.into(),
         incompatible_quant,
         tensor_count,
         confidence: confidence.into(),
+        problem: media_family::explain(&found),
     }
 }
 
-/// Fingerprints a GGUF file's `general.architecture` + filename into a media architecture.
 /// MiniMax H3 (text/image to video with audio) from a repo name, tag or file name.
 pub fn is_minimax_h3_text(t: &str) -> bool {
     let t = t.to_ascii_lowercase();
@@ -382,47 +202,6 @@ pub fn is_ltx2_text(t: &str) -> bool {
 pub fn is_ltx25_text(t: &str) -> bool {
     let t = t.to_ascii_lowercase();
     ["ltx-2.5", "ltx2.5", "ltx_2.5", "ltx_2_5", "ltx-2-5", "ltx25", "ltx 2.5"].iter().any(|k| t.contains(k))
-}
-
-pub fn fingerprint_gguf_media(gguf_arch: Option<&str>, hint_name: &str) -> (String, String, String) {
-    let a = gguf_arch.unwrap_or("").to_ascii_lowercase();
-    let h = hint_name.to_ascii_lowercase();
-    if a.contains("minimax") || is_minimax_h3_text(&h) {
-        return ("minimax_h3".into(), "video".into(), "high".into());
-    }
-    if a.contains("chroma") || h.contains("chroma") {
-        return ("chroma".into(), "image".into(), "high".into());
-    }
-    if a.contains("flux") || h.contains("flux") {
-        let f = if h.contains("schnell") { "flux_schnell" } else { "flux_dev" };
-        return (f.into(), "image".into(), "high".into());
-    }
-    if a.contains("sd3") || h.contains("sd3") {
-        return ("sd3".into(), "image".into(), "high".into());
-    }
-    if a.contains("qwen") && (h.contains("image") || a.contains("image")) {
-        return ("qwen_image".into(), "image".into(), "high".into());
-    }
-    if a.contains("lumina") || h.contains("lumina") || h.contains("z-image") {
-        return ("lumina2".into(), "image".into(), "high".into());
-    }
-    if a.contains("wan") || h.contains("wan") {
-        let f = if h.contains("i2v") { "wan_i2v" } else { "wan_t2v" };
-        return (f.into(), "video".into(), "high".into());
-    }
-    if a.contains("ltx") || h.contains("ltx") {
-        let f = if is_ltx2_text(&h) || a.contains("ltx2") || a.contains("ltxav") { "ltx2" } else { "ltxv" };
-        return (f.into(), "video".into(), "high".into());
-    }
-    if a.contains("hunyuan") && (a.contains("video") || h.contains("video") || h.contains("framepack")) {
-        return ("hunyuan_video".into(), "video".into(), "high".into());
-    }
-    if a.contains("sdxl") || h.contains("sdxl") || h.contains("xl") {
-        let f = if h.contains("vpred") { "sdxl_vpred" } else { "sdxl" };
-        return (f.into(), "image".into(), "medium".into());
-    }
-    let (ga, gk) = guess_arch_from_text(&h, &a);
-    (ga.into(), gk.into(), "low".into())
 }
 
 /// Fingerprints a `diffusers` `model_index.json` (plus optional `scheduler_config.json`).
@@ -487,6 +266,9 @@ pub fn arch_from_civitai_base(base_model: &str, name: &str) -> (String, String) 
     if b.contains("chroma") || n.contains("chroma") {
         return ("chroma".into(), "image".into());
     }
+    if let Some(a) = new_family_from_text(&format!("{b} {n}")) {
+        return (a.into(), if is_video_arch(a) { "video" } else { "image" }.into());
+    }
     if b.contains("flux") {
         let a = if b.contains("schnell") || n.contains("schnell") { "flux_schnell" } else { "flux_dev" };
         return (a.into(), "image".into());
@@ -508,7 +290,10 @@ pub fn arch_from_civitai_base(base_model: &str, name: &str) -> (String, String) 
     if b.contains("hunyuan") && (b.contains("video") || n.contains("video")) {
         return ("hunyuan_video".into(), "video".into());
     }
-    if b.contains("lumina") || b.contains("z-image") {
+    if b.contains("sd 2") {
+        return ("sd20".into(), "image".into());
+    }
+    if b.contains("lumina") {
         return ("lumina2".into(), "image".into());
     }
     if b.contains("qwen") {
@@ -525,8 +310,52 @@ pub fn arch_from_civitai_base(base_model: &str, name: &str) -> (String, String) 
     (a.into(), k.into())
 }
 
+/// Recent families from a repo / file / CivitAI name (used only when the file itself can't be read).
+pub fn new_family_from_text(t: &str) -> Option<&'static str> {
+    let t = t.to_ascii_lowercase().replace(['_', ' ', '.'], "-");
+    let has = |k: &str| t.contains(k);
+    Some(if has("minimax-h3-image") {
+        "minimax_h3_image"
+    } else if has("qwen-image-2-1") || has("qwen-image-21") {
+        "qwen_image21"
+    } else if has("z-image") || has("zimage") {
+        "z_image"
+    } else if has("flux-3") || has("flux3") {
+        "flux3"
+    } else if has("flux-2") || has("flux2") {
+        if has("klein") {
+            if has("9b") { "flux2_klein9b" } else { "flux2_klein4b" }
+        } else {
+            "flux2_dev"
+        }
+    } else if has("krea-2") || has("krea2") {
+        "krea2"
+    } else if has("moss-image") {
+        "moss_image"
+    } else if has("ideogram-4-6") {
+        "ideogram46"
+    } else if has("ernie-image") {
+        "ernie_image"
+    } else if has("longcat-image") {
+        "longcat_image"
+    } else if has("radiance") && has("chroma") {
+        "chroma_radiance"
+    } else if has("hunyuanvideo-1-5") || has("hunyuanvideo1-5") || has("hunyuan-video-1-5") {
+        "hunyuan_video15"
+    } else if has("wan") && has("ti2v") && has("5b") {
+        "wan22_5b"
+    } else if t.split('-').any(|w| w == "anima") {
+        "anima"
+    } else {
+        return None;
+    })
+}
+
 pub fn guess_arch_from_text(text: &str, extra: &str) -> (&'static str, &'static str) {
     let all = format!("{} {}", text.to_ascii_lowercase(), extra.to_ascii_lowercase());
+    if let Some(a) = new_family_from_text(&all) {
+        return (a, if is_video_arch(a) { "video" } else { "image" });
+    }
     if all.contains("wan2") || all.contains("wan-2") || all.contains("wan_2") || all.contains("wan-ai") {
         return (if all.contains("i2v") { "wan_i2v" } else { "wan_t2v" }, "video");
     }
@@ -557,7 +386,7 @@ pub fn guess_arch_from_text(text: &str, extra: &str) -> (&'static str, &'static 
     if all.contains("qwen-image") || all.contains("qwen_image") {
         return ("qwen_image", "image");
     }
-    if all.contains("lumina") || all.contains("z-image") {
+    if all.contains("lumina") {
         return ("lumina2", "image");
     }
     if all.contains("illustrious") || all.contains("noobai") || all.contains("pony") || all.contains("sdxl") || all.contains("xl") {
@@ -581,7 +410,24 @@ pub fn arch_label(arch: &str) -> &'static str {
         "chroma" => "Chroma",
         "sd3" => "Stable Diffusion 3 / 3.5",
         "qwen_image" => "Qwen-Image",
-        "lumina2" => "Lumina 2 / Z-Image",
+        "lumina2" => "Lumina 2",
+        "sd20" => "SD 2.x / SD Turbo",
+        "qwen_image21" => "Qwen-Image 2.1",
+        "z_image" => "Z-Image",
+        "flux2_klein4b" => "Flux.2 Klein 4B",
+        "flux2_klein9b" => "Flux.2 Klein 9B",
+        "flux2_dev" => "Flux.2 Dev",
+        "flux3" => "Flux 3 Klein",
+        "krea2" => "Krea 2",
+        "anima" => "Anima",
+        "moss_image" => "MOSS-Image",
+        "ideogram46" => "Ideogram 4.6",
+        "ernie_image" => "ERNIE-Image",
+        "longcat_image" => "LongCat-Image",
+        "chroma_radiance" => "Chroma Radiance",
+        "minimax_h3_image" => "MiniMax H3 Image",
+        "wan22_5b" => "Wan 2.2 5B (testo o immagine)",
+        "hunyuan_video15" => "HunyuanVideo 1.5",
         "wan_t2v" => "Wan Video T2V",
         "wan_i2v" => "Wan Video I2V",
         "ltxv" => "LTX-Video",
@@ -595,14 +441,18 @@ pub fn arch_label(arch: &str) -> &'static str {
 }
 
 pub fn is_video_arch(arch: &str) -> bool {
-    matches!(arch, "wan_t2v" | "wan_i2v" | "ltxv" | "ltx2" | "minimax_h3" | "hunyuan_video" | "diffusers_video")
+    matches!(arch, "wan_t2v" | "wan_i2v" | "ltxv" | "ltx2" | "wan22_5b" | "minimax_h3" | "hunyuan_video" | "hunyuan_video15" | "diffusers_video")
 }
 
 /// Auto-pairs companion Text Encoder(s), VAE, and optional CLIP-Vision for an architecture + GPU VRAM.
 /// If the user's own Hugging Face repo already contains matching encoder/VAE files, prefers them first.
 pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tree: &[Value]) -> Vec<CompanionFile> {
-    if packaging == "diffusers" || (packaging == "checkpoint" && matches!(arch, "sd15" | "sdxl" | "sdxl_vpred")) {
+    // a full checkpoint brings its own encoders and VAE (LTX ones only the VAE)
+    if packaging == "diffusers" || (packaging == "checkpoint" && !matches!(arch, "ltxv" | "ltx2")) {
         return vec![];
+    }
+    if let Some(list) = official_companions(arch, vram_gib) {
+        return list;
     }
     let mut out = Vec::new();
     let find_in_repo = |needles: &[&str], exts: &[&str]| -> Option<(String, f64)> {
@@ -629,212 +479,6 @@ pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tr
     };
 
     match arch {
-        "flux_dev" | "flux_schnell" => {
-            if packaging != "checkpoint" {
-                let (t5_repo, t5_file, t5_loader, t5_sz) = if vram_gib < 18.0 {
-                    ("city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q5_K_M.gguf", "DualCLIPLoaderGGUF", 3.4)
-                } else {
-                    ("comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn_scaled.safetensors", "DualCLIPLoader", 4.9)
-                };
-                out.push(CompanionFile {
-                    role: "clip".into(),
-                    repo: "comfyanonymous/flux_text_encoders".into(),
-                    file: "clip_l.safetensors".into(),
-                    loader: t5_loader.into(),
-                    clip_type: "flux".into(),
-                    size_gib: 0.25,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-                out.push(CompanionFile {
-                    role: "clip2".into(),
-                    repo: t5_repo.into(),
-                    file: t5_file.into(),
-                    loader: t5_loader.into(),
-                    clip_type: "flux".into(),
-                    size_gib: t5_sz,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-                let (vr, vf, vs) = find_in_repo(&["ae"], &[".safetensors"])
-                    .or_else(|| find_in_repo(&["vae"], &[".safetensors"]))
-                    .map(|(p, s)| (repo.to_string(), p, s))
-                    .unwrap_or_else(|| ("black-forest-labs/FLUX.1-schnell".into(), "ae.safetensors".into(), 0.34));
-                out.push(CompanionFile {
-                    role: "vae".into(),
-                    repo: vr,
-                    file: vf,
-                    loader: "VAELoader".into(),
-                    clip_type: String::new(),
-                    size_gib: vs,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-            }
-        }
-        "chroma" => {
-            let (t5_repo, t5_file, t5_loader, t5_sz) = if vram_gib < 18.0 {
-                ("city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q5_K_M.gguf", "CLIPLoaderGGUF", 3.4)
-            } else {
-                ("comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn_scaled.safetensors", "CLIPLoader", 4.9)
-            };
-            out.push(CompanionFile {
-                role: "clip".into(),
-                repo: t5_repo.into(),
-                file: t5_file.into(),
-                loader: t5_loader.into(),
-                clip_type: "chroma".into(),
-                size_gib: t5_sz,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            out.push(CompanionFile {
-                role: "vae".into(),
-                repo: "black-forest-labs/FLUX.1-schnell".into(),
-                file: "ae.safetensors".into(),
-                loader: "VAELoader".into(),
-                clip_type: String::new(),
-                size_gib: 0.34,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-        }
-        "sd3" => {
-            if packaging != "checkpoint" {
-                out.push(CompanionFile {
-                    role: "clip".into(),
-                    repo: "Comfy-Org/stable-diffusion-3.5-fp8".into(),
-                    file: "text_encoders/clip_l.safetensors".into(),
-                    loader: "TripleCLIPLoader".into(),
-                    clip_type: "sd3".into(),
-                    size_gib: 0.25,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-                out.push(CompanionFile {
-                    role: "clip2".into(),
-                    repo: "Comfy-Org/stable-diffusion-3.5-fp8".into(),
-                    file: "text_encoders/clip_g.safetensors".into(),
-                    loader: "TripleCLIPLoader".into(),
-                    clip_type: "sd3".into(),
-                    size_gib: 1.4,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-                out.push(CompanionFile {
-                    role: "clip3".into(),
-                    repo: "comfyanonymous/flux_text_encoders".into(),
-                    file: "t5xxl_fp8_e4m3fn_scaled.safetensors".into(),
-                    loader: "TripleCLIPLoader".into(),
-                    clip_type: "sd3".into(),
-                    size_gib: 4.9,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-                out.push(CompanionFile {
-                    role: "vae".into(),
-                    repo: "black-forest-labs/FLUX.1-schnell".into(),
-                    file: "ae.safetensors".into(),
-                    loader: "VAELoader".into(),
-                    clip_type: String::new(),
-                    size_gib: 0.34,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-            }
-        }
-        "qwen_image" => {
-            out.push(CompanionFile {
-                role: "clip".into(),
-                repo: "Comfy-Org/Qwen-Image_ComfyUI".into(),
-                file: "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors".into(),
-                loader: "CLIPLoader".into(),
-                clip_type: "qwen_image".into(),
-                size_gib: 8.8,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            out.push(CompanionFile {
-                role: "vae".into(),
-                repo: "Comfy-Org/Qwen-Image_ComfyUI".into(),
-                file: "split_files/vae/qwen_image_vae.safetensors".into(),
-                loader: "VAELoader".into(),
-                clip_type: String::new(),
-                size_gib: 0.25,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-        }
-        "lumina2" => {
-            out.push(CompanionFile {
-                role: "clip".into(),
-                repo: "Comfy-Org/Lumina_Image_2.0_Repackaged".into(),
-                file: "split_files/text_encoders/gemma_2_2b_fp16.safetensors".into(),
-                loader: "CLIPLoader".into(),
-                clip_type: "lumina2".into(),
-                size_gib: 5.0,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            out.push(CompanionFile {
-                role: "vae".into(),
-                repo: "Comfy-Org/Lumina_Image_2.0_Repackaged".into(),
-                file: "split_files/vae/ae.safetensors".into(),
-                loader: "VAELoader".into(),
-                clip_type: String::new(),
-                size_gib: 0.34,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-        }
-        "wan_t2v" | "wan_i2v" => {
-            let (tr, tf, tl, ts) = if vram_gib < 18.0 {
-                ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q5_K_M.gguf", "CLIPLoaderGGUF", 4.1)
-            } else {
-                ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "CLIPLoader", 6.3)
-            };
-            out.push(CompanionFile {
-                role: "clip".into(),
-                repo: tr.into(),
-                file: tf.into(),
-                loader: tl.into(),
-                clip_type: "wan".into(),
-                size_gib: ts,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            let (vr, vf, vs) = find_in_repo(&["vae"], &[".safetensors"])
-                .map(|(p, s)| (repo.to_string(), p, s))
-                .unwrap_or_else(|| {
-                    (
-                        "Comfy-Org/Wan_2.1_ComfyUI_repackaged".into(),
-                        "split_files/vae/wan_2.1_vae.safetensors".into(),
-                        0.25,
-                    )
-                });
-            out.push(CompanionFile {
-                role: "vae".into(),
-                repo: vr,
-                file: vf,
-                loader: "VAELoader".into(),
-                clip_type: String::new(),
-                size_gib: vs,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            if arch == "wan_i2v" {
-                out.push(CompanionFile {
-                    role: "clip_vision".into(),
-                    repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".into(),
-                    file: "split_files/clip_vision/clip_vision_h.safetensors".into(),
-                    loader: "CLIPVisionLoader".into(),
-                    clip_type: String::new(),
-                    size_gib: 1.2,
-                    min_vram_gib: 0.0,
-                    max_vram_gib: 0.0,
-                });
-            }
-        }
         "ltxv" => {
             let (tr, tf, tl, ts) = if vram_gib < 18.0 {
                 ("city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q5_K_M.gguf", "CLIPLoaderGGUF", 3.4)
@@ -852,10 +496,19 @@ pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tr
                 max_vram_gib: 0.0,
             });
             if packaging != "checkpoint" {
-                if let Some((vf, vs)) = find_in_repo(&["vae"], &[".safetensors"]) {
+                // each LTX-Video generation has its own VAE: the repo's one first, else the matching open copy
+                let r = repo.to_ascii_lowercase();
+                let (vr, vf, vs) = match find_in_repo(&["vae"], &[".safetensors"]) {
+                    Some((f, sz)) => (repo.to_string(), f, sz),
+                    None if r.contains("13b") || r.contains("0.9.7") || r.contains("0.9.8") => ("wsbagnsv1/ltxv-13b-0.9.7-dev-GGUF".into(), "ltxv-13b-0.9.7-vae-BF16.safetensors".into(), 2.32),
+                    None if r.contains("0.9.6") => ("city96/LTX-Video-0.9.6-dev-gguf".into(), "LTX-Video-0.9.6-VAE-BF16.safetensors".into(), 2.32),
+                    None if r.contains("0.9.5") => ("city96/LTX-Video-0.9.5-gguf".into(), "LTX-Video-0.9.5-VAE-BF16.safetensors".into(), 2.32),
+                    None => ("city96/LTX-Video-gguf".to_string(), "LTX-Video-VAE-BF16.safetensors".to_string(), 0.78),
+                };
+                {
                     out.push(CompanionFile {
                         role: "vae".into(),
-                        repo: repo.to_string(),
+                        repo: vr,
                         file: vf,
                         loader: "VAELoader".into(),
                         clip_type: String::new(),
@@ -881,7 +534,9 @@ pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tr
                     Some((path, sz.max(0.2)))
                 })
                 .collect();
-            let pick = |want: &dyn Fn(&str) -> bool| files.iter().find(|(p, _)| want(&p.to_ascii_lowercase())).cloned();
+            // Comfy-Org keeps many versions side by side (some too big for Colab): there the tested set below is used
+            let comfy_org = repo.starts_with("Comfy-Org/");
+            let pick = |want: &dyn Fn(&str) -> bool| files.iter().filter(|_| !comfy_org).find(|(p, _)| want(&p.to_ascii_lowercase())).cloned();
             let fname = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
             let own_te = pick(&|l: &str| {
                 let n = l.rsplit('/').next().unwrap_or(l);
@@ -946,41 +601,135 @@ pub fn companions_for(arch: &str, packaging: &str, vram_gib: f64, repo: &str, tr
                 }
             }
         }
-        "hunyuan_video" => {
-            out.push(CompanionFile {
-                role: "clip".into(),
-                repo: "Comfy-Org/HunyuanVideo_repackaged".into(),
-                file: "split_files/text_encoders/clip_l.safetensors".into(),
-                loader: "DualCLIPLoader".into(),
-                clip_type: "hunyuan_video".into(),
-                size_gib: 0.25,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            out.push(CompanionFile {
-                role: "clip2".into(),
-                repo: "Comfy-Org/HunyuanVideo_repackaged".into(),
-                file: "split_files/text_encoders/llava_llama3_fp8_scaled.safetensors".into(),
-                loader: "DualCLIPLoader".into(),
-                clip_type: "hunyuan_video".into(),
-                size_gib: 8.6,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-            out.push(CompanionFile {
-                role: "vae".into(),
-                repo: "Comfy-Org/HunyuanVideo_repackaged".into(),
-                file: "split_files/vae/hunyuan_video_vae_bf16.safetensors".into(),
-                loader: "VAELoader".into(),
-                clip_type: String::new(),
-                size_gib: 0.5,
-                min_vram_gib: 0.0,
-                max_vram_gib: 0.0,
-            });
-        }
         _ => {}
     }
     out
+}
+
+/// Encoders and VAE of ComfyUI's official workflow for each family (all from open repos, checked).
+/// Smaller encoders on the 16 GB T4. None = the family needs a look at the repo (LTX, MiniMax H3).
+fn official_companions(arch: &str, vram_gib: f64) -> Option<Vec<CompanionFile>> {
+    let t4 = vram_gib < 18.0;
+    let c = |role: &str, repo: &str, file: &str, loader: &str, ct: &str, size_gib: f64| CompanionFile {
+        role: role.into(),
+        repo: repo.into(),
+        file: file.into(),
+        loader: loader.into(),
+        clip_type: ct.into(),
+        size_gib,
+        min_vram_gib: 0.0,
+        max_vram_gib: 0.0,
+    };
+    let vae = |repo: &str, file: &str, sz: f64| c("vae", repo, file, "VAELoader", "", sz);
+    // black-forest-labs keeps ae.safetensors behind a license page: Comfy-Org publishes the same file openly
+    let flux_vae = || vae("Comfy-Org/Lumina_Image_2.0_Repackaged", "split_files/vae/ae.safetensors", 0.31);
+    let flux2_vae = || vae("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors", 0.31);
+    let qwen_vae = || vae("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", 0.24);
+    let t5 = |role: &str, loader: &str, ct: &str| {
+        if t4 {
+            c(role, "city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q5_K_M.gguf", &format!("{loader}GGUF"), ct, 3.4)
+        } else {
+            c(role, "comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn_scaled.safetensors", loader, ct, 4.9)
+        }
+    };
+    let umt5 = || {
+        if t4 {
+            c("clip", "city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q5_K_M.gguf", "CLIPLoaderGGUF", "wan", 4.1)
+        } else {
+            c("clip", "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "CLIPLoader", "wan", 6.3)
+        }
+    };
+    let qwen4b = |ct: &str| {
+        if t4 {
+            c("clip", "Comfy-Org/z_image_turbo", "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors", "CLIPLoader", ct, 5.25)
+        } else {
+            c("clip", "Comfy-Org/z_image_turbo", "split_files/text_encoders/qwen_3_4b.safetensors", "CLIPLoader", ct, 7.49)
+        }
+    };
+    let qwen3vl8b = |ct: &str| {
+        if t4 {
+            c("clip", "Comfy-Org/Qwen3-VL", "text_encoders/qwen3vl_8b_w4a8.safetensors", "CLIPLoader", ct, 5.88)
+        } else {
+            c("clip", "Comfy-Org/Qwen3-VL", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "CLIPLoader", ct, 8.71)
+        }
+    };
+    let qwen3vl4b = |ct: &str| c("clip", "Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "CLIPLoader", ct, 4.52);
+    let qwen25vl = |repo: &str, ct: &str| c("clip", repo, "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "CLIPLoader", ct, 8.74);
+    const SD35: &str = "Comfy-Org/stable-diffusion-3.5-fp8";
+    Some(match arch {
+        "sd15" => vec![
+            c("clip", SD35, "text_encoders/clip_l.safetensors", "CLIPLoader", "stable_diffusion", 0.23),
+            vae("stabilityai/sd-vae-ft-mse-original", "vae-ft-mse-840000-ema-pruned.safetensors", 0.31),
+        ],
+        "sdxl" | "sdxl_vpred" => vec![
+            c("clip", SD35, "text_encoders/clip_l.safetensors", "DualCLIPLoader", "sdxl", 0.23),
+            c("clip2", SD35, "text_encoders/clip_g.safetensors", "DualCLIPLoader", "sdxl", 1.29),
+            vae("madebyollin/sdxl-vae-fp16-fix", "sdxl_vae.safetensors", 0.31),
+        ],
+        "sd3" => vec![
+            c("clip", SD35, "text_encoders/clip_l.safetensors", "TripleCLIPLoader", "sd3", 0.23),
+            c("clip2", SD35, "text_encoders/clip_g.safetensors", "TripleCLIPLoader", "sd3", 1.29),
+            c("clip3", "comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn_scaled.safetensors", "TripleCLIPLoader", "sd3", 4.9),
+            vae("Shio-Koube/SD-3.5-vae", "diffusion_pytorch_model.safetensors", 0.16),
+        ],
+        "flux_dev" | "flux_schnell" => vec![
+            c("clip", "comfyanonymous/flux_text_encoders", "clip_l.safetensors", if t4 { "DualCLIPLoaderGGUF" } else { "DualCLIPLoader" }, "flux", 0.23),
+            t5("clip2", "DualCLIPLoader", "flux"),
+            flux_vae(),
+        ],
+        "chroma" => vec![t5("clip", "CLIPLoader", "chroma"), flux_vae()],
+        // works directly on pixels: no VAE to download ("pixel_space" is built into ComfyUI)
+        "chroma_radiance" => vec![t5("clip", "CLIPLoader", "chroma")],
+        "flux2_klein4b" => vec![qwen4b("flux2"), flux2_vae()],
+        "flux2_klein9b" => vec![c("clip", "Comfy-Org/flux2-klein-9B", "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors", "CLIPLoader", "flux2", 8.07), flux2_vae()],
+        "flux2_dev" => vec![c("clip", "Comfy-Org/flux2-dev", "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors", "CLIPLoader", "flux2", 16.8), flux2_vae()],
+        "flux3" => vec![qwen3vl4b("flux3"), flux2_vae()],
+        "krea2" => vec![qwen3vl4b("krea2"), qwen_vae()],
+        "anima" => vec![c("clip", "circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors", "CLIPLoader", "stable_diffusion", 1.11), qwen_vae()],
+        "qwen_image" => vec![qwen25vl("Comfy-Org/Qwen-Image_ComfyUI", "qwen_image"), qwen_vae()],
+        "qwen_image21" => vec![qwen3vl8b("qwen_image"), vae("Comfy-Org/Qwen-Image-2.1", "vae/qwen_image_2.1_vae_bf16.safetensors", 0.63)],
+        "longcat_image" => vec![qwen25vl("Comfy-Org/Qwen-Image_ComfyUI", "longcat_image"), flux_vae()],
+        "lumina2" => vec![
+            c("clip", "Comfy-Org/Lumina_Image_2.0_Repackaged", "split_files/text_encoders/gemma_2_2b_fp16.safetensors", "CLIPLoader", "lumina2", 4.87),
+            flux_vae(),
+        ],
+        "z_image" => vec![qwen4b("lumina2"), flux_vae()],
+        "moss_image" => vec![
+            if t4 {
+                c("clip", "Comfy-Org/MOSS-Image", "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", "CLIPLoader", "moss_image", 6.84)
+            } else {
+                c("clip", "Comfy-Org/MOSS-Image", "text_encoders/qwen3.5_9b_int8_convrot.safetensors", "CLIPLoader", "moss_image", 9.08)
+            },
+            vae("Comfy-Org/MOSS-Image", "vae/flux2-vae_small.safetensors", 0.23),
+        ],
+        "ideogram46" => vec![qwen3vl8b("ideogram4"), flux2_vae()],
+        "ernie_image" => vec![c("clip", "Comfy-Org/ERNIE-Image", "text_encoders/ministral-3-3b.safetensors", "CLIPLoader", "flux2", 7.19), flux2_vae()],
+        "minimax_h3_image" => vec![
+            // same encoder as the H3 video model: the Q4 GGUF fits Colab's RAM, the official files don't
+            c("clip", "MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M", "Sakura-MiniMax-H3-TextEncoder-Uncensored-Q4_K_M-14.05GiB.gguf", "CLIPLoaderGGUF", "minimax", 14.05),
+            vae("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", 1.09),
+        ],
+        "wan_t2v" => vec![umt5(), vae("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", 0.24)],
+        "wan_i2v" => vec![
+            umt5(),
+            vae("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", 0.24),
+            c("clip_vision", "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/clip_vision/clip_vision_h.safetensors", "CLIPVisionLoader", "", 1.2),
+        ],
+        "wan22_5b" => vec![umt5(), vae("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan2.2_vae.safetensors", 1.31)],
+        "hunyuan_video" => vec![
+            c("clip", "Comfy-Org/HunyuanVideo_repackaged", "split_files/text_encoders/clip_l.safetensors", "DualCLIPLoader", "hunyuan_video", 0.23),
+            c("clip2", "Comfy-Org/HunyuanVideo_repackaged", "split_files/text_encoders/llava_llama3_fp8_scaled.safetensors", "DualCLIPLoader", "hunyuan_video", 8.47),
+            vae("Comfy-Org/HunyuanVideo_repackaged", "split_files/vae/hunyuan_video_vae_bf16.safetensors", 0.46),
+        ],
+        "hunyuan_video15" => vec![
+            c("clip", "Comfy-Org/HunyuanVideo_1.5_repackaged", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "DualCLIPLoader", "hunyuan_video_15", 8.74),
+            c("clip2", "Comfy-Org/HunyuanVideo_1.5_repackaged", "split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors", "DualCLIPLoader", "hunyuan_video_15", 0.41),
+            vae("Comfy-Org/HunyuanVideo_1.5_repackaged", "split_files/vae/hunyuanvideo15_vae_fp16.safetensors", 2.35),
+            c("clip_vision", "Comfy-Org/HunyuanVideo_1.5_repackaged", "split_files/clip_vision/sigclip_vision_patch14_384.safetensors", "CLIPVisionLoader", "", 0.8),
+        ],
+        "sd20" => vec![],
+        _ => return None,
+    })
 }
 
 /// Optimal default generation parameters for an architecture + filename/name hints (distilled, turbo, etc.).
@@ -999,6 +748,58 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
         || h.contains("8-step")
         || h.contains("distill");
     let vpred = arch == "sdxl_vpred" || h.contains("vpred") || h.contains("v-pred");
+
+    // families added from ComfyUI's official workflows: (width, height, steps, cfg, sampler, scheduler, shift, fps)
+    let klein_base = ["klein-base", "klein_base", "base-4b", "base-9b"].iter().any(|w| h.contains(w));
+    let new = match arch {
+        "sd20" if distilled => Some((512, 512, 4, 1.0, "euler", "normal", None, None)),
+        "sd20" => Some((768, 768, 25, 7.0, "dpmpp_2m", "karras", None, None)),
+        "qwen_image21" => Some((1024, 1024, if distilled { 8 } else { 25 }, 1.0, "euler", "simple", None, None)),
+        "z_image" if distilled => Some((1024, 1024, 8, 1.0, "res_multistep", "simple", Some(3.0), None)),
+        "z_image" => Some((1024, 1024, 25, 4.0, "res_multistep", "simple", Some(3.0), None)),
+        "flux2_klein4b" | "flux2_klein9b" if klein_base => Some((1024, 1024, 20, 5.0, "euler", "simple", None, None)),
+        "flux2_klein4b" | "flux2_klein9b" => Some((1024, 1024, 4, 1.0, "euler", "simple", None, None)),
+        "flux2_dev" => Some((1024, 1024, if distilled { 8 } else { 20 }, 4.0, "euler", "simple", None, None)),
+        "flux3" => Some((1024, 1024, 15, 1.0, "er_sde", "simple", None, None)),
+        "krea2" if h.contains("raw") => Some((1024, 1024, 28, 4.0, "euler", "simple", None, None)),
+        "krea2" => Some((1024, 1024, 8, 1.0, "euler", "simple", None, None)),
+        "anima" => Some((1024, 1024, if distilled { 8 } else { 30 }, if distilled { 1.0 } else { 4.0 }, "euler", "simple", None, None)),
+        "ideogram46" => Some((1024, 1024, 12, 1.0, "euler", "simple", None, None)),
+        "moss_image" => Some((1024, 1024, 25, 2.5, "er_sde", "simple", None, None)),
+        "ernie_image" => Some((1024, 1024, if distilled { 8 } else { 20 }, if distilled { 1.0 } else { 4.0 }, "euler", "simple", None, None)),
+        "longcat_image" => Some((1024, 1024, if distilled { 8 } else { 20 }, if distilled { 1.0 } else { 4.0 }, "euler", "simple", None, None)),
+        "chroma_radiance" => Some((1024, 1024, 30, 3.5, "euler", "beta", Some(1.0), None)),
+        "minimax_h3_image" => Some((2048, 2048, 6, 1.0, "euler", "simple", None, None)),
+        "wan22_5b" => Some((1280, 704, if distilled { 6 } else { 20 }, if distilled { 1.0 } else { 5.0 }, "uni_pc", "simple", Some(8.0), Some(24))),
+        "hunyuan_video15" => Some((848, 480, if h.contains("step_distill") || h.contains("step-distill") { 8 } else { 20 }, if h.contains("distill") { 1.0 } else { 6.0 }, "euler", "simple", Some(7.0), Some(24))),
+        _ => None,
+    };
+    if let Some((width, height, steps, cfg, sampler, scheduler, shift, fps)) = new {
+        let video = fps.is_some();
+        return MediaDefaults {
+            width,
+            height,
+            steps,
+            cfg,
+            sampler: sampler.into(),
+            scheduler: scheduler.into(),
+            shift,
+            fps,
+            seconds: fps.map(|_| 4),
+            vpred: false,
+            distilled: cfg <= 1.0,
+            modes: if video { vec!["t2v".into(), "i2v".into()] } else { vec!["t2i".into(), "i2i".into()] },
+            trigger_words,
+            // with CFG 1 a negative prompt has no effect
+            negative_default: if cfg <= 1.0 {
+                String::new()
+            } else if video {
+                "static, blurry, worst quality, low quality, artifacts, deformed".into()
+            } else {
+                "worst quality, low quality, blurry, deformed, watermark".into()
+            },
+        };
+    }
 
     match arch {
         "sd15" => MediaDefaults {
@@ -1289,11 +1090,22 @@ pub fn estimate_media_vram(
         "sd3" => 6.5,
         "qwen_image" => 8.8,
         "lumina2" => 5.2,
-        "wan_t2v" | "wan_i2v" => if vram_gib < 18.0 { 4.3 } else { 6.5 },
+        "chroma_radiance" => if vram_gib < 18.0 { 3.6 } else { 5.2 },
+        "sd20" => 1.0,
+        "anima" => 1.2,
+        "krea2" | "flux3" => 4.6,
+        "z_image" | "flux2_klein4b" => if vram_gib < 18.0 { 5.4 } else { 7.6 },
+        "qwen_image21" | "ideogram46" => if vram_gib < 18.0 { 6.0 } else { 8.8 },
+        "moss_image" => if vram_gib < 18.0 { 7.0 } else { 9.2 },
+        "ernie_image" => 7.3,
+        "flux2_klein9b" => 8.2,
+        "longcat_image" => 8.8,
+        "flux2_dev" => 16.9,
+        "wan_t2v" | "wan_i2v" | "wan22_5b" => if vram_gib < 18.0 { 4.3 } else { 6.5 },
         "ltxv" => if vram_gib < 18.0 { 3.6 } else { 5.0 },
         // big LLM encoders: ComfyUI keeps them in RAM and only moves them in to read the prompt
-        "ltx2" | "minimax_h3" => 4.0,
-        "hunyuan_video" => 8.8,
+        "ltx2" | "minimax_h3" | "minimax_h3_image" => 4.0,
+        "hunyuan_video" | "hunyuan_video15" => 9.2,
         _ => 3.5,
     };
 
@@ -1315,7 +1127,9 @@ pub fn estimate_media_vram(
     let act_gib = if vae_tiling { activation_base * 0.78 } else { activation_base };
     let cuda_sys = 1.0 + 0.04 * denoiser_gib;
     let total_gib = denoiser_gib + aux_gib + act_gib + cuda_sys;
-    let fits = total_gib <= vram_gib * 0.98;
+    // encoders bigger than the T4 machine's 12.7 GB of RAM can't even be read there
+    let ram_ok = vram_gib >= 18.0 || !matches!(arch, "minimax_h3_image" | "flux2_dev");
+    let fits = ram_ok && total_gib <= vram_gib * 0.98;
     let tight = fits && total_gib > vram_gib * 0.84;
 
     json!({
@@ -1354,7 +1168,7 @@ pub fn family_key(file: &str) -> String {
     };
     const PREC: &[&str] = &[
         "fp8", "fp16", "fp32", "bf16", "f16", "f32", "f8", "e4m3fn", "e5m2", "e4m3", "e4m3fnuz", "scaled", "int8", "int4", "nf4",
-        "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed",
+        "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed", "w4a8", "w6a8", "w4a4", "mxfp8",
     ];
     let is_q = |t: &str| {
         let t = t.trim_start_matches('i');
@@ -1448,7 +1262,8 @@ pub fn unloadable_format(file: &str) -> Option<&'static str> {
         Some("formato bitsandbytes (NF4/INT8): ComfyUI non lo carica")
     } else if has("mlx") {
         Some("formato MLX per Mac Apple: sulle GPU Colab non si può usare")
-    } else if has("awq") || has("gptq") {
+    } else if (has("awq") || has("gptq")) && !["w4a8", "w4a4", "w6a8", "convrot", "nvfp4"].iter().any(|k| has(k)) {
+        // ("…_w4a8_gptq" is ComfyUI's own format)
         Some("formato AWQ/GPTQ: ComfyUI non lo carica")
     } else if is_partial_shard(&l) {
         Some("è solo una parte di un modello diviso in più file (formato Diffusers): ComfyUI non lo carica da sola")
@@ -1469,6 +1284,9 @@ pub fn header_unloadable(header: &Value) -> Option<&'static str> {
     let ends = |suf: &[&str]| keys.iter().any(|k| suf.iter().any(|s| k.ends_with(s)));
     if ends(&[".absmax", ".quant_map", ".nested_absmax", ".SCB", ".weight_format"]) || keys.iter().any(|k| k.contains("bitsandbytes")) {
         return Some("formato bitsandbytes (NF4/INT8): ComfyUI non lo carica");
+    }
+    if ends(&["._weight_scale"]) {
+        return Some("formato FP8 per la libreria Diffusers: ComfyUI non lo carica");
     }
     if ends(&[".qweight", ".qzeros", ".g_idx"]) {
         return Some("formato AWQ/GPTQ: ComfyUI non lo carica");
@@ -1536,6 +1354,7 @@ fn pick_media_variant_pass<'a>(variants: &'a [MediaVariant], arch: &str, vram_gi
         let dtype_bonus = match v.dtype.as_str() {
             "bf16" | "fp16" => 1.35,
             "fp8" => 1.20,
+            "int8" => 1.10,
             "gguf" => 1.0,
             _ => 0.95,
         };
@@ -1596,8 +1415,9 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
         "vae", "clip_l", "clip_g", "t5xxl", "t5-v1", "umt5", "gemma", "llava",
         "mmproj", "imatrix", "controlnet", "ip-adapter", "ip_adapter", "embedding",
         "safety_checker", "upscale", "upscaler", "taesd", "taef", "taehv", "audio_vae",
-        "lora", "lycoris", "lightx2v", "rank", "textencoder", "text_encoder", "text-encoder",
+        "textencoder", "text_encoder", "text-encoder",
         "qwen3vl", "qwen3_vl", "qwen_2.5_vl", "qwen2.5_7b", "_instruct", "-instruct", "llama_3", "llama-3", "siglip", "byt5",
+        "qwen3.5_", "qwen35", "qwen_3_", "ministral", "mistral_3", "prompt_enhancer", "prompt-enhancer", "wav2vec",
     ];
     let min_bytes: u64 = 500 * 1024 * 1024; // 500 MB minimum for diffusion weights
     let max_bytes: u64 = 65 * 1024u64.pow(3); // up to 65 GiB (G4 96GB can hold huge BF16 models)
@@ -1624,7 +1444,7 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
         if parts[..parts.len().saturating_sub(1)].iter().any(|d| {
             let d = d.to_ascii_lowercase();
             skip_dirs.contains(&d.as_str())
-                || ["text_encoders", "clip", "audio_encoders", "model_patches", "upscale_models", "latent_upscale_models", "style_models", "vae_approx"].contains(&d.as_str())
+                || ["text_encoders", "clip", "audio_encoders", "audio_vae", "video_vae", "prompt_enhancer", "connector", "model_patches", "upscale_models", "latent_upscale_models", "style_models", "vae_approx"].contains(&d.as_str())
         }) {
             continue;
         }
@@ -1637,7 +1457,11 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
         {
             continue;
         }
-        if skip_words.iter().any(|w| fname.contains(w)) && !fname.contains("no_lora") {
+        // LoRA words: only for LoRA-sized files (a whole model can have one merged in: "…_lightx2v_4step-Q4_K_M.gguf")
+        if size < 3 * 1024u64.pow(3) && !fname.contains("no_lora") && ["lora", "lycoris", "lightx2v", "rank"].iter().any(|w| fname.contains(w)) {
+            continue;
+        }
+        if skip_words.iter().any(|w| fname.contains(w)) {
             continue;
         }
         raw.push((path.to_string(), size));
@@ -1696,14 +1520,15 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
             .to_string();
         let dtype = if is_gguf {
             "gguf".to_string()
+        } else if ["int8", "i8", "w4a8", "w6a8", "w4a4", "convrot", "nvfp4", "fp4"].iter().any(|k| low.contains(k)) {
+            // already quantized by ComfyUI's tools: it can't be shrunk further
+            "int8".to_string()
         } else if low.contains("fp8") || low.contains("e4m3") || low.contains("e5m2") {
             "fp8".to_string()
         } else if low.contains("bf16") {
             "bf16".to_string()
         } else if low.contains("fp16") || low.contains("f16") {
             "fp16".to_string()
-        } else if low.contains("int8") || low.contains("i8") {
-            "int8".to_string()
         } else {
             "unknown".to_string()
         };
@@ -1779,50 +1604,77 @@ pub fn parse_civitai_ref(input: &str) -> Option<(u64, Option<u64>)> {
     Some((id, ver))
 }
 
-/// Fetches the first bytes of a `.safetensors` file via HTTP Range and parses its JSON header.
-pub async fn fetch_safetensors_header(
-    client: &reqwest::Client,
-    url: &str,
-    bearer_token: &str,
-) -> Result<Value, String> {
-    for &cap in &[262_144usize, 1_572_864usize] {
-        let mut req = client.get(url).header("Range", format!("bytes=0-{}", cap - 1));
-        if !bearer_token.is_empty() {
-            req = req.bearer_auth(bearer_token);
+/// First `n` bytes of a remote file. Hugging Face limits bursts (HTTP 429): waits and tries again.
+async fn fetch_head(client: &reqwest::Client, url: &str, bearer: &str, n: usize) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for wait in [0u64, 3, 10] {
+        if wait > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|_| "Impossibile leggere l'header del modello.".to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("Header HTTP {}", resp.status().as_u16()));
+        let mut req = client.get(url).header("Range", format!("bytes=0-{}", n - 1));
+        if !bearer.is_empty() {
+            req = req.bearer_auth(bearer);
         }
-        let bytes = resp.bytes().await.map_err(|_| "Lettura header interrotta.".to_string())?;
-        match parse_safetensors_header(&bytes) {
-            Ok((val, _)) => return Ok(val),
-            Err(e) if e.starts_with("TRUNCATED:") && cap < 1_572_864 => continue,
-            Err(e) => return Err(e),
+        let Ok(resp) = req.send().await else {
+            last = "Impossibile leggere l'header del modello.".into();
+            continue;
+        };
+        let st = resp.status();
+        if st.is_success() {
+            return resp.bytes().await.map(|b| b.to_vec()).map_err(|_| "Lettura header interrotta.".to_string());
+        }
+        last = format!("Header HTTP {}", st.as_u16());
+        if st.as_u16() != 429 && !st.is_server_error() {
+            break;
         }
     }
-    Err("Header safetensors troppo grande.".into())
+    Err(last)
 }
 
-/// Reads `general.architecture` from a remote `.gguf` file using a tiny 128 KB HTTP Range request.
-pub async fn fetch_gguf_arch_hint(
-    client: &reqwest::Client,
-    url: &str,
-    bearer_token: &str,
-) -> Option<String> {
-    let mut req = client.get(url).header("Range", "bytes=0-131071");
-    if !bearer_token.is_empty() {
-        req = req.bearer_auth(bearer_token);
+/// Header of a remote `.safetensors` or `.gguf` file (tensor names, shapes, metadata), read with HTTP Range.
+/// The last few are kept in memory: the inspection looks at the same file more than once.
+pub async fn fetch_model_header(client: &reqwest::Client, url: &str, bearer: &str) -> Result<Value, String> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let key = url.split("token=").next().unwrap_or(url).to_string();
+    if let Some((_, v)) = CACHE.lock().unwrap().iter().find(|(u, _)| *u == key) {
+        return Ok(v.clone());
     }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let mut n = 262_144usize;
+    let header = loop {
+        let b = fetch_head(client, url, bearer, n).await?;
+        if b.starts_with(b"GGUF") {
+            match media_family::gguf_header(&b) {
+                Ok(v) => break v,
+                Err(e) => {
+                    let arch = e.strip_prefix("TRUNCATED:").ok_or_else(|| e.clone())?;
+                    let partial = json!({"__metadata__": {"general.architecture": arch}});
+                    // a language model: its vocabulary alone is megabytes, and the answer is already known
+                    if matches!(media_family::detect(&partial, ""), Found::NotModel(_)) {
+                        break partial;
+                    }
+                    if b.len() < n || n >= 16 << 20 {
+                        return Err("Header GGUF non leggibile.".into());
+                    }
+                    n *= 4;
+                }
+            }
+        } else {
+            match parse_safetensors_header(&b) {
+                Ok((v, _)) => break v,
+                Err(e) => match e.strip_prefix("TRUNCATED:").and_then(|x| x.parse::<usize>().ok()) {
+                    Some(need) if need > n && need <= 24 << 20 => n = need,
+                    _ => return Err(e),
+                },
+            }
+        }
+    };
+    let mut c = CACHE.lock().unwrap();
+    if c.len() >= 12 {
+        c.remove(0);
     }
-    let b = resp.bytes().await.ok()?;
-    parse_gguf_arch_bytes(&b)
+    c.push((key, header.clone()));
+    Ok(header)
 }
 
 /// Minimal zero-copy GGUF KV scan for `general.architecture`.
@@ -1906,6 +1758,10 @@ pub fn parse_gguf_arch_bytes(b: &[u8]) -> Option<String> {
 /// LoRA "base" families: a LoRA works on every model of the same base (empty = unknown).
 pub fn lora_base_from_text(text: &str) -> &'static str {
     let t = text.to_ascii_lowercase();
+    if let Some(a) = new_family_from_text(&t).filter(|a| *a != "wan22_5b") {
+        // "Flux 2 Klein" without a size fits only one of the two models: unknown, not a guess
+        return if a == "flux2_klein4b" && !t.contains("4b") { "" } else { a };
+    }
     if t.contains("minimax") {
         "minimax_h3"
     } else if t.contains("qwen") {
@@ -1987,9 +1843,16 @@ pub fn model_lora_base(image_model_env: &str, arch: &str, name: &str) -> &'stati
         }
         "ltx2" => "ltx2",
         "minimax_h3" => "minimax_h3",
-        _ => "",
+        "wan22_5b" => "wan5b",
+        _ => NEW_FAMILIES.iter().find(|a| **a == arch).copied().unwrap_or(""),
     }
 }
+
+/// Families where a LoRA belongs to exactly that model (the LoRA base has the same id).
+const NEW_FAMILIES: &[&str] = &[
+    "sd20", "qwen_image21", "z_image", "flux2_klein4b", "flux2_klein9b", "flux2_dev", "flux3", "krea2", "anima", "moss_image", "ideogram46",
+    "ernie_image", "longcat_image", "chroma_radiance", "minimax_h3_image", "hunyuan_video15",
+];
 
 /// Can a LoRA trained on `lora` be applied to a model of base `model`? (Flux LoRAs mostly work on Chroma)
 pub fn lora_compatible(lora: &str, model: &str) -> bool {
@@ -2013,6 +1876,7 @@ pub fn lora_base_label(b: &str) -> &'static str {
         "lumina2" => "Lumina 2",
         "sdxl" => "SDXL / Pony / Illustrious",
         "sd15" => "SD 1.5",
+        a if NEW_FAMILIES.contains(&a) => arch_label(NEW_FAMILIES.iter().find(|x| **x == a).unwrap()),
         _ => "modello sconosciuto",
     }
 }
@@ -2078,6 +1942,9 @@ pub fn weight_problem(header: &Value) -> Option<WeightProblem> {
 /// For a LoRA: (readable base model name, Studio family of a built-in model that can load it: none any more).
 pub fn lora_target(base: &str, hint: &str) -> (String, Option<&'static str>) {
     let b = format!("{base} {hint}").to_ascii_lowercase();
+    if let Some(a) = new_family_from_text(&b).filter(|a| *a != "wan22_5b") {
+        return (arch_label(a).into(), None);
+    }
     if b.contains("minimax") {
         ("MiniMax H3".into(), None)
     } else if b.contains("qwen") {
@@ -2182,9 +2049,6 @@ mod tests {
     #[test]
     fn video_av_archs_are_recognized() {
         assert_eq!(guess_arch_from_text("MobiusDevelopment/MiniMax-H3-Uncensored-Q4_K_M minimax-h3 text-to-video", ""), ("minimax_h3", "video"));
-        assert_eq!(fingerprint_gguf_media(None, "x ltx25_uncensored_v1.1-Q4_K_M.gguf").0, "ltx2");
-        assert_eq!(fingerprint_gguf_media(Some("ltxv"), "LTX-Video-0.9.8-13B-distilled-Q8_0.gguf").0, "ltxv");
-        assert_eq!(fingerprint_gguf_media(None, "minimax_h3_fl2va_pruned-Q4_K_M.gguf").0, "minimax_h3");
         assert_eq!(guess_arch_from_text("unsloth/LTX-2.3-GGUF", "").0, "ltx2");
         // something unknown that only says "text-to-video" still maps to the Diffusers family (blocked later without model_index.json)
         assert_eq!(guess_arch_from_text("someone/cool-model text-to-video", "").0, "diffusers_video");
@@ -2346,6 +2210,8 @@ mod tests {
         // 1. Flux Dev standalone UNET (BF16)
         let flux_hdr = json!({
             "double_blocks.0.img_attn.qkv.weight": {"dtype": "BF16", "shape": [9216, 3072], "data_offsets": [0, 100]},
+            "double_blocks.0.img_attn.norm.key_norm.scale": {"dtype": "BF16", "shape": [128], "data_offsets": [0, 100]},
+            "img_in.weight": {"dtype": "BF16", "shape": [3072, 64], "data_offsets": [0, 100]},
             "guidance_in.in_layer.weight": {"dtype": "BF16", "shape": [3072, 256], "data_offsets": [100, 200]},
         });
         let raw = mk_safetensors_bytes(flux_hdr);
@@ -2361,19 +2227,35 @@ mod tests {
         let chroma_int8 = json!({
             "double_blocks.0.img_attn.qkv.weight": {"dtype": "I8", "shape": [9216, 3072], "data_offsets": [0, 100]},
             "double_blocks.0.img_attn.qkv.comfy_quant": {"dtype": "U8", "shape": [16], "data_offsets": [100, 116]},
+            "double_blocks.0.img_attn.norm.key_norm.scale": {"dtype": "BF16", "shape": [128], "data_offsets": [116, 200]},
+            "img_in.weight": {"dtype": "BF16", "shape": [3072, 64], "data_offsets": [116, 200]},
+            "distilled_guidance_layer.norms.0.scale": {"dtype": "BF16", "shape": [5120], "data_offsets": [116, 200]},
             "distilled_guidance_layer.in_proj.weight": {"dtype": "BF16", "shape": [3072, 256], "data_offsets": [116, 200]},
         });
         let fp_c = fingerprint_safetensors(&chroma_int8, "chroma_int8.safetensors");
         assert_eq!(fp_c.arch, "chroma");
-        assert!(fp_c.incompatible_quant.is_some());
+        // INT8 written by ComfyUI's own tools loads; the same file without its marker does not
+        assert!(fp_c.incompatible_quant.is_none());
+        let mut plain = chroma_int8.clone();
+        plain.as_object_mut().unwrap().remove("double_blocks.0.img_attn.qkv.comfy_quant");
+        assert!(fingerprint_safetensors(&plain, "chroma_int8.safetensors").incompatible_quant.is_some());
 
         // 3. SDXL v-prediction full checkpoint
         let sdxl_vp = json!({
+            "model.diffusion_model.input_blocks.0.0.weight": {"dtype": "F16", "shape": [320, 4, 3, 3]},
             "model.diffusion_model.input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [640, 2048]},
             "conditioner.embedders.0.transformer.weight": {"dtype": "F16", "shape": [10, 10]},
             "first_stage_model.decoder.conv_out.weight": {"dtype": "F16", "shape": [3, 128, 3, 3]},
             "v_pred": {"dtype": "F16", "shape": [1]},
         });
+        // a real checkpoint has hundreds of weights under that prefix (ComfyUI wants more than 5 to accept it)
+        let fill = |mut h: Value| {
+            for i in 0..8 {
+                h[format!("model.diffusion_model.out.{i}.weight")] = json!({"dtype": "F16", "shape": [320]});
+            }
+            h
+        };
+        let sdxl_vp = fill(sdxl_vp);
         let fp_xl = fingerprint_safetensors(&sdxl_vp, "noobai_vpred.safetensors");
         assert_eq!(fp_xl.arch, "sdxl_vpred");
         assert_eq!(fp_xl.packaging, "checkpoint");
@@ -2381,10 +2263,12 @@ mod tests {
 
         // 4. SD 1.5 full checkpoint
         let sd15 = json!({
+            "model.diffusion_model.input_blocks.0.0.weight": {"dtype": "F16", "shape": [320, 4, 3, 3]},
             "model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight": {"dtype": "F16", "shape": [320, 768]},
             "cond_stage_model.transformer.weight": {"dtype": "F16", "shape": [10, 10]},
             "first_stage_model.decoder.conv_out.weight": {"dtype": "F16", "shape": [3, 128, 3, 3]},
         });
+        let sd15 = fill(sd15);
         let fp_15 = fingerprint_safetensors(&sd15, "dreamshaper.safetensors");
         assert_eq!(fp_15.arch, "sd15");
         assert_eq!(fp_15.packaging, "checkpoint");
@@ -2392,6 +2276,8 @@ mod tests {
         // 5. Wan I2V 3D patch embedding (36 input channels)
         let wan_i2v = json!({
             "patch_embedding.weight": {"dtype": "F8_E4M3", "shape": [5120, 36, 1, 2, 2]},
+            "head.modulation": {"dtype": "F32", "shape": [1, 2, 5120]},
+            "blocks.0.ffn.0.weight": {"dtype": "F8_E4M3", "shape": [13824, 5120]},
             "blocks.0.cross_attn.k_img.weight": {"dtype": "F8_E4M3", "shape": [5120, 5120]},
         });
         let fp_w = fingerprint_safetensors(&wan_i2v, "wan2.1_i2v_fp8.safetensors");

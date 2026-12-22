@@ -2,7 +2,8 @@
 
 CLIPLoaderGGUFAny / UnetLoaderGGUFAny: like ComfyUI-GGUF's loaders, but they also load GGUF files written by
 stable-diffusion.cpp tools (no metadata at all, tensors already named like the original checkpoint), e.g. the
-MiniMax H3 bundles. Files with normal GGUF metadata go straight to ComfyUI-GGUF.
+MiniMax H3 bundles, and image/video models newer than ComfyUI-GGUF's own list (ComfyUI recognises them from the
+tensors). Everything else goes straight to ComfyUI-GGUF.
 """
 import logging
 import sys
@@ -23,16 +24,21 @@ def _gguf_pkg():
     raise RuntimeError("ComfyUI-GGUF non installato")
 
 
+def _gguf_loader():
+    return sys.modules.get(_gguf_pkg()[0].__name__.rsplit(".", 1)[0] + ".loader")
+
+
 def _raw_sd(path, text=True):
     import gguf
     _, ops, dq = _gguf_pkg()
     reader = gguf.GGUFReader(path)
+    orig_shape = getattr(_gguf_loader(), "get_orig_shape", None) or (lambda *_: None)
     sd = {}
     for t in reader.tensors:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
             tt = torch.from_numpy(t.data)
-        shape = torch.Size(tuple(int(v) for v in reversed(t.shape)))
+        shape = orig_shape(reader, t.name) or torch.Size(tuple(int(v) for v in reversed(t.shape)))
         if t.tensor_type in {gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16}:
             tt = tt.view(*shape)
         w = ops.GGMLTensor(tt, tensor_type=t.tensor_type, tensor_shape=shape)
@@ -63,6 +69,17 @@ def _has_arch(path):
     try:
         r = gguf.GGUFReader(path)
         return "general.architecture" in r.fields
+    except Exception:
+        return True
+
+
+def _known_image_arch(path):
+    """True when ComfyUI-GGUF's own loader takes this image/video model."""
+    import gguf
+    known = set(getattr(_gguf_loader(), "IMG_ARCH_LIST", ())) | {"pig", "cow"}
+    try:
+        f = gguf.GGUFReader(path).get_field("general.architecture")
+        return f is not None and str(bytes(f.parts[f.data[-1]]), "utf-8") in known
     except Exception:
         return True
 
@@ -102,7 +119,7 @@ class UnetLoaderGGUFAny:
     def load_unet(self, unet_name):
         gg, _, _ = _gguf_pkg()
         path = folder_paths.get_full_path("unet", unet_name)
-        if not path.endswith(".gguf") or _has_arch(path):
+        if not path.endswith(".gguf") or _known_image_arch(path):
             return gg.UnetLoaderGGUF().load_unet(unet_name)
         ops = gg.GGMLOps()
         ops.Linear.dequant_dtype = None

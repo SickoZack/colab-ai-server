@@ -10,6 +10,7 @@ pub mod sync;
 pub mod agent_tools;
 pub mod jupyter;
 pub mod media;
+pub mod media_family;
 pub mod media_meta;
 pub mod permissions;
 pub mod web_guidance;

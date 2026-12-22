@@ -8,7 +8,7 @@
   const KEYS = ["kvK", "kvV", "slots", "vision", "spec", "batch", "ubatch", "engram", "engine"];
   const NUM_KEYS = ["slots", "batch", "ubatch"];
   const MEDIA_SEG_KEYS = ["backend", "precision", "cpuOffload", "vaeTiling", "cacheNone"];
-  const VIDEO_ARCHS = new Set(["wan_t2v", "wan_i2v", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "diffusers_video"]);
+  const VIDEO_ARCHS = new Set(["wan_t2v", "wan_i2v", "wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15", "diffusers_video"]);
 
   let saved = [];
   let st = {};
@@ -79,7 +79,7 @@
     if (b.hidden !== !ok) b.hidden = !ok;
     if (el("msetState").hidden !== !ok) el("msetState").hidden = !ok;
     const s = current();
-    const txt = s ? `Tue impostazioni: ${summary(s)}` : "Impostazioni automatiche";
+    const txt = s ? `Tue impostazioni: ${summary(s)}` : "Automatiche";
     if (el("msetState").textContent !== txt) el("msetState").textContent = txt;
     el("msetState").classList.toggle("on", !!s);
   }
@@ -180,7 +180,7 @@
     const autoFp8 = canFp8 && (rawGiB + actBase + 1.8 > vram * 0.90);
     const useFp8 = s.precision === "fp8" ? canFp8 : (s.precision === "bf16" ? false : autoFp8);
     const denoiser = useFp8 ? Math.max(1.2, rawGiB * 0.52) : rawGiB;
-    const encMap = { sd15: 0.5, sdxl: 1.6, sdxl_vpred: 1.6, flux_dev: vram < 18 ? 3.6 : 5.2, flux_schnell: vram < 18 ? 3.6 : 5.2, chroma: vram < 18 ? 3.6 : 5.2, sd3: 6.5, qwen_image: 8.8, lumina2: 5.2, wan_t2v: vram < 18 ? 4.3 : 6.5, wan_i2v: vram < 18 ? 4.3 : 6.5, ltxv: vram < 18 ? 3.6 : 5.0, ltx2: 4.0, minimax_h3: 4.0, hunyuan_video: 8.8 };
+    const encMap = { sd15: 0.5, sdxl: 1.6, sdxl_vpred: 1.6, flux_dev: vram < 18 ? 3.6 : 5.2, flux_schnell: vram < 18 ? 3.6 : 5.2, chroma: vram < 18 ? 3.6 : 5.2, sd3: 6.5, qwen_image: 8.8, lumina2: 5.2, wan_t2v: vram < 18 ? 4.3 : 6.5, wan_i2v: vram < 18 ? 4.3 : 6.5, ltxv: vram < 18 ? 3.6 : 5.0, ltx2: 4.0, minimax_h3: 4.0, minimax_h3_image: 4.0, hunyuan_video: 9.2, hunyuan_video15: 9.2, wan22_5b: vram < 18 ? 4.3 : 6.5, chroma_radiance: vram < 18 ? 3.6 : 5.2, sd20: 1.0, anima: 1.2, krea2: 4.6, flux3: 4.6, z_image: vram < 18 ? 5.4 : 7.6, flux2_klein4b: vram < 18 ? 5.4 : 7.6, qwen_image21: vram < 18 ? 6.0 : 8.8, ideogram46: vram < 18 ? 6.0 : 8.8, moss_image: vram < 18 ? 7.0 : 9.2, ernie_image: 7.3, flux2_klein9b: 8.2, longcat_image: 8.8, flux2_dev: 16.9 };
     const fullEnc = encMap[effArch] ?? 3.5;
     const autoOff = denoiser + fullEnc + actBase + 1.2 > vram * 0.92;
     const cpuOff = s.cpuOffload === "cpu" ? true : (s.cpuOffload === "gpu" ? false : autoOff);

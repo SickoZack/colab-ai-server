@@ -26,7 +26,7 @@ try:
 except NameError:
     COLAB_NODES_CODE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "colab_nodes.py"), encoding="utf-8").read()
 
-VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "diffusers_video")
+VIDEO_ARCHS = ("wan_t2v", "wan_i2v", "wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15", "diffusers_video")
 
 
 def install_colab_nodes() -> None:
@@ -63,6 +63,8 @@ def _st_problem(hdr: dict) -> str | None:
         return "formato torchao (solo per la libreria Diffusers): ComfyUI non lo carica"
     if ends(".absmax", ".quant_map", ".nested_absmax", ".SCB", ".weight_format") or any("bitsandbytes" in k for k in keys):
         return "formato bitsandbytes (NF4/INT8): ComfyUI non lo carica"
+    if ends("._weight_scale"):
+        return "formato FP8 per la libreria Diffusers: ComfyUI non lo carica"
     if ends(".qweight", ".qzeros", ".g_idx"):
         return "formato AWQ/GPTQ: ComfyUI non lo carica"
     if keys and sum(1 for k in keys if "lora_" in k or ".lora." in k or "lora_unet" in k) * 2 >= len(keys):
@@ -142,7 +144,7 @@ def local_weight_check(path: str) -> tuple[str, str | None]:
 
 
 _PREC = {"fp8", "fp16", "fp32", "bf16", "f16", "f32", "f8", "e4m3fn", "e5m2", "e4m3", "e4m3fnuz", "scaled", "int8", "int4", "nf4",
-         "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed"}
+         "fp4", "nvfp4", "mxfp4", "gguf", "comfy", "comfyui", "mixed", "quant", "quantized", "gptq", "awq", "bnb", "torchao", "convrot", "fp8mixed", "w4a8", "w6a8", "w4a4", "mxfp8"}
 
 
 def family_key(file: str) -> str:
@@ -608,7 +610,10 @@ def main() -> None:
         # files quantized for other runtimes (torchao, bitsandbytes, MLX, AWQ, GPTQ): ComfyUI can't load them
         def _unloadable(f):
             l = str(f or "").lower()
-            if any(k in l for k in ("torchao", "-bnb", "_bnb", "bnb-", "bnb_", "bitsandbytes", "mlx", "awq", "gptq")):
+            if any(k in l for k in ("torchao", "-bnb", "_bnb", "bnb-", "bnb_", "bitsandbytes", "mlx")):
+                return True
+            # "…_w4a8_gptq" and the like are ComfyUI's own formats
+            if any(k in l for k in ("awq", "gptq")) and not any(k in l for k in ("w4a8", "w4a4", "w6a8", "convrot", "nvfp4")):
                 return True
             m_sh = re.search(r"-\d+-of-(\d+)", l)
             if m_sh and int(m_sh.group(1)) > 1:
@@ -757,6 +762,8 @@ def main() -> None:
                 if not crepo or not cfile:
                     continue
                 cfn = os.path.basename(cfile)
+                if cfn.lower() in ("model.safetensors", "diffusion_pytorch_model.safetensors"):
+                    cfn = unique_local_name(crepo, cfile)  # the same generic name in many repos
                 if role == "clip":
                     clip_name = cfn
                     clip_loader = str(c.get("loader") or clip_loader or "CLIPLoader")
