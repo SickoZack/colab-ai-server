@@ -344,12 +344,18 @@ function bpReport() {
   const z = window.uiNativeZoom || 1; // page zoom (interface size): CSS pixels → window pixels
   invoke("agent_browser_bounds", { x: r.left * z, y: r.top * z, w: r.width * z, h: r.height * z, visible }).catch(() => {});
 }
+// little room left beside the browser: the Server page goes to one column
+function bpNarrow() {
+  const main = document.querySelector(".main-area");
+  document.querySelector(".app-shell")?.classList.toggle("main-narrow", bpOpen && !!main && main.clientWidth < 720);
+}
 function setBrowserOpen(open, url) {
   bpOpen = open;
   if (open) brOpened = true;
   setTimeout(updateBrowserBtn, 0);
   $("browserPanel").hidden = !open;
   document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
+  bpNarrow();
   if (url) $("bpUrl").textContent = url;
   requestAnimationFrame(() => requestAnimationFrame(bpReport));
 }
@@ -388,6 +394,7 @@ function wireBrowserPanel() {
   $("bpClose").addEventListener("click", () => invoke("agent_browser_dock", { action: "close" }).catch((e) => notify(errText(e))));
   $("bpDetach").addEventListener("click", () => invoke("agent_browser_dock", { action: "detach" }).catch((e) => notify(errText(e))));
   new ResizeObserver(() => bpReport()).observe($("bpSlot"));
+  new ResizeObserver(bpNarrow).observe(document.querySelector(".main-area"));
   window.addEventListener("resize", bpReport);
   document.addEventListener("visibilitychange", bpReport);
   setInterval(bpCheckCovered, 250);

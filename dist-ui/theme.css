@@ -1092,3 +1092,12 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .mset-card { word-break: normal !important; overflow-wrap: break-word; }
 .mset-card * { word-break: normal; }
 .fit-chip { font-family: var(--ui-font) !important; font-weight: 700; font-size: 11.5px !important; letter-spacing: .01em; }
+
+/* docked browser open and little room left: Server page in one column, the title never one letter per line */
+.app-shell.main-narrow #tab-server.tab-panel.active { grid-template-columns: minmax(0, 1fr); }
+.app-shell.main-narrow #tab-server > .card { grid-column: 1; grid-row: auto; }
+.app-shell.main-narrow .status-card { grid-template-columns: auto minmax(0, 1fr); gap: 12px 14px; }
+.app-shell.main-narrow .status-card .url-row { grid-column: 1 / -1; }
+.app-shell.main-narrow .status-card .logo { width: 44px; }
+.app-shell.main-narrow .status-card .badge { font-size: 19px; line-height: 23px; }
+.controls-card .btn-row .btn-danger { flex: 0 0 auto; min-width: 112px; white-space: nowrap; }
