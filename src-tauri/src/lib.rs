@@ -4,6 +4,11 @@ pub mod chat;
 pub mod colab_api;
 pub mod desktop_hooks;
 pub mod harness;
+pub mod journal;
+pub mod shell;
+pub mod steplog;
+#[cfg(test)]
+mod agent_e2e;
 pub mod gguf;
 pub mod hub;
 pub mod sync;
@@ -584,16 +589,16 @@ impl AppController {
         for l in &lines {
             if let Some(m) = l.trim().strip_prefix("TS_LOG=") {
                 if let Some(u) = m.trim().strip_prefix("TS_LOGIN_URL=") {
-                    if tailscale::open_login(app, u) {
-                        self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                    if tailscale::ask_login(app, u) {
+                        self.append_log(app, format!("Tailscale: approva la GPU da questa pagina: {}", u.trim())).await;
                     }
                 } else {
                     self.append_log(app, m.to_string()).await;
                 }
             }
             if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
-                if tailscale::open_login(app, u) {
-                    self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                if tailscale::ask_login(app, u) {
+                    self.append_log(app, format!("Tailscale: approva la GPU da questa pagina: {}", u.trim())).await;
                 }
             }
         }
@@ -800,8 +805,8 @@ impl AppController {
                                 let out_lines = lines.lock().unwrap().clone();
                                 for l in &out_lines {
                                     if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
-                                        if tailscale::open_login(app, u) {
-                                            self.append_log(app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}).", u.trim())).await;
+                                        if tailscale::ask_login(app, u) {
+                                            self.append_log(app, format!("Tailscale: approva la GPU da questa pagina: {}", u.trim())).await;
                                         }
                                     }
                                 }
@@ -1607,6 +1612,10 @@ async fn start_or_switch_server(
             return Err(format!("{p} (scheda Modelli → I miei modelli)"));
         }
     }
+    let hf_tok = ctrl_state.auth.get_hf_token().await;
+    if let Some(p) = hub::access_problem(&model.id, &hf_tok).await {
+        return Err(p);
+    }
     let civitai_tok = ctrl_state.auth.get_civitai_token().await;
     if model.requires_civitai && civitai_tok.is_empty() {
         return Err("Questo modello richiede un token CivitAI. Impostalo dal pulsante CivitAI.".into());
@@ -2149,8 +2158,8 @@ async fn start_or_switch_server(
             let log_task = tokio::spawn(async move {
                 while let Some(l) = log_rx.recv().await {
                     if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
-                        if tailscale::open_login(&log_app, u) {
-                            log_ctrl.append_log(&log_app, format!("Tailscale: approva la GPU nella pagina appena aperta ({}). Intanto il modello continua a caricarsi.", u.trim())).await;
+                        if tailscale::ask_login(&log_app, u) {
+                            log_ctrl.append_log(&log_app, format!("Tailscale: approva la GPU da questa pagina: {} Intanto il modello continua a caricarsi.", u.trim())).await;
                         }
                         continue;
                     }
@@ -2748,7 +2757,8 @@ async fn set_workspace_dir(
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
     let cur = ctrl.workspace_dir.lock().await.clone();
-    let target = harness::resolve_path(&cur, &path);
+    // empty = back to the app's own folder
+    let target = if path.trim().is_empty() { harness::default_workspace_dir(&ctrl.data_dir) } else { harness::resolve_path(&cur, &path) };
     std::fs::create_dir_all(&target)
         .map_err(|e| format!("Cartella workspace non valida ({}): {e}", target.display()))?;
     let norm = target.to_string_lossy().to_string();
@@ -2986,6 +2996,46 @@ fn tool_approval_answer(id: String, allow: bool) {
     permissions::answer(&id, allow);
 }
 
+/// "Rispondi subito" while the model is thinking.
+#[tauri::command]
+async fn answer_now(ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.chat.answer_now().await
+}
+
+/// Files changed by these answers, and what "Riavvolgi" would do to each one.
+#[tauri::command]
+async fn rewind_preview(message_ids: Vec<String>) -> Vec<journal::Change> {
+    tauri::async_runtime::spawn_blocking(move || journal::global().preview(&message_ids)).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn rewind_files(message_ids: Vec<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+    if ctrl.inner.lock().await.snapshot.is_chat_streaming {
+        return Err("Ferma prima la risposta in corso.".into());
+    }
+    let (ok, problems) = tauri::async_runtime::spawn_blocking(move || journal::global().rewind(&message_ids)).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "restored": ok, "problems": problems }))
+}
+
+/// Commands of the agent still running in the background.
+#[tauri::command]
+fn shell_jobs() -> Vec<shell::JobInfo> {
+    #[cfg(any(target_os = "linux", windows))]
+    return shell::running();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Vec::new()
+}
+
+#[tauri::command]
+async fn shell_job_stop(id: u32) {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(j) = shell::job(id) {
+        j.stop().await;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = id;
+}
+
 #[tauri::command]
 fn undo_last_agent_edit() -> Result<String, String> {
     crate::harness::tool_undo_last()
@@ -3023,6 +3073,9 @@ async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>) {
 async fn stop_chat_stream(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     permissions::deny_all();
     ctrl.chat.cancel().await;
+    // Stop means everything: the commands left in the background too
+    #[cfg(any(target_os = "linux", windows))]
+    shell::stop_all().await;
     {
         let mut st = ctrl.inner.lock().await;
         st.snapshot.is_chat_streaming = false;
@@ -3052,6 +3105,7 @@ pub fn run() {
                     .app_data_dir()
                     .unwrap_or_else(|_| std::env::temp_dir().join("colab-ai-server-rust"))
             };
+            journal::global().set_dir(data_dir.join("undo"));
             let controller = Arc::new(AppController::new(data_dir.clone()));
             let media = Arc::new(AppController::new_slot(data_dir, Some(&controller)));
             let _ = media.peer.set(Arc::downgrade(&controller));
@@ -3134,6 +3188,11 @@ pub fn run() {
             sync::memory_delete,
             undo_last_agent_edit,
             get_undo_count,
+            answer_now,
+            rewind_preview,
+            rewind_files,
+            shell_jobs,
+            shell_job_stop,
             read_diagnostic_logs,
             notify_native,
             app_version,
@@ -3189,13 +3248,20 @@ pub fn run() {
             hub::hub_search,
             hub::hub_inspect,
             hub::hub_add,
+            hub::hf_access,
             hub::hub_list,
             hub::hub_check_media,
             hub::lora_inspect,
             hub::hub_remove,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, ev| {
+            if let tauri::RunEvent::Exit = ev {
+                #[cfg(any(target_os = "linux", windows))]
+                shell::kill_all_now();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -3382,17 +3448,17 @@ mod tests {
     fn test_reasoning_params_mapping() {
         let mut off = serde_json::json!({});
         crate::chat::apply_reasoning_params(&mut off, "off");
-        assert_eq!(off["reasoning_budget"], 0);
+        assert_eq!(off["reasoning_budget_tokens"], 0);
         assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
 
         let mut low = serde_json::json!({});
         crate::chat::apply_reasoning_params(&mut low, "low");
-        assert_eq!(low["reasoning_budget"], 1024);
+        assert_eq!(low["reasoning_budget_tokens"], 1024);
         assert_eq!(low["chat_template_kwargs"]["enable_thinking"], true);
 
         let mut xhigh = serde_json::json!({});
         crate::chat::apply_reasoning_params(&mut xhigh, "xhigh");
-        assert_eq!(xhigh["reasoning_budget"], -1);
+        assert_eq!(xhigh["reasoning_budget_tokens"], -1);
         assert_eq!(xhigh["reasoning_effort"], "xhigh");
     }
 
@@ -3606,10 +3672,7 @@ mod tests {
             .stream_chat(
                 &format!("http://127.0.0.1:{port}"),
                 "qwen4-35b-a3b",
-                vec![crate::chat::WireMessage {
-                    role: "user".into(),
-                    content: serde_json::json!("Cerca novità"),
-                }],
+                vec![crate::chat::WireMessage::user("Cerca novità")],
                 "low",
                 true,
                 false,
@@ -3712,7 +3775,7 @@ mod tests {
             .stream_chat(
                 &format!("http://127.0.0.1:{port}"),
                 "qwen4-35b-a3b",
-                vec![crate::chat::WireMessage { role: "user".into(), content: serde_json::json!("Scrivi due parti") }],
+                vec![crate::chat::WireMessage::user("Scrivi due parti")],
                 "low",
                 false,
                 false,
@@ -3827,7 +3890,7 @@ mod tests {
         assert!(read_back.contains("Piano 2026"));
         assert!(read_back.contains("bozza"));
 
-        let (_, count) = harness::tool_edit_file(&dir, "nuovo_report.docx", "bozza", "approvato").unwrap();
+        let (_, count) = harness::tool_edit_file_multi(&dir, "nuovo_report.docx", &[("bozza".into(), "approvato".into())], false).map(|r| (r.0, r.1)).unwrap();
         assert_eq!(count, 1);
         let read_edited = harness::tool_read_file(&dir, "nuovo_report.docx").unwrap();
         assert!(read_edited.contains("approvato"));

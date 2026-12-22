@@ -1613,7 +1613,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             let t0 = std::time::Instant::now();
             let mut lines = Vec::new();
             let mut answer = String::new();
-            client.stream_chat(&url, &alias, vec![crate::chat::WireMessage { role: "user".into(), content: Value::String(prompt) }], "low", false, true, ws2, None, 0.6, "selftest".into(), |ev| {
+            client.stream_chat(&url, &alias, vec![crate::chat::WireMessage::user(prompt)], "low", false, true, ws2, None, 0.6, "selftest".into(), |ev| {
                 if let Some(st) = &ev.tool_step {
                     if st.done {
                         lines.push(format!("[{:>4.0}s] {} · {}", t0.elapsed().as_secs_f64(), st.kind, st.label.chars().take(140).collect::<String>()));

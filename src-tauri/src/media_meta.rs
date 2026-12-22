@@ -947,8 +947,8 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
             negative_default: "low quality, worst quality, deformed, distorted, blurry, watermark".into(),
         },
         "ltx2" => MediaDefaults {
-            width: 768,
-            height: 512,
+            width: 960,
+            height: 544,
             steps: if distilled { 8 } else { 20 },
             cfg: if distilled { 1.0 } else { 3.0 },
             sampler: "euler_ancestral".into(),

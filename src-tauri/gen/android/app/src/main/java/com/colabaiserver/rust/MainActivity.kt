@@ -98,6 +98,30 @@ class MainActivity : TauriActivity() {
     )
     ViewCompat.requestApplyInsets(root)
     preferHighRefresh()
+    if (savedInstanceState == null) ShareInbox.receive(this, intent)
+  }
+
+  // the app is already open: something was shared with it
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    ShareInbox.receive(this, intent)
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    @Suppress("DEPRECATION")
+    super.onActivityResult(requestCode, resultCode, data)
+    when (requestCode) {
+      PhoneFolder.ACCESS -> if (PhoneFolder.hasAccess(this)) PhoneFolder.pick(this) else PhoneFolder.done("", "Senza l'accesso ai file l'agente resta nella sua cartella.")
+      PhoneFolder.PICK -> PhoneFolder.picked(this, if (resultCode == RESULT_OK) data?.data else null)
+    }
+  }
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == PhoneFolder.ACCESS) {
+      if (PhoneFolder.hasAccess(this)) PhoneFolder.pick(this) else PhoneFolder.done("", "Senza l'accesso ai file l'agente resta nella sua cartella.")
+    }
   }
 
   override fun onResume() {
@@ -113,6 +137,7 @@ class MainActivity : TauriActivity() {
     // with the default tag ("width=device-width, scale 1") nothing changes
     webView.settings.useWideViewPort = true
     webView.settings.loadWithOverviewMode = false
+    Page.web = java.lang.ref.WeakReference(webView)
     webView.addJavascriptInterface(FileBridge(this), "AndroidFileBridge")
     webView.addJavascriptInterface(PowerBridge(this), "AndroidPowerBridge")
     val browser = AgentBrowserBridge(this, webView)
@@ -193,6 +218,13 @@ class PowerBridge(private val activity: Activity) {
   @JavascriptInterface
   fun setTheme(theme: String): String = setThemeColor(theme, "")
 
+  /** The agent waits for a yes / no and the app is not in front. */
+  @JavascriptInterface
+  fun askPermission(id: String, label: String) = PermissionNotice.show(activity.applicationContext, id, label.take(300))
+
+  @JavascriptInterface
+  fun clearPermission() = PermissionNotice.clear(activity.applicationContext)
+
   /** Light haptic feedback through the system (no permission, follows the phone's touch-vibration setting).
    *  "tick" = one streamed piece of text, "tap" = a button, "send", "done", "error". */
   @JavascriptInterface
@@ -248,9 +280,23 @@ class FileBridge(private val activity: Activity) {
       File(activity.filesDir, "gallery"),
       activity.cacheDir,
       activity.getExternalFilesDir(null),
+      PhoneFolder.chosen(activity),
     ).map { it.canonicalPath + File.separator }
     return roots.any { canon.startsWith(it) }
   }
+
+  /** Choose a folder of the phone for the agent; the answer comes to window.onFolderPicked(path, error). */
+  @JavascriptInterface
+  fun pickFolder() {
+    activity.runOnUiThread { if (PhoneFolder.hasAccess(activity)) PhoneFolder.pick(activity) else PhoneFolder.askAccess(activity) }
+  }
+
+  @JavascriptInterface
+  fun hasFolderAccess(): Boolean = PhoneFolder.hasAccess(activity)
+
+  /** What other apps shared with Daemon since the last call. */
+  @JavascriptInterface
+  fun takeShared(): String = ShareInbox.take(activity.applicationContext)
 
   private fun mimeOf(f: File): String {
     val ext = f.extension.lowercase()

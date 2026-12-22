@@ -358,6 +358,46 @@ fn license_message(repo: &str) -> String {
     format!("Questo modello è protetto: apri huggingface.co/{repo}, accetta la licenza con lo stesso account del tuo token Hugging Face (inserito nell'app), poi aggiungilo di nuovo.")
 }
 
+/// Can this account download from the repo? None = Hugging Face did not answer.
+pub async fn repo_access(repo: &str, token: &str) -> Option<bool> {
+    if !repo.contains('/') || repo.starts_with("http") {
+        return Some(true);
+    }
+    let mut req = http().get(format!("https://huggingface.co/api/models/{repo}/auth-check")).timeout(std::time::Duration::from_secs(8));
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await.ok()?.status().as_u16() {
+        200 => Some(true),
+        401 | 403 => Some(false),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub async fn hf_access(repo: String, ctrl: tauri::State<'_, std::sync::Arc<AppController>>) -> Result<bool, String> {
+    let token = ctrl.auth.get_hf_token().await;
+    repo_access(&repo, &token).await.ok_or_else(|| "Hugging Face non risponde.".into())
+}
+
+/// Before taking a GPU: a protected model would only fail there, minutes later.
+pub async fn access_problem(model_id: &str, token: &str) -> Option<String> {
+    let m = custom_spec(model_id)?;
+    if m.source == "civitai" {
+        return None;
+    }
+    let mut repos = vec![weights_repo(&m).to_string()];
+    for c in m.media_spec.as_ref().and_then(|s| s.get("companions")).and_then(|v| v.as_array()).into_iter().flatten() {
+        if let Some(r) = c.get("repo").and_then(|v| v.as_str()) {
+            repos.push(r.to_string());
+        }
+    }
+    repos.sort();
+    repos.dedup();
+    let seen = futures_util::future::join_all(repos.iter().map(|r| repo_access(r, token))).await;
+    repos.iter().zip(seen).find(|(_, ok)| *ok == Some(false)).map(|(r, _)| license_message(r).replace(", poi aggiungilo di nuovo", ", poi riprova"))
+}
+
 /// JSON handed to the VM in CUSTOM_MEDIA_SPEC (universal image & video models).
 pub fn custom_media_json(m: &CustomModel) -> String {
     let mut base = json!({

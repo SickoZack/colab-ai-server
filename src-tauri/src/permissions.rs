@@ -70,6 +70,9 @@ pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
                 | "run_shell"
                 | "browser_click"
                 | "browser_type"
+                | "browser_key"
+                | "browser_drag"
+                | "browser_save_images"
                 | "generate_image"
                 | "generate_video"
         )
@@ -357,6 +360,72 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { format!("{t}…") } else { t }
 }
 
+/// Folders with keys, passwords and sign-ins (this app's own data too): reading them is always a question.
+fn secret_place(text: &str) -> bool {
+    let t = text.replace('\\', "/").to_lowercase();
+    [".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".config/gh", ".git-credentials", ".password-store", "keyrings", "kwalletd", "id_rsa", "id_ed25519",
+     "com.colabaiserver.rust", ".cache/huggingface/token", "login data", "logins.json", "key4.db", "/etc/shadow", ".docker/config.json", "appdata/roaming/microsoft/credentials"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+/// The user's home, the disk, the system folders: deleting them (whole) has no good reason.
+fn vital(target: &str) -> bool {
+    let t = target.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/").replace("${HOME}", "$HOME").replace("$env:USERPROFILE", "$HOME").replace("$env:userprofile", "$HOME");
+    let t = t.trim_end_matches('*').trim_end_matches('.').trim_end_matches('/');
+    let home = std::env::var("HOME").unwrap_or_default().replace('\\', "/");
+    let full = match t.strip_prefix("$HOME").or_else(|| t.strip_prefix('~')) {
+        Some(r) => format!("{home}{r}"),
+        None => t.to_string(),
+    };
+    let low = full.trim_end_matches('/').to_lowercase();
+    let abs = target.trim_matches(|c| c == '"' || c == '\'').starts_with(['/', '~', '$']) || low.get(1..2) == Some(":");
+    if !abs {
+        return false;
+    }
+    let low = if low.get(1..2) == Some(":") { low[2..].to_string() } else { low };
+    let home = if home.get(1..2) == Some(":") { home[2..].to_lowercase() } else { home.to_lowercase() };
+    low.is_empty() || low == home
+        || ["/home", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/var", "/opt", "/root", "/dev", "/sys", "/proc", "/users", "/windows", "/windows/system32", "/program files", "/program files (x86)", "/programdata"].contains(&low.as_str())
+}
+
+/// Things that are refused in every mode, full access included: they would destroy the user's home, the system
+/// or a disk (idea from jcode's absolute deny, MIT). A net against accidents, not a sandbox.
+pub fn never(name: &str, args: &Value, _ws: &Path) -> Option<String> {
+    if name != "run_shell" {
+        return None;
+    }
+    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    let norm = cmd.replace("&&", ";").replace("||", ";").replace(['|', '&', '\n', '(', ')', '`', '{', '}'], ";").replace("$;HOME;", "$HOME");
+    for seg in norm.split(';') {
+        let mut w: Vec<&str> = seg.split_whitespace().collect();
+        while w.first().map(|x| matches!(*x, "sudo" | "doas" | "env" | "nohup" | "time" | "command" | "-n" | "-E") || x.contains('=') && !x.starts_with('-')).unwrap_or(false) {
+            w.remove(0);
+        }
+        let Some(first) = w.first() else { continue };
+        let prog = first.rsplit(['/', '\\']).next().unwrap_or(first).to_lowercase();
+        let args = &w[1..];
+        let flag = |c: char, long: &str| args.iter().any(|a| a.eq_ignore_ascii_case(long) || a.starts_with('-') && !a.starts_with("--") && a.len() <= 5 && a.to_lowercase().contains(c));
+        let deep = flag('r', "--recursive") || args.iter().any(|a| a.to_lowercase().starts_with("-rec") || a.eq_ignore_ascii_case("/s"));
+        let target = args.iter().find(|a| !a.starts_with('-') && vital(a));
+        match prog.trim_end_matches(".exe") {
+            "rm" | "remove-item" | "ri" | "rd" | "rmdir" | "del" | "erase" if deep && target.is_some() => return Some(format!("cancellerebbe {}", target.unwrap())),
+            "chmod" | "chown" if deep && target.is_some() => return Some(format!("cambierebbe i permessi di tutto {}", target.unwrap())),
+            "find" if target.is_some() && args.iter().any(|a| *a == "-delete") => return Some(format!("cancellerebbe i file di {}", target.unwrap())),
+            "mv" | "move-item" if args.first().map(|a| vital(a)).unwrap_or(false) => return Some(format!("sposterebbe {}", args[0])),
+            "dd" if args.iter().any(|a| a.starts_with("of=/dev/") && !a.starts_with("of=/dev/null")) => return Some("scriverebbe direttamente su un disco".into()),
+            p if p == "mkfs" || p.starts_with("mkfs.") || matches!(p, "wipefs" | "format" | "format-volume" | "clear-disk" | "diskpart") => return Some("formatterebbe un disco".into()),
+            _ => {}
+        }
+    }
+    for d in ["> /dev/sd", ">/dev/sd", "> /dev/nvme", ">/dev/nvme", ":(){"] {
+        if cmd.contains(d) {
+            return Some("rovinerebbe il disco o bloccherebbe il PC".into());
+        }
+    }
+    None
+}
+
 /// None = go ahead. Some = ask the user first.
 pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option<Question> {
     if mode == Mode::Full {
@@ -380,8 +449,8 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
             }
         }
         "extract_zip" => {
-            let (z, d) = (s("zip_path"), s("dest"));
-            if ask || outside_workspace(&d, ws) || outside_workspace(&z, ws) && !d.is_empty() && outside_workspace(&d, ws) {
+            let (z, d) = (s("zip_path"), s("dest_dir"));
+            if ask || outside_workspace(&d, ws) {
                 return Some(Question { label: format!("Posso estrarre {z}?"), detail: format!("Destinazione: {}", if d.is_empty() { "cartella di lavoro".into() } else { d }) });
             }
         }
@@ -390,12 +459,32 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
             if ask {
                 return Some(Question { label: "Posso eseguire questo comando?".into(), detail: format!("$ {}", clip(&c, 1500)) });
             }
-            if let Some(why) = shell_risk(&c, ws) {
+            if let Some(why) = shell_risk(&c, ws).or_else(|| secret_place(&c).then(|| "legge cartelle con chiavi o password".to_string())) {
                 return Some(Question { label: format!("Questo comando {why}. Posso eseguirlo?"), detail: format!("$ {}", clip(&c, 1500)) });
             }
         }
-        "browser_click" | "browser_type" if ask => {
-            let what = if name == "browser_type" { format!("scrivere \"{}\" nella pagina", clip(&s("text"), 80)) } else { "cliccare un elemento della pagina".into() };
+        "read_file" | "list_files" | "grep_search" | "glob_files" => {
+            let p = s("path");
+            // on the phone the agent may reach the whole shared storage: outside its folder it asks, reading too
+            if secret_place(&p) || cfg!(target_os = "android") && outside_workspace(&p, ws) {
+                return Some(Question { label: format!("Posso leggere {p}?"), detail: if secret_place(&p) { "Può contenere chiavi o password.".into() } else { "È fuori dalla cartella di lavoro.".into() } });
+            }
+        }
+        "browser_save_images" => {
+            let f = s("folder");
+            let mut dl = std::env::var("HOME").map(|h| PathBuf::from(h).join("Download")).unwrap_or_default();
+            if !dl.is_dir() { dl.set_file_name("Downloads"); }
+            if ask || !f.is_empty() && outside_workspace(&f, ws) && outside_workspace(&f, &dl) {
+                return Some(Question { label: format!("Posso salvare le immagini della pagina{}?", if f.is_empty() { String::new() } else { format!(" in {f}") }), detail: String::new() });
+            }
+        }
+        "browser_click" | "browser_type" | "browser_key" | "browser_drag" if ask => {
+            let what = match name {
+                "browser_type" => format!("scrivere \"{}\" nella pagina", clip(&s("text"), 80)),
+                "browser_key" => format!("premere {} nella pagina", clip(&s("key"), 30)),
+                "browser_drag" => "trascinare con il mouse nella pagina".into(),
+                _ => "cliccare un elemento della pagina".into(),
+            };
             return Some(Question { label: format!("Posso {what}?"), detail: String::new() });
         }
         "generate_image" | "generate_video" if ask => {
@@ -502,6 +591,37 @@ mod tests {
         }
         for n in ["read_file", "list_files", "grep_search", "glob_files", "web_search", "fetch_url", "todo_write"] {
             assert!(!is_plan_blocked(Mode::Plan, n), "{n}");
+        }
+    }
+
+    #[test]
+    fn plan_and_ask_have_no_holes_in_the_browser() {
+        for n in ["browser_click", "browser_type", "browser_key", "browser_drag", "browser_save_images"] {
+            assert!(is_plan_blocked(Mode::Plan, n), "{n}");
+            assert!(needs_question(Mode::Ask, n, &json!({}), &ws()).is_some(), "{n}");
+            assert!(needs_question(Mode::Auto, n, &json!({}), &ws()).is_none(), "{n}");
+        }
+        assert!(needs_question(Mode::Auto, "browser_save_images", &json!({"folder": "/etc/x"}), &ws()).is_some());
+        assert!(needs_question(Mode::Auto, "extract_zip", &json!({"zip_path": "a.zip", "dest_dir": "/opt/x"}), &ws()).is_some());
+    }
+
+    #[test]
+    fn keys_and_passwords_are_a_question() {
+        for p in ["~/.ssh/id_ed25519", "/home/u/.local/share/com.colabaiserver.rust/prefs.json"] {
+            assert!(needs_question(Mode::Auto, "read_file", &json!({"path": p}), &ws()).is_some(), "{p}");
+            assert!(needs_question(Mode::Auto, "run_shell", &json!({"command": format!("cat {p}")}), &ws()).is_some(), "{p}");
+        }
+    }
+
+    #[test]
+    fn disasters_are_refused_in_every_mode() {
+        let no = |c: &str| never("run_shell", &json!({ "command": c }), &ws()).is_some();
+        for c in ["rm -rf ~", "rm -rf ~/", "rm -rf ~/*", "sudo rm -fr /", "rm -rf /*", "cd x && rm -r $HOME", "rm --recursive /etc", "/bin/rm -rf \"$HOME\"", "find / -delete", "chmod -R 777 /",
+                  "mkfs.ext4 /dev/sda1", "dd if=x of=/dev/sda", "echo a > /dev/sda", r"Remove-Item -Recurse -Force C:\\", r"rd /s /q C:\Windows", "Remove-Item $env:USERPROFILE -Recurse", "rm -rf ${HOME}"] {
+            assert!(no(c), "{c}");
+        }
+        for c in ["rm -rf build", "rm -rf ./*", "rm -rf ~/work/build", "rm -rf /tmp/x", "rm a.txt", "find . -name x -delete", "chmod -R 755 out", "mv a b", "ls /", "dd if=a of=b", "git rm -r x", "echo rm -rf"] {
+            assert!(!no(c), "{c}");
         }
     }
 

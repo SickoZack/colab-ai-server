@@ -628,6 +628,7 @@
         <input type="password" id="civitaiInput" placeholder="Incolla la tua API Key CivitAI" />
       </div>
       <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnCivitaiPage">Crea la chiave</button>
         <button class="btn-chip" id="btnCloseCivitai">Annulla</button>
         <button class="btn-primary" id="btnSaveCivitai">Salva</button>
       </div>
@@ -638,12 +639,13 @@
   <div class="modal-backdrop" id="modalHf" style="display:none">
     <div class="modal">
       <h3>Token Hugging Face</h3>
-      <p class="modal-desc">Serve per scaricare llama.cpp già compilato per T4 e A100 dal tuo repository privato: l'avvio degli LLM su queste GPU passa da ~7 min a ~1 min. Basta un token di sola lettura (tipo "Read").</p>
+      <p class="modal-desc">Serve per scaricare i modelli protetti da licenza e quelli privati. Basta un token di sola lettura (tipo "Read").</p>
       <div class="field">
         <label for="hfInput">Token Hugging Face</label>
         <input type="password" id="hfInput" placeholder="hf_..." />
       </div>
       <div class="btn-row" style="margin-top:12px">
+        <button class="btn-chip" id="btnHfPage">Crea un token</button>
         <button class="btn-chip" id="btnCloseHf">Annulla</button>
         <button class="btn-primary" id="btnSaveHf">Salva</button>
       </div>
@@ -702,6 +704,10 @@
         <div style="display:flex;gap:6px">
           <input type="text" id="workspaceDirInput" placeholder="/home/..." />
           <button class="btn-mini" id="btnOpenWorkspace" title="Apri cartella Workspace">Apri</button>
+        </div>
+        <div class="acc-more" id="phoneFolderRow" hidden>
+          <button class="btn-chip" id="btnPickFolder">Scegli una cartella del telefono</button>
+          <button class="btn-chip" id="btnAppFolder">Usa quella dell'app</button>
         </div>
       </div>
       <div class="field">
@@ -939,7 +945,9 @@
   <script src="i18n.js"></script>
   <script src="drop.js"></script>
   <script src="pixel.js"></script>
+  <script src="access.js"></script>
   <script src="app.js"></script>
+  <script src="chat-branches.js"></script>
   <script src="chat-extra.js"></script>
   <script src="studio.js"></script>
   <script src="hub.js"></script>

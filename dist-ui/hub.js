@@ -560,6 +560,7 @@ const Hub = (() => {
             if (typeof scheduleSync === "function") scheduleSync(800);
             SoundFX.done();
             m.added = true;
+            if (m.gated) Access.checkRepo(r.model.repo || m.repo);
             notify(`${r.model.label.replace(/^.*· /, "")} aggiunto: lo trovi nel menu dei modelli della tab Server.`, "ok", 4500);
             refreshMine();
             renderResults();
@@ -895,6 +896,7 @@ const Hub = (() => {
       applyCatalogModels(r.models);
       if (typeof scheduleSync === "function") scheduleSync(800);
       SoundFX.done();
+      if (sheetMediaSpec?.gated || r.model?.gated) Access.checkRepo(r.model.repo || sheetRepo);
       notify(`${r.model.label.replace(/^.*· /, "")} aggiunto: lo trovi nel menu dei modelli della tab Server.`, "ok", 4500);
       closeSheet();
       await refreshMine();

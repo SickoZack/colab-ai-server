@@ -258,6 +258,7 @@
     el("provFormTitle").textContent = p ? `Modifica ${p.name}` : "Nuovo provider";
     el("provName").focus();
   }
+  window.openProviders = () => openSheet();
   function openSheet() {
     renderSheet();
     el("provPresets").innerHTML = PRESETS.map((p, i) => `<button class="btn-chip" data-preset="${i}"><b>${esc(p.name)}</b><small>${esc(p.note)}</small></button>`).join("");

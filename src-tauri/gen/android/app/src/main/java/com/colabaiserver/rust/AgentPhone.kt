@@ -1,0 +1,218 @@
+package com.colabaiserver.rust
+
+import android.Manifest
+import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/** "The agent needs a yes" as a notification with the two answers, when the app is not in front. */
+object PermissionNotice {
+  private const val CHANNEL = "daemon_permission"
+  private const val ID = 4720
+
+  fun show(ctx: Context, askId: String, label: String) {
+    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    if (Build.VERSION.SDK_INT >= 26) {
+      nm.createNotificationChannel(NotificationChannel(CHANNEL, "Permessi dell'agente", NotificationManager.IMPORTANCE_HIGH))
+    }
+    fun answer(allow: Boolean): PendingIntent = PendingIntent.getBroadcast(
+      ctx, if (allow) 1 else 2,
+      Intent(ctx, PermissionReceiver::class.java).putExtra("id", askId).putExtra("allow", allow),
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    // on the lock screen the phone must be unlocked first (Android 12+)
+    fun action(title: String, allow: Boolean) = NotificationCompat.Action.Builder(0, title, answer(allow)).setAuthenticationRequired(true).build()
+    val open = PendingIntent.getActivity(
+      ctx, 3, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    val b = NotificationCompat.Builder(ctx, CHANNEL)
+      .setSmallIcon(R.drawable.ic_stat_daemon)
+      .setContentTitle("Daemon aspetta un permesso")
+      .setContentText(label)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(label))
+      .setContentIntent(open)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_REMINDER)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(
+        NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle("Daemon aspetta un permesso").build(),
+      )
+    // before Android 12 the buttons would work without unlocking: there the notification only opens the app
+    if (Build.VERSION.SDK_INT >= 31) b.addAction(action("Consenti", true)).addAction(action("Rifiuta", false))
+    nm.notify(ID, b.build())
+  }
+
+  fun clear(ctx: Context) {
+    (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ID)
+  }
+}
+
+class PermissionReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    PermissionNotice.clear(context)
+    val id = intent.getStringExtra("id") ?: return
+    Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},${intent.getBooleanExtra("allow", false)})")
+  }
+}
+
+/** The app's page, for what happens outside it (a notification, a shared file, a chosen folder). */
+object Page {
+  @Volatile var web: java.lang.ref.WeakReference<android.webkit.WebView>? = null
+  fun run(js: String) {
+    val w = web?.get() ?: return
+    w.post { w.evaluateJavascript(js, null) }
+  }
+}
+
+/** The phone folder where the agent works. Rust uses normal paths, so Android's "all files" access is needed. */
+object PhoneFolder {
+  const val PICK = 4731
+  const val ACCESS = 4732
+
+  fun chosen(ctx: Context): File? =
+    ctx.getSharedPreferences("daemon", Context.MODE_PRIVATE).getString("folder", null)?.let { File(it) }
+
+  fun hasAccess(ctx: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+    else ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+  /** Opens the system page (or dialog) where the user gives the access. */
+  @Suppress("DEPRECATION")
+  fun askAccess(a: Activity) {
+    if (Build.VERSION.SDK_INT >= 30) {
+      try {
+        a.startActivityForResult(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${a.packageName}")), ACCESS)
+      } catch (_: Exception) {
+        a.startActivityForResult(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), ACCESS)
+      }
+    } else {
+      ActivityCompat.requestPermissions(a, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), ACCESS)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  fun pick(a: Activity) {
+    try {
+      a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK)
+    } catch (e: Exception) {
+      done("", "Il telefono non ha un selettore di cartelle.")
+    }
+  }
+
+  fun picked(a: Activity, uri: Uri?) {
+    if (uri == null) { done("", ""); return }
+    val f = toFile(uri)
+    if (f == null || !f.isDirectory || !f.canWrite()) {
+      done("", "Questa cartella non si può usare: scegline una nella memoria del telefono o della scheda SD.")
+      return
+    }
+    a.getSharedPreferences("daemon", Context.MODE_PRIVATE).edit().putString("folder", f.canonicalPath).apply()
+    done(f.canonicalPath, "")
+  }
+
+  fun done(path: String, error: String) =
+    Page.run("window.onFolderPicked&&window.onFolderPicked(${JSONObject.quote(path)},${JSONObject.quote(error)})")
+
+  @Suppress("DEPRECATION")
+  private fun toFile(uri: Uri): File? {
+    val id = try { DocumentsContract.getTreeDocumentId(uri) } catch (_: Exception) { return null }
+    val internal = Environment.getExternalStorageDirectory()
+    return when (uri.authority) {
+      "com.android.externalstorage.documents" -> {
+        val (vol, rel) = id.split(":", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
+        when (vol) {
+          "primary" -> File(internal, rel)
+          "home" -> File(File(internal, "Documents"), rel)
+          else -> File("/storage/$vol", rel)
+        }
+      }
+      "com.android.providers.downloads.documents" ->
+        if (id.startsWith("raw:")) File(id.removePrefix("raw:")) else if (id == "downloads") File(internal, "Download") else null
+      else -> null
+    }
+  }
+}
+
+/** "Share with Daemon": files are copied inside the app, the page takes them as attachments. */
+object ShareInbox {
+  private val texts = mutableListOf<String>()
+  private val files = mutableListOf<String>()
+  private const val MAX = 60L * 1024 * 1024
+
+  fun receive(a: Activity, i: Intent?) {
+    if (i == null || (i.action != Intent.ACTION_SEND && i.action != Intent.ACTION_SEND_MULTIPLE)) return
+    if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return // reopened from the recent apps
+    val uris = mutableListOf<Uri>()
+    @Suppress("DEPRECATION")
+    if (i.action == Intent.ACTION_SEND) (i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let { uris.add(it) }
+    else i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
+    val text = listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()).distinct().joinToString("\n").trim()
+    val ctx = a.applicationContext
+    Thread {
+      val dir = File(ctx.cacheDir, "shared-in/${System.currentTimeMillis()}")
+      val got = uris.take(20).mapNotNull { copy(ctx, it, dir) }
+      synchronized(this) {
+        if (text.isNotEmpty()) texts.add(text)
+        files.addAll(got)
+      }
+      Page.run("window.onSharedToDaemon&&window.onSharedToDaemon(${uris.size - got.size})")
+    }.start()
+  }
+
+  private fun copy(ctx: Context, u: Uri, dir: File): String? = try {
+    // only what the other app really shares: a file:// link could point inside this very app
+    if (u.scheme != "content" || u.authority == "${ctx.packageName}.fileprovider") null else {
+      var name = "file"
+      ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { name = it } }
+      name = name.replace(Regex("[/\\\\:\\x00-\\x1f]"), "_").trim('.', ' ').take(120).ifEmpty { "file" }
+      if (!name.contains('.')) {
+        android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(ctx.contentResolver.getType(u))?.let { name += ".$it" }
+      }
+      dir.mkdirs()
+      var f = File(dir, name)
+      var n = 1
+      while (f.exists()) f = File(dir, "${n++}-$name")
+      var total = 0L
+      ctx.contentResolver.openInputStream(u)?.use { input ->
+        f.outputStream().use { out ->
+          val buf = ByteArray(64 * 1024)
+          while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            total += r
+            if (total > MAX) throw IllegalStateException("too big")
+            out.write(buf, 0, r)
+          }
+        }
+      } ?: throw IllegalStateException("no stream")
+      f.absolutePath
+    }
+  } catch (_: Exception) { null }
+
+  /** {"text": "...", "files": ["/path", ...]}, once. Copies older than two days are removed. */
+  fun take(ctx: Context): String = synchronized(this) {
+    val old = System.currentTimeMillis() - 2 * 24 * 3600 * 1000L
+    File(ctx.cacheDir, "shared-in").listFiles()?.filter { (it.name.toLongOrNull() ?: 0L) < old }?.forEach { it.deleteRecursively() }
+    val j = JSONObject().put("text", texts.joinToString("\n\n")).put("files", JSONArray(files))
+    texts.clear(); files.clear()
+    j.toString()
+  }
+}

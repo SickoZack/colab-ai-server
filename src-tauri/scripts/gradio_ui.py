@@ -1490,7 +1490,7 @@ def _run_diffusers_generation(prompt_used, neg_used, w, h, seed, cfg, steps, fra
             final = os.path.join(OUT_DIR, f"{int(time.time())}_diffusers.mp4")
             export_to_video(res.frames[0], final, fps=fps)
             pth = _remember_output(final)
-            _HIST_META[pth] = {"prompt": prompt_used, "neg": neg_used, "seed": seed, "img": ref_img, "width": w, "height": h, "ts": int(time.time()), "cfg": float(cfg), "steps": int(steps), "family": _FAM_ID, "opts": dict(opts or {})}
+            _HIST_META[pth] = {"prompt": prompt_used, "neg": neg_used, "seed": seed, "img": ref_img, "width": w, "height": h, "ts": int(time.time()), "cfg": float(cfg), "steps": int(steps), "family": _FAM_ID, "opts": dict(opts or {}), "took": round(time.time() - t0)}
             all_paths.append(pth)
         elif hasattr(res, "images") and res.images:
             for bi, im in enumerate(res.images):
@@ -1862,7 +1862,7 @@ def _run_generation_core(
     last_emit = 0.0
     shown_pct = 0.0
     last_hist = time.time()
-    max_wait = 1800
+    max_wait = 5400 if _IS_VIDEO else 1800  # a 1080p video on a small GPU is slow, not stuck
     half_out = False
 
     def total_pct(now: float) -> float:
@@ -2055,6 +2055,7 @@ def _run_generation_core(
                                 "img": start_lib, "width": w // 2 if half_out else w, "height": h // 2 if half_out else h,
                                 "ts": int(time.time()),
                                 "cfg": float(cfg), "steps": int(steps), "family": (_FAM_ID if fam == "checkpoint" else fam), "opts": dict(opts or {}),
+                                "took": round(time.time() - t0),
                                 "batch_seed": seed, "batch_index": bi,
                             }
                             all_paths.append(pth)
@@ -2650,34 +2651,58 @@ def _api_info(x_api_key: str = Header(default="")):
 # Video models in the native screen: what each family accepts (modes, sizes, length, speed presets)
 
 
-# Video formats offered to the app: the usual aspect ratios at 360p / 480p / 720p, as far as the GPU allows.
+# Video formats offered to the app: the usual aspect ratios, up to what the model AND the GPU can do.
 # Sides snap to 32 for LTX (it needs it) and to 16 for the others; the frame count is normalised per family later.
+_VIDEO_TIER_NAMES = ("360p", "480p", "540p", "720p", "1080p")
 _VIDEO_TABLE = (
-    ("16:9", ((640, 360), (832, 480), (1280, 720))),
-    ("9:16", ((360, 640), (480, 832), (720, 1280))),
-    ("1:1", ((480, 480), (640, 640), (960, 960))),
-    ("4:3", ((512, 384), (640, 480), (960, 720))),
-    ("3:4", ((384, 512), (480, 640), (720, 960))),
-    ("21:9", ((832, 352), (1120, 480), (1680, 720))),
+    ("16:9", ((640, 360), (832, 480), (960, 544), (1280, 720), (1920, 1088))),
+    ("9:16", ((360, 640), (480, 832), (544, 960), (720, 1280), (1088, 1920))),
+    ("1:1", ((480, 480), (640, 640), (720, 720), (960, 960), (1440, 1440))),
+    ("4:3", ((512, 384), (640, 480), (832, 624), (960, 720), (1440, 1088))),
+    ("3:4", ((384, 512), (480, 640), (624, 832), (720, 960), (1088, 1440))),
+    ("21:9", ((832, 352), (1120, 480), (1280, 544), (1680, 720), (2560, 1088))),
 )
-_VIDEO_TIER_NAMES = ("360p", "480p", "720p")
 
 
 def _video_step() -> int:
     return 32 if _ARCH in ("ltxv", "ltx2", "wan22_5b") else 16
 
 
-def _video_sizes() -> list[tuple[str, int, int]]:
-    big = _VRAM >= 38000
-    long_max, area_max = (1280, 1280 * 720) if big else (832, 640 * 640)
+def _video_limits() -> tuple[tuple[str, ...], int, int]:
+    """(tiers, largest area, area above which this GPU gets slow).
+
+    What costs memory is how much the model compresses the picture, not the pixels alone: LTX and Wan 2.2 5B
+    pack 32x32 pixels in one token, Wan 14B and the others 16x16 (four times as many tokens at the same size)."""
+    t4, big = _VRAM < 20000, _VRAM >= 38000
+    p720, p1080 = 1280 * 736, 1920 * 1088
+    if _ARCH == "ltx2":  # made for 540p, 720p, 1080p (Lightricks' own examples)
+        return (("360p", "480p", "540p", "720p"), p720, 960 * 544) if t4 else (("480p", "540p", "720p", "1080p"), p1080, p1080 if big else p720)
+    if _ARCH == "ltxv":
+        return ("360p", "480p", "540p", "720p"), p720, 960 * 544 if t4 else p720
+    if _ARCH == "wan22_5b":  # a 720p model
+        return ("360p", "480p", "720p"), p720, 832 * 480 if t4 else p720
+    if big:
+        return ("360p", "480p", "720p"), 1280 * 720, 1280 * 720
+    if not t4 and _ARCH in ("wan_t2v", "wan_i2v", "hunyuan_video15"):  # fits with the offload, slowly
+        return ("360p", "480p", "720p"), 1280 * 720, 640 * 640
+    return ("360p", "480p"), 640 * 640, 640 * 640
+
+
+def _video_formats() -> list[dict]:
+    tiers, area_max, slow_over = _video_limits()
     st = _video_step()
     out = []
-    for ti, tier in enumerate(_VIDEO_TIER_NAMES):
+    for tier in tiers:
+        ti = _VIDEO_TIER_NAMES.index(tier)
         for name, sizes in _VIDEO_TABLE:
             w, h = (max(st, int(round(v / st)) * st) for v in sizes[ti])
-            if max(w, h) <= long_max and w * h <= area_max:
-                out.append((f"{name} · {tier}", w, h))
+            if w * h <= area_max:
+                out.append({"label": f"{name} · {tier}", "w": w, "h": h, "slow": w * h > slow_over})
     return out
+
+
+def _video_sizes() -> list[tuple[str, int, int]]:
+    return [(z["label"], z["w"], z["h"]) for z in _video_formats()]
 
 
 def _video_allowed() -> set[tuple[int, int]]:
@@ -2692,7 +2717,7 @@ def _video_allowed() -> set[tuple[int, int]]:
 
 def _video_caps() -> dict:
     t4 = _VRAM < 20000
-    sizes = [{"label": k, "w": w, "h": h} for k, w, h in _video_sizes()]
+    sizes = _video_formats()
     c: dict = {"negative": True, "negative_default": "static, blurry, worst quality, low quality, artifacts, deformed, distorted face",
                "batch": 1, "custom_size": False, "sampler": False, "scheduler": False,
                "shift": None, "hires": None, "denoise": None, "steps": None, "cfg": None, "lora": False}
@@ -2708,19 +2733,22 @@ def _video_caps() -> dict:
         d_sched = str(u.get("defaultScheduler") or d.get("scheduler") or "simple")
         d_shift = u.get("defaultShift", d.get("shift"))
         modes = _custom_video_modes()
+        # the distilled LTX-2 always runs its own 8 steps without CFG: no controls that would do nothing
+        fixed = _ARCH == "ltx2" and (bool(d.get("distilled")) or d_steps <= 10 or d_cfg <= 1.0)
+        size = {"ltx2": [960, 544], "ltxv": [960, 544], "wan22_5b": [1280, 704]}.get(_ARCH, [832, 480])
         c.update({
             "modes": modes,
             "seconds": [1, 6 if t4 else 10, d_sec],
-            "steps": [4, 50, d_steps],
-            "cfg": [1.0, 12.0, d_cfg],
+            "steps": None if fixed else [4, 50, d_steps],
+            "cfg": None if fixed else [1.0, 12.0, d_cfg],
             "fps": fps,
             "sampler": not is_diff,
-            "scheduler": not is_diff,
+            "scheduler": not is_diff and _ARCH != "ltx2",
             "sampler_default": d_sampler,
             "scheduler_default": d_sched,
             "shift": [0.5, 12.0, float(d_shift)] if (d_shift is not None and not is_diff) else None,
             "lora": not is_diff,
-            "default_size": [640, 352] if t4 else [832, 480],
+            "default_size": [640, 352] if t4 else size,
             "negative_default": d.get("negativeDefault") or "static, blurry, low quality, artifacts, deformed",
             "defaults_sig": f"{d_steps}|{d_cfg}|{d_sampler}|{d_sched}|{d_shift}|{fps}",
         })
@@ -2758,8 +2786,8 @@ def _api_generate_video(body: dict, prompt: str):
         d = dict(CFG.get("defaults") or {})
         u = dict(CFG.get("user_defaults") or {})
         fps = int(u.get("defaultFps") or d.get("fps") or vc.get("fps") or 16)
-        steps = int(_num(body, "steps", 4, 50, vc["steps"][2]))
-        cfg = _num(body, "cfg", 1.0, 12.0, vc["cfg"][2])
+        steps = int(_num(body, "steps", 4, 50, vc["steps"][2] if vc["steps"] else 8))
+        cfg = _num(body, "cfg", 1.0, 12.0, vc["cfg"][2]) if vc["cfg"] else 1.0
         frames = max(9, secs * fps + 1)
         opts.update({
             "steps": steps,

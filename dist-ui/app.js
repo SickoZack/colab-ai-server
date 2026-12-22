@@ -1007,7 +1007,7 @@ async function compactChat(auto = false) {
       .map((m) => {
         const who = m.role === "user" ? "Utente" : "Assistente";
         const files = (m.files || []).map((f) => f.name || f.path).filter(Boolean);
-        return `[${who}]${files.length ? ` (allegati: ${files.join(", ")})` : ""}\n${m.content || ""}`;
+        return `[${who}]${files.length ? ` (allegati: ${files.join(", ")})` : ""}\n${m.role === "assistant" && condensedSteps(m) ? `(passi fatti)\n${condensedSteps(m)}\n` : ""}${m.content || ""}`;
       })
       .join("\n\n");
 
@@ -1164,6 +1164,8 @@ window.addEventListener("resize", () => placeToastHost());
 function notify(message, level = "error", ms = null) {
   const icon = { error: "⚠", warn: "⚠", info: "ℹ", ok: "✓" }[level] || "ℹ";
   appendLogLine(`${icon} ${message}`);
+  // a sign-in is needed: a window that offers to do it, instead of a notice that goes away
+  if ((level === "error" || level === "warn") && Access.fromMessage(message, /^Avvio non riuscito/.test(message) ? () => $("btnStart").click() : null)) return;
   let host = $("toastHost");
   if (!host) {
     host = document.createElement("div");
@@ -1605,6 +1607,26 @@ function resizeImageToDataUrl(file, maxDim = 1280) {
   });
 }
 
+async function setWorkspace(path) {
+  try {
+    activeWorkspaceDir = await invoke("set_workspace_dir", { path });
+    if ($("workspaceDirInput")) $("workspaceDirInput").value = activeWorkspaceDir;
+    notify("Cartella di lavoro dell'agente cambiata.", "ok", 3000);
+  } catch (e) { notify(`Cartella di lavoro non valida: ${errText(e)}`); }
+}
+// Android "Share with Daemon": the text goes in the message box, the files among the attachments
+async function takeShared() {
+  let s = null;
+  try { s = JSON.parse(window.AndroidFileBridge.takeShared()); } catch (_) {}
+  if (!s || (!s.text && !s.files?.length)) return;
+  switchToTab("chat");
+  if (s.text) {
+    const input = $("chatInput");
+    input.value = [input.value.trim(), s.text].filter(Boolean).join("\n");
+    input.dispatchEvent(new Event("input"));
+  }
+  if (s.files?.length) await handleNativeDroppedPaths(s.files);
+}
 async function handleNativeDroppedPaths(paths) {
   if (!Array.isArray(paths) || paths.length === 0) return;
   // A file dropped on the image/video tab belongs to that page's own "start image" field, never to the chat
@@ -2458,7 +2480,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
         det.className = "think-block" + (live ? " live" : "");
         keepOpen(det, "t:" + i, !!msg.openThinks[i]);
         const first = (item.text || "").trim().split("\n").find((x) => x.trim()) || "";
-        det.innerHTML = `<summary><span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span><span class="think-preview">${escapeHtml(first.slice(0, 110))}</span><span class="activity-chev">›</span></summary>`;
+        det.innerHTML = `<summary><span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span><span class="think-preview">${escapeHtml(first.slice(0, 110))}</span>${live ? `<button type="button" class="answer-now" data-action="answer-now"${msg.answerAsked ? " disabled" : ""}>${msg.answerAsked ? "Un attimo…" : "Rispondi subito"}</button>` : ""}<span class="activity-chev">›</span></summary>`;
         const body = document.createElement("div");
         body.className = "thinking-body";
         body.textContent = item.text;
@@ -2960,14 +2982,9 @@ function renderChat(preserveScroll = false) {
       const textNode = document.createElement("div");
       textNode.textContent = msg.content || "";
       el.appendChild(textNode);
-      if (!snap?.isChatStreaming) {
-        const ed = document.createElement("button");
-        ed.className = "msg-edit-btn";
-        ed.title = "Modifica e riparti da qui";
-        ed.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
-        ed.addEventListener("click", () => startEditMessage(idx, el));
-        el.appendChild(ed);
-      }
+      container.appendChild(el);
+      if (!snap?.isChatStreaming) container.appendChild(userTools(msg, idx, el));
+      return;
     }
 
     container.appendChild(el);
@@ -3087,40 +3104,12 @@ async function persistChats() {
     currentChatId = `chat-${Date.now()}`;
     if (typeof pendingGoal !== "undefined" && pendingGoal) { localStorage.setItem(`goal:${currentChatId}`, pendingGoal); pendingGoal = ""; }
   }
-  const firstUser = chatHistory.find((m) => m.role === "user");
+  const firstUser = chatHistory.find((m) => m.role === "user") || rewound?.list[rewound.cur]?.[0];
   const title = (firstUser?.content || "Nuova chat").trim().slice(0, 48);
-  // Strip heavy base64 images when saving history JSON so disk store stays light & fast
-  const slimMsgs = chatHistory.map((m) => ({
-    id: m.id,
-    role: m.role,
-    content: m.content,
-    reasoning: m.reasoning || "",
-    toolSteps: m.toolSteps || [],
-    timeline: m.timeline || [],
-    sources: m.sources || [],
-    createdFiles: m.createdFiles || [],
-    tps: m.tps ?? null,
-    totalTokens: m.totalTokens ?? null,
-    workMs: m.workMs ?? null,
-    cacheTokens: m.cacheTokens ?? undefined,
-    promptTokens: m.promptTokens ?? undefined,
-    beforeTokens: m.beforeTokens ?? undefined,
-    afterTokens: m.afterTokens ?? undefined,
-    auto: m.auto || undefined,
-    statusNote: m.statusNote || "",
-    versions: Array.isArray(m.versions) && m.versions.length > 1 ? m.versions.slice(-8) : undefined,
-    versionIdx: typeof m.versionIdx === "number" ? m.versionIdx : undefined,
-    images: [],
-    // Keep attached document text (not base64 images) so follow-up questions still see it
-    files: (m.files || []).map((f) => ({
-      name: f.name,
-      localPath: f.localPath || "",
-      textContent: (f.textContent || "").slice(0, 60000),
-    })),
-    isStreaming: false,
-  }));
+  const slimMsgs = chatHistory.map((m) => slimMessage(m));
   const existingIdx = savedChats.findIndex((c) => c.id === currentChatId);
   const entry = { id: currentChatId, title, updatedAt: Date.now(), messages: slimMsgs };
+  if (rewound) entry.rewound = { at: rewound.at, cur: rewound.cur, list: rewound.list.map((t) => (t ? t.map((m) => slimMessage(m, 1)) : null)) };
   if (existingIdx >= 0) {
     savedChats[existingIdx] = entry;
   } else {
@@ -3183,6 +3172,7 @@ function renderChatDrawer() {
       closeChatDrawer();
       renderChatDrawer();
       renderChat();
+      setRewound(chat.rewound || null);
       updateContextMeter("");
     });
     const del = document.createElement("button");
@@ -3195,6 +3185,7 @@ function renderChatDrawer() {
       if (currentChatId === chat.id) {
         currentChatId = null;
         chatHistory = [];
+        setRewound(null);
         renderChat();
       }
       renderChatDrawer();
@@ -3221,6 +3212,7 @@ function startNewChat() {
   cancelPendingStreamFrame();
   currentChatId = null;
   chatHistory = [];
+  setRewound(null);
   lastRealContextTokens = 0;
   pendingAttachments = [];
   renderAttachments();
@@ -3236,6 +3228,9 @@ async function triggerAssistantTurn() {
       m.role === "compacted"
         ? `[Contesto precedente compattato della conversazione]\n${m.content || ""}`
         : buildWireContent(m),
+    id: m.id,
+    sent: m.role === "user" ? sentAt(m) : undefined,
+    steps: m.role === "assistant" ? condensedSteps(m) : undefined,
   }));
   const assistantId = `a-${Date.now()}`;
   const inheritedVersions = pendingPrevVersions ? [...pendingPrevVersions] : null;
@@ -3334,7 +3329,7 @@ async function sendChat() {
   renderAttachments();
 
   const fileNote = files.length > 0 ? `Allegati: ${files.map((f) => f.name).join(", ")}` : "";
-  chatHistory.push({
+  chatHistory.push(adoptRewound({
     id: `u-${Date.now()}`,
     role: "user",
     content: text || (images.length > 0 ? "Analizza questa immagine." : ""),
@@ -3343,7 +3338,7 @@ async function sendChat() {
     statusNote: fileNote,
     reasoning: "",
     isStreaming: false,
-  });
+  }));
 
   // an API picture model is the chat model: the message is the prompt, the answer is the picture
   if (window.apiTarget?.isImage) { await imageTurn(text); return; }
@@ -3413,6 +3408,7 @@ async function init() {
     }
     appendLogLine(line); // the log keeps it too
   });
+  await listen("access-request", (ev) => Access.ask(ev.payload));
   await listen("state-update", (ev) => renderSnapshot(ev.payload));
   await listen("confirm-close", () => {
     $("modalCloseConfirm").style.display = "flex";
@@ -3445,6 +3441,8 @@ async function init() {
       if (qi >= 0) steerQueue.splice(qi, 1);
       renderSteerQueue();
     } else if (d.toolStep) {
+      if (d.toolStep.kind === "approval") permissionWaiting(d.toolStep);
+      if (d.toolStep.kind === "shell") { clearTimeout(jobsTimer); jobsTimer = setTimeout(refreshJobs, 1500); }
       if (!tl.some((x) => x.t === "step" && x.id === d.toolStep.id)) {
         // text written before the tools ran is a progress note: it stays visible, in order
         if ((msg.content || "").trim()) tl.push({ t: "note", text: msg.content });
@@ -3501,12 +3499,13 @@ async function init() {
         msg.versions[vi] = snapshotAssistantVersion(msg);
         msg.versionIdx = vi;
       }
-      if (d.error) SoundFX.error();
+      if (d.error) { SoundFX.error(); Access.fromMessage(d.error); }
       else SoundFX.done();
       persistChats();
       patchStreamingMessage(d.messageId);
       updateContextMeter();
       refreshUndoBtn();
+      refreshJobs();
       if (steerQueue.length) flushSteerQueue();
       else setTimeout(() => { if (!snap?.isChatStreaming) maybeAutoCompact(); }, 1200);
     } else {
@@ -3742,11 +3741,14 @@ async function init() {
     $("hfInput").value = "";
     $("modalHf").style.display = "flex";
   });
-  $("btnCloseHf").addEventListener("click", () => { $("modalHf").style.display = "none"; });
+  const closeHf = () => { $("modalHf").style.display = "none"; window.dispatchEvent(new Event("hf-modal-closed")); };
+  $("btnCloseHf").addEventListener("click", closeHf);
+  $("btnHfPage").addEventListener("click", () => openExternal("https://huggingface.co/settings/tokens"));
+  $("btnCivitaiPage").addEventListener("click", () => openExternal("https://civitai.com/user/account"));
   $("btnSaveHf").addEventListener("click", async () => {
     try { await invoke("set_hf_token", { token: $("hfInput").value }); }
     catch (e) { notify(`Token Hugging Face non salvato: ${errText(e)}`); return; }
-    $("modalHf").style.display = "none";
+    closeHf();
   });
   $("btnSearchKey").addEventListener("click", async () => {
     $("searchKeyInput").value = "";
@@ -3889,6 +3891,19 @@ async function init() {
     } catch (_) {}
     $("modalChatSettings").style.display = "flex";
   });
+  if (typeof window.AndroidFileBridge?.pickFolder === "function") {
+    $("phoneFolderRow").hidden = false;
+    $("btnOpenWorkspace").hidden = true;
+    $("btnPickFolder").addEventListener("click", async () => {
+      if (!window.AndroidFileBridge.hasFolderAccess() &&
+        !(await askConfirm("Per lavorare in una cartella del telefono, Android vuole l'\u201cAccesso a tutti i file\u201d: si apre la sua pagina, attivalo per Daemon e torna qui. Fuori dalla cartella scelta l'agente ti chiede sempre il permesso, anche solo per leggere.", "Continua", false))) return;
+      window.AndroidFileBridge.pickFolder();
+    });
+    $("btnAppFolder").addEventListener("click", () => setWorkspace(""));
+    window.onFolderPicked = (path, error) => { if (path) setWorkspace(path); else if (error) notify(error, "warn"); };
+    window.onSharedToDaemon = (lost) => { takeShared(); if (lost > 0) notify(lost === 1 ? "1 file condiviso non si può leggere (massimo 60 MB)." : `${lost} file condivisi non si possono leggere (massimo 60 MB).`, "warn"); };
+    takeShared();
+  }
   $("btnOpenWorkspace")?.addEventListener("click", async () => {
     const p = $("workspaceDirInput")?.value.trim() || activeWorkspaceDir;
     if (p) {

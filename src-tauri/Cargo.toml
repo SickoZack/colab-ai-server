@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.81"
+version = "1.0.82"
 description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"
@@ -48,10 +48,13 @@ gdk = "0.19"
 gdk-sys = "0.19"
 cairo-rs = { version = "0.22", features = ["png"] }
 
+# commands of the agent: own session, so Stop closes everything they started
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # the agent's browser on WebView2 (same versions Tauri already uses)
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 dirs = "7"
 tauri-winrt-notification = "0.7"
 lopdf = { version = "0.38", default-features = false }

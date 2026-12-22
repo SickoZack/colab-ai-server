@@ -323,7 +323,7 @@ const Studio = (() => {
   function vidSizes() {
     return (info.sizes || []).map((z) => {
       const m = String(z.label || "").match(/^(\d+:\d+)\s*·\s*(\S+)/);
-      return { aspect: m ? m[1] : ratioName(z.w, z.h), tier: m ? m[2] : `${Math.min(z.w, z.h)}p`, w: z.w, h: z.h };
+      return { aspect: m ? m[1] : ratioName(z.w, z.h), tier: m ? m[2] : `${Math.min(z.w, z.h)}p`, w: z.w, h: z.h, slow: !!z.slow };
     });
   }
   function buildSizes() {
@@ -339,13 +339,23 @@ const Studio = (() => {
       bt.className = "st-aspect";
       bt.dataset.aspect = an;
       bt.setAttribute("role", "radio");
-      bt.innerHTML = `<i style="width:${iw}px;height:${ih}px"></i><span>${an}</span>`;
+      bt.innerHTML = `<span class="st-asp-box"><i style="width:${iw}px;height:${ih}px"></i></span><span>${an}</span>`;
       bt.addEventListener("click", () => pickSize(an, null));
       box.appendChild(bt);
     }
     el("stRatioCustom").hidden = (info.caps || {}).custom_size === false;
+    el("stSwap").hidden = vid(); // the upright formats are in the row above
+    // a video size of another GPU or model: the nearest one of this list
+    if (vid() && sizeTable.length && !sizeTable.some((z) => z.w === S.w && z.h === S.h)) {
+      const z = nearestSize(sizeTable.some((x) => x.aspect === ratioName(S.w, S.h)) ? ratioName(S.w, S.h) : "16:9", S.w * S.h);
+      if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; }
+    }
     // on the phone: rows of equal length (10 → 2 × 5, 6 → 1 × 6)
     box.style.setProperty("--cols", String(aspects.length <= 6 ? aspects.length : Math.ceil(aspects.length / 2)));
+  }
+  function nearestSize(aspect, px) {
+    const off = (z) => Math.abs(Math.log((z.w * z.h) / px));
+    return sizeTable.filter((z) => z.aspect === aspect).sort((a, b) => off(a) - off(b))[0];
   }
   function currentAspect() {
     const exact = sizeTable.find((z) => z.w === S.w && z.h === S.h);
@@ -359,7 +369,7 @@ const Studio = (() => {
     const list = sizeTable.filter((z) => z.aspect === aspect);
     if (!list.length) return;
     const want = tier || currentTier();
-    const z = list.find((x) => x.tier === want) || list.find((x) => x.tier === "Standard" || x.tier === "480p") || list[Math.min(1, list.length - 1)];
+    const z = list.find((x) => x.tier === want) || nearestSize(aspect, S.w * S.h);
     S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false;
     syncForm(); saveSettings(); SoundFX.click();
   }
@@ -391,9 +401,28 @@ const Studio = (() => {
     el("stSwap").disabled = S.w === S.h || (vid() && !flipped);
     const mp = (S.w * S.h) / 1e6;
     const native = info.native_px ? (S.w * S.h) / info.native_px : null;
-    const note = vid() ? "" : native == null ? "" : native > 1.6 ? " · sopra la risoluzione nativa: più lento, a volte doppioni" : native < 0.6 ? " · bozza veloce" : " · vicino alla risoluzione nativa";
+    if (vid()) {
+      const fps = info.caps?.fps || 24, sec = +S.seconds || 4;
+      const time = estimate();
+      el("stSizeInfo").textContent = `${S.w} × ${S.h} px · ${sec} s · ${sec * fps} fotogrammi${time ? ` · circa ${fmt(time)}` : ""}`;
+      if (exact?.slow) {
+        const b = document.createElement("span");
+        b.className = "st-slow"; b.textContent = "Lento su questa GPU: prova prima più piccolo o più corto.";
+        el("stSizeInfo").append(b);
+      }
+      return exact;
+    }
+    const note = native == null ? "" : native > 1.6 ? " · sopra la risoluzione nativa: più lento, a volte doppioni" : native < 0.6 ? " · bozza veloce" : " · vicino alla risoluzione nativa";
     el("stSizeInfo").textContent = `${S.w} × ${S.h} px · ${mp.toFixed(2).replace(".", ",")} MP${note}`;
     return exact;
+  }
+
+  // How long it will take, from the last video made with this model on this GPU (pixels × seconds × steps)
+  function estimate() {
+    const last = gallery.find((g) => g.took > 5 && g.model === info.name && g.gpu === info.gpu && isVidName(g.name) && g.width && g.opts?.seconds);
+    if (!last) return 0;
+    const work = (w, h, s, st) => w * h * s * (info.caps?.steps ? st || 1 : 1);
+    return last.took * work(S.w, S.h, +S.seconds || 4, S.steps) / work(last.width, last.height, last.opts.seconds, last.steps);
   }
 
   // ------------------------------------------------------------------ model guide
@@ -413,14 +442,14 @@ const Studio = (() => {
     flux2_dev: ["Flux.2 Dev", ["Scrivi frasi descrittive, anche lunghe."]],
     krea2: ["Krea 2", ["Scrivi frasi descrittive, anche lunghe."]],
     minimax_h3_image: ["MiniMax H3 Image", ["Nativo a circa 4 megapixel (2048×2048): bastano 6 step."]],
-    wan22_5b: ["Wan 2.2 5B", ["24 fotogrammi al secondo, da testo o da un'immagine di partenza.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
+    wan22_5b: ["Wan 2.2 5B", ["Nato per il 720p: a formati più piccoli perde qualità.", "24 fotogrammi al secondo, da testo o da un'immagine di partenza.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
     hunyuan_video15: ["HunyuanVideo 1.5", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
     lumina2: ["Lumina 2", ["Le versioni Turbo vogliono pochi step e CFG basso; le normali 20–30 step."]],
     diffusers_image: ["Diffusers", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
     wan_t2v: ["Wan Video (da testo)", ["16 fotogrammi al secondo; 480p è il formato più stabile.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
     wan_i2v: ["Wan Video (da immagine)", ["Parte dalla tua immagine: scegli un formato con le stesse proporzioni.", "Nel prompt descrivi solo il movimento, non di nuovo la scena."]],
     ltxv: ["LTX-Video", ["Veloce, 24 fps; prompt lunghi e dettagliati danno i risultati migliori.", "I lati sono multipli di 32."]],
-    ltx2: ["LTX-2 (video + audio)", ["Descrivi anche suoni, musica e parole: il video esce con l'audio."]],
+    ltx2: ["LTX-2 (video + audio)", ["Descrivi anche suoni, musica e parole: il video esce con l'audio.", "Prova l'idea a 540p, poi rifalla uguale a 720p o 1080p con lo stesso seed."]],
     minimax_h3: ["MiniMax H3 (video + audio)", ["24 fps con audio: puoi scrivere dialoghi e rumori nel prompt."]],
     hunyuan_video: ["HunyuanVideo", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
     diffusers_video: ["Diffusers (video)", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
@@ -467,7 +496,7 @@ const Studio = (() => {
   function resetRecommended() {
     const d = defaults();
     for (const k of ["steps", "cfg", "sampler", "scheduler", "shift", "denoise", "negative", "hires", "hires_denoise", "img_strength", "seconds", "preset"]) S[k] = d[k];
-    const z = sizeTable.find((x) => x.w === d.w && x.h === d.h) || sizeTable.find((x) => x.aspect === "1:1" && x.tier === "Standard") || sizeTable.find((x) => x.aspect === "16:9" && x.tier === "480p");
+    const z = sizeTable.find((x) => x.w === d.w && x.h === d.h) || sizeTable.find((x) => x.aspect === "1:1" && x.tier === "Standard") || nearestSize("16:9", d.w * d.h);
     if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; } else { S.w = d.w; S.h = d.h; }
     syncForm(); saveSettings(); SoundFX.done?.();
     if (typeof notify === "function") notify("Impostazioni consigliate ripristinate per questo modello.", "ok", 2200);
@@ -658,6 +687,7 @@ const Studio = (() => {
       // small preview kept in settings (the full image stays on the VM library)
       S.start = { name: r.name, preview: await shrinkDataUrl(previewUrl, 512) };
       S.mode = "i2i";
+      if (vid()) await matchAspect(S.start.preview);
       saveSettings();
       syncForm();
     } catch (e) {
@@ -665,6 +695,23 @@ const Studio = (() => {
     } finally {
       busy.remove();
     }
+  }
+
+  // the video takes the shape of its first picture: nothing gets cropped away
+  function matchAspect(src) {
+    return new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => {
+        const r = im.width / im.height;
+        const off = (an) => { const [a, b] = an.split(":").map(Number); return Math.abs(Math.log(r / (a / b))); };
+        const an = [...new Set(sizeTable.map((z) => z.aspect))].sort((a, b) => off(a) - off(b))[0];
+        const z = an && (sizeTable.find((x) => x.aspect === an && x.tier === currentTier()) || nearestSize(an, S.w * S.h));
+        if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; }
+        resolve();
+      };
+      im.onerror = () => resolve();
+      im.src = src;
+    });
   }
 
   function shrinkDataUrl(src, max) {

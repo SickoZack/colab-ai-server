@@ -80,9 +80,14 @@ pub async fn pick(cf_url: &str, ts_url: &str, is_llm: bool) -> String {
     cf_url.to_string()
 }
 
-/// The VM (without an auth key) asks the user to approve it: open the Tailscale page once per URL.
+/// The VM (without an auth key) asks the user to approve it: the app shows a window with the link, once per URL.
 /// Returns true the first time a URL is seen.
-pub fn open_login(app: &tauri::AppHandle, url: &str) -> bool {
+pub fn ask_login(app: &tauri::AppHandle, url: &str) -> bool {
+    use tauri::Emitter;
+    first_time(url) && app.emit("access-request", serde_json::json!({ "kind": "tailscale", "url": url.trim() })).is_ok()
+}
+
+fn first_time(url: &str) -> bool {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let url = url.trim();
     if !url.starts_with("https://login.tailscale.com/") {
@@ -95,9 +100,17 @@ pub fn open_login(app: &tauri::AppHandle, url: &str) -> bool {
         }
         seen.push(url.to_string());
     }
-    use tauri_plugin_opener::OpenerExt;
-    let _ = app.opener().open_url(url, None::<&str>);
     true
+}
+
+/// The user is connecting this very device: the page opens right away.
+fn open_login(app: &tauri::AppHandle, url: &str) -> bool {
+    use tauri_plugin_opener::OpenerExt;
+    let new = first_time(url);
+    if new {
+        let _ = app.opener().open_url(url.trim(), None::<&str>);
+    }
+    new
 }
 
 pub fn label(url: &str) -> &'static str {

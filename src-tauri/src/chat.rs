@@ -13,6 +13,22 @@ pub struct WireMessage {
     pub role: String,
     /// Plain string OR OpenAI multimodal array (`[{"type":"text",...}, {"type":"image_url",...}]`)
     pub content: Value,
+    /// Id of the message in the chat: finds what the agent did in that answer (steplog.rs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// When the user sent it, local time
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
+    /// Short list of what the agent did in that answer, for the devices that do not have the full log
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<String>,
+}
+
+impl WireMessage {
+    /// A request sent now.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: Value::String(text.into()), id: None, sent: Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()), steps: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,41 +79,42 @@ pub struct ChatDeltaEvent {
     pub error: Option<String>,
 }
 
+/// `reasoning_budget_tokens` is the name llama-server reads (`reasoning_budget` was ignored: no limit at all).
 pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
     match reasoning_effort {
         "off" | "none" => {
             body["reasoning_effort"] = Value::String("none".into());
-            body["reasoning_budget"] = json!(0);
+            body["reasoning_budget_tokens"] = json!(0);
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
         "low" => {
             body["reasoning_effort"] = Value::String("low".into());
-            body["reasoning_budget"] = json!(1024);
+            body["reasoning_budget_tokens"] = json!(1024);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
         "medium" => {
             body["reasoning_effort"] = Value::String("medium".into());
-            body["reasoning_budget"] = json!(3072);
+            body["reasoning_budget_tokens"] = json!(3072);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
         "minimal" => {
             body["reasoning_effort"] = Value::String("minimal".into());
-            body["reasoning_budget"] = json!(512);
+            body["reasoning_budget_tokens"] = json!(512);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
         "max" => {
             body["reasoning_effort"] = Value::String("max".into());
-            body["reasoning_budget"] = json!(-1);
+            body["reasoning_budget_tokens"] = json!(-1);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
         "xhigh" => {
             body["reasoning_effort"] = Value::String("xhigh".into());
-            body["reasoning_budget"] = json!(-1);
+            body["reasoning_budget_tokens"] = json!(-1);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
         _ => {
             body["reasoning_effort"] = Value::String("high".into());
-            body["reasoning_budget"] = json!(8192);
+            body["reasoning_budget_tokens"] = json!(8192);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
     }
@@ -136,6 +153,10 @@ pub fn split_tool_image(out: &str) -> (String, Option<String>) {
         None => (out.to_string(), None),
     }
 }
+/// Key of the arguments that were not valid JSON.
+const BAD_ARGS: &str = "_non_valido";
+/// Where the summary of the compacted conversation starts in the system prompt.
+const SUMMARY_MARK: &str = "\n\n[Riassunto automatico";
 const SHOT_TAG: &str = "[Foto della pagina del browser]";
 
 /// Only the newest browser screenshot stays in the conversation (each one costs ~1000+ tokens).
@@ -153,6 +174,12 @@ pub fn parse_ctx_size(props: &Value) -> u64 {
     props.pointer("/default_generation_settings/n_ctx").and_then(|v| v.as_u64())
         .or_else(|| props.get("n_ctx").and_then(|v| v.as_u64()))
         .unwrap_or(0)
+}
+
+/// The model in use reads pictures (known for the Colab server; API models: the list of the provider does not
+/// say it reliably, so they are not sent any).
+fn sees_pictures(base_url: &str, model_alias: &str) -> bool {
+    VISION.lock().unwrap().get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false)
 }
 
 pub async fn fetch_ctx_size(http: &Client, base_url: &str, model_alias: &str) -> u64 {
@@ -306,7 +333,8 @@ pub fn body_for(url: &str, body: &Value) -> Value {
 fn body_for_api(url: &str, body: &Value) -> Value {
     let mut b = body.clone();
     if let Some(o) = b.as_object_mut() {
-        o.remove("reasoning_budget");
+        o.remove("reasoning_budget_tokens");
+        o.remove("reasoning_control");
         o.remove("chat_template_kwargs");
         let eff = o.remove("reasoning_effort").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         let drop = o.remove("_no_reasoning").is_some();
@@ -1660,7 +1688,7 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Modifica chirurgicamente un file di testo/codice OPPURE un documento Microsoft Word (.docx) esistente sostituendo `find` con `replace`.",
+                "description": "Modifica chirurgicamente un file di testo/codice OPPURE un documento Microsoft Word (.docx) esistente sostituendo `find` con `replace`. `find` deve comparire una volta sola: se compare più volte non cambia nulla e te lo dice. Per più modifiche allo stesso file usa `edits` in una sola chiamata (o tutte o nessuna).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1675,9 +1703,18 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
                         "replace": {
                             "type": "string",
                             "description": "Nuovo testo sostitutivo"
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "true = sostituisce tutte le occorrenze di `find`"
+                        },
+                        "edits": {
+                            "type": "array",
+                            "description": "Più modifiche allo stesso file, applicate in ordine (al posto di find/replace)",
+                            "items": { "type": "object", "properties": { "find": { "type": "string" }, "replace": { "type": "string" } }, "required": ["find", "replace"] }
                         }
                     },
-                    "required": ["path", "find", "replace"]
+                    "required": ["path"]
                 }
             }
         }));
@@ -1708,9 +1745,9 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
             "function": {
                 "name": "run_shell",
                 "description": if cfg!(windows) {
-                    "Esegue un comando PowerShell nella cartella workspace su Windows (es. python, git, npm, Get-ChildItem, Select-String). Sintassi PowerShell 5.1, NON bash: usa `;` e non `&&`. Timeout 60s."
+                    "Esegue un comando PowerShell nella cartella workspace su Windows (es. python, git, npm, Get-ChildItem, Select-String). Sintassi PowerShell 5.1, NON bash: usa `;` e non `&&`. Vedi l'inizio e la fine dell'output. Se dura più di `timeout` secondi continua in background e lo segui con shell_job."
                 } else {
-                    "Esegue un comando bash nella cartella workspace su Linux (es. python3, git, libreoffice, ls, grep, test). Timeout 60s."
+                    "Esegue un comando bash nella cartella workspace su Linux (es. python3, git, libreoffice, ls, grep, test). Vedi l'inizio e la fine dell'output. Se dura più di `timeout` secondi continua in background e lo segui con shell_job. Nessuno può rispondere a domande o password: usa le opzioni non interattive."
                 },
                 "parameters": {
                     "type": "object",
@@ -1718,9 +1755,34 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
                         "command": {
                             "type": "string",
                             "description": if cfg!(windows) { "Comando PowerShell da eseguire" } else { "Comando bash da eseguire" }
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "description": "Secondi di attesa prima di passare in background (default 120, massimo 600)"
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "true per i programmi che restano accesi (es. un server di sviluppo): non aspetta la fine"
                         }
                     },
                     "required": ["command"]
+                }
+            }
+        }));
+        #[cfg(any(target_os = "linux", windows))]
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "shell_job",
+                "description": "Segue i comandi rimasti in background: `wait` aspetta che finisca, `status` legge l'output fin qui, `stop` lo ferma con tutto ciò che ha avviato, `list` li elenca.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["wait", "status", "stop", "list"] },
+                        "id": { "type": "integer", "description": "Numero del comando" },
+                        "seconds": { "type": "integer", "description": "Per `wait`: quanto aspettare al massimo (default 120, massimo 600)" }
+                    },
+                    "required": ["action"]
                 }
             }
         }));
@@ -1877,6 +1939,19 @@ struct TurnResult {
     /// The connection dropped after part of the answer was received (screen off, network change):
     /// the caller resumes the answer instead of presenting a truncated one as complete.
     interrupted: bool,
+    /// "Rispondi subito" on a server that cannot end the thinking by itself: ask again without it
+    answer_now: bool,
+    reasoning: String,
+}
+
+/// The completion being received, for "Rispondi subito".
+#[derive(Clone)]
+struct LiveTurn {
+    endpoint: String,
+    id: String,
+    thinking: bool,
+    /// When the server was told to end the thinking
+    asked: Option<std::time::Instant>,
 }
 
 pub type HostFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>;
@@ -1916,6 +1991,8 @@ pub struct LlmChatClient {
     opts: std::sync::RwLock<ChatOptions>,
     stopped: std::sync::atomic::AtomicBool,
     in_sub: std::sync::atomic::AtomicBool,
+    live: std::sync::Mutex<Option<LiveTurn>>,
+    answer_notify: tokio::sync::Notify,
 }
 
 impl LlmChatClient {
@@ -1945,6 +2022,8 @@ impl LlmChatClient {
             opts: std::sync::RwLock::new(ChatOptions::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             in_sub: std::sync::atomic::AtomicBool::new(false),
+            live: std::sync::Mutex::new(None),
+            answer_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -1964,6 +2043,8 @@ impl LlmChatClient {
             opts: std::sync::RwLock::new(ChatOptions::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             in_sub: std::sync::atomic::AtomicBool::new(false),
+            live: std::sync::Mutex::new(None),
+            answer_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -2137,7 +2218,7 @@ impl LlmChatClient {
                     }
                     let _ = etx.send((k, ev));
                 });
-                child.stream_chat_boxed(base_url, model_alias, vec![WireMessage { role: "user".into(), content: Value::String(task) }],
+                child.stream_chat_boxed(base_url, model_alias, vec![WireMessage::user(task)],
                     reasoning_effort, web, agent, ws, Some(prompt), temperature, msg, cb).await;
             }
         }).collect::<Vec<_>>();
@@ -2193,6 +2274,50 @@ impl LlmChatClient {
             opts: std::sync::RwLock::new(self.options()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             in_sub: std::sync::atomic::AtomicBool::new(true),
+            live: std::sync::Mutex::new(None),
+            answer_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// "Rispondi subito": ends the thinking and lets the answer start. llama-server does it on the running
+    /// request (what was thought stays, the KV cache too); elsewhere the request is made again without thinking.
+    pub async fn answer_now(&self) -> Result<(), String> {
+        let live = self.live.lock().unwrap().clone().filter(|l| l.thinking).ok_or("In questo momento il modello non sta ragionando.")?;
+        if !crate::providers::is_external(&live.endpoint) && !live.id.is_empty() {
+            let r = self
+                .http
+                .post(format!("{}/control", live.endpoint))
+                .header("Authorization", format!("Bearer {}", auth_for(&live.endpoint)))
+                .timeout(Duration::from_secs(8))
+                .json(&json!({ "id": live.id, "action": "reasoning_end" }))
+                .send()
+                .await;
+            let ok = match r {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.map(|j| j["success"] == true).unwrap_or(false),
+                _ => false,
+            };
+            if ok {
+                // if it keeps thinking anyway, the stream loop falls back to a new request
+                if let Some(l) = self.live.lock().unwrap().as_mut().filter(|l| l.id == live.id) {
+                    l.asked = Some(std::time::Instant::now());
+                }
+                return Ok(());
+            }
+        }
+        if self.live.lock().unwrap().as_ref().map(|l| l.thinking && l.id == live.id).unwrap_or(false) {
+            self.answer_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    fn stop_asked(&self, rx: &watch::Receiver<bool>) -> bool {
+        *rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends when Stop is pressed. Looks at the flag too: a sub-agent replaces the channel (see `run_subagent`).
+    async fn until_stopped(&self, rx: &watch::Receiver<bool>) {
+        while !self.stop_asked(rx) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
@@ -2537,7 +2662,7 @@ impl LlmChatClient {
         let dir = workspace.join(".daemon").join("contesto");
         let ctx = fetch_ctx_size(&self.http, base_url, model_alias).await as usize;
         // layer 1: old tool results to files (nothing is lost: the agent can read them back)
-        let freed = compact::clear_old_tool_results(messages, steps_start, tail, &dir, 1200);
+        let freed = compact::clear_old_tool_results(messages, 1, tail, &dir, 1200);
         let enough = if ctx > 0 { compact::approx_tokens(messages) < ctx * 55 / 100 } else { freed > 24_000 };
         if freed > 0 && enough {
             return Some(format!("Risultati vecchi salvati in file ({} caratteri liberati): continuo", freed));
@@ -2558,7 +2683,7 @@ impl LlmChatClient {
             Some(t.strip_prefix("[Messaggio aggiunto dall'utente mentre lavoravi]\n").unwrap_or(t).trim().to_string())
         }).filter(|t| !t.is_empty() && !t.starts_with('[')).collect();
         let sys = messages[0]["content"].as_str().unwrap_or("").to_string();
-        const MARK: &str = "\n\n[Riassunto automatico";
+        const MARK: &str = SUMMARY_MARK;
         let (sys_base, previous) = match sys.find(MARK) {
             Some(i) => {
                 let prev = sys[i..].splitn(2, "]\n").nth(1).unwrap_or("");
@@ -2803,7 +2928,7 @@ impl LlmChatClient {
     async fn run_turn_resilient<F>(
         &self,
         endpoint: &str,
-        body: Value,
+        mut body: Value,
         reasoning_effort: &str,
         allow_tools: bool,
         message_id: &str,
@@ -2844,6 +2969,10 @@ impl LlmChatClient {
             let r = self
                 .run_single_completion_turn(endpoint, body.clone(), reasoning_effort, allow_tools, message_id, rx, last_tps, "", on_event)
                 .await;
+            if r.answer_now {
+                body = without_thinking(body, &r.reasoning);
+                continue;
+            }
             let retryable = r.fatal_error.as_deref().map(is_network_error).unwrap_or(false);
             if r.cancelled || !retryable || attempt >= WAITS.len() {
                 break r;
@@ -2921,8 +3050,34 @@ impl LlmChatClient {
         res
     }
 
+    /// One request to the model, with its state kept for "Rispondi subito".
     #[allow(clippy::too_many_arguments)]
     async fn run_single_completion_turn<F>(
+        &self,
+        endpoint: &str,
+        mut body: Value,
+        reasoning_effort: &str,
+        allow_tools: bool,
+        message_id: &str,
+        rx: &mut watch::Receiver<bool>,
+        last_tps: Option<f64>,
+        content_prefix: &str,
+        on_event: &mut F,
+    ) -> TurnResult
+    where
+        F: FnMut(ChatDeltaEvent) + Send,
+    {
+        use futures_util::FutureExt;
+        body["reasoning_control"] = json!(true); // llama-server: the thinking can be ended while it runs
+        let _ = self.answer_notify.notified().now_or_never(); // a click that came too late for the last request
+        *self.live.lock().unwrap() = Some(LiveTurn { endpoint: endpoint.to_string(), id: String::new(), thinking: false, asked: None });
+        let r = self.receive_completion(endpoint, body, reasoning_effort, allow_tools, message_id, rx, last_tps, content_prefix, on_event).await;
+        *self.live.lock().unwrap() = None;
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn receive_completion<F>(
         &self,
         endpoint: &str,
         mut body: Value,
@@ -2964,6 +3119,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                     cancelled: true,
                     interrupted: false,
+                    answer_now: false,
+                    reasoning: String::new(),
                     fatal_error: None,
                 };
             }
@@ -2982,6 +3139,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                     cancelled: false,
                     interrupted: false,
+                    answer_now: false,
+                    reasoning: String::new(),
                     fatal_error: Some(format!("Errore rete LLM: {e}")),
                 };
             }
@@ -2995,6 +3154,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                     cancelled: false,
                     interrupted: false,
+                    answer_now: false,
+                    reasoning: String::new(),
                     fatal_error: Some("Timeout: il server LLM non ha risposto entro 90 secondi.".into()),
                 };
             }
@@ -3047,6 +3208,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                     cancelled: false,
                     interrupted: false,
+                    answer_now: false,
+                    reasoning: String::new(),
                     fatal_error: Some(format!("HTTP 400: {preview}")),
                 };
             }
@@ -3073,6 +3236,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                         cancelled: false,
                         interrupted: false,
+                        answer_now: false,
+                        reasoning: String::new(),
                         fatal_error: Some(format!("Errore rete LLM: {e}")),
                     };
                 }
@@ -3086,6 +3251,8 @@ impl LlmChatClient {
             prompt_tokens: None,
                         cancelled: false,
                         interrupted: false,
+                        answer_now: false,
+                        reasoning: String::new(),
                         fatal_error: Some("Timeout server LLM dopo fallback 400.".into()),
                     };
                 }
@@ -3114,13 +3281,17 @@ impl LlmChatClient {
             prompt_tokens: None,
                 cancelled: false,
                 interrupted: false,
+                answer_now: false,
+                reasoning: String::new(),
                 fatal_error: Some(friendly),
             };
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new(); // bytes: a letter can be split between two packets
         let mut turn_content = String::new();
+        let mut reasoning = String::new();
+        let mut answer_now = false;
         let mut emitted_visible_len: usize = 0;
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut approx_tokens: u64 = 0;
@@ -3167,6 +3338,11 @@ impl LlmChatClient {
                 _ = wait_cancelled(rx) => {
                     cancelled = true;
                     break 'stream_loop;
+                }
+                _ = self.answer_notify.notified() => {
+                    answer_now = turn_content.is_empty() && raw_tool_calls.is_empty();
+                    if answer_now { break 'stream_loop; }
+                    continue 'stream_loop;
                 }
                 c = tokio::time::timeout(Duration::from_secs(90), stream.next()) => c
             };
@@ -3218,9 +3394,9 @@ impl LlmChatClient {
                     break 'stream_loop;
                 }
                 Ok(Some(Ok(bytes))) => {
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(idx) = buf.find('\n') {
-                        let line = buf[..idx].trim().to_string();
+                    buf.extend_from_slice(&bytes);
+                    while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
+                        let line = String::from_utf8_lossy(&buf[..idx]).trim().to_string();
                         buf.drain(..=idx);
                         if !line.starts_with("data:") {
                             continue;
@@ -3323,6 +3499,24 @@ impl LlmChatClient {
                                     .unwrap_or("")
                                     .to_string();
 
+                                if !reasoning_delta.is_empty() {
+                                    reasoning.push_str(&reasoning_delta);
+                                }
+                                {
+                                    let mut g = self.live.lock().unwrap();
+                                    if let Some(l) = g.as_mut() {
+                                        if l.id.is_empty() {
+                                            l.id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        }
+                                        l.thinking = turn_content.is_empty() && content_delta.is_empty() && raw_tool_calls.is_empty() && !reasoning.is_empty();
+                                        if l.thinking && l.asked.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(false) {
+                                            answer_now = true; // told to stop, still thinking
+                                        }
+                                    }
+                                }
+                                if answer_now {
+                                    break 'stream_loop;
+                                }
                                 if !content_delta.is_empty() || !reasoning_delta.is_empty() {
                                     if first_token_at.is_none() {
                                         first_token_at = Some(std::time::Instant::now());
@@ -3418,6 +3612,8 @@ impl LlmChatClient {
             cancelled,
             fatal_error,
             interrupted,
+            answer_now,
+            reasoning,
         }
     }
 
@@ -3481,6 +3677,7 @@ impl LlmChatClient {
             "- Compiti complessi: procedi a passi. Usa uno strumento, guarda il risultato, decidi il passo successivo, continua finché il compito è davvero finito. Poi rispondi.".to_string(),
             "- Non inventare fatti verificabili (dati, date, prezzi, notizie, versioni): se non sei sicuro e hai gli strumenti, controlla.".to_string(),
             "- Quando chiami uno strumento scrivi SOLO la chiamata, senza anticipare la risposta: rispondi dopo aver visto i risultati.".to_string(),
+            "- Data e ora: in fondo a ogni messaggio dell'utente c'è [Inviato: data ora], aggiunto dall'app. Quello dell'ultimo messaggio è il momento attuale. Non ripeterlo nelle risposte.".to_string(),
         ];
         let opts = self.options();
         let effective_web = web_search || opts.deep_research;
@@ -3504,9 +3701,9 @@ impl LlmChatClient {
         }
         if agent_mode {
             how.push(format!(
-                "- File, coding e comandi: lavori nella cartella `{}` con `glob_files` (trova file per pattern), `grep_search` (ricerca regex veloce nei file), `list_files`, `read_file` (usa `start_line`/`end_line` sui file lunghi; legge anche Word, Excel, PowerPoint, PDF, ZIP), `write_file` (anche veri .docx Word), `edit_file`, `extract_zip`{}. Prima orientati con `glob_files`/`grep_search`, leggi le righe che ti servono, poi modifica e verifica.",
+                "- File, coding e comandi: lavori nella cartella `{}` con `glob_files` (trova file per pattern), `grep_search` (ricerca regex veloce nei file), `list_files`, `read_file` (usa `start_line`/`end_line` sui file lunghi; legge anche immagini, Word, Excel, PowerPoint, PDF, ZIP), `write_file` (anche veri .docx Word), `edit_file`, `extract_zip`{}. Prima orientati con `glob_files`/`grep_search`, leggi le righe che ti servono, poi modifica e verifica.",
                 workspace_dir.display(),
-                if cfg!(windows) { " e `run_shell` (PowerShell: il PC è Windows)" } else if cfg!(target_os = "linux") { " e `run_shell`" } else { "" }
+                if cfg!(windows) { ", `run_shell` (PowerShell: il PC è Windows) e `shell_job` per i comandi in background" } else if cfg!(target_os = "linux") { ", `run_shell` e `shell_job` per i comandi in background" } else { "" }
             ));
             if crate::permissions::mode() == crate::permissions::Mode::Plan {
                 how.push(
@@ -3536,18 +3733,54 @@ impl LlmChatClient {
             .as_deref()
             .map(crate::sync::memory_prompt_block_dir)
             .unwrap_or_default();
-        let sys_prompt = if memory_section.is_empty() {
-            format!("{base_persona}\nData e ora attuali: {today}.\n\n{}", how.join("\n"))
+        // nothing here changes from one message to the next (the time is in the messages): the server keeps the
+        // whole beginning of the conversation in its KV cache
+        let mut sys_prompt = if memory_section.is_empty() {
+            format!("{base_persona}\n\n{}", how.join("\n"))
         } else {
-            format!("{base_persona}\nData e ora attuali: {today}.\n\n{memory_section}\n\n{}", how.join("\n"))
+            format!("{base_persona}\n\n{memory_section}\n\n{}", how.join("\n"))
         };
 
-        let mut base_messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
+        let any_tools = effective_web || agent_mode || opts.host.is_some();
+        let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
+        let ctx_size = fetch_ctx_size(&self.http, base_url, model_alias).await;
+        let step_dir = opts.data_dir.as_deref().filter(|_| !is_sub);
+        let (old_summary, chat) = crate::steplog::expand(&history, step_dir, ctx_size as usize, any_tools);
+        if let Some(t) = old_summary {
+            sys_prompt.push_str(&t);
+        }
+        let mut base_messages: Vec<Value> = Vec::with_capacity(chat.len() + 1);
         base_messages.push(json!({ "role": "system", "content": sys_prompt }));
-        for m in &history {
-            base_messages.push(json!({ "role": m.role, "content": m.content }));
+        base_messages.extend(chat);
+        // what is on screen as the answer: saved with the steps, to recognise it later
+        let shown = Arc::new(std::sync::Mutex::new(String::new()));
+        let shown2 = shown.clone();
+        let mut known_steps = std::collections::HashSet::new();
+        let mut on_event = move |ev: ChatDeltaEvent| {
+            if let Ok(mut t) = shown2.lock() {
+                if ev.tool_step.as_ref().map(|s| s.kind != "user" && known_steps.insert(s.id.clone())).unwrap_or(false) { t.clear(); } // it became a progress note
+                if let Some(r) = &ev.replace_content { *t = r.clone(); }
+                t.push_str(if ev.replace_content.is_some() { "" } else { &ev.content_delta });
+            }
+            on_event(ev);
+        };
+        let save_steps = |messages: &[Value], from: usize, compacted: bool, message_id: &str| {
+            let Some(d) = step_dir else { return };
+            let answer = shown.lock().map(|t| t.clone()).unwrap_or_default();
+            let log = if compacted {
+                let sys = messages[0]["content"].as_str().unwrap_or("");
+                let t = sys.find(SUMMARY_MARK).map(|i| sys[i..].split("\n\n[Lista dei passi attuale").next().unwrap_or("").to_string()).unwrap_or_default();
+                crate::steplog::Log { answer, summary: Some(t), messages: messages[1..].to_vec() }
+            } else {
+                crate::steplog::Log { answer, summary: None, messages: messages[from.min(messages.len())..].to_vec() }
+            };
+            crate::steplog::save(d, message_id, &log);
+        };
+        if !is_sub {
+            crate::journal::global().set_message(&message_id);
         }
 
+        let base_len = base_messages.len();
         let mut messages = base_messages.clone();
         let mut all_sources: Vec<WebSource> = Vec::new();
         let mut all_created_files: Vec<CreatedFile> = Vec::new();
@@ -3556,9 +3789,7 @@ impl LlmChatClient {
         let mut read_urls: HashSet<String> = HashSet::new();
         let mut step_counter: usize = 0;
 
-        let any_tools = effective_web || agent_mode || opts.host.is_some();
         // Like pi / Codex: the model keeps working until it is done; the cap is only a safety net.
-        let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
         if !is_sub {
             let _ = self.take_steer(); // leftovers from an older reply are re-sent by the app as normal messages
             self.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3584,10 +3815,9 @@ impl LlmChatClient {
         let mut need_clean_synthesis = false;
 
         // reliability: context size (automatic compaction), repeated calls, errors in a row, final check
-        // filled by the /props request already made for the reasoning levels: no second request
-        // context size and image support come from the server's /props (read once per model, then cached)
-        let ctx_size = fetch_ctx_size(&self.http, base_url, model_alias).await;
         let mut compactions = 0usize;
+        let mut compacted = false; // something was really moved out of the conversation
+        let mut edit_epoch = 0usize; // files changed: the same check can be repeated
         let mut call_counts: HashMap<String, usize> = HashMap::new();
         let mut err_streak = 0usize;
         let mut call_seq = 0usize;
@@ -3661,6 +3891,7 @@ impl LlmChatClient {
                 on_event(step_event(&message_id, &sid, "compact", "Contesto quasi pieno: riassumo i passi più vecchi".into(), None, false, None));
                 let done = self.compact_agent_messages(base_url, model_alias, &mut messages, 6, &workspace_dir).await;
                 compactions += 1;
+                compacted |= done.is_some();
                 keep_todo_in_system(&mut messages, &todo_state);
                 last_prompt_tokens = Some(0);
                 on_event(step_event(&message_id, &sid, "compact", done.unwrap_or_else(|| "Niente da riassumere".into()), None, true, None));
@@ -3717,6 +3948,7 @@ impl LlmChatClient {
                 let done = self.compact_agent_messages(base_url, model_alias, &mut messages, 4, &workspace_dir).await;
                 let ok = done.is_some();
                 compactions += 1;
+                compacted |= ok;
                 keep_todo_in_system(&mut messages, &todo_state);
                 on_event(step_event(&message_id, &sid, "compact", done.map(|d| d.replace(": continuo", ": riprovo")).unwrap_or_else(|| "Non c'è più niente da riassumere".into()), None, true, None));
                 if ok {
@@ -3724,6 +3956,7 @@ impl LlmChatClient {
                 }
             }
             if let Some(err) = res.fatal_error {
+                save_steps(&messages, base_len, compacted, &message_id);
                 on_event(ChatDeltaEvent {
                     message_id,
                     content_delta: String::new(),
@@ -3756,13 +3989,15 @@ impl LlmChatClient {
                     for idx in indices {
                         if let Some((id, name, args_str)) = res.raw_tool_calls.get(&idx) {
                             if !name.is_empty() {
-                                let args = serde_json::from_str::<Value>(args_str)
-                                    .unwrap_or_else(|_| json!({}));
-                                pending_calls.push(ParsedToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: args,
-                                });
+                                // cut or broken arguments: the tool does not run with half of them, the model is told
+                                let args = match serde_json::from_str::<Value>(args_str) {
+                                    Ok(v) if v.is_object() => v,
+                                    _ if args_str.trim().is_empty() || args_str.trim() == "null" => json!({}),
+                                    _ => json!({ BAD_ARGS: args_str.chars().take(200).collect::<String>() }),
+                                };
+                                // some servers number the calls from zero at every turn: unique in the conversation
+                                let id = if id.starts_with("call_") && id.len() < 9 { format!("{id}_{step_counter}_{}", message_id.chars().rev().take(6).collect::<String>()) } else { id.clone() };
+                                pending_calls.push(ParsedToolCall { id, name: name.clone(), arguments: args });
                             }
                         }
                     }
@@ -3889,22 +4124,34 @@ impl LlmChatClient {
             // Execute each tool call and emit live step + clickable source cards
             let is_last_tool_round = turn + 1 >= max_tool_rounds;
             let mut round_shot: Option<Value> = None; // goes after all the tool results of this round
+            let mut round_pics: Vec<Value> = Vec::new();
             for call in pending_calls {
                 step_counter += 1;
                 let step_id = format!("step_{step_counter}");
                 // the same call with the same arguments a third time: it will not give anything new
                 let times = {
-                    let n = call_counts.entry(format!("{}|{}", call.name, call.arguments)).or_insert(0);
+                    let n = call_counts.entry(format!("{edit_epoch}|{}|{}", call.name, call.arguments)).or_insert(0);
                     *n += 1;
                     *n
                 };
-                let repeated = times > 2 && call.name != "todo_write";
+                // a page is scrolled and a command waited for with the same arguments many times: that is not a loop
+                let many = call.name.starts_with("browser_") || call.name == "shell_job";
+                let repeated = times > if many { 12 } else { 2 } && call.name != "todo_write";
                 if repeated {
                     on_event(step_event(&message_id, &format!("{step_id}_rep"), "verify", format!("Fermato: {} ripetuto con gli stessi dati", call.name), None, true, None));
                 }
                 // permissions (Plan / Chiedi / Auto / Accesso completo)
                 let cur_mode = crate::permissions::mode();
-                let refused: Option<String> = if repeated {
+                let refused: Option<String> = if self.stop_asked(&rx) {
+                    Some("Interrotto dall'utente: non eseguito.".into())
+                } else if let Some(raw) = call.arguments.get(BAD_ARGS).and_then(|v| v.as_str()) {
+                    let msg = format!("Errore: gli argomenti di `{}` non sono un JSON valido o sono stati tagliati (iniziano con: {raw}). Non ho eseguito nulla: ripeti la chiamata con argomenti completi. Se il contenuto è molto lungo, dividilo in più chiamate.", call.name);
+                    on_event(step_event(&message_id, &format!("{step_id}_arg"), "verify", format!("Chiamata incompleta: {}", call.name), None, true, None));
+                    Some(msg)
+                } else if let Some(why) = crate::permissions::never(&call.name, &call.arguments, &workspace_dir) {
+                    on_event(step_event(&message_id, &format!("{step_id}_no"), "approval", format!("Bloccato: {why}"), None, true, None));
+                    Some(format!("Errore: bloccato per sicurezza ({why}). Vale con qualsiasi permesso: non riprovare in altri modi. Se serve davvero, spiega all'utente come farlo da solo."))
+                } else if repeated {
                     Some(format!("Hai già chiamato `{}` {} volte con gli stessi argomenti: il risultato non cambierà. Cambia strategia (altri argomenti, un altro strumento) oppure, se hai già quello che ti serve, scrivi la risposta.", call.name, times - 1))
                 } else if crate::permissions::is_plan_blocked(cur_mode, &call.name) {
                     on_event(step_event(
@@ -4221,7 +4468,13 @@ impl LlmChatClient {
                             _ => String::new(),
                         };
                         on_event(step_event(&message_id, &step_id, "read", format!("Apro file: {p}{range_lbl}"), None, false, None));
-                        let res = crate::harness::tool_read_file_range(&workspace_dir, &p, s_line, e_line);
+                        let res = match crate::harness::read_picture(&workspace_dir, &p) {
+                            // the picture itself goes to models that see; the others are told
+                            Some(Ok((note, url))) if sees_pictures(base_url, model_alias) => { pending_image = Some(url); Ok(format!("{note} L'immagine è nel messaggio che segue.")) }
+                            Some(Ok((note, _))) => Err(format!("Errore: {note} Con il modello in uso le immagini dei file non si possono guardare: dillo all'utente, oppure usa un comando per ricavarne i dati.")),
+                            Some(Err(e)) => Err(e),
+                            None => crate::harness::tool_read_file_range(&workspace_dir, &p, s_line, e_line),
+                        };
                         let (lbl, out_str) = match res {
                             Ok(s) => (format!("Letto file: {p}{range_lbl}"), s),
                             Err(e) => (format!("Errore lettura: {p}"), e),
@@ -4349,13 +4602,19 @@ impl LlmChatClient {
                     }
                     "edit_file" => {
                         let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let find = call.arguments.get("find").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let replace = call.arguments.get("replace").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let diff_preview = format!(
-                            "- {}\n+ {}",
-                            find.chars().take(1200).collect::<String>(),
-                            replace.chars().take(1200).collect::<String>()
-                        );
+                        let g = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        // some models send the list as a JSON string
+                        let list = match call.arguments.get("edits") {
+                            Some(Value::String(t)) => serde_json::from_str::<Value>(t).ok().and_then(|v| v.as_array().cloned()),
+                            Some(Value::Array(a)) => Some(a.clone()),
+                            _ => None,
+                        }.unwrap_or_default();
+                        let mut edits: Vec<(String, String)> = list.iter().map(|e| (g(e, "find"), g(e, "replace"))).collect();
+                        if edits.is_empty() || !g(&call.arguments, "find").is_empty() {
+                            edits.insert(0, (g(&call.arguments, "find"), g(&call.arguments, "replace")));
+                        }
+                        let all = call.arguments.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let diff_preview = edits.iter().map(|(f, r)| format!("- {}\n+ {}", f.chars().take(1200).collect::<String>(), r.chars().take(1200).collect::<String>())).collect::<Vec<_>>().join("\n");
                         on_event(ChatDeltaEvent {
                             message_id: message_id.clone(),
                             content_delta: String::new(),
@@ -4378,7 +4637,7 @@ impl LlmChatClient {
                             done: false,
                             error: None,
                         });
-                        let (lbl, out_str, final_diff) = match crate::harness::tool_edit_file_diff(&workspace_dir, &p, &find, &replace) {
+                        let (lbl, out_str, final_diff) = match crate::harness::tool_edit_file_multi(&workspace_dir, &p, &edits, all) {
                             Ok((saved, count, diff)) => {
                                 let name = saved.file_name().and_then(|n| n.to_str()).unwrap_or(&p).to_string();
                                 let full_path = saved.to_string_lossy().to_string();
@@ -4472,58 +4731,63 @@ impl LlmChatClient {
                         collected_tool_notes.push(format!("### Estrazione ZIP `{zp}`\n{out_str}"));
                         out_str
                     }
-                    "run_shell" => {
+                    #[cfg(any(target_os = "linux", windows))]
+                    "run_shell" | "shell_job" => {
+                        use crate::shell;
+                        let int = |k: &str| call.arguments.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim_start_matches('#').parse().ok())));
+                        let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("status").to_string();
+                        let new = call.name == "run_shell";
                         let cmd = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let short_cmd: String = cmd.chars().take(60).collect();
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_tokens: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "shell".into(),
-                                label: format!("Eseguo comando: {short_cmd}"),
-                                detail: Some(format!("$ {cmd}")),
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        let (lbl, out_str) = match crate::harness::tool_run_shell(&workspace_dir, &cmd).await {
-                            Ok(o) => (format!("Eseguito: {short_cmd}"), o),
-                            Err(e) => (format!("Errore comando: {short_cmd}"), e),
+                        let job = if new {
+                            shell::start(&workspace_dir, &cmd).await
+                        } else {
+                            match int("id") { Some(n) => shell::job(n as u32), None => shell::latest() }.ok_or_else(|| "Errore: nessun comando con questo numero. Usa action \"list\".".to_string())
                         };
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_tokens: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "shell".into(),
-                                label: lbl,
-                                detail: Some(format!("$ {cmd}\n\n{}", out_str.chars().take(3500).collect::<String>())),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        collected_tool_notes.push(format!("### Comando `{short_cmd}`\n{}", out_str.chars().take(2500).collect::<String>()));
+                        let out_str = if !new && action == "list" {
+                            let l = shell::running();
+                            if l.is_empty() { "Nessun comando in esecuzione.".to_string() } else { l.iter().map(|j| format!("#{} · {} s · {}", j.id, j.seconds, j.command)).collect::<Vec<_>>().join("\n") }
+                        } else {
+                            match job {
+                                Err(e) => {
+                                    on_event(step_event(&message_id, &step_id, "shell", format!("Errore comando: {}", cmd.chars().take(60).collect::<String>()), Some(e.clone()), true, None));
+                                    e
+                                }
+                                Ok(job) => {
+                                    let short: String = job.command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+                                    let screen = |j: &shell::Job| {
+                                        let t = j.output();
+                                        let n = t.chars().count();
+                                        format!("$ {}\n\n{}{}", j.command, if n > 3500 { "…" } else { "" }, t.chars().skip(n.saturating_sub(3500)).collect::<String>())
+                                    };
+                                    let label = match (new, action.as_str()) { (true, _) => "Eseguo comando", (_, "wait") => "Aspetto il comando", (_, "stop") => "Fermo il comando", _ => "Controllo il comando" };
+                                    on_event(step_event(&message_id, &step_id, "shell", format!("{label}: {short}"), Some(screen(&job)), false, None));
+                                    // a server only needs a moment, to see if it starts or fails at once
+                                    let max = match (new, action.as_str()) {
+                                        (true, _) if call.arguments.get("background").and_then(|v| v.as_bool()).unwrap_or(false) => 4,
+                                        (true, _) => int("timeout").unwrap_or(shell::DEFAULT_WAIT).clamp(1, shell::MAX_WAIT),
+                                        (_, "wait") => int("seconds").unwrap_or(shell::DEFAULT_WAIT).clamp(1, shell::MAX_WAIT),
+                                        _ => 0,
+                                    };
+                                    if !new && action == "stop" { job.stop().await; }
+                                    let end = std::time::Instant::now() + Duration::from_secs(max);
+                                    let mut last = String::new();
+                                    while !job.ended() && std::time::Instant::now() < end {
+                                        if self.stop_asked(&rx) { job.stop().await; break; }
+                                        job.wait(Duration::from_millis(400).min(end.saturating_duration_since(std::time::Instant::now()))).await;
+                                        let now = screen(&job);
+                                        if now != last && !job.ended() {
+                                            on_event(step_event(&message_id, &step_id, "shell", format!("{label}: {short}"), Some(now.clone()), false, None));
+                                            last = now;
+                                        }
+                                    }
+                                    let r = job.report();
+                                    let label = if r.starts_with("Exit code: 0") { "Eseguito" } else if r.starts_with("Exit code") { "Comando non riuscito" } else if r.contains("fermato dopo") { "Comando fermato" } else { "Continua in background" };
+                                    on_event(step_event(&message_id, &step_id, "shell", format!("{label}: {short}"), Some(screen(&job)), true, None));
+                                    collected_tool_notes.push(format!("### Comando `{short}`\n{}", crate::shell::head_tail(&r, 700, 1800, "")));
+                                    r
+                                }
+                            }
+                        };
                         out_str
                     }
                     "todo_write" => {
@@ -4581,7 +4845,7 @@ impl LlmChatClient {
                             self.in_sub.store(true, std::sync::atomic::Ordering::SeqCst);
                             let fut = self.stream_chat_boxed(
                                 base_url, model_alias,
-                                vec![WireMessage { role: "user".into(), content: Value::String(task.clone()) }],
+                                vec![WireMessage::user(task.clone())],
                                 reasoning_effort, effective_web, true, workspace_dir.clone(),
                                 Some("Sei un sotto-agente: svolgi SOLO il compito ricevuto con gli strumenti, poi scrivi un resoconto conciso e completo dei risultati (percorsi, dati, fonti).".into()),
                                 temperature, message_id.clone(), cb,
@@ -4613,9 +4877,12 @@ impl LlmChatClient {
                         if let Some(h) = self.options().host.filter(|h| h.tools().iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(other))) {
                             let (kind, label) = h.step_label(other, &call.arguments);
                             on_event(step_event(&message_id, &step_id, &kind, label.clone(), None, false, None));
-                            let out = match h.call(other, call.arguments.clone()).await {
-                                Ok(o) => o,
-                                Err(e) => format!("Errore: {e}"),
+                            let out = tokio::select! {
+                                r = h.call(other, call.arguments.clone()) => match r {
+                                    Ok(o) => o,
+                                    Err(e) => format!("Errore: {e}"),
+                                },
+                                _ = self.until_stopped(&rx) => "Interrotto dall'utente.".to_string(),
                             };
                             let (out, img) = split_tool_image(&out);
                             pending_image = img;
@@ -4630,21 +4897,22 @@ impl LlmChatClient {
 
                 call_seq += 1;
                 match call.name.as_str() {
-                    "write_file" | "edit_file" | "extract_zip" => last_modify_seq = call_seq,
+                    "write_file" | "edit_file" | "extract_zip" => { last_modify_seq = call_seq; edit_epoch += 1; }
                     "run_shell" => { last_modify_seq = call_seq; last_check_seq = call_seq; }
                     "read_file" | "grep_search" | "glob_files" | "list_files" => last_check_seq = call_seq,
                     _ => {}
                 }
                 err_streak = if !repeated && looks_like_tool_error(&tool_output) { err_streak + 1 } else { 0 };
                 // the browser screenshot reaches models that read images, right after the tool result
-                let vision = VISION.lock().unwrap().get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false);
+                let vision = sees_pictures(base_url, model_alias);
+                let from_file = call.name == "read_file";
                 if let Some(m) = pending_image.take().filter(|_| vision).map(|img| {
                     json!({ "role": "user", "content": [
-                        { "type": "text", "text": format!("{SHOT_TAG} dopo `{}`: i riquadri arancioni con il numero sono gli elementi cliccabili.", call.name) },
+                        { "type": "text", "text": if from_file { format!("[Immagine del file {}]", call.arguments["path"].as_str().unwrap_or("")) } else { format!("{SHOT_TAG} dopo `{}`: i riquadri arancioni con il numero sono gli elementi cliccabili.", call.name) } },
                         { "type": "image_url", "image_url": { "url": img } }
                     ] })
                 }) {
-                    round_shot = Some(m);
+                    if from_file { round_pics.push(m); } else { round_shot = Some(m); }
                 }
                 if used_native_tools {
                     messages.push(json!({
@@ -4667,6 +4935,7 @@ impl LlmChatClient {
                 drop_old_screenshots(&mut messages);
                 messages.push(m);
             }
+            messages.append(&mut round_pics);
 
 
             if !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 6 {
@@ -4714,6 +4983,9 @@ impl LlmChatClient {
             for it in todo_state.iter_mut() { it["status"] = json!("completed"); }
             on_event(step_event(&message_id, "todo", "todo", format!("To-do · {0}/{0} completati", todo_state.len()), Some(Value::Array(todo_state.clone()).to_string()), true, None));
         }
+
+        // the steps of this answer, for the next message (the final text is in the chat itself)
+        let steps_done = messages.len() > base_len || compacted;
 
         // Guaranteed Clean Synthesis Turn:
         // Runs whenever we hit max tool rounds OR whenever the model returned 0 visible content
@@ -4821,6 +5093,7 @@ impl LlmChatClient {
             }
 
             if let Some(err) = synth_res.fatal_error {
+                save_steps(&messages, base_len, compacted, &message_id);
                 on_event(ChatDeltaEvent {
                     message_id,
                     content_delta: String::new(),
@@ -4869,6 +5142,7 @@ impl LlmChatClient {
             None
         };
 
+        let saved_id = message_id.clone();
         on_event(ChatDeltaEvent {
             message_id,
             content_delta: String::new(),
@@ -4885,9 +5159,27 @@ impl LlmChatClient {
             created_files: if all_created_files.is_empty() { None } else { Some(all_created_files) },
             done: true,
         });
+        if steps_done {
+            save_steps(&messages, base_len, compacted, &saved_id);
+        }
         let mut guard = self.cancel_tx.lock().await;
         *guard = None;
     }
+}
+
+/// The same request without thinking, with what was already thought (the end of it) as a note.
+fn without_thinking(mut body: Value, reasoning: &str) -> Value {
+    apply_reasoning_params(&mut body, "off");
+    let n = reasoning.chars().count();
+    let tail: String = reasoning.chars().skip(n.saturating_sub(6000)).collect();
+    let note = format!("[L'utente ha premuto «Rispondi subito». Appunti del ragionamento già fatto:]\n{}\n\n[Ora scrivi subito la risposta, senza altro ragionamento.]", tail.trim());
+    if let Some(msgs) = body["messages"].as_array_mut() {
+        match msgs.last_mut() {
+            Some(m) if m["role"] == "user" && m["content"].is_string() => m["content"] = json!(format!("{}\n\n{note}", m["content"].as_str().unwrap_or(""))),
+            _ => msgs.push(json!({ "role": "user", "content": note })),
+        }
+    }
+    body
 }
 
 /// Tokens per second over the last ~3 s (at least 1 s of samples): follows the real speed while the
@@ -5008,7 +5300,7 @@ mod live_agent_test {
         let mut n_sources = 0usize;
         c.stream_chat(
             &url, &model,
-            vec![super::WireMessage { role: "user".into(), content: serde_json::Value::String(q) }],
+            vec![super::WireMessage::user(q)],
             "medium", std::env::var("LIVE_NOWEB").is_err(), std::env::var("LIVE_AGENT").is_ok(), std::env::var("LIVE_WS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()), None, 0.6, "m1".into(),
             |ev| {
                 if let Some(st) = &ev.tool_step {
@@ -5166,13 +5458,13 @@ mod reliability_tests {
 
     #[test]
     fn colab_requests_keep_llama_fields() {
-        let b = json!({"model": "m", "reasoning_budget": 1024, "chat_template_kwargs": {"enable_thinking": true}});
+        let b = json!({"model": "m", "reasoning_control": true, "reasoning_budget_tokens": 1024, "chat_template_kwargs": {"enable_thinking": true}});
         assert_eq!(body_for("http://127.0.0.1:1/v1/chat/completions", &b), b);
     }
 
     #[test]
     fn api_providers_get_their_reasoning_format() {
-        let mut b = json!({"model": "m", "reasoning_budget": 8192, "chat_template_kwargs": {"enable_thinking": true}});
+        let mut b = json!({"model": "m", "reasoning_control": true, "reasoning_budget_tokens": 8192, "chat_template_kwargs": {"enable_thinking": true}});
         apply_reasoning_params(&mut b, "high");
         let or = body_for_api("https://openrouter.ai/api/v1/chat/completions", &b);
         assert_eq!(or["reasoning"]["effort"], "high");

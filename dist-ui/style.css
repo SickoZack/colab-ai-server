@@ -1988,9 +1988,33 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .gen-thumbs { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0 4px 26px; }
 .gen-thumbs img { width: 180px; max-width: 46%; border-radius: 10px; border: 1px solid var(--border); }
 .msg.user { position: relative; }
-.msg-edit-btn { position: absolute; left: -30px; bottom: 4px; opacity: 0; background: none; border: 0; color: var(--muted); cursor: pointer; padding: 4px; border-radius: 6px; transition: opacity .15s; }
-.msg.user:hover .msg-edit-btn, .msg-edit-btn:focus { opacity: 1; }
-@media (hover: none) { .msg-edit-btn { opacity: .6; } }
+.user-tools { align-self: flex-end; display: flex; align-items: center; gap: 2px; margin-top: -6px; }
+.ut-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 28px; padding: 0 6px; background: none; border: 0; border-radius: 8px; color: var(--muted); font: inherit; font-size: 16px; cursor: pointer; }
+.ut-btn:hover { color: var(--text); background: var(--surface-2); }
+.ut-btn:disabled { opacity: .35; pointer-events: none; }
+@media (hover: none) { .ut-btn { min-width: 38px; height: 34px; } }
+.answer-now { flex: 0 0 auto; margin-left: auto; padding: 3px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.answer-now:hover { border-color: var(--accent); }
+.answer-now:disabled { opacity: .5; }
+.rewind-bar .rw-text { flex: 1 1 auto; min-width: 0; }
+.jobs-bar .steer-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobs-bar .steer-tag, .jobs-bar small { flex: 0 0 auto; white-space: nowrap; }
+.choice-item .choice-name { flex: 0 0 auto; max-width: 60%; }
+.jobs-bar small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.choice-hint { white-space: pre-line; }
+.access-card { width: min(430px, 100%); gap: 12px; }
+.access-card h3 { margin: 0; font-size: 18px; line-height: 1.25; color: var(--text); }
+.access-card p { margin: 0; font-size: 14.5px; line-height: 1.45; color: var(--text); }
+.acc-name { font-size: 14px; overflow-wrap: anywhere; color: var(--text); }
+.acc-steps { margin: 0; padding-left: 20px; display: grid; gap: 4px; font-size: 13.5px; line-height: 1.45; color: var(--text-2, var(--text)); }
+.acc-link { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.acc-link span { overflow-wrap: anywhere; }
+.acc-link small { flex: 0 0 auto; color: var(--accent); font-weight: 600; }
+.acc-state { font-size: 13.5px; line-height: 1.4; color: var(--text); padding: 8px 12px; border-radius: 10px; background: var(--surface-2); }
+.acc-state.ok { font-weight: 600; }
+.acc-more { display: flex; flex-wrap: wrap; gap: 8px; }
+.acc-more[hidden], .acc-link[hidden], .rewind-bar[hidden], .jobs-bar[hidden] { display: none; }
+.confirm-back.behind { visibility: hidden; }
 .edit-box { display: flex; flex-direction: column; gap: 8px; min-width: min(520px, 80vw); }
 .edit-box textarea { width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--accent); border-radius: 12px; padding: 10px; font: inherit; resize: vertical; }
 .edit-actions { display: flex; justify-content: flex-end; gap: 6px; }

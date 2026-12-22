@@ -358,10 +358,7 @@ async fn main() {
                 .stream_chat(
                     &url,
                     &alias,
-                    vec![colab_ai_server_lib::chat::WireMessage {
-                        role: "user".into(),
-                        content: serde_json::json!(prompt),
-                    }],
+                    vec![colab_ai_server_lib::chat::WireMessage::user(prompt.to_string())],
                     "low",
                     web,
                     agent,

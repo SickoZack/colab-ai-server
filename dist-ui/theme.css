@@ -1048,6 +1048,17 @@ input[type="checkbox"]:not(:checked) { background-color: color-mix(in srgb, var(
 .st-gal-head { margin-bottom: 12px; }
 .st-play { font-size: 11px !important; font-weight: 600; }
 @media (max-width: 899px) { .studio { padding: 6px var(--edge) 34px; } }
+/* the page scrolls, not the studio: "Genera" stays in view while the settings are scrolled */
+#imgStudio { overflow: visible; flex: 0 0 auto; }
+.studio-form .st-actions { bottom: 0; z-index: 3; margin: 0 calc(-1 * var(--tile-pad)) calc(-1 * var(--tile-pad)); padding: 12px var(--tile-pad) var(--tile-pad); background: var(--surface); border-radius: 0 0 var(--tile-r) var(--tile-r); }
+@media (max-width: 899px) { .studio-form .st-actions { bottom: -34px; padding-bottom: 28px; } }
+.studio-form > .field { margin-bottom: 4px; }
+#stToggles:empty { display: none; }
+.st-aspect i { flex: 0 0 auto; }
+.st-aspect .st-asp-box { display: flex; align-items: center; justify-content: center; height: 18px; }
+#stSwap[hidden], #stRatioCustom[hidden] { display: none; }
+.st-size-info .st-slow { display: block; margin-top: 4px; color: var(--text); font-weight: 600; }
+.st-size-info .st-slow::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 2px; background: var(--orange); vertical-align: 1px; }
 
 /* ---------- settings ---------- */
 .set-head { padding: 16px var(--edge) 12px !important; align-items: center; }

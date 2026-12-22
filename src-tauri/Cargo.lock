@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "colab-ai-server"
-version = "1.0.81"
+version = "1.0.82"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -574,6 +574,7 @@ dependencies = [
  "gdk-sys",
  "gtk",
  "javascriptcore-rs",
+ "libc",
  "lopdf",
  "rand 0.8.8",
  "regex",

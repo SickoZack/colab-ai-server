@@ -828,6 +828,24 @@ pub fn tool_read_file(workspace: &Path, raw_path: &str) -> Result<String, String
     tool_read_file_range(workspace, raw_path, None, None)
 }
 
+/// A picture for the model: (what it is, data URL). None = not a picture.
+pub fn read_picture(workspace: &Path, raw_path: &str) -> Option<Result<(String, String), String>> {
+    use base64::Engine;
+    let p = resolve_path(workspace, raw_path);
+    let mime = image_mime_for(p.to_str()?)?;
+    if !p.is_file() {
+        return Some(Err(not_found("File non trovato", workspace, &p)));
+    }
+    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("immagine").to_string();
+    if size > 12 * 1024 * 1024 {
+        return Some(Err(format!("Errore: {name} è un'immagine troppo grande ({}, massimo 12 MB). Riducila con un comando e riprova.", format_bytes(size))));
+    }
+    Some(std::fs::read(&p).map_err(|e| format!("Errore lettura {name}: {e}")).map(|d| {
+        (format!("{name} è un'immagine ({}).", format_bytes(size)), format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(d)))
+    }))
+}
+
 /// Reads a file; for plain text/code supports 1-based inclusive `start_line`/`end_line` with line numbers
 /// (OpenCode-style surgical reading to save context tokens on large files).
 pub fn tool_read_file_range(
@@ -867,95 +885,79 @@ pub fn tool_read_file_range(
         for idx in (s - 1)..e {
             out.push_str(&format!("{:>5} | {}\n", idx + 1, lines[idx]));
         }
-        if out.chars().count() > 28_000 {
-            let clipped: String = out.chars().take(28_000).collect();
-            return Ok(format!("{clipped}\n...[troncato]"));
+        return Ok(clip_lines(out, s, total));
+    }
+    // a long text file: whole lines from the start, and how to read the rest
+    if !is_structured_doc && data.len() > 28_000 && !data.iter().take(4096).any(|&b| b == 0) {
+        let text = String::from_utf8_lossy(&data);
+        let total = text.lines().count();
+        let mut out = format!("=== {} (righe 1-{total} di {total}) ===\n", p.display());
+        for (i, l) in text.lines().enumerate() {
+            out.push_str(&format!("{:>5} | {l}\n", i + 1));
+            if out.len() > 120_000 { break; }
         }
-        return Ok(out);
+        return Ok(clip_lines(out, 1, total));
     }
     extract_any_bytes(name, &data)
 }
 
-// ---------------------------------------------------------------- OpenCode-style Undo Stack & Code Tools
-
-#[derive(Clone)]
-struct UndoSnapshot {
-    path: PathBuf,
-    prev_bytes: Option<Vec<u8>>,
-    action: String,
-}
-
-static UNDO_STACK: std::sync::OnceLock<std::sync::Mutex<Vec<UndoSnapshot>>> = std::sync::OnceLock::new();
-
-fn undo_stack() -> &'static std::sync::Mutex<Vec<UndoSnapshot>> {
-    UNDO_STACK.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-fn push_undo_snapshot(path: &Path, action: &str) {
-    let prev_bytes = if path.is_file() {
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() <= 5 * 1024 * 1024 => std::fs::read(path).ok(),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut g = undo_stack().lock().unwrap();
-    g.push(UndoSnapshot {
-        path: path.to_path_buf(),
-        prev_bytes,
-        action: action.to_string(),
-    });
-    if g.len() > 30 {
-        g.remove(0);
+/// Keeps whole numbered lines up to ~28k characters and says where to continue.
+fn clip_lines(out: String, first: usize, total: usize) -> String {
+    const MAX: usize = 28_000;
+    if out.chars().count() <= MAX {
+        return out;
     }
+    let mut kept = String::new();
+    let mut n = 0usize;
+    let mut used = 0usize;
+    for (i, l) in out.lines().enumerate() {
+        let c = l.chars().count() + 1;
+        if used + c > MAX {
+            if n == 0 {
+                // one enormous line (minified code): a piece of it
+                kept.push_str(&l.chars().take(MAX - used).collect::<String>());
+                kept.push_str("…\n");
+                n = 1;
+            }
+            break;
+        }
+        used += c;
+        kept.push_str(l);
+        kept.push('\n');
+        if i > 0 { n += 1; }
+    }
+    let last = first + n.max(1) - 1;
+    if last >= total {
+        return kept;
+    }
+    format!("{kept}[Mostrate le righe {first}-{last} di {total}. Continua con start_line={}, oppure cerca con grep_search.]", last + 1)
 }
 
+// ---------------------------------------------------------------- Undo and code tools
+
+/// Undo lives in `journal.rs`: on disk, one entry per change, tagged with the chat answer that made it.
 pub fn undo_count() -> usize {
-    undo_stack().lock().unwrap().len()
+    crate::journal::global().count()
 }
 
 pub fn tool_undo_last() -> Result<String, String> {
-    tool_undo_last_in(None)
+    crate::journal::global().undo_last(None)
 }
 
 pub fn tool_undo_last_in(workspace: Option<&Path>) -> Result<String, String> {
-    let snap = {
-        let mut stack = undo_stack().lock().unwrap();
-        let idx = match workspace {
-            Some(ws) => {
-                let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-                stack.iter().rposition(|s| {
-                    let sp = std::fs::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone());
-                    sp.starts_with(&canon_ws) || s.path.starts_with(ws)
-                })
-            }
-            None => stack.len().checked_sub(1),
-        };
-        idx.map(|i| stack.remove(i))
-    }
-    .ok_or_else(|| "Nessuna modifica recente dell'agente da annullare.".to_string())?;
-    let name = snap.path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    match snap.prev_bytes {
-        Some(bytes) => {
-            if let Some(parent) = snap.path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&snap.path, bytes)
-                .map_err(|e| format!("Impossibile ripristinare {}: {e}", snap.path.display()))?;
-            Ok(format!("Ripristinato {name} (annullato: {}).", snap.action))
-        }
-        None => {
-            if snap.path.exists() {
-                std::fs::remove_file(&snap.path)
-                    .map_err(|e| format!("Impossibile rimuovere {}: {e}", snap.path.display()))?;
-            }
-            Ok(format!("Rimosso il file appena creato {name} (annullato: {}).", snap.action))
-        }
-    }
+    crate::journal::global().undo_last(workspace)
 }
 
-const SKIP_DIRS: &[&str] = &[
+/// Runs a change of `path` with its journal entry: kept when it worked, dropped when it failed.
+fn journaled<T>(path: &Path, action: &str, change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let j = crate::journal::global();
+    let seqs = j.record(&[path.to_path_buf()], action);
+    let r = change();
+    j.settle(&seqs, r.is_ok());
+    r
+}
+
+pub const SKIP_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -1178,103 +1180,141 @@ fn format_unified_diff(path_label: &str, find: &str, replace: &str) -> String {
 }
 
 pub fn tool_write_file(workspace: &Path, raw_path: &str, content: &str) -> Result<PathBuf, String> {
+    if raw_path.trim().is_empty() {
+        return Err("Errore: manca il percorso del file (`path`).".into());
+    }
     let p = resolve_path(workspace, raw_path);
-    push_undo_snapshot(&p, "write_file");
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "docx" {
-        create_docx_from_markdown(&p, content)?;
-    } else {
+    if p.is_dir() {
+        return Err(format!("Errore: {} è una cartella, non un file.", p.display()));
+    }
+    let docx = p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("docx")).unwrap_or(false);
+    journaled(&p, "write_file", || {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Errore creazione cartella: {e}"))?;
         }
-        std::fs::write(&p, content).map_err(|e| format!("Errore scrittura {}: {e}", p.display()))?;
-    }
+        if docx {
+            create_docx_from_markdown(&p, content)
+        } else {
+            std::fs::write(&p, content).map_err(|e| format!("Errore scrittura {}: {e}", p.display()))
+        }
+    })?;
     Ok(p)
 }
 
-/// Edits a file (or `.docx`) with exact matching plus trailing-whitespace/CRLF fallback (OpenCode-style),
-/// pushes an automatic undo snapshot, and returns `(saved_path, replacement_count, diff_preview)`.
-pub fn tool_edit_file_diff(
-    workspace: &Path,
-    raw_path: &str,
-    find: &str,
-    replace: &str,
-) -> Result<(PathBuf, usize, String), String> {
+/// Line numbers (1-based) where the byte offsets fall, for the messages to the model.
+fn lines_at(text: &str, at: &[usize]) -> String {
+    let mut v: Vec<String> = at.iter().take(8).map(|&o| (text[..o].matches('\n').count() + 1).to_string()).collect();
+    if at.len() > 8 {
+        v.push("…".into());
+    }
+    v.join(", ")
+}
+
+/// Where `find` is in `text`: exact, else with Windows line endings, else line by line ignoring the spaces at
+/// the end of the lines. Byte ranges, in order.
+fn find_ranges(text: &str, find: &str) -> Vec<(usize, usize)> {
+    let exact = |f: &str| text.match_indices(f).map(|(i, m)| (i, i + m.len())).collect::<Vec<_>>();
+    let r = exact(find);
+    if !r.is_empty() {
+        return r;
+    }
+    let lf = find.replace("\r\n", "\n");
+    if text.contains("\r\n") && lf.contains('\n') {
+        let r = exact(&lf.replace('\n', "\r\n"));
+        if !r.is_empty() {
+            return r;
+        }
+    }
+    let want: Vec<&str> = lf.lines().map(|l| l.trim_end()).collect();
+    if want.iter().all(|l| l.is_empty()) {
+        return Vec::new();
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new(); // without the line ending
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        lines.push((at, at + l.trim_end_matches(['\n', '\r']).len()));
+        at += l.len();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + want.len() <= lines.len() {
+        if want.iter().enumerate().all(|(k, w)| text[lines[i + k].0..lines[i + k].1].trim_end() == *w) {
+            // a find text ending with a newline takes the newline with it
+            let last = i + want.len() - 1;
+            let end = if lf.ends_with('\n') { lines.get(last + 1).map(|l| l.0).unwrap_or(text.len()) } else { lines[last].1 };
+            out.push((lines[i].0, end));
+            i += want.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Replaces `find` in `text`. The text must be found exactly once, unless `all` is set: a vague edit must not
+/// change places the model did not mean (same rule as Pi's edit tool, MIT).
+fn replace_unique(text: &str, find: &str, replace: &str, all: bool, name: &str) -> Result<(String, usize), String> {
+    if find.is_empty() {
+        return Err("Errore: `find` è vuoto. Scrivi il testo esatto da sostituire; per creare un file usa write_file.".into());
+    }
+    let r = find_ranges(text, find);
+    if r.is_empty() {
+        return Err(format!("Testo `{}` non trovato in {name}.{}", find.chars().take(300).collect::<String>(), closest_lines(&text.replace("\r\n", "\n"), find)));
+    }
+    if r.len() > 1 && !all {
+        return Err(format!(
+            "Errore: il testo da sostituire compare {} volte in {name} (righe {}). Non ho cambiato nulla: allunga `find` con le righe vicine finché è unico, oppure usa `replace_all`: true se vuoi cambiarle tutte.",
+            r.len(),
+            lines_at(text, &r.iter().map(|x| x.0).collect::<Vec<_>>())
+        ));
+    }
+    let new = if text.contains("\r\n") { replace.replace("\r\n", "\n").replace('\n', "\r\n") } else { replace.to_string() };
+    let mut out = String::with_capacity(text.len() + new.len());
+    let mut at = 0;
+    for (a, b) in &r {
+        out.push_str(&text[at..*a]);
+        out.push_str(&new);
+        at = *b;
+    }
+    out.push_str(&text[at..]);
+    Ok((out, r.len()))
+}
+
+/// Edits a text file (or `.docx`): one or more replacements, all of them or none. Returns
+/// `(path, replacements made, diff)`.
+pub fn tool_edit_file_multi(workspace: &Path, raw_path: &str, edits: &[(String, String)], all: bool) -> Result<(PathBuf, usize, String), String> {
     let p = resolve_path(workspace, raw_path);
     if !p.is_file() {
         return Err(not_found("File non trovato", workspace, &p));
     }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let label = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
-    let diff = format_unified_diff(label, find, replace);
-    if ext == "docx" {
-        push_undo_snapshot(&p, "edit_file");
-        let count = edit_docx_text(&p, find, replace)?;
-        return Ok((p, count, diff));
+    if edits.is_empty() {
+        return Err("Errore: nessuna modifica ricevuta. Passa `find` e `replace`, oppure `edits`.".into());
     }
-    let orig = std::fs::read_to_string(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
-    let count = orig.matches(find).count();
-    let updated = if count > 0 {
-        orig.replace(find, replace)
-    } else {
-        // Fallback: line-trimmed / CRLF-normalized match (handles minor whitespace mismatches)
-        let norm_orig = orig.replace("\r\n", "\n");
-        let norm_find = find.replace("\r\n", "\n");
-        let orig_lines: Vec<&str> = norm_orig.lines().collect();
-        let find_lines: Vec<&str> = norm_find.lines().collect();
-        if find_lines.is_empty() || find_lines.len() > orig_lines.len() {
-            return Err(format!("Testo `{find}` non trovato in {}.{}", p.display(), closest_lines(&norm_orig, find)));
-        }
-        let mut found_at = None;
-        for i in 0..=(orig_lines.len() - find_lines.len()) {
-            let ok = find_lines
-                .iter()
-                .enumerate()
-                .all(|(j, fl)| orig_lines[i + j].trim_end() == fl.trim_end());
-            if ok {
-                found_at = Some(i);
-                break;
+    let label = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path).to_string();
+    let diff = edits.iter().map(|(f, r)| format_unified_diff(&label, f, r)).collect::<Vec<_>>().join("\n");
+    if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("docx")).unwrap_or(false) {
+        let n = journaled(&p, "edit_file", || {
+            let before = std::fs::read(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
+            let mut n = 0;
+            for (f, r) in edits {
+                n += edit_docx_text(&p, f, r).map_err(|e| {
+                    let _ = std::fs::write(&p, &before); // all or none
+                    e
+                })?;
             }
-        }
-        let Some(pos) = found_at else {
-            return Err(format!("Testo `{find}` non trovato in {}.{}", p.display(), closest_lines(&norm_orig, find)));
-        };
-        let norm_replace = replace.replace("\r\n", "\n");
-        let mut rebuilt = Vec::with_capacity(orig_lines.len());
-        rebuilt.extend_from_slice(&orig_lines[..pos]);
-        for rl in norm_replace.lines() {
-            rebuilt.push(rl);
-        }
-        rebuilt.extend_from_slice(&orig_lines[pos + find_lines.len()..]);
-        let mut s = rebuilt.join("\n");
-        if norm_orig.ends_with('\n') {
-            s.push('\n');
-        }
-        // a Windows file keeps its line endings
-        if orig.contains("\r\n") { s.replace('\n', "\r\n") } else { s }
-    };
-    let final_count = if count > 0 { count } else { 1 };
-    push_undo_snapshot(&p, "edit_file");
-    std::fs::write(&p, updated).map_err(|e| format!("Errore salvataggio {}: {e}", p.display()))?;
-    Ok((p, final_count, diff))
-}
-
-pub fn tool_edit_file(
-    workspace: &Path,
-    raw_path: &str,
-    find: &str,
-    replace: &str,
-) -> Result<(PathBuf, usize), String> {
-    let (p, c, _) = tool_edit_file_diff(workspace, raw_path, find, replace)?;
-    Ok((p, c))
+            Ok(n)
+        })?;
+        return Ok((p, n, diff));
+    }
+    let mut text = std::fs::read_to_string(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
+    let mut n = 0;
+    for (i, (f, r)) in edits.iter().enumerate() {
+        let (t, c) = replace_unique(&text, f, r, all, &label).map_err(|e| if edits.len() > 1 { format!("Errore nella modifica {} di {} (non ho salvato nessuna delle modifiche): {e}", i + 1, edits.len()) } else { e })?;
+        text = t;
+        n += c;
+    }
+    journaled(&p, "edit_file", || std::fs::write(&p, &text).map_err(|e| format!("Errore salvataggio {}: {e}", p.display())))?;
+    Ok((p, n, diff))
 }
 
 pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) -> Result<String, String> {
@@ -1294,6 +1334,12 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
     let mut archive = zip::ZipArchive::new(Cursor::new(data))
         .map_err(|e| format!("Archivio ZIP non valido: {e}"))?;
 
+    // the files it overwrites (or creates) can be taken back
+    let targets: Vec<PathBuf> = (0..archive.len().min(300))
+        .filter_map(|i| archive.by_index(i).ok().filter(|e| !e.is_dir()).and_then(|e| e.enclosed_name().map(|p| dest.join(p))))
+        .collect();
+    let journal = crate::journal::global();
+    let seqs = journal.record(&targets, "extract_zip");
     let mut extracted = 0usize;
     for i in 0..archive.len().min(300) {
         let Ok(mut entry) = archive.by_index(i) else {
@@ -1315,6 +1361,7 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
             }
         }
     }
+    journal.settle(&seqs, true);
     Ok(format!(
         "Estratti {extracted} file da {} in {}",
         zp.display(),
@@ -1322,80 +1369,8 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
     ))
 }
 
-/// The shell of this PC: bash on Linux, PowerShell on Windows (UTF-8 output, no console window).
-#[cfg(target_os = "linux")]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new("bash");
-    c.args(["-lc", command]);
-    c
-}
-
-#[cfg(windows)]
-fn shell_command(command: &str) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new("powershell.exe");
-    let script = format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'\n{command}\n$__ok=$?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $__ok) {{ exit 1 }}"
-    );
-    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
-    c.creation_flags(crate::CREATE_NO_WINDOW);
-    c
-}
-
-pub async fn tool_run_shell(workspace: &Path, command: &str) -> Result<String, String> {
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        let child = shell_command(command)
-            .current_dir(workspace)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true) // on timeout the process is killed instead of running forever
-            .spawn()
-            .map_err(|e| format!("Errore avvio shell: {e}"))?;
-        let res = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
-            .await
-            .map_err(|_| "Timeout comando shell (60s): processo terminato.".to_string())?
-            .map_err(|e| format!("Errore esecuzione shell: {e}"))?;
-
-        let code = res.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&res.stdout);
-        let stderr = String::from_utf8_lossy(&res.stderr);
-        let mut combined = format!("Exit code: {code}\n");
-        if !stdout.trim().is_empty() {
-            combined.push_str("--- stdout ---\n");
-            combined.push_str(&stdout);
-            combined.push('\n');
-        }
-        if !stderr.trim().is_empty() {
-            combined.push_str("--- stderr ---\n");
-            combined.push_str(&stderr);
-            combined.push('\n');
-        }
-        let clipped: String = combined.chars().take(8000).collect();
-        Ok(clipped)
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = (workspace, command);
-        Err("Il tool `run_shell` è disponibile solo sul computer; su Android usa `list_files`, `read_file`, `write_file`, `edit_file`, `extract_zip`, `web_search` e `fetch_url`.".into())
-    }
-}
-
-
 #[cfg(test)]
 mod attachment_tests {
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn powershell_output_and_exit_code() {
-        let ws = std::env::temp_dir();
-        let r = super::tool_run_shell(&ws, "Write-Output 'perché \"no\" €'").await.unwrap();
-        assert!(r.starts_with("Exit code: 0") && r.contains("perché \"no\" €"), "{r}");
-        let r = super::tool_run_shell(&ws, "cmd /c exit 3").await.unwrap();
-        assert!(r.starts_with("Exit code: 3"), "{r}");
-        let r = super::tool_run_shell(&ws, "Get-Item non-esiste-davvero").await.unwrap();
-        assert!(r.starts_with("Exit code: 1") && r.contains("stderr"), "{r}");
-    }
-
     use super::*;
 
     fn zip_with(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -1464,7 +1439,8 @@ mod attachment_tests {
         assert!(rd.contains("2 |     println!") && !rd.contains("fn beta"), "{rd}");
 
         // Whitespace-tolerant edit fallback (note missing trailing spaces in `find`)
-        let (_, cnt, diff) = tool_edit_file_diff(&ws, "src/main.rs", "    println!(\"hello\");", "    println!(\"world\");").unwrap();
+        let one = |f: &str, r: &str| vec![(f.to_string(), r.to_string())];
+        let (_, cnt, diff) = tool_edit_file_multi(&ws, "src/main.rs", &one("    println!(\"hello\");", "    println!(\"world\");"), false).unwrap();
         assert_eq!(cnt, 1);
         assert!(diff.contains("-     println!(\"hello\");") && diff.contains("+     println!(\"world\");"), "{diff}");
         assert!(std::fs::read_to_string(ws.join("src/main.rs")).unwrap().contains("world"));
@@ -1474,6 +1450,51 @@ mod attachment_tests {
         assert!(u.contains("main.rs"), "{u}");
         assert!(std::fs::read_to_string(ws.join("src/main.rs")).unwrap().contains("hello"));
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+    #[test]
+    fn an_edit_must_be_unique_and_several_edits_are_all_or_none() {
+        let ws = std::env::temp_dir().join(format!("colab_ai_edit_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let f = ws.join("a.txt");
+        let get = || std::fs::read_to_string(&f).unwrap();
+        let ed = |v: &[(&str, &str)], all| tool_edit_file_multi(&ws, "a.txt", &v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>(), all);
+        std::fs::write(&f, "x = 1\ny = 2\nx = 1\n").unwrap();
+        let e = ed(&[("x = 1", "x = 9")], false).unwrap_err();
+        assert!(e.contains("2 volte") && e.contains("righe 1, 3"), "{e}");
+        assert_eq!(get(), "x = 1\ny = 2\nx = 1\n", "nothing changed");
+        assert_eq!(ed(&[("x = 1", "x = 9")], true).unwrap().1, 2);
+        assert_eq!(get(), "x = 9\ny = 2\nx = 9\n");
+        // the second edit does not match: the first one is not saved either
+        assert!(ed(&[("y = 2", "y = 3"), ("nope", "z")], false).is_err());
+        assert!(get().contains("y = 2"));
+        assert_eq!(ed(&[("y = 2", "y = 3"), ("y = 3\nx = 9", "fine")], false).unwrap().1, 2);
+        assert_eq!(get(), "x = 9\nfine\n");
+        assert!(ed(&[("", "z")], false).is_err(), "an empty text matches everywhere");
+        // Windows line endings are found and kept; lines with trailing spaces too
+        std::fs::write(&f, "uno\r\ndue  \r\ntre\r\n").unwrap();
+        ed(&[("uno\ndue\n", "1\n2\n")], false).unwrap();
+        assert_eq!(get(), "1\r\n2\r\ntre\r\n");
+        ed(&[("2\ntre", "2\n3")], false).unwrap();
+        assert_eq!(get(), "1\r\n2\r\n3\r\n");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_long_file_says_how_to_continue() {
+        let ws = std::env::temp_dir().join(format!("colab_ai_read_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("l.txt"), (1..=5000).map(|i| format!("riga numero {i}\n")).collect::<String>()).unwrap();
+        let mut next = 1usize;
+        let mut seen = 0usize;
+        for _ in 0..40 {
+            let r = if next == 1 { tool_read_file(&ws, "l.txt") } else { tool_read_file_range(&ws, "l.txt", Some(next), Some(5000)) }.unwrap();
+            let nums: Vec<usize> = r.lines().filter_map(|l| l.split_once(" | ").and_then(|(n, _)| n.trim().parse().ok())).collect();
+            assert_eq!(nums[0], next);
+            seen += nums.len();
+            match r.split("start_line=").nth(1) { Some(t) => next = t.split(',').next().unwrap().parse().unwrap(), None => break }
+        }
+        assert_eq!(seen, 5000, "every line is read exactly once");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

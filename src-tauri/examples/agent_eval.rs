@@ -20,7 +20,7 @@ async fn run(url: &str, alias: &str, prompt: &str, ws: &Path, opts: ChatOptions,
     let mut steps = Vec::new();
     let mut last = None;
     client
-        .stream_chat(url, alias, vec![WireMessage { role: "user".into(), content: Value::String(prompt.into()) }], "low", web, true, ws.to_path_buf(), None, 0.6, "eval".into(), |ev| {
+        .stream_chat(url, alias, vec![WireMessage::user(prompt)], "low", web, true, ws.to_path_buf(), None, 0.6, "eval".into(), |ev| {
             if let Some(st) = &ev.tool_step {
                 if st.done {
                     println!("      [{:>4.0}s] {} · {}", t0.elapsed().as_secs_f64(), st.kind, st.label.chars().take(110).collect::<String>());

@@ -241,12 +241,7 @@ function startEditMessage(idx, el) {
   ok.addEventListener("click", async () => {
     const t = ta.value.trim();
     if (!t) return;
-    // rewind: everything after this message is dropped, the conversation restarts from here
-    chatHistory = chatHistory.slice(0, idx + 1);
-    chatHistory[idx] = { ...msg, content: t, id: `u-${Date.now()}` };
-    lastRealContextTokens = 0;
-    renderChat();
-    await triggerAssistantTurn();
+    await resendFrom(idx, t);
   });
 }
 
