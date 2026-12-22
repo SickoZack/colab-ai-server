@@ -151,7 +151,13 @@ pub fn notify_desktop(title: &str, body: &str) {
                 .status();
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // the installer registers the app under its identifier: name and icon come from the Start menu entry
+        use tauri_winrt_notification::Toast;
+        let _ = Toast::new("com.colabaiserver.rust").title(title).text1(body).show();
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (title, body);
     }

@@ -233,6 +233,10 @@ struct RuntimeInternals {
     cancel_bg_tx: Option<watch::Sender<bool>>,
 }
 
+/// Windows: programs started by the app don't flash a console window.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub struct AppController {
     data_dir: std::path::PathBuf,
     workspace_dir: Mutex<std::path::PathBuf>,
@@ -2771,7 +2775,20 @@ async fn open_local_file(path: String, app: AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Impossibile aprire {path}: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        // programs and scripts are never run from here: only shown in their folder
+        const RUNNABLE: &[&str] = &["exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "cpl", "hta", "lnk", "url", "reg", "jar", "py", "pyw", "appref-ms", "application", "chm", "inf", "msc", "scf"];
+        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let r = if RUNNABLE.contains(&ext.as_str()) {
+            app.opener().reveal_item_in_dir(&p)
+        } else {
+            app.opener().open_path(p.to_string_lossy(), None::<&str>)
+        };
+        r.map_err(|e| format!("Impossibile aprire {path}: {e}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         // On Android the UI opens files through the native FileProvider bridge (MainActivity.kt);
         // a raw file path can't be handed to other apps, so tell the UI to show the preview instead.
@@ -3016,6 +3033,13 @@ async fn stop_chat_stream(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Windows calls it USERPROFILE: one name everywhere (Hugging Face token, "~" in paths…)
+    #[cfg(windows)]
+    if std::env::var_os("HOME").is_none() {
+        if let Some(h) = std::env::var_os("USERPROFILE") {
+            std::env::set_var("HOME", h);
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {

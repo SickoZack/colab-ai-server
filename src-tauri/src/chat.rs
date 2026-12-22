@@ -1702,18 +1702,22 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
                 }
             }
         }));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "run_shell",
-                "description": "Esegue un comando bash nella cartella workspace su Linux (es. python3, git, libreoffice, ls, grep, test). Timeout 25s.",
+                "description": if cfg!(windows) {
+                    "Esegue un comando PowerShell nella cartella workspace su Windows (es. python, git, npm, Get-ChildItem, Select-String). Sintassi PowerShell 5.1, NON bash: usa `;` e non `&&`. Timeout 60s."
+                } else {
+                    "Esegue un comando bash nella cartella workspace su Linux (es. python3, git, libreoffice, ls, grep, test). Timeout 60s."
+                },
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "Comando bash da eseguire"
+                            "description": if cfg!(windows) { "Comando PowerShell da eseguire" } else { "Comando bash da eseguire" }
                         }
                     },
                     "required": ["command"]
@@ -3502,7 +3506,7 @@ impl LlmChatClient {
             how.push(format!(
                 "- File, coding e comandi: lavori nella cartella `{}` con `glob_files` (trova file per pattern), `grep_search` (ricerca regex veloce nei file), `list_files`, `read_file` (usa `start_line`/`end_line` sui file lunghi; legge anche Word, Excel, PowerPoint, PDF, ZIP), `write_file` (anche veri .docx Word), `edit_file`, `extract_zip`{}. Prima orientati con `glob_files`/`grep_search`, leggi le righe che ti servono, poi modifica e verifica.",
                 workspace_dir.display(),
-                if cfg!(target_os = "linux") { " e `run_shell`" } else { "" }
+                if cfg!(windows) { " e `run_shell` (PowerShell: il PC è Windows)" } else if cfg!(target_os = "linux") { " e `run_shell`" } else { "" }
             ));
             if crate::permissions::mode() == crate::permissions::Mode::Plan {
                 how.push(

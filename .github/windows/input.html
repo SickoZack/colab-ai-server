@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Input test</title>
+<body style="font:16px sans-serif;min-height:3000px">
+<button id="b">Premi</button> <input id="t" type="text"> <input id="r" type="range" value="0" style="width:300px">
+<a id="d" download="prova.txt" href="data:text/plain,ciao">Scarica file</a>
+<canvas id="c" width="300" height="200"></canvas><img id="i" width="300" height="200">
+<pre id="log" style="position:fixed;bottom:0"></pre>
+<script>
+const c = document.getElementById("c"), x = c.getContext("2d");
+for (let k = 0; k < 3000; k++) { x.fillStyle = `hsl(${k % 360} 80% 50%)`; x.fillRect((k * 37) % 300, (k * 91) % 200, 9, 9); }
+document.getElementById("i").src = c.toDataURL();
+const log = (s) => { document.getElementById("log").textContent += s + " "; };
+b.onclick = (e) => log("click:" + e.isTrusted);
+t.onkeydown = (e) => { if (e.key === "Enter") log("enter:" + t.value + ":" + e.isTrusted); if (e.key === "a" && e.ctrlKey) setTimeout(() => log("sel:" + (t.selectionEnd - t.selectionStart)), 50); };
+addEventListener("scroll", () => { if (!window.s1) { s1 = 1; log("scroll"); } });
+r.onchange = () => log("range:" + r.value);
+</script></body></html>

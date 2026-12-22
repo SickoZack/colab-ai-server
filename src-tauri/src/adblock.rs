@@ -118,6 +118,36 @@ pub async fn adblock_set(enabled: bool) -> Result<Value, String> {
     adblock_state().await
 }
 
+/// Windows: every request of the agent browser is checked against the list (same hosts as on Linux).
+#[cfg(windows)]
+pub fn apply_webview2(pv: &tauri::webview::PlatformWebview) -> windows::core::Result<()> {
+    use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::*, WebResourceRequestedEventHandler};
+    use windows::core::{HSTRING, PWSTR};
+    let hosts = if enabled() { domains() } else { vec![] };
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let env = pv.environment();
+    unsafe {
+        let core = pv.controller().CoreWebView2()?;
+        core.AddWebResourceRequestedFilter(&HSTRING::from("http*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = PWSTR::null();
+            args.Request()?.Uri(&mut uri)?;
+            let host = url::Url::parse(&take_pwstr(uri)).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+            if is_blocked(&hosts, &host) {
+                let resp = env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?;
+                args.SetResponse(&resp)?;
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        core.add_WebResourceRequested(&handler, &mut token)?;
+    }
+    Ok(())
+}
+
 /// Linux: adds the compiled filter to the agent browser's WebKit view (compiled the first time, ~seconds).
 #[cfg(target_os = "linux")]
 pub fn apply_webkit(view: &webkit2gtk::WebView) {

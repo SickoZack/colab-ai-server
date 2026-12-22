@@ -2,7 +2,7 @@
 
 # Daemon
 
-A **Linux** and **Android** app (Rust + Tauri v2) that uses **Google Colab** GPUs with your own account
+A **Windows**, **Linux** and **Android** app (Rust + Tauri v2) that uses **Google Colab** GPUs with your own account
 to run AI models in the cloud, or talks to API providers when you have no GPU running.
 
 - **Chat (LLM)** with llama.cpp: GGUF models from Hugging Face, with context size and quantization picked automatically for the GPU;
@@ -33,9 +33,14 @@ You need Rust, Node.js and (for Android) the Android SDK + NDK 27 and Java 17.
 npm install
 npx tauri build --bundles deb                     # Linux
 npx tauri android build --apk --target aarch64    # Android
+npx tauri build --bundles nsis                    # Windows (on a Windows PC, with the MSVC build tools)
 ```
 
-`build-all.sh` does both, bumps the version and copies the packages to `~/Documents/Colab AI Server`
+The Windows installer is also built and tested on a real Windows machine by the `Windows` workflow
+(`.github/workflows/windows.yml`). It is not signed, so SmartScreen may ask for a confirmation the first time
+("More info" → "Run anyway"). On Windows the agent runs PowerShell commands, and DeepSeek Harness is not available.
+
+`build-all.sh` does Linux and Android, bumps the version and copies the packages to `~/Documents/Colab AI Server`
 (or to the folder set in `OUT_DIR`).
 
 The app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so

@@ -402,6 +402,9 @@ function renderTsUi() {
   else if (tsDevice.platform === "android") {
     dev.textContent = "Installa l'app Tailscale, accedi con il tuo account e tienila accesa. Senza, questo telefono usa Cloudflare.";
     devBtn.hidden = false; devBtn.textContent = "Apri Play Store"; devBtn.dataset.url = "https://play.google.com/store/apps/details?id=com.tailscale.ipn";
+  } else if (!tsDevice.installed && tsDevice.platform === "windows") {
+    dev.textContent = "Non installato: scarica l'app ufficiale, accedi con il tuo account e tienila accesa.";
+    devBtn.hidden = false; devBtn.textContent = "Scarica Tailscale"; devBtn.dataset.url = "https://tailscale.com/download/windows";
   } else if (!tsDevice.installed) {
     dev.textContent = "Non installato: lo installo io (ti chiedo la password di sistema), poi accedi nella pagina che si apre.";
     devBtn.hidden = false; devBtn.textContent = "Installa e collega"; devBtn.dataset.url = "";
@@ -1221,7 +1224,7 @@ function renderSnapshot(s) {
   prevIsRunning = !!s.isRunning;
   snap = s;
   try { renderTsUi(); } catch (_) {}
-  $("platformBadge").textContent = ((s.platform || "linux") === "android" ? "Android" : "Linux") + (appVersion ? ` · ${appVersion}` : "");
+  $("platformBadge").textContent = ((s.platform || "linux") === "android" ? "Android" : s.platform === "windows" ? "Windows" : "Linux") + (appVersion ? ` · ${appVersion}` : "");
 
   // Auth button
   const btnAuth = $("btnAuth");

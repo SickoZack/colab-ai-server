@@ -1,0 +1,3 @@
+# the scripts inside the app run on Linux (Colab): never CRLF, not even when built on Windows
+* text=auto eol=lf
+dist-ui/fonts/* -text

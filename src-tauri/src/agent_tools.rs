@@ -204,7 +204,7 @@ async fn via_ui(app: &AppHandle, op: &str, arg: &str) -> Result<String, String> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod desktop {
     use super::*;
     use std::sync::atomic::AtomicBool;
@@ -236,8 +236,7 @@ mod desktop {
         match ev {
             tauri::webview::DownloadEvent::Requested { url, destination } => {
                 if std::env::var("COLAB_AB_DEBUG").is_ok() { eprintln!("DL requested {url} -> {}", destination.display()); }
-                let dir = webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
-                    .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"));
+                let dir = super::downloads_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let name = destination.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty())
                     .unwrap_or_else(|| super::file_name_from_url(url.as_str(), ""));
@@ -260,6 +259,7 @@ mod desktop {
         true
     }
 
+    #[cfg(target_os = "linux")]
     /// WebKit's own download signal (Tauri's hook is not called for the docked view): every file the page
     /// downloads goes to the Downloads folder and is listed for the agent.
     fn track_downloads(view: &webkit2gtk::WebView) {
@@ -276,8 +276,7 @@ mod desktop {
             super::downloads().lock().unwrap().push(super::Download { url: url.clone(), path: String::new(), done: false, ok: false });
             let url2 = url.clone();
             dl.connect_decide_destination(move |d, suggested| {
-                let dir = webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
-                    .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"));
+                let dir = super::downloads_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let name = if suggested.trim().is_empty() { super::file_name_from_url(&url2, "") } else { suggested.replace('/', "_") };
                 let path = super::free_path(&dir, &name);
@@ -364,14 +363,22 @@ mod desktop {
         if r.is_ok() {
             if let Some(wv) = app.get_webview(LABEL) {
                 let _ = wv.with_webview(|pv| {
-                    crate::adblock::apply_webkit(&pv.inner());
-                    track_downloads(&pv.inner());
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::adblock::apply_webkit(&pv.inner());
+                        track_downloads(&pv.inner());
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = crate::adblock::apply_webview2(&pv);
+                    }
                 });
             }
         }
         r
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn eval(app: &AppHandle, js: &str) -> Result<String, String> {
         let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
         let (tx, rx) = oneshot::channel::<Result<String, String>>();
@@ -395,6 +402,7 @@ mod desktop {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// Runs `f` on the GTK thread with the browser's WebKit view and waits for its answer.
     async fn on_view<T: Send + 'static>(
         app: &AppHandle,
@@ -409,6 +417,7 @@ mod desktop {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// Screenshot of the visible page, drawn at CSS-pixel size (capped at `max_w` wide) as PNG.
     /// Returns (png bytes, width, height of the picture, css width).
     pub async fn screenshot(app: &AppHandle, css_w: f64, css_h: f64, max_w: f64) -> Result<(Vec<u8>, i32, i32), String> {
@@ -444,9 +453,106 @@ mod desktop {
         Click { x: f64, y: f64, button: u32, count: u32 },
         Scroll { x: f64, y: f64, dy: f64 },
         Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
+        #[cfg(target_os = "linux")]
         Key { keyval: u32, mods: u32 },
+        #[cfg(windows)]
+        Key { events: Vec<Value> },
     }
 
+    /// Windows: WebView2 is driven with the Chrome DevTools Protocol (page scripts, pictures, real input).
+    #[cfg(windows)]
+    async fn cdp(app: &AppHandle, method: &'static str, params: Value) -> Result<Value, String> {
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows::core::HSTRING;
+        let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
+        w.with_webview(move |pv| {
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                let _ = tx.send(hr.map(|_| json).map_err(|e| e.message()));
+                Ok(())
+            }));
+            unsafe {
+                if let Ok(core) = pv.controller().CoreWebView2() {
+                    let _ = core.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params.to_string()), &handler);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        // a hidden view does not paint: its picture would never come
+        let wait = if method == "Page.captureScreenshot" { 8 } else { 30 };
+        match tokio::time::timeout(Duration::from_secs(wait), rx).await {
+            Ok(Ok(Ok(s))) => serde_json::from_str(&s).map_err(|e| e.to_string()),
+            Ok(Ok(Err(e))) => Err(e),
+            _ => Err("La pagina non ha risposto.".into()),
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn eval(app: &AppHandle, js: &str) -> Result<String, String> {
+        let r = cdp(app, "Runtime.evaluate", json!({ "expression": js, "awaitPromise": true, "returnByValue": true, "userGesture": true })).await?;
+        if let Some(e) = r.get("exceptionDetails") {
+            return Err(e.pointer("/exception/description").or_else(|| e.get("text")).and_then(|v| v.as_str()).unwrap_or("Errore nella pagina").to_string());
+        }
+        Ok(match r.pointer("/result/value") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => "undefined".into(),
+        })
+    }
+
+    /// Screenshot of the visible page, at CSS-pixel size (capped at `max_w` wide) as PNG: (bytes, width, height).
+    #[cfg(windows)]
+    pub async fn screenshot(app: &AppHandle, css_w: f64, css_h: f64, max_w: f64) -> Result<(Vec<u8>, i32, i32), String> {
+        use base64::Engine;
+        let at: Vec<f64> = serde_json::from_str(&eval(app, "JSON.stringify([scrollX,scrollY,devicePixelRatio])").await?).unwrap_or_default();
+        let g = |i: usize, d: f64| at.get(i).copied().unwrap_or(d);
+        let k = (max_w / css_w).min(1.0) / g(2, 1.0).max(0.25);
+        let r = cdp(app, "Page.captureScreenshot", json!({ "format": "png", "clip": { "x": g(0, 0.0), "y": g(1, 0.0), "width": css_w, "height": css_h, "scale": k } })).await?;
+        let png = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).map_err(|_| "foto non leggibile".to_string())?;
+        if png.len() < 24 {
+            return Err("foto non leggibile".into());
+        }
+        let n = |i: usize| i32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]);
+        let (w, h) = (n(16), n(20));
+        Ok((png, w, h))
+    }
+
+    #[cfg(windows)]
+    pub async fn input(app: &AppHandle, ev: Input) -> Result<(), String> {
+        let mouse = |ty: &str, x: f64, y: f64, button: &str, buttons: u32, count: u32| json!({ "type": ty, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": count });
+        const M: &str = "Input.dispatchMouseEvent";
+        match ev {
+            Input::Click { x, y, button, count } => {
+                let (name, bit) = match button { 2 => ("middle", 4), 3 => ("right", 2), _ => ("left", 1) };
+                cdp(app, M, mouse("mouseMoved", x, y, "none", 0, 0)).await?;
+                for c in 1..=count.max(1) {
+                    cdp(app, M, mouse("mousePressed", x, y, name, bit, c)).await?;
+                    cdp(app, M, mouse("mouseReleased", x, y, name, 0, c)).await?;
+                }
+            }
+            Input::Scroll { x, y, dy } => {
+                cdp(app, M, json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy })).await?;
+            }
+            Input::Drag { x1, y1, x2, y2 } => {
+                cdp(app, M, mouse("mouseMoved", x1, y1, "none", 0, 0)).await?;
+                cdp(app, M, mouse("mousePressed", x1, y1, "left", 1, 1)).await?;
+                for i in 1..=12 {
+                    let t = i as f64 / 12.0;
+                    cdp(app, M, mouse("mouseMoved", x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, "left", 1, 0)).await?;
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                }
+                cdp(app, M, mouse("mouseReleased", x2, y2, "left", 0, 1)).await?;
+            }
+            Input::Key { events } => {
+                for e in events {
+                    cdp(app, "Input.dispatchKeyEvent", e).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn input(app: &AppHandle, ev: Input) -> Result<(), String> {
         on_view(app, move |view, tx| {
             let _ = tx.send(send_input(view, ev));
@@ -454,6 +560,7 @@ mod desktop {
         .await
     }
 
+    #[cfg(target_os = "linux")]
     fn send_input(view: &webkit2gtk::WebView, ev: Input) -> Result<(), String> {
         use gdk::prelude::*;
         use gtk::prelude::*;
@@ -628,22 +735,22 @@ mod desktop {
 }
 
 async fn b_open(app: &AppHandle, url: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         desktop::open(app, url).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         via_ui(app, "open", url).await.map(|_| ())
     }
 }
 
 async fn b_eval(app: &AppHandle, js: &str) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         desktop::eval(app, js).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         via_ui(app, "eval", js).await
     }
@@ -662,7 +769,7 @@ async fn b_shot(app: &AppHandle) -> Result<String, String> {
     r
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn shot_raw(app: &AppHandle, vp: &str) -> Result<String, String> {
     use base64::Engine;
     let v: Vec<f64> = serde_json::from_str(vp).unwrap_or_else(|_| vec![1000.0, 800.0]);
@@ -672,7 +779,7 @@ async fn shot_raw(app: &AppHandle, vp: &str) -> Result<String, String> {
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn shot_raw(app: &AppHandle, _vp: &str) -> Result<String, String> {
     let raw = via_ui(app, "shot", "1280").await?;
     let v: Value = serde_json::from_str(&raw).map_err(|_| "Foto non riuscita".to_string())?;
@@ -683,7 +790,7 @@ async fn shot_raw(app: &AppHandle, _vp: &str) -> Result<String, String> {
 
 /// Real mouse / keyboard input. `op`: click {x,y,button,count} · scroll {x,y,dy} · drag {x1,y1,x2,y2} · key {key}
 async fn b_input(app: &AppHandle, op: &str, a: Value) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let ev = match op {
@@ -691,14 +798,22 @@ async fn b_input(app: &AppHandle, op: &str, a: Value) -> Result<(), String> {
             "scroll" => desktop::Input::Scroll { x: f("x"), y: f("y"), dy: f("dy") },
             "drag" => desktop::Input::Drag { x1: f("x1"), y1: f("y1"), x2: f("x2"), y2: f("y2") },
             "key" => {
-                let (keyval, mods) = gdk_key(a["key"].as_str().unwrap_or(""))?;
-                desktop::Input::Key { keyval, mods }
+                let spec = a["key"].as_str().unwrap_or("");
+                #[cfg(target_os = "linux")]
+                {
+                    let (keyval, mods) = gdk_key(spec)?;
+                    desktop::Input::Key { keyval, mods }
+                }
+                #[cfg(windows)]
+                {
+                    desktop::Input::Key { events: cdp_key(spec)? }
+                }
             }
             _ => return Err(format!("operazione sconosciuta {op}")),
         };
         desktop::input(app, ev).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         via_ui(app, op, &a.to_string()).await.map(|_| ())
     }
@@ -751,14 +866,79 @@ fn gdk_key(spec: &str) -> Result<(u32, u32), String> {
     Ok((kv, mods))
 }
 
+/// "ctrl+a", "Enter", "PageDown", "é" → DevTools key events (down and up).
+#[cfg(any(windows, test))]
+fn cdp_key(spec: &str) -> Result<Vec<Value>, String> {
+    let parts: Vec<&str> = spec.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let Some((key, pre)) = parts.split_last() else { return Err("Tasto mancante".into()) };
+    let mut mods = 0u32;
+    for m in pre {
+        mods |= match m.to_ascii_lowercase().as_str() {
+            "alt" => 1,
+            "ctrl" | "control" | "cmd" | "meta" => 2,
+            "shift" => 8,
+            other => return Err(format!("Modificatore sconosciuto: {other}")),
+        };
+    }
+    let low = key.to_ascii_lowercase();
+    let (name, vk, text): (String, u32, String) = match low.as_str() {
+        "enter" | "return" | "invio" => ("Enter".into(), 13, "\r".into()),
+        "tab" => ("Tab".into(), 9, String::new()),
+        "esc" | "escape" => ("Escape".into(), 27, String::new()),
+        "backspace" => ("Backspace".into(), 8, String::new()),
+        "delete" | "canc" => ("Delete".into(), 46, String::new()),
+        "up" | "arrowup" => ("ArrowUp".into(), 38, String::new()),
+        "down" | "arrowdown" => ("ArrowDown".into(), 40, String::new()),
+        "left" | "arrowleft" => ("ArrowLeft".into(), 37, String::new()),
+        "right" | "arrowright" => ("ArrowRight".into(), 39, String::new()),
+        "pageup" => ("PageUp".into(), 33, String::new()),
+        "pagedown" => ("PageDown".into(), 34, String::new()),
+        "home" => ("Home".into(), 36, String::new()),
+        "end" => ("End".into(), 35, String::new()),
+        "space" | "spazio" => (" ".into(), 32, " ".into()),
+        _ if low.starts_with('f') && low[1..].parse::<u32>().map(|n| (1..=12).contains(&n)).unwrap_or(false) => (key.to_ascii_uppercase(), 111 + low[1..].parse::<u32>().unwrap_or(1), String::new()),
+        _ if key.chars().count() == 1 => {
+            let c = key.chars().next().unwrap_or(' ');
+            let vk = if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() as u32 } else { 0 };
+            (key.to_string(), vk, key.to_string())
+        }
+        _ => return Err(format!("Tasto sconosciuto: {key}")),
+    };
+    // with ctrl / alt it is a shortcut, not a letter to write
+    let text = if mods & 3 != 0 { String::new() } else { text };
+    let mut down = json!({ "type": if text.is_empty() { "rawKeyDown" } else { "keyDown" }, "key": name, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": mods });
+    if vk >= 65 && vk <= 90 && name.len() == 1 {
+        down["code"] = json!(format!("Key{}", name.to_ascii_uppercase()));
+    } else if name.len() > 1 {
+        down["code"] = json!(name);
+    }
+    let mut up = down.clone();
+    up["type"] = json!("keyUp");
+    if !text.is_empty() {
+        down["text"] = json!(text);
+    }
+    Ok(vec![down, up])
+}
+
+/// The user's Downloads folder.
+#[cfg(target_os = "linux")]
+fn downloads_dir() -> std::path::PathBuf {
+    webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
+}
+#[cfg(windows)]
+fn downloads_dir() -> std::path::PathBuf {
+    dirs::download_dir().unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
+}
+
 /// Files downloaded by the page so far.
 async fn b_downloads(app: &AppHandle) -> Vec<Download> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let _ = app;
         downloads().lock().unwrap().clone()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let raw = via_ui(app, "downloads", "").await.unwrap_or_default();
         serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default().iter().map(|d| Download {
@@ -886,13 +1066,12 @@ async fn save_images(app: &AppHandle, ws: &std::path::Path, a: &Value) -> Result
 
 /// Where downloads go by default: the system Downloads folder (Linux), the work folder on Android.
 fn default_download_dir(ws: &std::path::Path) -> std::path::PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let _ = ws;
-        webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
+        downloads_dir()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         ws.join("Download")
     }
@@ -942,6 +1121,8 @@ fn normalize_url(u: &str) -> String {
     let u = u.trim();
     if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://") {
         u.to_string()
+    } else if let Some(f) = Some(std::path::Path::new(u)).filter(|p| cfg!(windows) && p.is_absolute()).and_then(|p| url::Url::from_file_path(p).ok()) {
+        f.to_string()
     } else if u.starts_with('/') {
         format!("file://{u}")
     } else {
@@ -1340,7 +1521,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
         } else {
             rep.push_str("campo di ricerca non trovato\n");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if std::env::var("COLAB_AB_DOCK").is_ok() {
             rep.push_str(&format!("docked: {}\n", tauri::Manager::get_webview_window(&app, desktop::LABEL).is_none() && tauri::Manager::get_webview(&app, desktop::LABEL).is_some()));
             if let (Some(wv), Some(mw)) = (tauri::Manager::get_webview(&app, desktop::LABEL), tauri::Manager::get_window(&app, "main")) {
@@ -1457,16 +1638,16 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
 /// Panel area for the docked browser (UI keeps it in sync with the layout).
 #[tauri::command]
 pub fn agent_browser_bounds(x: f64, y: f64, w: f64, h: f64, visible: bool, app: AppHandle) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     desktop::bounds(&app, x, y, w, h, visible);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (x, y, w, h, visible, app);
 }
 
 /// "Scollega" / "Riaggancia" / close for the in-app browser.
 #[tauri::command]
 pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         match action.as_str() {
             "detach" => desktop::detach(&app).await,
@@ -1477,9 +1658,24 @@ pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), St
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (action, app);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devtools_keys() {
+        let k = cdp_key("ctrl+a").unwrap();
+        assert_eq!((k[0]["type"].as_str(), k[0]["windowsVirtualKeyCode"].as_u64(), k[0]["modifiers"].as_u64()), (Some("rawKeyDown"), Some(65), Some(2)));
+        assert_eq!(cdp_key("invio").unwrap()[0]["text"], "\r");
+        assert_eq!(cdp_key("è").unwrap()[0]["text"], "è");
+        assert_eq!(cdp_key("F5").unwrap()[0]["windowsVirtualKeyCode"], 116);
+        assert!(cdp_key("pippo").is_err() && cdp_key("super+a").is_err());
     }
 }

@@ -1,0 +1,66 @@
+# Builds the Windows installer on a real Windows machine, installs it and tests it there.
+name: Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - run: npm ci
+      - name: Unit tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+      - name: Installer
+        run: npx tauri build --bundles nsis
+      - name: Install it and drive the in-app browser
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $v = (Get-Content package.json | ConvertFrom-Json).version
+          Copy-Item $setup "out/daemon-alpha-$v-windows-setup.exe"
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA/Daemon/*.exe" | Where-Object Name -ne 'uninstall.exe' | Select-Object -First 1
+          "installed: $exe"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD/out/$name.png")
+          }
+          # 1. the app as the user sees it, first start
+          $p = Start-Process $exe -PassThru
+          Start-Sleep 15
+          Shot 'first-start'
+          if ($p.HasExited) { throw "the app closed by itself: $($p.ExitCode)" }
+          Stop-Process $p
+          Start-Sleep 2
+          # 2. the self-test: browser docked beside the chat, real mouse and keyboard, pictures, downloads
+          $env:COLAB_AB_SELFTEST = "$PWD/out/report.txt"
+          $env:COLAB_AB_DOCK = '1'
+          $env:COLAB_AB_INPUT = ([uri]"$PWD/.github/windows/input.html").AbsoluteUri
+          $p = Start-Process $exe -PassThru
+          foreach ($i in 1..9) { Start-Sleep 5; if (-not $p.HasExited) { Shot "selftest-$i" } }
+          if (-not $p.WaitForExit(180000)) { Stop-Process $p; "TIMEOUT" }
+          Get-Content out/report.txt -Encoding utf8
+          $r = Get-Content out/report.txt -Raw -Encoding utf8
+          foreach ($k in 'click:true', 'enter:ciao mondo:true', 'sel:10', 'range:', 'Scaricato: ') { if (-not $r.Contains($k)) { throw "missing in the report: $k" } }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows, path: out }

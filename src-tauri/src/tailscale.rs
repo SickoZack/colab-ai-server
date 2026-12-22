@@ -108,13 +108,7 @@ pub fn label(url: &str) -> &'static str {
     }
 }
 
-/// Tailscale on THIS device (Linux: `tailscale status --json`; Android: the official app is a VPN
-/// the app cannot inspect, the UI just explains what to do).
-#[tauri::command]
-pub async fn tailscale_local_status() -> Value {
-    if cfg!(target_os = "android") {
-        return serde_json::json!({ "platform": "android" });
-    }
+fn tailscale_bin() -> Option<std::path::PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -123,12 +117,31 @@ pub async fn tailscale_local_status() -> Value {
         dirs.push(d.into());
     }
     dirs.push(std::path::Path::new(&home).join(".local/bin"));
-    let Some(bin) = dirs.iter().map(|d| d.join("tailscale")).find(|p| p.is_file()) else {
-        return serde_json::json!({ "platform": "linux", "installed": false });
+    for k in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(d) = std::env::var_os(k) {
+            dirs.push(std::path::Path::new(&d).join("Tailscale"));
+        }
+    }
+    dirs.into_iter().map(|d| d.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).find(|p| p.is_file())
+}
+
+/// Tailscale on THIS device (Linux and Windows: `tailscale status --json`; Android: the official app is a VPN
+/// the app cannot inspect, the UI just explains what to do).
+#[tauri::command]
+pub async fn tailscale_local_status() -> Value {
+    if cfg!(target_os = "android") {
+        return serde_json::json!({ "platform": "android" });
+    }
+    const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux" };
+    let Some(bin) = tailscale_bin() else {
+        return serde_json::json!({ "platform": PLATFORM, "installed": false });
     };
+    let mut cmd = tokio::process::Command::new(&bin);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
     let out = tokio::time::timeout(
         Duration::from_secs(6),
-        tokio::process::Command::new(&bin).args(["status", "--json"]).output(),
+        cmd.args(["status", "--json"]).output(),
     )
     .await;
     let j: Value = match out {
@@ -145,7 +158,7 @@ pub async fn tailscale_local_status() -> Value {
         .to_string();
     let online = state == "Running" && !ip.is_empty();
     let peers = j.get("Peer").and_then(|p| p.as_object()).map(|p| p.len()).unwrap_or(0);
-    serde_json::json!({ "platform": "linux", "installed": true, "state": state, "online": online, "ip": ip, "peers": peers })
+    serde_json::json!({ "platform": PLATFORM, "installed": true, "state": state, "online": online, "ip": ip, "peers": peers })
 }
 
 /// The Server-tab button on Linux: installs Tailscale if missing (system password asked by the
@@ -177,17 +190,37 @@ pub async fn tailscale_local_setup(app: tauri::AppHandle) -> Result<Value, Strin
     };
     let operator = if user.is_empty() { String::new() } else { format!("tailscale set --operator={user} >/dev/null 2>&1; ") };
     let script = format!("{install}systemctl enable --now tailscaled && sleep 2 && {operator}tailscale up 2>&1");
-    say(if installed {
+    say(if cfg!(windows) {
+        "Collego questo PC a Tailscale: accedi nella pagina che si apre."
+    } else if installed {
         "Collego questo PC a Tailscale: inserisci la password nella finestra di sistema, poi accedi nella pagina che si apre."
     } else {
         "Installo Tailscale: inserisci la password nella finestra di sistema (1-2 minuti), poi accedi nella pagina che si apre."
     });
-    let mut child = tokio::process::Command::new("pkexec")
-        .args(["sh", "-c", &script])
+    #[cfg(windows)]
+    let mut cmd = {
+        // the official Windows app does the work: here only the sign-in (its page opens in the browser)
+        let _ = &script;
+        let Some(bin) = tailscale_bin() else {
+            use tauri_plugin_opener::OpenerExt;
+            let _ = app.opener().open_url("https://tailscale.com/download/windows", None::<&str>);
+            return Err("Installa Tailscale dalla pagina appena aperta, poi torna qui e premi di nuovo.".into());
+        };
+        let mut c = tokio::process::Command::new(bin);
+        c.arg("up").creation_flags(crate::CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("pkexec");
+        c.args(["sh", "-c", &script]);
+        c
+    };
+    let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Non riesco ad avviare pkexec ({e}). Installa Tailscale a mano: sudo pacman -S tailscale"))?;
+        .map_err(|e| if cfg!(windows) { format!("Non riesco ad avviare Tailscale ({e}).") } else { format!("Non riesco ad avviare pkexec ({e}). Installa Tailscale a mano: sudo pacman -S tailscale") })?;
     let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
     let mut err_lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
     let mut tail: Vec<String> = Vec::new();

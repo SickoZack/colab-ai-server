@@ -397,6 +397,8 @@ impl Default for ServerSnapshot {
     fn default() -> Self {
         let platform = if cfg!(target_os = "android") {
             "android".into()
+        } else if cfg!(windows) {
+            "windows".into()
         } else {
             "linux".into()
         };

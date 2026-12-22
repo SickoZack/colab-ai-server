@@ -27,6 +27,10 @@ pub fn default_workspace_dir(data_dir: &Path) -> PathBuf {
             return home_p;
         }
     }
+    #[cfg(windows)]
+    if let Some(d) = dirs::document_dir().filter(|d| d.is_dir()) {
+        return d;
+    }
     let ws = data_dir.join("workspace");
     let _ = std::fs::create_dir_all(&ws);
     ws
@@ -37,7 +41,7 @@ pub fn resolve_path(workspace: &Path, raw: &str) -> PathBuf {
     if trimmed.is_empty() || trimmed == "." {
         return workspace.to_path_buf();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\").filter(|_| cfg!(windows))) {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join(rest);
         }
@@ -285,7 +289,26 @@ pub fn extract_pdf_bytes_linux(doc_name: &str, data: &[u8]) -> Result<String, St
         }
         Err("Impossibile estrarre testo dal PDF (installa `poppler` per `pdftotext`, oppure il PDF è solo immagini scansionate).".into())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let doc = lopdf::Document::load_mem(data).map_err(|_| "Il PDF non si apre: è rovinato o protetto da password.".to_string())?;
+        let mut txt = String::new();
+        for n in doc.get_pages().keys() {
+            if let Ok(t) = doc.extract_text(&[*n]) {
+                txt.push_str(t.trim());
+                txt.push('\n');
+            }
+            if txt.len() > 220_000 {
+                break;
+            }
+        }
+        if txt.trim().is_empty() {
+            return Err("Nel PDF non c'è testo da leggere: probabilmente sono solo immagini scansionate.".into());
+        }
+        let clipped: String = txt.trim().chars().take(55_000).collect();
+        Ok(format!("=== Documento PDF: {doc_name} ===\n\n{clipped}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (doc_name, data);
         Err("Estrazione testo PDF non disponibile su Android (convertilo in .docx/.txt o fai uno screenshot delle pagine).".into())
@@ -1235,7 +1258,8 @@ pub fn tool_edit_file_diff(
         if norm_orig.ends_with('\n') {
             s.push('\n');
         }
-        s
+        // a Windows file keeps its line endings
+        if orig.contains("\r\n") { s.replace('\n', "\r\n") } else { s }
     };
     let final_count = if count > 0 { count } else { 1 };
     push_undo_snapshot(&p, "edit_file");
@@ -1298,11 +1322,29 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
     ))
 }
 
+/// The shell of this PC: bash on Linux, PowerShell on Windows (UTF-8 output, no console window).
+#[cfg(target_os = "linux")]
+fn shell_command(command: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("bash");
+    c.args(["-lc", command]);
+    c
+}
+
+#[cfg(windows)]
+fn shell_command(command: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("powershell.exe");
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'\n{command}\n$__ok=$?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $__ok) {{ exit 1 }}"
+    );
+    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
+    c.creation_flags(crate::CREATE_NO_WINDOW);
+    c
+}
+
 pub async fn tool_run_shell(workspace: &Path, command: &str) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        let child = tokio::process::Command::new("bash")
-            .args(["-lc", command])
+        let child = shell_command(command)
             .current_dir(workspace)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1332,16 +1374,28 @@ pub async fn tool_run_shell(workspace: &Path, command: &str) -> Result<String, S
         let clipped: String = combined.chars().take(8000).collect();
         Ok(clipped)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (workspace, command);
-        Err("Il tool `run_shell` è disponibile solo su Linux desktop; su Android usa `list_files`, `read_file`, `write_file`, `edit_file`, `extract_zip`, `web_search` e `fetch_url`.".into())
+        Err("Il tool `run_shell` è disponibile solo sul computer; su Android usa `list_files`, `read_file`, `write_file`, `edit_file`, `extract_zip`, `web_search` e `fetch_url`.".into())
     }
 }
 
 
 #[cfg(test)]
 mod attachment_tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_output_and_exit_code() {
+        let ws = std::env::temp_dir();
+        let r = super::tool_run_shell(&ws, "Write-Output 'perché \"no\" €'").await.unwrap();
+        assert!(r.starts_with("Exit code: 0") && r.contains("perché \"no\" €"), "{r}");
+        let r = super::tool_run_shell(&ws, "cmd /c exit 3").await.unwrap();
+        assert!(r.starts_with("Exit code: 3"), "{r}");
+        let r = super::tool_run_shell(&ws, "Get-Item non-esiste-davvero").await.unwrap();
+        assert!(r.starts_with("Exit code: 1") && r.contains("stderr"), "{r}");
+    }
+
     use super::*;
 
     fn zip_with(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {

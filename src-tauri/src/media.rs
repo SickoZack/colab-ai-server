@@ -331,7 +331,12 @@ fn export_dir(video: bool) -> PathBuf {
     {
         PathBuf::from(if video { "/storage/emulated/0/Movies/Colab AI" } else { "/storage/emulated/0/Pictures/Colab AI" })
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    {
+        let d = if video { dirs::video_dir() } else { dirs::picture_dir() };
+        d.unwrap_or_else(|| PathBuf::from(".")).join("Colab AI")
+    }
+    #[cfg(not(any(target_os = "android", windows)))]
     {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
         // XDG folders (e.g. ~/Immagini and ~/Video on an Italian desktop)
