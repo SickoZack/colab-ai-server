@@ -36,8 +36,13 @@ fn write_entry(mut e: Value) -> Result<(), String> {
 
 /// Stores one synced preference (it needs its `id`), in place of the previous one.
 pub fn put_pref(mut e: Value) -> Result<(), String> {
-    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+    store_pref(e)
+}
+
+/// The same without making it "newer": what the user changed on another device still wins at the next sync.
+fn store_pref(e: Value) -> Result<(), String> {
+    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
     let mut all = read_prefs();
     all.retain(|x| x["id"] != e["id"]);
     all.push(e);
@@ -109,6 +114,52 @@ fn ctx_of_model(m: &Value) -> Option<u64> {
         .iter().find_map(|k| m.get(*k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))))
         .or_else(|| m.pointer("/top_provider/context_length").and_then(|v| v.as_u64()))
         .filter(|&n| n >= 1024)
+}
+
+/// How a model thinks, as far as its provider says.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Thinking {
+    /// The model does not reason: nothing to choose.
+    pub no: bool,
+    /// Levels it accepts, weakest first. Empty = not declared.
+    pub levels: Vec<String>,
+    /// Reasoning can be switched off.
+    pub off: bool,
+}
+
+const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The reasoning of one entry of a /models list, in the short form saved with the provider ("think"): "-" = none,
+/// else the levels, with "none" when it can be switched off. OpenRouter declares it for every model
+/// ("supported_parameters" and "reasoning"), Google's own list only says "thinking". None = not declared.
+fn thinking_of_model(m: &Value, id: &str) -> Option<String> {
+    let join = |l: Vec<&str>, off: bool| Some(l.into_iter().chain(off.then_some("none")).collect::<Vec<_>>().join(" "));
+    if m["supportedGenerationMethods"].is_array() {
+        return if m["thinking"] == true { join(vec!["low", "medium", "high"], true) } else { Some("-".into()) };
+    }
+    let params = m["supported_parameters"].as_array()?;
+    // the routers ("openrouter/free") pick another model each time
+    if !id.starts_with("openrouter/") && m["reasoning"].is_null() && !params.iter().any(|p| p == "reasoning") {
+        return Some("-".into());
+    }
+    let said = m["reasoning"]["supported_efforts"].as_array().cloned().unwrap_or_default();
+    join(LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect(), m["reasoning"]["mandatory"] != true)
+}
+
+fn thinking_from(saved: Option<&str>, openrouter: bool) -> Thinking {
+    match saved {
+        Some("-") => Thinking { no: true, off: true, levels: vec![] },
+        Some(t) => Thinking { no: false, off: t.split(' ').any(|l| l == "none"), levels: t.split(' ').filter(|l| LEVELS.contains(l)).map(String::from).collect() },
+        // OpenRouter turns any level into what the model understands; the others get only these (see body_for in chat.rs)
+        None if openrouter => Thinking { no: false, off: true, levels: vec![] },
+        None => Thinking { no: false, off: true, levels: vec!["low".into(), "medium".into(), "high".into()] },
+    }
+}
+
+/// How the API model behind an endpoint reasons.
+pub fn thinking_for(url: &str, model: &str) -> Thinking {
+    let saved = provider_for(url).and_then(|p| p["think"][model].as_str().map(String::from));
+    thinking_from(saved.as_deref(), url.contains("openrouter.ai"))
 }
 
 /// true when a model of the list makes pictures: OpenRouter says so ("output_modalities" with "image"),
@@ -196,9 +247,10 @@ pub async fn providers_put(provider: Value) -> Result<Value, String> {
     // the context windows read from the model list stay; the typed one comes from the form (0 = none)
     let old_ctx = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("ctx").cloned()).unwrap_or(json!({}));
     let old_img = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("img").cloned()).unwrap_or(json!([]));
+    let old_think = list.iter().find(|p| p["id"] == id.as_str()).and_then(|p| p.get("think").cloned()).unwrap_or(Value::Null);
     let ctx_manual = provider.get("ctxManual").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
     list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(&id));
-    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "img": old_img, "ctxManual": ctx_manual }));
+    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "img": old_img, "think": old_think, "ctxManual": ctx_manual }));
     e["providers"] = json!(list);
     write_entry(e)?;
     Ok(public_view(&entry()))
@@ -227,8 +279,9 @@ pub async fn providers_set_target(target: String) -> Result<Value, String> {
 }
 
 /// The models a provider offers (GET /v1/models), sorted by name; also saved with the provider.
+/// `quiet` = read again by the app itself, not asked by the user.
 #[tauri::command]
-pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
+pub async fn providers_models(id: String, quiet: Option<bool>) -> Result<Vec<String>, String> {
     let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).ok_or("Provider non trovato")?;
     let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
     let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -251,6 +304,7 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
     let mut ctx = serde_json::Map::new();
     let mut names: Vec<String> = Vec::new();
     let mut img: Vec<String> = Vec::new();
+    let mut think = serde_json::Map::new();
     for m in &entries {
         let Some(id) = m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()).map(clean) else { continue };
         if let Some(n) = ctx_of_model(m) {
@@ -258,6 +312,9 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
         }
         if makes_images(m, &id) {
             img.push(id.clone());
+        }
+        if let Some(t) = thinking_of_model(m, &id) {
+            think.insert(id.clone(), json!(t));
         }
         names.push(id);
     }
@@ -269,7 +326,11 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
         if let Ok(r) = http.get(native).header("x-goog-api-key", &key).send().await {
             if let Ok(g) = r.json::<Value>().await {
                 for m in g.get("models").and_then(|d| d.as_array()).cloned().unwrap_or_default() {
-                    if let (Some(id), Some(n)) = (m.get("name").and_then(|x| x.as_str()).map(clean), ctx_of_model(&m)) {
+                    let Some(id) = m["name"].as_str().map(clean) else { continue };
+                    if let Some(t) = thinking_of_model(&m, &id) {
+                        think.insert(id.clone(), json!(t));
+                    }
+                    if let Some(n) = ctx_of_model(&m) {
                         ctx.insert(id, json!(n));
                     }
                 }
@@ -286,10 +347,11 @@ pub async fn providers_models(id: String) -> Result<Vec<String>, String> {
             q["models"] = json!(names);
             q["ctx"] = Value::Object(ctx.clone());
             q["img"] = json!(img);
+            q["think"] = Value::Object(think.clone());
         }
     }
     e["providers"] = json!(list);
-    write_entry(e)?;
+    if quiet == Some(true) { store_pref(e)? } else { write_entry(e)? }
     Ok(names)
 }
 
@@ -314,6 +376,38 @@ mod tests {
         assert_eq!(ctx_of_model(&json!({"name": "models/gemini-3-pro", "inputTokenLimit": 1048576})), Some(1048576));
         assert_eq!(ctx_of_model(&json!({"id": "a", "max_context_length": "128000"})), Some(128000));
         assert_eq!(ctx_of_model(&json!({"id": "a"})), None);
+    }
+    #[test]
+    fn reasoning_levels_are_the_models_own() {
+        let t = |m: Value| thinking_of_model(&m, m["id"].as_str().unwrap_or("x"));
+        let all = json!(["max_tokens", "reasoning"]);
+        assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": true, "supported_efforts": ["max", "high", "low"]}})).unwrap(), "low high max");
+        assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": false, "supported_efforts": ["high", "none"]}})).unwrap(), "high none");
+        assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": true}})).unwrap(), "");
+        assert_eq!(t(json!({"id": "a", "supported_parameters": ["max_tokens"], "reasoning": null})).unwrap(), "-");
+        assert_eq!(t(json!({"id": "openrouter/free", "supported_parameters": all})).unwrap(), "none");
+        assert_eq!(t(json!({"id": "g", "supportedGenerationMethods": ["generateContent"], "thinking": true})).unwrap(), "low medium high none");
+        assert_eq!(t(json!({"id": "g", "supportedGenerationMethods": ["generateContent"]})).unwrap(), "-");
+        assert_eq!(t(json!({"id": "groq-model"})), None);
+        assert_eq!(thinking_from(Some("low high max"), true), Thinking { no: false, off: false, levels: vec!["low".into(), "high".into(), "max".into()] });
+        assert_eq!(thinking_from(Some(""), true), Thinking::default());
+        assert!(thinking_from(Some("-"), true).no);
+        assert_eq!(thinking_from(None, false).levels, ["low", "medium", "high"]);
+        assert!(thinking_from(None, true).levels.is_empty());
+    }
+    /// OpenRouter's public list: `cargo test --lib live_openrouter -- --ignored --nocapture`
+    #[ignore]
+    #[tokio::test]
+    async fn live_openrouter_levels() {
+        let v: Value = crate::http_client_builder().build().unwrap().get("https://openrouter.ai/api/v1/models").send().await.unwrap().json().await.unwrap();
+        let mut n = std::collections::BTreeMap::<String, usize>::new();
+        for m in v["data"].as_array().unwrap() {
+            let id = m["id"].as_str().unwrap();
+            let t = thinking_of_model(m, id).unwrap();
+            if id.starts_with("openrouter/") { println!("{id}: {t:?}"); }
+            *n.entry(t).or_default() += 1;
+        }
+        println!("{n:#?}");
     }
     #[test]
     fn picture_models_are_recognised() {

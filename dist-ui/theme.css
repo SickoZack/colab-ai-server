@@ -1205,3 +1205,6 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 @media (max-width: 480px) { .ad-actions { grid-template-columns: 1fr 1fr; } .ad-actions > :last-child:nth-child(4) { grid-column: 1 / -1; } }
 .ad-row .tools-switch:not(.on) { background: color-mix(in srgb, var(--text) 30%, transparent); }
 #adDesc { field-sizing: content; min-height: 82px; max-height: 200px; box-sizing: border-box; }
+/* a model that does not reason: the label stays, there is nothing to open */
+#effortBtn:disabled { opacity: 1; cursor: default; color: var(--muted); }
+#effortBtn:disabled .ic { display: none; }

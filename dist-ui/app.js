@@ -664,16 +664,18 @@ function syncCustomSelects() {
   }
 }
 
-const EFFORT_LABELS = { off: "Spento", minimal: "Minimo", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Massimo", max: "Massimo" };
+const EFFORT_LABELS = { off: "Spento", minimal: "Minimo", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Molto alto", max: "Massimo" };
 const EFFORT_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 const EFFORT_DEFAULT = ["off", "low", "medium", "high", "xhigh"];
-// Levels the running model accepts, read from its chat template (null = unknown → classic menu).
-let effortLevels = null;
-let effortLevelsKey = "";
-// Nearest level the model supports (ties go to the stronger one); "off" always stays.
-function nearestEffort(effort, levels) {
-  if (!levels || !levels.length || effort === "off" || levels.includes(effort)) return effort;
-  const want = EFFORT_RANK[effort] ?? 2;
+// How the chat model reasons: { levels, off, reasons }, from its chat template (GPU) or its provider's list (API).
+// null = not known yet → classic menu.
+let effortInfo = null;
+let effortInfoKey = "";
+// Nearest level the model supports (ties go to the stronger one); "off" stays when the model allows it.
+function nearestEffort(effort, info) {
+  const levels = info.levels.length ? info.levels : EFFORT_DEFAULT.slice(1);
+  if (levels.includes(effort) || (effort === "off" && info.off)) return effort;
+  const want = effort === "off" ? -1 : EFFORT_RANK[effort] ?? 2;
   let best = null;
   for (const l of levels) {
     const r = EFFORT_RANK[l];
@@ -683,41 +685,65 @@ function nearestEffort(effort, levels) {
   return best ? best.l : levels[0];
 }
 function renderEffortMenu() {
-  const known = effortLevels && effortLevels.length ? effortLevels : null;
+  const info = effortInfo || { levels: [], off: true, reasons: true };
+  const shown = info.levels.length ? info.levels : EFFORT_DEFAULT;
   document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => {
     const e = c.dataset.effort;
-    c.hidden = !(e === "off" || (known ? known.includes(e) : EFFORT_DEFAULT.includes(e)));
+    c.hidden = !(e === "off" ? info.off : shown.includes(e));
   });
-  if (known && snap) {
-    const cur = snap.reasoningEffort || "medium";
-    const fit = nearestEffort(cur, known);
-    if (fit !== cur) {
-      snap.reasoningEffort = fit;
-      invoke("set_reasoning_effort", { effort: fit }).catch(() => {});
-    }
-    syncEffort(fit);
+  const btn = $("effortBtn");
+  if (btn) {
+    btn.disabled = !info.reasons;
+    btn.title = info.reasons ? "Livello di ragionamento" : "Questo modello risponde senza ragionare: non ha livelli da scegliere";
   }
+  if (!snap) return;
+  const cur = snap.reasoningEffort || "medium";
+  const fit = effortInfo && info.reasons ? nearestEffort(cur, info) : cur;
+  if (fit !== cur) {
+    snap.reasoningEffort = fit;
+    invoke("set_reasoning_effort", { effort: fit }).catch(() => {});
+  }
+  syncEffort(fit);
 }
-// Asks the server which reasoning levels the active model supports, once per model start.
+// Asks which reasoning levels the chat model supports, once per model (again when its provider's list changes).
 function refreshEffortLevels(cs, llmReady) {
-  const key = window.apiTarget ? `api|${window.apiTarget.pid}|${window.apiTarget.model}` : llmReady ? `${cs.activeUrl}|${cs.activeModelId}` : "";
-  if (key === effortLevelsKey) {
-    if (effortLevels) renderEffortMenu(); // a fresh snapshot may carry a level this model rejects
+  const at = window.apiTarget;
+  const key = at ? `api|${at.pid}|${at.model}|${at.think ?? "?"}` : llmReady ? `${cs.activeUrl}|${cs.activeModelId}` : "";
+  if (key === effortInfoKey) {
+    if (effortInfo) renderEffortMenu(); // a fresh snapshot may carry a level this model rejects
     return;
   }
-  effortLevelsKey = key;
-  effortLevels = null;
+  effortInfoKey = key;
+  effortInfo = null;
   renderEffortMenu();
   if (!key) return;
-  invoke("model_reasoning_levels").then((lv) => {
-    if (effortLevelsKey !== key) return;
-    effortLevels = Array.isArray(lv) && lv.length ? lv : null;
+  invoke("model_reasoning_levels").then((r) => {
+    if (effortInfoKey !== key) return;
+    effortInfo = r && Array.isArray(r.levels) ? r : null;
     renderEffortMenu();
-  }).catch(() => { effortLevelsKey = ""; });
+  }).catch(() => { effortInfoKey = ""; });
 }
 function syncEffort(effort) {
-  if ($("effortTxt")) $("effortTxt").textContent = EFFORT_LABELS[effort] || "Medio";
+  if ($("effortTxt")) $("effortTxt").textContent = effortInfo?.reasons === false ? "Non ragiona" : EFFORT_LABELS[effort] || "Medio";
   document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => c.classList.toggle("selected", c.dataset.effort === effort));
+}
+
+// ---- name of the model that answers, kept with each answer
+const shortModel = (id) => String(id || "").split("/").pop().replace(/:free$/i, "");
+function chatModelName() {
+  const at = window.apiTarget;
+  if (at) return `${shortModel(at.model)} · ${at.provider}`;
+  const s = chatSnap();
+  const m = s ? modelById(s.activeModelId) : null;
+  return m?.badgeTag ? prettyModelLabel(m.badgeTag) : "";
+}
+// "openrouter/free" and the other routers choose a model each time: the real one is known at the end
+async function noteRealModel(msg) {
+  if (!msg.routed) return;
+  const real = await invoke("answer_model", { messageId: msg.id }).catch(() => null);
+  if (!real || real.startsWith("openrouter/")) return;
+  msg.model = `${shortModel(real)} · ${msg.routed}`;
+  if (Array.isArray(msg.versions) && msg.versions[msg.versionIdx]) msg.versions[msg.versionIdx].model = msg.model;
 }
 
 // --- Synthesized Web Audio UI Sound Engine (zero external files) ---
@@ -2357,7 +2383,7 @@ function timelineOf(msg) {
   return missing.length ? [...tl, ...missing] : tl;
 }
 
-function patchOrRender(msg, el, idx, label) {
+function patchOrRender(msg, el, idx) {
   buildAssistantInner(el, msg, idx, label, null);
   persistChats();
 }
@@ -2419,11 +2445,11 @@ function morphChildren(oldEl, newEl) {
   while (oldEl.childNodes.length > n.length) oldEl.removeChild(oldEl.lastChild);
 }
 
-function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, host = el) {
+function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
   head.className = "assistant-head";
-  head.innerHTML = `<svg class="assistant-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c.6 4.6 2.8 6.8 7.4 7.4-4.6.6-6.8 2.8-7.4 7.4-.6-4.6-2.8-6.8-7.4-7.4C9.2 8.8 11.4 6.6 12 2z"/></svg><span class="assistant-name">${escapeHtml(prettyModelLabel(assistantLabel))}</span>`;
+  head.innerHTML = `<svg class="assistant-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c.6 4.6 2.8 6.8 7.4 7.4-4.6.6-6.8 2.8-7.4 7.4-.6-4.6-2.8-6.8-7.4-7.4C9.2 8.8 11.4 6.6 12 2z"/></svg><span class="assistant-name" data-no-i18n>${escapeHtml(msg.model || "Daemon")}</span>`;
   el.appendChild(head);
 
   // Work timeline, in the order it happened (Claude style): thoughts, tools, progress notes, user add-ons
@@ -2437,7 +2463,7 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
     sum.innerHTML = `<span>${escapeHtml(activitySummary(msg))}</span><span class="activity-chev">›</span>`;
     sum.addEventListener("click", () => {
       msg.timelineCollapsed = !collapsed;
-      patchOrRender(msg, host, idx, assistantLabel);
+      patchOrRender(msg, host, idx);
     });
     el.appendChild(sum);
   }
@@ -2733,7 +2759,8 @@ function buildAssistantInner(el, msg, idx, assistantLabel, prevThinkingState, ho
         msg.tps = snapV.tps ?? null;
         msg.totalTokens = snapV.totalTokens ?? null;
         msg.workMs = snapV.workMs ?? null;
-        patchOrRender(msg, host, idx, assistantLabel);
+        msg.model = snapV.model || msg.model;
+        patchOrRender(msg, host, idx);
       };
       prevB.addEventListener("click", () => pickVer(curV - 1));
       nextB.addEventListener("click", () => pickVer(curV + 1));
@@ -2849,10 +2876,8 @@ function patchStreamingMessage(msgId) {
   const prevThinkingState = existingDet
     ? { userToggled: existingDet.dataset.userToggled === "1", open: existingDet.open }
     : null;
-  const activeModel = snap ? modelById(snap.activeModelId) : null;
-  const assistantLabel = activeModel?.badgeTag || "AI Assistant";
   const fresh = el.cloneNode(false);
-  buildAssistantInner(fresh, msg, idx, assistantLabel, prevThinkingState, el);
+  buildAssistantInner(fresh, msg, idx, prevThinkingState, el);
   morphChildren(el, fresh);
   wireThinkFollow();
   followThinking(el);
@@ -2927,7 +2952,9 @@ function renderChat(preserveScroll = false) {
   if (!preserveScroll) chatAutoStick = true; // opening / switching a chat starts at its end
   if (chatHistory.length === 0) {
     const activeModel = snap ? modelById(snap.activeModelId) : null;
-    const subtitle = snap?.isRunning && activeModel?.category === "llm"
+    const subtitle = window.apiTarget
+      ? `Connesso a ${chatModelName()}. Ricerca web multi-sito e lettura pagine attive.`
+      : snap?.isRunning && activeModel?.category === "llm"
       ? `Connesso a ${activeModel.badgeTag} su ${snap.activeHardware}. Ricerca web multi-sito e lettura pagine attive.`
       : "Avvia un modello LLM nella tab Server GPU per iniziare a chattare qui con ricerca web, lettura siti e allegati.";
     container.innerHTML = `
@@ -2956,8 +2983,6 @@ function renderChat(preserveScroll = false) {
 
   container.innerHTML = "";
   wireChatFolds();
-  const activeModel = snap ? modelById(snap.activeModelId) : null;
-  const assistantLabel = activeModel?.badgeTag || "AI Assistant";
 
   chatHistory.forEach((msg, idx) => {
     const el = document.createElement("div");
@@ -2966,7 +2991,7 @@ function renderChat(preserveScroll = false) {
     if (msg.id) el.dataset.msgId = msg.id;
 
     if (msg.role === "assistant") {
-      buildAssistantInner(el, msg, idx, assistantLabel, null);
+      buildAssistantInner(el, msg, idx, null);
     } else if (msg.role === "compacted") {
       const det = document.createElement("details");
       const sum = document.createElement("summary");
@@ -3053,6 +3078,7 @@ function snapshotAssistantVersion(m) {
     tps: m.tps ?? null,
     totalTokens: m.totalTokens ?? null,
     workMs: m.workMs ?? null,
+    model: m.model || "",
   };
 }
 
@@ -3220,6 +3246,8 @@ async function triggerAssistantTurn() {
     workMs: null,
     versions: inheritedVersions || undefined,
     versionIdx: inheritedVersions ? inheritedVersions.length : undefined,
+    model: chatModelName(),
+    routed: window.apiTarget?.model.startsWith("openrouter/") ? window.apiTarget.provider : undefined,
   });
   renderChat();
   persistChats();
@@ -3318,7 +3346,7 @@ async function sendChat() {
 async function imageTurn(prompt) {
   const at = window.apiTarget;
   const msg = {
-    id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true,
+    id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true, model: chatModelName(),
     startedAt: Date.now(), timelineCollapsed: false,
     toolSteps: [{ id: "img1", kind: "image", label: `Genero l'immagine con ${at.model}…`, done: false }],
   };
@@ -3471,6 +3499,7 @@ async function init() {
       else SoundFX.done();
       persistChats();
       patchStreamingMessage(d.messageId);
+      if (msg.routed) noteRealModel(msg).then(() => { persistChats(); patchStreamingMessage(d.messageId); });
       updateContextMeter();
       refreshUndoBtn();
       refreshJobs();

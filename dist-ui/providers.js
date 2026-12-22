@@ -22,7 +22,7 @@
     const p = data.providers.find((x) => x.id === pid);
     // context window: from the provider's model list, else the size typed for the provider, else unknown (0)
     const ctx = p && model ? (+(p.ctx || {})[model] || +p.ctxManual || 0) : 0;
-    window.apiTarget = p && model ? { pid, model, provider: p.name, ctx, ctxFromList: !!+(p.ctx || {})[model], isImage: (p.img || []).includes(model) } : null;
+    window.apiTarget = p && model ? { pid, model, provider: p.name, ctx, ctxFromList: !!+(p.ctx || {})[model], think: p.think?.[model], isImage: (p.img || []).includes(model) } : null;
     if (typeof updateContextMeter === "function") updateContextMeter();
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
     else if (typeof updateSendButton === "function") updateSendButton();
@@ -30,6 +30,22 @@
   async function load() {
     try { data = (await invoke("providers_get")) || data; } catch (_) {}
     setTarget();
+    freshen();
+  }
+  // Lists saved by an older version lack what the app reads today (context windows, reasoning levels), and
+  // providers change their models: the one in use is read again in the background, once a day.
+  let freshened = false;
+  async function freshen() {
+    const p = data.providers.find((x) => x.id === window.apiTarget?.pid);
+    const last = +localStorage.getItem(`modelsRead:${p?.id}`) || 0;
+    if (!p || freshened || (p.think && Date.now() - last < 864e5)) return;
+    freshened = true;
+    try {
+      await invoke("providers_models", { id: p.id, quiet: true });
+      localStorage.setItem(`modelsRead:${p.id}`, String(Date.now()));
+      data = (await invoke("providers_get")) || data;
+      setTarget();
+    } catch (_) {}
   }
   async function choose(target) {
     try { data = await invoke("providers_set_target", { target }); } catch (e) { notify(errText(e)); return; }

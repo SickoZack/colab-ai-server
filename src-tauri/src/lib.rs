@@ -490,6 +490,10 @@ impl AppController {
             let st = self.inner.lock().await;
             (st.snapshot.active_url.clone(), st.snapshot.is_chat_streaming)
         };
+        // a chat that failed on an old address: the link may have been replaced meanwhile and work already
+        if force_cf && model.is_llm() && !cur_url_pre.is_empty() && self.api.probe_llm_models(&cur_url_pre).await {
+            return;
+        }
         let mut need_cf_restart = force_cf || cur_url_pre.is_empty();
         // a working Tailscale link must never be swapped for a Cloudflare one (nor mid-answer)
         let mut cur_ok = is_streaming;
@@ -604,8 +608,12 @@ impl AppController {
                 }
             }
         }
-        let new_url = if tailscale::is_ts(&cur_url) && cur_ok {
-            None // Tailscale works: keep it
+        let ts_back = tailscale::is_ts(&cur_url)
+            && !cur_ok
+            && ts_new.as_deref() == Some(cur_url.as_str())
+            && !tailscale::pick("", &cur_url, model.is_llm()).await.is_empty();
+        let new_url = if tailscale::is_ts(&cur_url) && (cur_ok || ts_back) {
+            None // Tailscale works (again): keep it
         } else if let Some(t) = ts_new.filter(|t| *t != cur_url && !t.is_empty()) {
             // Tailscale (re)connected and reachable from here: switch to it, else Cloudflare
             let picked = tailscale::pick("", &t, model.is_llm()).await;
@@ -1312,14 +1320,19 @@ async fn set_reasoning_effort(
     Ok(())
 }
 
-/// Reasoning levels the active chat model declares in its template (e.g. ["low","high","max"]).
-/// Empty when no LLM is running or the server does not say.
+/// How the active chat model reasons: `levels` it declares, in its template or in its provider's list (empty = not
+/// said), whether it can be switched `off`, and `reasons` = false for a model that never does.
 #[tauri::command]
-async fn model_reasoning_levels(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<String>, String> {
+async fn model_reasoning_levels(ctrl: State<'_, Arc<AppController>>) -> Result<serde_json::Value, String> {
     let Some((url, alias)) = chat_endpoint(&ctrl).await else {
-        return Ok(Vec::new());
+        return Ok(serde_json::Value::Null);
     };
-    Ok(ctrl.chat.reasoning_levels(&url, &alias).await)
+    let t = if providers::is_external(&url) {
+        providers::thinking_for(&url, &alias)
+    } else {
+        providers::Thinking { no: false, off: true, levels: ctrl.chat.reasoning_levels(&url, &alias).await }
+    };
+    Ok(serde_json::json!({ "levels": t.levels, "off": t.off, "reasons": !t.no }))
 }
 
 #[tauri::command]
@@ -2616,7 +2629,7 @@ async fn send_chat_message(
             if let Some(asg) = asg_opt {
                 ctrl.append_log(
                     &app,
-                    "Errore di connessione in chat verso il tunnel Cloudflare: provo a ruotare subito il tunnel senza ricaricare il modello...",
+                    "La chat non raggiunge la GPU: controllo il collegamento e, se serve, ne apro uno nuovo senza ricaricare il modello...",
                 )
                 .await;
                 let ds = std::sync::atomic::AtomicU32::new(0);
@@ -3188,6 +3201,7 @@ pub fn run() {
             set_selected_gpu,
             set_reasoning_effort,
             model_reasoning_levels,
+            chat::answer_model,
             set_civitai_token,
             set_search_api_key,
             has_search_api_key,

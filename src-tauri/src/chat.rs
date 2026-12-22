@@ -335,7 +335,11 @@ pub fn body_for(url: &str, body: &Value) -> Value {
         }
         return b;
     }
-    body_for_api(url, body)
+    let mut b = body.clone();
+    if crate::providers::thinking_for(url, body["model"].as_str().unwrap_or("")).no {
+        b["_no_reasoning"] = json!(true);
+    }
+    body_for_api(url, &b)
 }
 
 fn body_for_api(url: &str, body: &Value) -> Value {
@@ -379,8 +383,35 @@ pub fn auth_for(url: &str) -> String {
     crate::providers::key_for(url).unwrap_or_else(api_key)
 }
 
+/// Which model really wrote an answer, by message: a router ("openrouter/free") says it only in the stream.
+static ANSWERED_BY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+fn note_answer_model(message_id: &str, chunk: &Value) {
+    let Some(m) = chunk["model"].as_str().filter(|m| !m.is_empty()) else { return };
+    let mut l = ANSWERED_BY.lock().unwrap();
+    if l.get(message_id).map(String::as_str) != Some(m) {
+        if l.len() > 100 {
+            l.clear();
+        }
+        l.insert(message_id.to_string(), m.to_string());
+    }
+}
+
+#[tauri::command]
+pub fn answer_model(message_id: String) -> Option<String> {
+    ANSWERED_BY.lock().unwrap().get(&message_id).cloned()
+}
+
 /// Asks the running llama-server which reasoning levels its model supports (cached per server + model).
+/// API models: what their provider declares, with "none" when reasoning can be switched off.
 pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: &str) -> Vec<String> {
+    if crate::providers::is_external(base_url) {
+        let t = crate::providers::thinking_for(base_url, model_alias);
+        return match t.levels.is_empty() {
+            true => vec![],
+            false => t.levels.into_iter().chain(t.off.then(|| "none".to_string())).collect(),
+        };
+    }
     let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
     if let Some(v) = REASONING_LEVELS.lock().unwrap().get(&key) {
         return v.clone();
@@ -3270,7 +3301,8 @@ impl LlmChatClient {
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             let err_txt = resp.text().await.unwrap_or_default();
-            let friendly = if (code == 502 || code == 503)
+            let friendly = if !crate::providers::is_external(endpoint)
+                && (code == 502 || code == 503)
                 && (err_txt.contains("trycloudflare.com") || err_txt.contains("Bad gateway"))
             {
                 format!(
@@ -3414,6 +3446,7 @@ impl LlmChatClient {
                             break 'stream_loop;
                         }
                         if let Ok(j) = serde_json::from_str::<Value>(payload) {
+                            note_answer_model(message_id, &j);
                             if let Some(pp) = j.get("prompt_progress") {
                                 let total = pp.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
                                 let done_n = pp.get("processed").and_then(|v| v.as_u64()).unwrap_or(0)
