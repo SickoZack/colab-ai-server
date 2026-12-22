@@ -747,14 +747,11 @@ async function noteRealModel(msg) {
 }
 
 // --- Synthesized Web Audio UI Sound Engine (zero external files) ---
-// Synthesized UI sounds (no files): soft mallet/bell voices, airy noise sweeps, a touch of room reverb.
-// Kept quiet and short so they inform without being annoying.
-// "Tattile" sound set: real-feeling keys and levers (a short snap + a resonant wood/plastic body) and soft
-// marimba notes for events, through a small synthesized room. Everything is generated with Web Audio: no files.
+// "Goccia" sound set: soft, round water drops (a short upward glide with a light overtone) in a small synthesized
+// room. Everything is generated with Web Audio: no files.
 const SoundFX = (() => {
   let ctx = null;
   let bus = null; // dry + room
-  let noiseBuf = null;
   function getCtx() {
     if (!soundEnabled) return null;
     try {
@@ -763,30 +760,27 @@ const SoundFX = (() => {
       if (!ctx) {
         ctx = new AC();
         const comp = ctx.createDynamicsCompressor();
-        comp.threshold.value = -18; comp.ratio.value = 3; comp.attack.value = 0.002; comp.release.value = 0.15;
+        comp.threshold.value = -14; comp.ratio.value = 3; comp.attack.value = 0.003; comp.release.value = 0.15;
         comp.connect(ctx.destination);
         const master = ctx.createGain();
-        master.gain.value = 0.7;
+        master.gain.value = 0.94;
         master.connect(comp);
         // small room: a short decaying stereo noise impulse
-        const len = Math.floor(ctx.sampleRate * 1.3);
+        const len = Math.floor(ctx.sampleRate * 1.6);
         const ir = ctx.createBuffer(2, len, ctx.sampleRate);
         for (let ch = 0; ch < 2; ch++) {
           const d = ir.getChannelData(ch);
           for (let i = 0; i < len; i++) {
             const t = i / ctx.sampleRate;
-            d[i] = (Math.random() * 2 - 1) * Math.exp(-t * 4.2) * (t < 0.012 ? t / 0.012 : 1);
+            d[i] = (Math.random() * 2 - 1) * Math.exp(-t * 4.5) * Math.min(1, t / 0.012);
           }
         }
         const room = ctx.createConvolver(); room.buffer = ir;
-        const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 5000;
-        const wet = ctx.createGain(); wet.gain.value = 0.2;
+        const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 4200;
+        const wet = ctx.createGain(); wet.gain.value = 0.22;
         room.connect(lp); lp.connect(wet); wet.connect(master);
         bus = ctx.createGain();
         bus.connect(master); bus.connect(room);
-        noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.6), ctx.sampleRate);
-        const ch = noiseBuf.getChannelData(0);
-        for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
       }
       if (ctx.state === "suspended") ctx.resume().catch(() => {});
       return ctx;
@@ -794,62 +788,34 @@ const SoundFX = (() => {
       return null;
     }
   }
-  const at = (c, ms) => c.currentTime + 0.01 + ms / 1000;
-  function env(g, t, a, peak, dur) {
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(peak, t + a);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  }
-  function tone(freq, ms, dur, vol, o = {}) {
+  // one note: from f to `to` within `glide` seconds, then it fades out in `dur`
+  function tone(f, ms, dur, vol, { to, glide = dur, a = 0.004 } = {}) {
     const c = getCtx();
     if (!c) return;
-    const t = at(c, ms);
+    const t = c.currentTime + 0.02 + ms / 1000;
     const x = c.createOscillator();
     const g = c.createGain();
-    x.type = o.wave || "sine";
-    x.frequency.setValueAtTime(freq, t);
-    if (o.f2) x.frequency.exponentialRampToValueAtTime(o.f2, t + (o.glide || dur));
-    let last = x;
-    if (o.lp) { const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.lp; x.connect(f); last = f; }
-    env(g, t, o.a || 0.005, vol, dur);
-    last.connect(g); g.connect(bus);
-    x.start(t); x.stop(t + dur + 0.05);
+    x.frequency.setValueAtTime(f, t);
+    if (to) x.frequency.exponentialRampToValueAtTime(to, t + glide);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + a + dur);
+    g.gain.linearRampToValueAtTime(0, t + a + dur + 0.01);
+    x.connect(g); g.connect(bus);
+    x.start(t); x.stop(t + a + dur + 0.03);
   }
-  // key / lever: a tiny bright snap plus a resonant band of noise (the body of the key)
-  function knock(ms, vol, body = 1600, q = 9, len = 0.05) {
-    const c = getCtx();
-    if (!c) return;
-    const t = at(c, ms);
-    const s1 = c.createBufferSource(); s1.buffer = noiseBuf;
-    const hp = c.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 3500;
-    const g1 = c.createGain(); env(g1, t, 0.0008, vol * 0.6, 0.006);
-    s1.connect(hp); hp.connect(g1); g1.connect(bus);
-    const s2 = c.createBufferSource(); s2.buffer = noiseBuf;
-    const bp = c.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = body; bp.Q.value = q;
-    const g2 = c.createGain(); env(g2, t, 0.001, vol * 2.2, len);
-    s2.connect(bp); bp.connect(g2); g2.connect(bus);
-    s1.start(t); s1.stop(t + 0.02); s2.start(t); s2.stop(t + len + 0.02);
+  function drop(f, ms, vol, dur = 0.12) {
+    tone(f * 0.62, ms, dur, vol, { to: f, glide: 0.035, a: 0.002 });
+    tone(f * 2.01, ms + 18, dur * 0.5, vol * 0.12, { a: 0.002 });
   }
-  const thump = (ms, vol, f = 150) => tone(f, ms, 0.09, vol, { f2: 45, glide: 0.08, a: 0.002 });
-  // marimba-like wooden note
-  function wood(f, ms, vol, dur = 0.5) {
-    tone(f, ms, dur, vol, { a: 0.002 });
-    tone(f * 3.93, ms, dur * 0.18, vol * 0.25, { a: 0.001 });
-    tone(f * 9.2, ms, dur * 0.06, vol * 0.08, { a: 0.001 });
-  }
-  const N = { C5: 523.25, D5: 587.33, E5: 659.25, G5: 783.99, D6: 1174.66 };
   return {
-    click() { knock(0, 0.18, 1900); },
-    send() { knock(0, 0.16, 1500); knock(75, 0.12, 2300, 10, 0.035); tone(620, 110, 0.16, 0.06, { f2: 930, glide: 0.07, a: 0.004 }); },
-    search() { knock(0, 0.1, 3100, 12, 0.03); knock(70, 0.09, 3700, 12, 0.03); },
-    done() { wood(N.G5, 0, 0.09); wood(N.D6, 95, 0.08, 0.7); },
-    ready() {
-      [0, 55, 100, 135, 160].forEach((ms, i) => knock(ms, 0.08 + i * 0.02, 1700 + i * 300, 10, 0.03));
-      thump(200, 0.18);
-      [N.C5, N.E5, N.G5].forEach((f, i) => wood(f, 240 + i * 70, 0.07, 0.8));
-    },
-    compact() { [0, 45, 90].forEach((ms, i) => knock(ms, 0.13 - i * 0.02, 2900 - i * 600, 10, 0.035)); thump(140, 0.12, 120); wood(N.D5, 170, 0.06, 0.45); },
-    error() { knock(0, 0.22, 520, 6, 0.07); knock(130, 0.22, 440, 6, 0.08); tone(185, 10, 0.22, 0.05, { a: 0.004, lp: 900 }); },
+    click() { drop(760, 0, 0.158, 0.07); },
+    send() { drop(620, 0, 0.178, 0.1); drop(1100, 85, 0.142, 0.16); },
+    search() { drop(1250, 0, 0.085, 0.06); drop(1560, 90, 0.078, 0.07); },
+    done() { drop(784, 0, 0.158, 0.4); drop(1175, 130, 0.134, 0.7); },
+    ready() { [523, 659, 784, 1047].forEach((f, i) => drop(f, i * 105, 0.134, 0.5 + i * 0.15)); },
+    compact() { [1100, 820, 600].forEach((f, i) => drop(f, i * 75, 0.114, 0.1 + i * 0.05)); },
+    error() { tone(420, 0, 0.16, 0.17, { to: 250, glide: 0.12 }); tone(330, 170, 0.26, 0.17, { to: 175, glide: 0.2 }); },
   };
 })();
 
