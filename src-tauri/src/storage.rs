@@ -71,6 +71,27 @@ pub fn read_json_with_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Opt
     None
 }
 
+/// Changes a saved list (preferences, LoRAs, model settings, memory). Every writer goes through here: reading,
+/// changing and writing are one step under one lock, so two writers at the same time can't undo each other.
+/// `change` must not call this function again. Nothing is written when it fails or leaves the list as it was.
+pub fn update_list<R>(path: &Path, change: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<R, String>) -> Result<R, String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = read_list(path);
+    let mut list = before.clone();
+    let r = change(&mut list)?;
+    if list != before {
+        let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        atomic_write_str(path, &text, true).map_err(|e| e.to_string())?;
+    }
+    Ok(r)
+}
+
+/// A saved list as it is now (empty when there is none).
+pub fn read_list(path: &Path) -> Vec<serde_json::Value> {
+    read_json_with_backup(path).unwrap_or_default()
+}
+
 /// Initializes `<data_dir>/logs/app.log` and installs a non-intrusive panic logger.
 pub fn init_logging(data_dir: &Path) {
     let dir = data_dir.join("logs");

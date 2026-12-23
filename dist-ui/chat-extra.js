@@ -556,6 +556,7 @@ async function syncChatsNow() {
     savedChats = merged;
     await window.ChatFolders?.load();
     window.Addons?.load();
+    window.Providers?.load(); // providers and models chosen on the other devices
     const cur = merged.find((c) => c.id === currentChatId);
     const shownLast = chatHistory[chatHistory.length - 1]?.id;
     const curLast = cur?.messages?.[cur.messages.length - 1]?.id;

@@ -370,29 +370,6 @@ pub async fn media_export(name: String, ctrl: State<'_, Arc<AppController>>) -> 
     Ok(dst.to_string_lossy().to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn safe_name_rejects_paths() {
-        assert_eq!(safe_name("../../etc/passwd").unwrap(), "passwd");
-        assert!(safe_name("..").is_err());
-        assert!(safe_name(".hidden").is_err());
-        assert_eq!(safe_name("a_1.png").unwrap(), "a_1.png");
-        assert!(is_video_name("x_video_colab_00001_.MP4"));
-        assert!(!is_video_name("x.png"));
-    }
-
-    #[test]
-    fn server_error_prefers_detail() {
-        let s = reqwest::StatusCode::from_u16(409).unwrap();
-        assert_eq!(server_error(s, r#"{"detail":"occupato"}"#), "occupato");
-        let s = reqwest::StatusCode::from_u16(404).unwrap();
-        assert!(server_error(s, "x").contains("versione vecchia"));
-    }
-}
-
 /// Path of a gallery file on this device
 pub fn gallery_file(ctrl: &AppController, name: &str) -> PathBuf {
     gallery_dir(ctrl).join(name)
@@ -430,4 +407,27 @@ pub async fn api_call(ctrl: &AppController, path: &str, body: Option<Value>) -> 
         return Err(server_error(status, &text));
     }
     serde_json::from_str(&text).map_err(|_| "Risposta del server immagini non leggibile.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_name_rejects_paths() {
+        assert_eq!(safe_name("../../etc/passwd").unwrap(), "passwd");
+        assert!(safe_name("..").is_err());
+        assert!(safe_name(".hidden").is_err());
+        assert_eq!(safe_name("a_1.png").unwrap(), "a_1.png");
+        assert!(is_video_name("x_video_colab_00001_.MP4"));
+        assert!(!is_video_name("x.png"));
+    }
+
+    #[test]
+    fn server_error_prefers_detail() {
+        let s = reqwest::StatusCode::from_u16(409).unwrap();
+        assert_eq!(server_error(s, r#"{"detail":"occupato"}"#), "occupato");
+        let s = reqwest::StatusCode::from_u16(404).unwrap();
+        assert!(server_error(s, "x").contains("versione vecchia"));
+    }
 }

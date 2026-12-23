@@ -776,6 +776,7 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
 .btn-danger:disabled, .btn-primary:disabled { opacity: 1; background: var(--surface-2) !important; color: var(--muted) !important; }
 .btn-mini { height: var(--h-s); padding: 0 12px !important; border-radius: 10px !important; font-size: 12.5px; line-height: 1 !important; display: inline-flex; align-items: center; justify-content: center; }
 .btn-mini[hidden] { display: none; }
+.ts-key-row .btn-mini { height: auto; border-radius: 12px !important; } /* same height as the field and "Salva" */
 .tag { background: transparent !important; color: var(--muted) !important; border: none !important; padding: 0 !important; font-size: 13px !important; font-weight: 600; letter-spacing: 0; }
 
 /* a line with icon, name, value: settings inside a tile */

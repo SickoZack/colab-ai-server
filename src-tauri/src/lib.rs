@@ -2540,6 +2540,7 @@ async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // each one is a field sent by the page
 async fn send_chat_message(
     history: Vec<WireMessage>,
     message_id: String,

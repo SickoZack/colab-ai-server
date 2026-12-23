@@ -22,31 +22,55 @@ fn prefs_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn read_prefs() -> Vec<Value> {
-    prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    prefs_path().map(|p| crate::storage::read_list(&p)).unwrap_or_default()
+}
+
+fn entry_in(prefs: &[Value]) -> Value {
+    prefs.iter().find(|e| e["id"] == PREF_ID).cloned().unwrap_or_else(|| json!({ "id": PREF_ID, "providers": [], "target": "" }))
 }
 
 fn entry() -> Value {
-    read_prefs().into_iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(PREF_ID)).unwrap_or_else(|| json!({ "id": PREF_ID, "providers": [], "target": "" }))
+    entry_in(&read_prefs())
 }
 
-fn write_entry(mut e: Value) -> Result<(), String> {
-    e["id"] = json!(PREF_ID);
-    put_pref(e)
+fn put_in(prefs: &mut Vec<Value>, e: Value) {
+    prefs.retain(|x| x["id"] != e["id"]);
+    prefs.push(e);
+}
+
+/// Changes the saved providers in one step; what the page may see of them comes back.
+/// `touch` = the user changed them. Without it they don't get "newer": what the user changed on another device
+/// still wins at the next sync.
+fn update_entry(touch: bool, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
+    let path = prefs_path().ok_or("Dati dell'app non pronti")?;
+    crate::storage::update_list(&path, |prefs| {
+        let mut e = entry_in(prefs);
+        let before = e.clone();
+        change(&mut e);
+        if e != before {
+            if touch {
+                e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
+            }
+            put_in(prefs, e.clone());
+        }
+        Ok(public_view(&e))
+    })
 }
 
 /// Stores one synced preference (it needs its `id`), in place of the previous one.
 pub fn put_pref(mut e: Value) -> Result<(), String> {
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    store_pref(e)
+    let path = prefs_path().ok_or("Dati dell'app non pronti")?;
+    crate::storage::update_list(&path, |prefs| {
+        put_in(prefs, e);
+        Ok(())
+    })
 }
 
-/// The same without making it "newer": what the user changed on another device still wins at the next sync.
-fn store_pref(e: Value) -> Result<(), String> {
-    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
-    let mut all = read_prefs();
-    all.retain(|x| x["id"] != e["id"]);
-    all.push(e);
-    crate::storage::atomic_write_str(&path, &serde_json::to_string(&all).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+/// "…abcd": enough to recognise a key without showing it.
+pub fn key_end(key: &str) -> String {
+    let n = key.chars().count();
+    if n < 12 { String::new() } else { key.chars().skip(n - 4).collect() }
 }
 
 /// "https://openrouter.ai/api/v1/" → "https://openrouter.ai/api": the chat adds "/v1/chat/completions" itself.
@@ -204,10 +228,7 @@ pub fn chat_image_target() -> Option<(String, String, String, String)> {
 /// "" = no picture model; "<provider id>|<model>" = the model the agent (and the chat) use for pictures.
 #[tauri::command]
 pub async fn providers_set_image_target(target: String) -> Result<Value, String> {
-    let mut e = entry();
-    e["imageTarget"] = json!(target);
-    write_entry(e)?;
-    Ok(public_view(&entry()))
+    update_entry(true, |e| e["imageTarget"] = json!(target))
 }
 
 /// For the UI: everything but the keys (only whether one is set and its last 4 characters).
@@ -217,7 +238,7 @@ fn public_view(e: &Value) -> Value {
         if let Some(o) = p.as_object_mut() {
             o.remove("key");
             o.insert("hasKey".into(), json!(!key.is_empty()));
-            o.insert("keyEnd".into(), json!(key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()));
+            o.insert("keyEnd".into(), json!(key_end(&key)));
         }
         p
     }).collect();
@@ -237,45 +258,45 @@ pub async fn providers_put(provider: Value) -> Result<Value, String> {
     if !(base.starts_with("https://") || base.starts_with("http://")) {
         return Err("Indirizzo non valido: deve iniziare con https://".into());
     }
-    let mut e = entry();
-    let mut list = providers();
     let id = provider.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from)
         .unwrap_or_else(|| format!("p{}", chrono::Utc::now().timestamp_millis()));
-    let old_key = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("key").and_then(|v| v.as_str())).unwrap_or("").to_string();
     let new_key = provider.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let models: Vec<Value> = provider.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    // the context windows read from the model list stay; the typed one comes from the form (0 = none)
-    let old_ctx = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("ctx").cloned()).unwrap_or(json!({}));
-    let old_img = list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(&id)).and_then(|p| p.get("img").cloned()).unwrap_or(json!([]));
-    let old_think = list.iter().find(|p| p["id"] == id.as_str()).and_then(|p| p.get("think").cloned()).unwrap_or(Value::Null);
     let ctx_manual = provider.get("ctxManual").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
-    list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(&id));
-    list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": if new_key.is_empty() { old_key } else { new_key }, "models": models, "ctx": old_ctx, "img": old_img, "think": old_think, "ctxManual": ctx_manual }));
-    e["providers"] = json!(list);
-    write_entry(e)?;
-    Ok(public_view(&entry()))
+    update_entry(true, |e| {
+        let mut list = e["providers"].as_array().cloned().unwrap_or_default();
+        // what was read from the provider's model list stays; the typed context comes from the form (0 = none)
+        let old = list.iter().find(|p| p["id"] == id.as_str()).cloned().unwrap_or(json!({}));
+        let kept = |k: &str, none: Value| old.get(k).cloned().unwrap_or(none);
+        let key = if new_key.is_empty() { kept("key", json!("")) } else { json!(new_key) };
+        list.retain(|p| p["id"] != id.as_str());
+        list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": key, "models": models,
+            "ctx": kept("ctx", json!({})), "img": kept("img", json!([])), "think": kept("think", Value::Null), "ctxManual": ctx_manual }));
+        e["providers"] = json!(list);
+    })
 }
 
 #[tauri::command]
 pub async fn providers_delete(id: String) -> Result<Value, String> {
-    let mut e = entry();
-    let mut list = providers();
-    list.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-    e["providers"] = json!(list);
-    if e.get("target").and_then(|v| v.as_str()).unwrap_or("").starts_with(&format!("{id}|")) {
-        e["target"] = json!("");
+    update_entry(true, |e| remove_provider(e, &id))
+}
+
+/// The provider goes, and so does every choice of one of its models (chat and pictures).
+fn remove_provider(e: &mut Value, id: &str) {
+    if let Some(l) = e["providers"].as_array_mut() {
+        l.retain(|p| p["id"] != id);
     }
-    write_entry(e)?;
-    Ok(public_view(&entry()))
+    for k in ["target", "imageTarget"] {
+        if e[k].as_str().and_then(|t| t.split_once('|')).is_some_and(|(pid, _)| pid == id) {
+            e[k] = json!("");
+        }
+    }
 }
 
 /// "" = the Colab GPU; "<provider id>|<model>" = that API model.
 #[tauri::command]
 pub async fn providers_set_target(target: String) -> Result<Value, String> {
-    let mut e = entry();
-    e["target"] = json!(target);
-    write_entry(e)?;
-    Ok(public_view(&entry()))
+    update_entry(true, |e| e["target"] = json!(target))
 }
 
 /// The models a provider offers (GET /v1/models), sorted by name; also saved with the provider.
@@ -340,24 +361,29 @@ pub async fn providers_models(id: String, quiet: Option<bool>) -> Result<Vec<Str
     names.sort();
     names.dedup();
     // remember them, so the model list is there on the other devices too
-    let mut e = entry();
-    let mut list = providers();
-    for q in list.iter_mut() {
-        if q.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+    update_entry(quiet != Some(true), |e| {
+        for q in e["providers"].as_array_mut().into_iter().flatten().filter(|q| q["id"] == id.as_str()) {
             q["models"] = json!(names);
-            q["ctx"] = Value::Object(ctx.clone());
+            q["ctx"] = json!(ctx);
             q["img"] = json!(img);
-            q["think"] = Value::Object(think.clone());
+            q["think"] = json!(think);
         }
-    }
-    e["providers"] = json!(list);
-    if quiet == Some(true) { store_pref(e)? } else { write_entry(e)? }
+    })?;
     Ok(names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_removed_provider_leaves_no_choice_behind() {
+        let mut e = json!({ "providers": [{ "id": "p1", "key": "k" }, { "id": "p12" }], "target": "p12|a", "imageTarget": "p1|pic" });
+        remove_provider(&mut e, "p1");
+        assert_eq!(e, json!({ "providers": [{ "id": "p12" }], "target": "p12|a", "imageTarget": "" }));
+        remove_provider(&mut e, "p12");
+        assert_eq!((e["target"].as_str(), e["providers"].as_array().map(Vec::len)), (Some(""), Some(0)));
+    }
+
     #[test]
     fn bases_are_normalised() {
         assert_eq!(normalize_base("https://openrouter.ai/api/v1/"), "https://openrouter.ai/api");

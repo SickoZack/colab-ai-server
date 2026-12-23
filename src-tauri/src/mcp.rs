@@ -125,6 +125,7 @@ impl Conn {
         let hello = c
             .request("initialize", json!({ "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": { "name": "Daemon", "version": env!("CARGO_PKG_VERSION") } }), CONNECT_WAIT)
             .await?;
+        #[allow(irrefutable_let_patterns)] // on the phone there is no other kind of link
         if let Link::Http { version, .. } = &c.link {
             *version.lock().unwrap() = hello["protocolVersion"].as_str().unwrap_or(PROTOCOL).to_string();
         }
@@ -320,7 +321,9 @@ fn text_of(r: &Value) -> String {
 
 static CONNS: LazyLock<Mutex<HashMap<String, Arc<Conn>>>> = LazyLock::new(Default::default);
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-static FAILED: LazyLock<Mutex<HashMap<String, (String, Instant, String)>>> = LazyLock::new(Default::default);
+/// Plugin id → (what it was set to, when it failed, why).
+type Failures = HashMap<String, (String, Instant, String)>;
+static FAILED: LazyLock<Mutex<Failures>> = LazyLock::new(Default::default);
 
 fn current(p: &Plugin) -> Option<Arc<Conn>> {
     CONNS.lock().unwrap().get(&p.id).filter(|c| !c.dead() && c.plugin.print() == p.print() && c.plugin.name == p.name).cloned()
@@ -700,11 +703,11 @@ mod tests {
         assert!(ensure(&p).await.err().unwrap().contains("chiave"));
         p.secret = "segreto".into();
         let c = ensure(&p).await.unwrap();
-        assert_eq!(tool_defs(&[c.clone()]).len(), 2);
+        assert_eq!(tool_defs(std::slice::from_ref(&c)).len(), 2);
         // the session expires: it connects again by itself
-        let r = call(&[c.clone()], "prova__eco", json!({"t": "ciao è"})).await.unwrap().unwrap();
+        let r = call(std::slice::from_ref(&c), "prova__eco", json!({"t": "ciao è"})).await.unwrap().unwrap();
         assert!(r.contains("eco: ciao è") && r.contains("tipo image"), "{r}");
-        assert!(call(&[c.clone()], "prova__rompi", json!({})).await.unwrap().unwrap_err().contains("non va"));
+        assert!(call(std::slice::from_ref(&c), "prova__rompi", json!({})).await.unwrap().unwrap_err().contains("non va"));
         assert!(call(&[c], "altro", json!({})).await.is_none());
         assert!(!info("prova__eco").unwrap().read_only);
         forget(&p.id);
@@ -717,8 +720,8 @@ mod tests {
         let script = r#"echo avvio >&2; while read -r l; do id=$(echo "$l" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); case "$l" in *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";; *tools/list*) echo 'riga non json'; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"v\"},{\"name\":\"esci\"}]}}";; *'"esci"'*) echo "guasto grave" >&2; exit 3;; *tools/call*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$CHIAVE\"}]}}";; esac; done"#;
         let p = Plugin { id: "plugin:prova-pc".into(), name: "PC".into(), command: script.into(), secret: "CHIAVE=valore=1".into(), enabled: true, ..Default::default() };
         let c = ensure(&p).await.unwrap();
-        assert!(call(&[c.clone()], "pc__v", json!({})).await.unwrap().unwrap().contains("valore=1"));
-        let e = call(&[c.clone()], "pc__esci", json!({})).await.unwrap().unwrap_err();
+        assert!(call(std::slice::from_ref(&c), "pc__v", json!({})).await.unwrap().unwrap().contains("valore=1"));
+        let e = call(std::slice::from_ref(&c), "pc__esci", json!({})).await.unwrap().unwrap_err();
         assert!(e.contains("guasto grave"), "{e}");
         assert!(c.dead());
         // the next call starts it again

@@ -108,6 +108,14 @@ pub fn merge_by_id(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64
     out
 }
 
+/// Adds `news` to a saved list (the newest of each id wins) and returns the whole list.
+fn merge_into(path: &std::path::Path, news: &[Value]) -> Result<Vec<Value>, String> {
+    crate::storage::update_list(path, |l| {
+        *l = merge_by_id(l, news, &HashMap::new());
+        Ok(l.clone())
+    })
+}
+
 // ---------------------------------------------------------------- LoRA library
 // Entries: { id: "<family>|<url>", url, file, family, updatedAt, deleted? }. A removed LoRA stays
 // as `deleted: true` so the removal reaches the other devices too.
@@ -117,7 +125,7 @@ fn lora_path(ctrl: &AppController) -> std::path::PathBuf {
 }
 
 fn read_loras(ctrl: &AppController) -> Vec<Value> {
-    std::fs::read_to_string(lora_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::storage::read_list(&lora_path(ctrl))
 }
 
 #[tauri::command]
@@ -133,9 +141,7 @@ pub async fn lora_library_put(entry: Value, ctrl: State<'_, Arc<AppController>>)
     }
     let mut e = entry;
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    let merged = merge_by_id(&read_loras(&ctrl), &[e], &HashMap::new());
-    crate::storage::atomic_write_str(&lora_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())?;
-    Ok(merged)
+    merge_into(&lora_path(&ctrl), &[e])
 }
 
 pub fn lora_library_list(ctrl: &AppController) -> Vec<Value> {
@@ -145,8 +151,7 @@ pub fn lora_library_list(ctrl: &AppController) -> Vec<Value> {
 /// Adds a LoRA to the library from Rust (used when a LoRA had been added as if it were a model).
 pub fn lora_library_add(ctrl: &AppController, mut e: Value) {
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    let merged = merge_by_id(&read_loras(ctrl), &[e], &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&lora_path(ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true);
+    let _ = merge_into(&lora_path(ctrl), &[e]);
 }
 
 // ---------------------------------------------------------------- per-model launch settings
@@ -158,7 +163,7 @@ fn settings_path(ctrl: &AppController) -> std::path::PathBuf {
 }
 
 fn read_settings(ctrl: &AppController) -> Vec<Value> {
-    std::fs::read_to_string(settings_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::storage::read_list(&settings_path(ctrl))
 }
 
 /// The saved manual settings of `model_id` (None = automatic).
@@ -181,8 +186,7 @@ pub async fn model_settings_put(entry: Value, ctrl: State<'_, Arc<AppController>
     }
     let mut e = entry;
     e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    let merged = merge_by_id(&read_settings(&ctrl), &[e], &HashMap::new());
-    crate::storage::atomic_write_str(&settings_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+    merge_into(&settings_path(&ctrl), &[e]).map(|_| ())
 }
 
 // ---------------------------------------------------------------- app preferences shared by all devices
@@ -193,25 +197,73 @@ fn prefs_path(ctrl: &AppController) -> std::path::PathBuf {
 }
 
 fn read_prefs(ctrl: &AppController) -> Vec<Value> {
-    std::fs::read_to_string(prefs_path(ctrl)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::storage::read_list(&prefs_path(ctrl))
+}
+
+/// Preferences with their own commands (the page neither reads nor writes them here): they hold keys, commands to
+/// run, or long texts.
+fn has_own_commands(id: &str) -> bool {
+    id == "apiProviders" || id == "server_key" || id.starts_with("plugin:") || id.starts_with("skill:")
+}
+
+/// What the page may see. Whatever a preference is, a key never leaves the app: only whether there is one, and its end.
+fn for_page(prefs: Vec<Value>) -> Vec<Value> {
+    prefs
+        .into_iter()
+        .filter(|p| !p["id"].as_str().is_some_and(has_own_commands))
+        .map(|mut p| {
+            if let Some(o) = p.as_object_mut() {
+                for k in ["token", "secret", "password"] {
+                    o.remove(k);
+                }
+                if let Some(key) = o.remove("key") {
+                    let key = key.as_str().unwrap_or("").to_string();
+                    o.insert("hasKey".into(), json!(!key.is_empty()));
+                    o.insert("keyEnd".into(), json!(crate::providers::key_end(&key)));
+                }
+            }
+            p
+        })
+        .collect()
 }
 
 #[tauri::command]
 pub async fn prefs_get(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
-    // skills and plugins have their own commands; a plugin's key never reaches the page
-    let own = |p: &Value| p["id"].as_str().is_some_and(|i| i.starts_with("plugin:") || i.starts_with("skill:"));
-    Ok(read_prefs(&ctrl).into_iter().filter(|p| !own(p)).collect())
+    Ok(for_page(read_prefs(&ctrl)))
 }
 
+/// Saves one preference from the page. Without the field "key" the saved key stays (the page doesn't know it);
+/// an empty one removes it.
 #[tauri::command]
 pub async fn prefs_put(entry: Value, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    if entry.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+    put_from_page(&prefs_path(&ctrl), entry)
+}
+
+fn put_from_page(path: &std::path::Path, mut e: Value) -> Result<(), String> {
+    let id = e["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() {
         return Err("Preferenza senza id".into());
     }
-    let mut e = entry;
-    e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    let merged = merge_by_id(&read_prefs(&ctrl), &[e], &HashMap::new());
-    crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())
+    if has_own_commands(&id) {
+        return Err("Questa preferenza si cambia dalla sua sezione.".into());
+    }
+    for k in ["hasKey", "keyEnd"] {
+        if let Some(o) = e.as_object_mut() {
+            o.remove(k); // only made for the page
+        }
+    }
+    crate::storage::update_list(path, |l| {
+        let old = l.iter().find(|p| p["id"] == id.as_str());
+        if e.get("key").is_none() {
+            if let Some(k) = old.and_then(|p| p.get("key")).cloned() {
+                e["key"] = k;
+            }
+        }
+        // what the user just chose replaces the saved one, even in the same millisecond
+        e["updatedAt"] = json!(chrono::Utc::now().timestamp_millis().max(old.map(updated).unwrap_or(0) + 1));
+        *l = merge_by_id(l, std::slice::from_ref(&e), &HashMap::new());
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------- persistent agent memory (synced via Drive)
@@ -222,10 +274,7 @@ fn memory_path_for(data_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub fn read_memories_dir(data_dir: &std::path::Path) -> Vec<Value> {
-    std::fs::read_to_string(memory_path_for(data_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::storage::read_list(&memory_path_for(data_dir))
 }
 
 pub fn active_memories_dir(data_dir: &std::path::Path) -> Vec<Value> {
@@ -270,28 +319,23 @@ pub fn memory_save_dir(data_dir: &std::path::Path, text: &str, category: &str) -
     let clipped: String = clean.chars().take(400).collect();
     let cat: String = category.trim().chars().take(40).collect();
     let now = chrono::Utc::now().timestamp_millis();
-    let existing = read_memories_dir(data_dir);
-    // Avoid exact duplicates (case-insensitive)
-    if let Some(dup) = existing.iter().find(|e| {
-        !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false)
-            && e.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().eq_ignore_ascii_case(&clipped)
-    }) {
-        return Ok(dup.clone());
-    }
-    let entry = json!({
-        "id": format!("mem_{}", uuid::Uuid::new_v4().simple()),
-        "text": clipped,
-        "category": if cat.is_empty() { "generale" } else { cat.as_str() },
-        "updatedAt": now,
-    });
-    let merged = merge_by_id(&existing, std::slice::from_ref(&entry), &HashMap::new());
-    crate::storage::atomic_write_str(
-        &memory_path_for(data_dir),
-        &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
-        true,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(entry)
+    crate::storage::update_list(&memory_path_for(data_dir), |l| {
+        // Avoid exact duplicates (case-insensitive)
+        if let Some(dup) = l.iter().find(|e| {
+            !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false)
+                && e.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().eq_ignore_ascii_case(&clipped)
+        }) {
+            return Ok(dup.clone());
+        }
+        let entry = json!({
+            "id": format!("mem_{}", uuid::Uuid::new_v4().simple()),
+            "text": clipped,
+            "category": if cat.is_empty() { "generale" } else { cat.as_str() },
+            "updatedAt": now,
+        });
+        *l = merge_by_id(l, std::slice::from_ref(&entry), &HashMap::new());
+        Ok(entry)
+    })
 }
 
 pub fn memory_delete_dir(data_dir: &std::path::Path, id_or_query: &str) -> Result<usize, String> {
@@ -301,33 +345,24 @@ pub fn memory_delete_dir(data_dir: &std::path::Path, id_or_query: &str) -> Resul
     }
     let ql = q.to_lowercase();
     let now = chrono::Utc::now().timestamp_millis();
-    let existing = read_memories_dir(data_dir);
-    let mut updates = Vec::new();
-    for e in &existing {
-        if e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false) {
-            continue;
+    crate::storage::update_list(&memory_path_for(data_dir), |l| {
+        let mut updates = Vec::new();
+        for e in l.iter() {
+            if e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let txt = e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            if id == q || (!ql.is_empty() && txt.contains(&ql)) {
+                let mut del = e.clone();
+                del["deleted"] = json!(true);
+                del["updatedAt"] = json!(now.max(updated(e) + 1));
+                updates.push(del);
+            }
         }
-        let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let txt = e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        if id == q || (!ql.is_empty() && txt.contains(&ql)) {
-            let mut del = e.clone();
-            let prev_ts = updated(e);
-            del["deleted"] = json!(true);
-            del["updatedAt"] = json!(now.max(prev_ts + 1));
-            updates.push(del);
-        }
-    }
-    let n = updates.len();
-    if n > 0 {
-        let merged = merge_by_id(&existing, &updates, &HashMap::new());
-        crate::storage::atomic_write_str(
-            &memory_path_for(data_dir),
-            &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
-            true,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(n)
+        *l = merge_by_id(l, &updates, &HashMap::new());
+        Ok(updates.len())
+    })
 }
 
 #[tauri::command]
@@ -799,17 +834,13 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
             }
         }
     }
-    let loras = merge_by_id(&read_loras(ctrl), &remote_loras, &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&lora_path(ctrl), &serde_json::to_string(&loras).unwrap_or_else(|_| "[]".into()), true);
-    let msettings = merge_by_id(&read_settings(ctrl), &remote_settings, &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&settings_path(ctrl), &serde_json::to_string(&msettings).unwrap_or_else(|_| "[]".into()), true);
+    let loras = merge_into(&lora_path(ctrl), &remote_loras)?;
+    let msettings = merge_into(&settings_path(ctrl), &remote_settings)?;
     let custom = merge_by_id(&crate::hub::sync_values(), &remote_custom, &tomb);
     crate::hub::sync_apply(&custom);
-    let prefs = merge_by_id(&read_prefs(ctrl), &remote_prefs, &HashMap::new());
+    let prefs = merge_into(&prefs_path(ctrl), &remote_prefs)?;
     let merged = merge(&local, &remote, &tomb, &kept_chats(&prefs));
-    let _ = crate::storage::atomic_write_str(&prefs_path(ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
-    let memories = merge_by_id(&read_memories_dir(&ctrl.data_dir), &remote_memories, &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&memory_path_for(&ctrl.data_dir), &serde_json::to_string(&memories).unwrap_or_else(|_| "[]".into()), true);
+    let memories = merge_into(&memory_path_for(&ctrl.data_dir), &remote_memories)?;
     // gallery index (files travel apart, see gallery_drive_sync); newest entry wins, deletions stick
     let gallery = merge_by_id(&crate::media::index_for_sync(ctrl), &remote_gallery, &tomb);
     crate::media::apply_synced_index(ctrl, &gallery);
@@ -840,6 +871,68 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_list(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("colab_ai_{name}_{}.json", uuid::Uuid::new_v4().simple()))
+    }
+
+    #[test]
+    fn no_key_ever_reaches_the_page() {
+        let prefs = vec![
+            json!({"id": "apiProviders", "providers": [{"id": "p", "key": "SEGRETO-provider"}]}),
+            json!({"id": "server_key", "key": "SEGRETO-server"}),
+            json!({"id": "plugin:x", "secret": "SEGRETO-plugin"}),
+            json!({"id": "tailscale", "enabled": true, "key": "SEGRETO-tailscale-wxyz"}),
+            json!({"id": "un-domani", "token": "SEGRETO-t", "secret": "SEGRETO-s", "password": "SEGRETO-p", "x": 1}),
+            json!({"id": "lang", "lang": "it"}),
+        ];
+        let seen = for_page(prefs);
+        assert!(!serde_json::to_string(&seen).unwrap().contains("SEGRETO"), "{seen:?}");
+        assert_eq!(seen, vec![
+            json!({"id": "tailscale", "enabled": true, "hasKey": true, "keyEnd": "wxyz"}),
+            json!({"id": "un-domani", "x": 1}),
+            json!({"id": "lang", "lang": "it"}),
+        ]);
+    }
+
+    #[test]
+    fn the_page_changes_a_preference_without_losing_its_key() {
+        let p = temp_list("chiave");
+        let key = || crate::storage::read_list(&p).iter().find(|e| e["id"] == "tailscale").and_then(|e| e["key"].as_str().map(String::from));
+        put_from_page(&p, json!({"id": "tailscale", "enabled": true, "key": "tskey-1"})).unwrap();
+        put_from_page(&p, json!({"id": "tailscale", "enabled": false, "hasKey": true, "keyEnd": "ey-1"})).unwrap();
+        let now = crate::storage::read_list(&p);
+        assert_eq!((key().as_deref(), &now[0]["enabled"], now[0].get("hasKey")), (Some("tskey-1"), &json!(false), None));
+        put_from_page(&p, json!({"id": "tailscale", "enabled": false, "key": ""})).unwrap();
+        assert_eq!(key().as_deref(), Some(""));
+        assert!(put_from_page(&p, json!({"id": "server_key", "key": "x"})).is_err());
+        assert!(put_from_page(&p, json!({"id": "apiProviders"})).is_err());
+        assert!(put_from_page(&p, json!({"x": 1})).is_err());
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn writers_at_the_same_time_lose_nothing() {
+        let p = temp_list("insieme");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let p = &p;
+                s.spawn(move || {
+                    for n in 0..10 {
+                        if t % 2 == 0 {
+                            put_from_page(p, json!({"id": format!("a{t}-{n}")})).unwrap();
+                        } else {
+                            merge_into(p, &[json!({"id": format!("a{t}-{n}"), "updatedAt": 5})]).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(crate::storage::read_list(&p).len(), 80);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("json.bak"));
+    }
 
     #[test]
     fn hints_newest_wins_per_gpu_model() {

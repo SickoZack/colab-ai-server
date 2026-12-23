@@ -124,6 +124,7 @@ pub async fn generate(base: &str, key: &str, model: &str, prompt: &str, w: u64, 
 }
 
 /// Makes pictures and saves them in the gallery; returns their gallery names.
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_to_gallery(ctrl: &AppController, base: &str, key: &str, model: &str, provider: &str, prompt: &str, w: u64, h: u64) -> Result<Vec<String>, String> {
     let pics = generate(base, key, model, prompt, w, h).await?;
     let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();

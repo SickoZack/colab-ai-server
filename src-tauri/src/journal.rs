@@ -420,7 +420,7 @@ mod tests {
         let (j, ws) = setup("big");
         let p = ws.join("grande.bin");
         std::fs::File::create(&p).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse: takes no space
-        let s = j.record(&[p.clone()], "edit_file");
+        let s = j.record(std::slice::from_ref(&p), "edit_file");
         j.settle(&s, true);
         assert!(j.undo_last(None).is_err());
         assert!(p.exists());

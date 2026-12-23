@@ -76,12 +76,13 @@ def _ts_install(say):
             tar_name = _ts_json.load(r)["Tarballs"]["amd64"]
         tgz = "/tmp/tailscale.tgz"
         _ts_req.urlretrieve("https://pkgs.tailscale.com/stable/" + tar_name, tgz)
+        safe = {"filter": "data"} if hasattr(_ts_tar, "data_filter") else {}  # newer Python warns without it
         with _ts_tar.open(tgz) as t:
             for m in t.getmembers():
                 base = m.name.rsplit("/", 1)[-1]
                 if base in ("tailscale", "tailscaled") and m.isfile():
                     m.name = base
-                    t.extract(m, _TS_DIR)
+                    t.extract(m, _TS_DIR, **safe)
         for b in (_TS_CLI, _TS_DAEMON):
             _ts_os.chmod(b, 0o755)
         return True

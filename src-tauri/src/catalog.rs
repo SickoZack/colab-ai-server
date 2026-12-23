@@ -9,7 +9,10 @@ const KEY_PREF: &str = "server_key";
 const KEY_EPOCH_MS: i64 = 8_000_000_000_000;
 
 fn read_key(dir: &std::path::Path) -> Option<String> {
-    let prefs: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("prefs.json")).ok()?).ok()?;
+    key_in(&crate::storage::read_list(&dir.join("prefs.json")))
+}
+
+fn key_in(prefs: &[serde_json::Value]) -> Option<String> {
     prefs
         .iter()
         .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(KEY_PREF) && !e.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false))
@@ -28,11 +31,13 @@ pub fn init_api_key(dir: &std::path::Path) {
     let bytes: [u8; 24] = rand::thread_rng().gen();
     let key = format!("sk-colab-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let now = chrono::Utc::now().timestamp_millis();
-    let path = dir.join("prefs.json");
-    let mut prefs: Vec<serde_json::Value> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    prefs.retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(KEY_PREF));
-    prefs.push(serde_json::json!({"id": KEY_PREF, "key": key, "createdAt": now, "updatedAt": KEY_EPOCH_MS - now}));
-    let _ = crate::storage::atomic_write_str(&path, &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
+    let _ = crate::storage::update_list(&dir.join("prefs.json"), |prefs| {
+        if key_in(prefs).is_none() {
+            prefs.retain(|e| e["id"] != KEY_PREF);
+            prefs.push(serde_json::json!({"id": KEY_PREF, "key": key, "createdAt": now, "updatedAt": KEY_EPOCH_MS - now}));
+        }
+        Ok(())
+    });
 }
 
 /// The current server key (re-read when the synced preferences change).

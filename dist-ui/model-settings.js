@@ -5,8 +5,8 @@
   const GIB = 1024 ** 3;
   const GPUS = [["T4", 15], ["L4", 22.49], ["A100", 40], ["A100 80", 80], ["H100", 80], ["G4", 96]];
   const BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
-  const KEYS = ["kvK", "kvV", "slots", "vision", "spec", "batch", "ubatch", "engram", "engine"];
-  const NUM_KEYS = ["slots", "batch", "ubatch"];
+  const KEYS = ["kvK", "kvV", "slots", "vision", "spec", "batch", "ubatch", "engram", "engine", "loops"];
+  const NUM_KEYS = ["slots", "batch", "ubatch", "loops"];
   const MEDIA_SEG_KEYS = ["backend", "precision", "cpuOffload", "vaeTiling", "cacheNone"];
   const VIDEO_ARCHS = new Set(["wan_t2v", "wan_i2v", "wan22_5b", "ltxv", "ltx2", "minimax_h3", "hunyuan_video", "hunyuan_video15", "diffusers_video"]);
 
@@ -54,6 +54,7 @@
     else if (s.engine === "ram" || s.useRam) p.push("GPU + RAM");
     if (s.kvK || s.kvV) p.push(`cache ${s.kvK || "auto"}/${s.kvV || "auto"}`);
     if (s.slots) p.push(`${s.slots} chat`);
+    if (s.loops) p.push(`cicli: ${s.loops}`);
     if (s.arch) p.push(s.arch);
     if (s.backend) p.push(s.backend);
     if (s.precision) p.push(s.precision.toUpperCase());
@@ -109,7 +110,9 @@
     const vis = s.vision || "auto";
     const mm = vis === "gpu" || (vis === "auto" && vram >= 30) ? 0.9 : 0;
     const system = 1 + 0.06 * weights + mm + (a.fixedElems * 1.0625) / GIB;
-    const perTok = (a.kElems * bK + a.vElems * bV + (a.idxBytes || 0)) / GIB;
+    // models that repeat their middle part keep one cache per repetition (half keys, half values)
+    const loops = a.loops && s.loops ? (Math.min(s.loops, a.maxLoops) - a.loops) * a.loopElems / 2 : 0;
+    const perTok = ((a.kElems + loops) * bK + (a.vElems + loops) * bV + (a.idxBytes || 0)) / GIB;
     const fit = perTok > 0 ? Math.max(0, Math.floor((vram - weights - system) / perTok / 1024) * 1024) : 0;
     const cap = Math.min(a.trainCtx, vram >= 70 ? 524288 : 262144);
     const autoCtx = a.autoCtx ? (a.autoCtx <= fit ? a.autoCtx : Math.max(4096, fit)) : Math.max(4096, Math.min(cap, fit));
@@ -327,6 +330,8 @@
     el("msMoe").max = String(a.moeLayers || 0);
     el("msMoeMax").textContent = String(a.moeLayers || 0);
     el("msEngramSec").hidden = !a.engram;
+    el("msLoopsSec").hidden = !a.loops;
+    document.querySelectorAll('#msLoopsSec .seg button').forEach((b) => { b.hidden = Number(b.dataset.v) > a.maxLoops; });
     const compat = ftCompat(a);
     const ft = eng === "freetoken" && compat !== false; // not compatible: llama.cpp runs, its settings stay
     for (const id of ["msMoeSec", "msKvSec", "msSpecSec", "msBatchSec"]) if (el(id) && ft) el(id).hidden = true;
@@ -375,7 +380,7 @@
       kvK: e.kK, kvV: e.kV, slots: String(slotsAuto),
       vision: vram >= 30 ? "gpu" : "cpu", spec: "", batch: vram >= 37 ? "2048" : "1024", ubatch: "512",
       engram: vram < 20 ? "disk" : "ram",
-      engine: eng,
+      engine: eng, loops: String(a.loops || ""),
     };
     for (const k of KEYS) {
       const g = document.querySelector(`#msetSheet .seg[data-key="${k}"]`);
@@ -387,6 +392,7 @@
       `versione ${st.quant || a.version}`, `contesto ${kfmt(e.ctx)}`, `cache ${e.kK}/${e.kV}`,
       `${st.slots || slotsAuto} chat`, `immagini su ${(st.vision || pick.vision) === "off" ? "—" : (st.vision || pick.vision).toUpperCase()}`,
     ];
+    if (a.loops) used.push(`cicli: ${st.loops || a.loops}`);
     if (a.engram) used.push(`Engram in ${(st.engram || pick.engram) === "disk" ? "disco" : "RAM"}`);
     el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
     el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB`
@@ -578,7 +584,7 @@
 
   async function applyPreset(p) {
     document.querySelectorAll("#msPresets .btn-chip").forEach((b) => b.classList.toggle("on", b.dataset.preset === p));
-    const keep = { quant: st.quant, engram: st.engram, cpuMoe: st.cpuMoe, engine: st.engine };
+    const keep = { quant: st.quant, engram: st.engram, cpuMoe: st.cpuMoe, engine: st.engine, loops: st.loops };
     if (p === "auto") st = st.engine ? { engine: st.engine } : {};
     else if (p === "fast") st = { ...keep, slots: 1, ctx: 32768 };
     else {

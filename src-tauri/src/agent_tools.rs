@@ -171,8 +171,9 @@ pub fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 // ---------------------------------------------------------------- platform layer
 
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
-fn pending() -> &'static Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>> {
-    static P: OnceLock<Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>> = OnceLock::new();
+type Waiting = HashMap<u64, oneshot::Sender<Result<String, String>>>;
+fn pending() -> &'static Mutex<Waiting> {
+    static P: OnceLock<Mutex<Waiting>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -431,6 +432,23 @@ mod desktop {
         .map_err(|e| e.to_string())?
     }
 
+    /// Every new browser view, in the panel or in its own window: ads and trackers blocked (the first time the
+    /// filter compiles, ~seconds), downloads followed.
+    fn set_up_view(app: &AppHandle) {
+        let Some(wv) = app.get_webview(LABEL) else { return };
+        let _ = wv.with_webview(|pv| {
+            #[cfg(target_os = "linux")]
+            {
+                crate::adblock::apply_webkit(&pv.inner());
+                track_downloads(&pv.inner());
+            }
+            #[cfg(windows)]
+            {
+                let _ = crate::adblock::apply_webview2(&pv);
+            }
+        });
+    }
+
     pub async fn open(app: &AppHandle, url: &str) -> Result<(), String> {
         let parsed: tauri::Url = url.parse().map_err(|_| format!("Indirizzo non valido: {url}"))?;
         if let Some(wv) = app.get_webview(LABEL) {
@@ -448,21 +466,8 @@ mod desktop {
         } else {
             build_window(app, parsed).await
         };
-        // a new browser view: ads and trackers blocked (the first time the filter compiles, ~seconds)
         if r.is_ok() {
-            if let Some(wv) = app.get_webview(LABEL) {
-                let _ = wv.with_webview(|pv| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        crate::adblock::apply_webkit(&pv.inner());
-                        track_downloads(&pv.inner());
-                    }
-                    #[cfg(windows)]
-                    {
-                        let _ = crate::adblock::apply_webview2(&pv);
-                    }
-                });
-            }
+            set_up_view(app);
         }
         if r.is_ok() && AWAY.load(Ordering::SeqCst) {
             put_away(app); // born hidden
@@ -803,6 +808,7 @@ mod desktop {
             tokio::time::sleep(Duration::from_millis(150)).await;
             if !is_window(app) {
                 build_window(app, u).await?;
+                set_up_view(app);
             }
         }
         Ok(())
@@ -1004,7 +1010,7 @@ fn cdp_key(spec: &str) -> Result<Vec<Value>, String> {
     // with ctrl / alt it is a shortcut, not a letter to write
     let text = if mods & 3 != 0 { String::new() } else { text };
     let mut down = json!({ "type": if text.is_empty() { "rawKeyDown" } else { "keyDown" }, "key": name, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": mods });
-    if vk >= 65 && vk <= 90 && name.len() == 1 {
+    if (65..=90).contains(&vk) && name.len() == 1 {
         down["code"] = json!(format!("Key{}", name.to_ascii_uppercase()));
     } else if name.len() > 1 {
         down["code"] = json!(name);
@@ -1619,6 +1625,16 @@ async fn hold(tag: &str) {
     }
 }
 
+/// Self-test: tries an advert host and an ordinary one from the page. "fermata" only counts if the other one loads.
+#[cfg(any(target_os = "linux", windows))]
+async fn ads_seen(app: &AppHandle) -> String {
+    let js = r#"(() => { window.__ads = {}; for (const [k, u] of [["pubblicità", "https://securepubads.g.doubleclick.net/tag/js/gpt.js"], ["normale", "https://en.wikipedia.org/favicon.ico"]]) {
+        fetch(u, { mode: "no-cors", cache: "no-store" }).then(() => { window.__ads[k] = "caricata"; }, () => { window.__ads[k] = "fermata"; }); } return "ok"; })()"#;
+    let _ = b_eval(app, js).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    b_eval(app, "JSON.stringify(window.__ads)").await.unwrap_or_else(|e| e)
+}
+
 pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1670,12 +1686,16 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
                 rep.push_str(&format!("finestra {:?} · browser pos {:?} size {:?} · scala {f} · rect UI {:?}\n", mw.inner_size().ok().map(|s| (s.width, s.height)), wv.position().ok().map(|p| (p.x, p.y)), wv.size().ok().map(|s| (s.width, s.height)), *desktop::RECT.lock().unwrap()));
             }
             hold("agganciato").await;
+            // a page that doesn't limit by itself what it may load
+            let _ = host.call("browser_open", json!({ "url": "https://example.com/" })).await;
+            rep.push_str(&format!("pubblicità nel pannello: {}\n", ads_seen(&app).await));
             let r = desktop::detach(&app).await.map(|_| "ok".to_string());
             step("detach", &r, &mut rep);
             tokio::time::sleep(Duration::from_secs(2)).await;
             let r = host.call("browser_read", json!({})).await.map(|s| s.lines().take(2).collect::<Vec<_>>().join(" | "));
             step("read dopo detach", &r, &mut rep);
             rep.push_str(&format!("finestra separata: {}\n", tauri::Manager::get_webview_window(&app, desktop::LABEL).is_some()));
+            rep.push_str(&format!("pubblicità nella finestra: {}\n", ads_seen(&app).await));
             hold("scollegato").await;
             let r = desktop::attach(&app).await.map(|_| "ok".to_string());
             step("attach", &r, &mut rep);

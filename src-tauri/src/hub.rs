@@ -320,7 +320,7 @@ pub fn to_option(m: &CustomModel) -> AiModelOption {
         no_t4: false,
         requires_civitai: false,
         supports_civitai_optional: false,
-        timeout_sec: 1800,
+        timeout_sec: 3600, // a brand-new architecture may need its llama.cpp built on the GPU machine
         excluded_gpus: excluded,
         supports_vision: m.mmproj.is_some(),
         lora_base: String::new(),
@@ -1130,7 +1130,7 @@ async fn find_gguf_equivalents(base_repo: &str, token: &str) -> Vec<String> {
             Some((dl + trust + exact_bonus, id))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|x| std::cmp::Reverse(x.0));
     scored.into_iter().take(5).map(|(_, id)| id).collect()
 }
 
@@ -1322,6 +1322,9 @@ fn supported_archs_json() -> Value {
         .collect::<Vec<_>>())
 }
 
+/// Architectures that start with the llama.cpp of their authors (same list as ARCH_BUILDS in remote_start.py).
+const AUTHOR_ARCHS: &[&str] = &["dory2"];
+
 /// Architectures of llama.cpp (December 2026). One that is not here may still start: the GPU falls back to the
 /// newest llama.cpp, so it is only a warning.
 const LLAMA_ARCHS: &[&str] = &[
@@ -1365,6 +1368,7 @@ pub async fn llm_file_check(repo: &str, quants: &[Quant], token: &str) -> Result
         Some("controlvector" | "clip" | "imatrix" | "adapter") => return Err("Questo repository contiene solo un componente (non un modello con cui chattare).".into()),
         Some(a) => match not_a_chat_model(a) {
             Some(what) => return Err(format!("Questo è {what}: non può chattare.")),
+            None if AUTHOR_ARCHS.contains(&a) => Some("Modello appena uscito: usa la llama.cpp dei suoi autori. Il primo avvio su ogni GPU nuova può richiedere parecchi minuti in più.".into()),
             None if !LLAMA_ARCHS.contains(&a) => Some(format!("Il tipo di modello «{a}» non è ancora in llama.cpp: potrebbe non partire.")),
             None => None,
         },
@@ -1411,6 +1415,7 @@ mod chat_model_tests {
 }
 
 /// JSON returned by the inspection when the file is a LoRA / MLX file instead of a full model.
+#[allow(clippy::too_many_arguments)]
 fn problem_json(repo: &str, source: &str, external_url: &str, name: &str, kind: &str, p: &media_meta::WeightProblem, file: &str, lora_url: &str, added: bool) -> Value {
     let (msg, fam, label) = media_meta::problem_message(p, &format!("{repo} {name} {file}"));
     json!({

@@ -205,6 +205,109 @@ def llama_knows_arch(llama_bin: str, env: dict, model_path: str) -> bool:
     return known[0]
 
 
+# Architectures that work only with the llama.cpp branch of their authors, until the official one takes them in:
+# source, exact revision, name of our ready-made builds. When a release has one, delete its line here.
+ARCH_BUILDS = {
+    # NVIDIA Nemotron Labs Dory 2.0 (github.com/ggml-org/llama.cpp/pull/32766), revision given by its model card
+    "dory2": ("https://github.com/shan18/llama.cpp.git", "c7a2009584dce855eb7dece379010e89f1ceb521", "llama-dory2-c7a20095"),
+}
+
+
+def cuda_lib_env(d: str) -> dict:
+    env = {**os.environ, "LD_LIBRARY_PATH": f"{d}:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")}
+    env.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
+    return env
+
+
+def llama_runs(d: str) -> bool:
+    if not os.path.exists(f"{d}/llama-server"):
+        return False
+    try:
+        env = cuda_lib_env(d)
+        if "not found" in subprocess.check_output(["ldd", f"{d}/llama-server"], env=env, text=True):
+            return False
+        return subprocess.run([f"{d}/llama-server", "--version"], env=env, capture_output=True, timeout=60).returncode == 0
+    except Exception:
+        return False
+
+
+def install_arch_llama(arch: str) -> tuple[str, str]:
+    """The llama.cpp of ARCH_BUILDS for this GPU: our ready-made build when there is one, else built here."""
+    url, rev, name = ARCH_BUILDS[arch]
+    cc = run_checked(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]).splitlines()[0].strip()
+    sm = cc.replace(".", "")
+    dst, tag = f"/content/{name}-sm{sm}", f"{name} (sm{sm})"
+    if llama_runs(dst):
+        return dst, tag
+    shutil.rmtree(dst, ignore_errors=True)
+    repo = os.environ.get("PREBUILT_LLAMA_REPO", "")
+    if repo:
+        try:  # a missing file is normal: asked first, so it is not retried as a failed download
+            req = urllib.request.Request(f"https://huggingface.co/{repo}/resolve/main/{name}-sm{sm}.tar.gz", method="HEAD")
+            urllib.request.urlopen(req, timeout=20).close()
+            log(f"Scarico la llama.cpp già pronta per «{arch}»...")
+            tgz = hf_download(repo, f"{name}-sm{sm}.tar.gz", "/content/prebuilt")
+            os.makedirs(dst, exist_ok=True)
+            subprocess.run(["tar", "-xzf", tgz, "-C", dst, "--strip-components=1"], check=True)
+            if llama_runs(dst):
+                return dst, tag
+            log("La versione pronta non parte su questa GPU: la compilo qui.")
+        except Exception as exc:
+            log(f"Nessuna llama.cpp già pronta per questa GPU ({str(exc)[:80]}): la compilo qui.")
+        shutil.rmtree(dst, ignore_errors=True)
+    build_arch_llama(arch, url, rev, cc, dst)
+    if not llama_runs(dst):
+        raise RuntimeError(f"la llama.cpp per «{arch}» è stata compilata ma non parte")
+    return dst, tag
+
+
+def build_arch_llama(arch: str, url: str, rev: str, cc: str, dst: str) -> None:
+    src, logf = f"/content/src-{arch}", "/content/llama_build.log"
+    jobs = os.cpu_count() or 2
+    log(f"Compilo la llama.cpp per «{arch}» su questa macchina ({jobs} processori). Serve solo la prima volta su ogni GPU "
+        "nuova e può richiedere parecchi minuti: lascia l'app aperta.")
+    script = f"""
+set -euo pipefail
+export PATH="/usr/local/cuda/bin:$PATH"
+command -v nvcc >/dev/null || {{ echo "nvcc non trovato"; exit 1; }}
+command -v cmake >/dev/null || pip install -q cmake
+rm -rf "{src}"; git init -q "{src}"; cd "{src}"
+git fetch -q --depth 1 "{url}" {rev}
+git checkout -q --detach FETCH_HEAD
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DGGML_NATIVE=OFF \\
+  -DCMAKE_CUDA_ARCHITECTURES={cc.replace('.', '')} -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF \\
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build --target llama-server --parallel {jobs}
+rm -rf "{dst}.tmp"; mkdir -p "{dst}.tmp"
+cp -a build/bin/. "{dst}.tmp/"
+mv "{dst}.tmp" "{dst}"
+cd /; rm -rf "{src}"
+"""
+    t0, last = time.time(), 0.0
+    with open(logf, "w", encoding="utf-8") as f:
+        proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        while proc.poll() is None:
+            time.sleep(2)
+            if time.time() - last >= 30:
+                last = time.time()
+                with open(logf, encoding="utf-8", errors="replace") as f:
+                    pct = re.findall(r"^\[ *(\d+)%\]", f.read(), re.M)
+                log(f"Compilazione: {pct[-1] if pct else 0}% ({int(last - t0) // 60} min {int(last - t0) % 60:02d} s)")
+    finally:  # stopped by the user: no compiler left running
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+    if proc.returncode != 0:
+        with open(logf, encoding="utf-8", errors="replace") as f:
+            lines = f.read().strip().splitlines()
+        bad = [ln for ln in lines if re.search(r"error|non trovato|fatal|killed", ln, re.I) and not re.match(r"(g?make|ninja)\b", ln)] or lines
+        raise RuntimeError(f"compilazione della llama.cpp per «{arch}» non riuscita: {' | '.join(bad[:3])[:500]}")
+    log(f"✓ Compilata in {int(time.time() - t0) // 60} min {int(time.time() - t0) % 60:02d} s.")
+
+
 def install_latest_llama() -> tuple[str, str]:
     """Newest official llama.cpp release with a Linux CUDA 12.8 build, for models newer than the pinned build."""
     req = urllib.request.Request("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15",
@@ -1062,6 +1165,8 @@ fi
         except Exception as meta_exc:
             meta = {}
             log(f"Intestazione GGUF non leggibile ({meta_exc}): uso stime prudenti.")
+        loops_args = use_loops(meta, MS.get("loops"))
+        extra_args = [*extra_args, *loops_args]
         mm_gib = 0.0
         if mmproj_args:
             try:
@@ -1082,17 +1187,19 @@ fi
             log(f"Controllo architettura saltato ({str(arch_exc)[:120]})")
         if not arch_ok:
             arch_name = meta.get("general.architecture", "?") if isinstance(meta, dict) else "?"
-            log(f"L'architettura «{arch_name}» è più nuova della llama.cpp di base: passo all'ultima versione di llama.cpp.")
-            new_dir, new_tag = install_latest_llama()
-            new_env = os.environ.copy()
-            new_env["LD_LIBRARY_PATH"] = f"{new_dir}:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")
-            new_env.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
+            if arch_name in ARCH_BUILDS:
+                log(f"L'architettura «{arch_name}» non è ancora nella llama.cpp ufficiale: uso quella dei suoi autori.")
+                new_dir, new_tag = install_arch_llama(arch_name)
+            else:
+                log(f"L'architettura «{arch_name}» è più nuova della llama.cpp di base: passo all'ultima versione di llama.cpp.")
+                new_dir, new_tag = install_latest_llama()
+            new_env = cuda_lib_env(new_dir)
             if "not found" in subprocess.check_output(["ldd", f"{new_dir}/llama-server"], env=new_env, text=True):
                 raise RuntimeError(f"llama.cpp {new_tag}: librerie CUDA mancanti")
             if not llama_knows_arch(f"{new_dir}/llama-server", new_env, model_path):
                 raise RuntimeError(f"L'architettura «{arch_name}» non è supportata nemmeno da llama.cpp {new_tag}: questo modello non si può ancora avviare.")
             llama_dir, ldd_env = new_dir, new_env
-            llama_label = f"llama.cpp {new_tag} (ultima versione · {spec.get('name', repo_id)} {quant['name']})"
+            llama_label = f"llama.cpp {new_tag} ({spec.get('name', repo_id)} {quant['name']})"
             log(f"✓ llama.cpp {new_tag} riconosce «{arch_name}».")
 
     try:
@@ -1466,7 +1573,8 @@ def custom_pick_quant(quants: list, vram_mb: int, host_ram_gb: float = 0.0, all_
 
 
 def read_gguf_meta(path: str) -> dict:
-    """Scalar (and small integer array) metadata from a GGUF header, without loading the tensors."""
+    """Scalar (and small integer array) metadata from a GGUF header, without loading the tensors. Of the texts,
+    only the ones used here (same list as `parse` in gguf.rs)."""
     import struct
     sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -1487,7 +1595,7 @@ def read_gguf_meta(path: str) -> dict:
             t = struct.unpack("<I", f.read(4))[0]
             if t == 8:
                 v = rstr()
-                if key == "general.architecture" or key.endswith(".name"):
+                if key == "general.architecture" or key.endswith((".name", ".layer_pattern", ".recurrent_kv_cache_mode")):
                     out[key] = v
             elif t == 9:
                 at = struct.unpack("<I", f.read(4))[0]
@@ -1521,6 +1629,22 @@ SWA_EVERY = {"afmoe": 4, "cohere2": 4, "cohere2moe": 4, "ergo": 4, "exaone-moe":
 SWA_DENSE_FIRST = ("cohere2moe", "laguna", "smallthinker")  # the full layer opens each group instead of closing it
 
 
+def use_loops(meta: dict, wanted) -> list[str]:
+    """Models that repeat their middle part (Dory 2.0): how many times, when chosen by hand. Changes `meta` too, so
+    the context is computed for that choice. Without a choice the model's own value stays."""
+    key = f"{meta.get('general.architecture', '')}.num_loops"
+    try:
+        n = int(wanted or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if not n or not meta.get(key):
+        return []
+    top = int(meta.get(key.replace("num_loops", "loop_conditioning.max_loops")) or meta[key])
+    meta[key] = max(1, min(n, top))
+    log(f"Cicli per ogni parola: {meta[key]}.")
+    return ["--override-kv", f"{key}=int:{meta[key]}"]
+
+
 def kv_shape(meta: dict) -> dict:
     """What the conversation cache needs: elements per token of context, and per cell of the window for the layers
     that only see a window. Layer by layer, as llama.cpp allocates it (same rule as kv_shape in gguf.rs): layers
@@ -1541,7 +1665,11 @@ def kv_shape(meta: dict) -> dict:
     swa_len = top("attention.key_length_swa", k_len) + top("attention.value_length_swa", v_len)
     rec, every = raw("attention.recurrent_layers"), int(top("full_attention_interval", 0))
 
+    marks = raw("layer_pattern")  # Dory 2.0: one letter per layer, "*" = attention
+
     def attention(i):  # hybrid models: only some layers have attention
+        if isinstance(marks, str):
+            return marks[i:i + 1] == "*"
         if isinstance(rec, list):
             return i < len(rec) and not rec[i]
         if every > 1:
@@ -1567,6 +1695,10 @@ def kv_shape(meta: dict) -> dict:
         return period > 1 and i % period != (0 if arch in SWA_DENSE_FIRST else period - 1)
 
     loop, passes = range(int(top("loop.start", 0)), int(top("loop.end", 0))), max(1, int(top("loop.count", 1)))
+    if raw("num_loops"):
+        first = int(top("input_layer_count", 0))
+        loop = range(first, first + int(top("recurrent_layer_count", 0)))
+        passes = 1 if raw("recurrent_kv_cache_mode") == "last_loop" else int(top("num_loops"))
     elems = swa = 0
     for i in range(min(n, own)):
         h = heads_of(i) * (passes if i in loop else 1)

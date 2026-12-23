@@ -378,7 +378,7 @@ async function applySyncedPrefs() {
     const perm = (prefs || []).find((p) => p.id === "permission");
     if (perm && PERM_LABELS[perm.mode] && perm.mode !== currentPerm()) { localStorage.setItem("agentPermission", perm.mode); syncPermUi(); }
     const ts = (prefs || []).find((p) => p.id === "tailscale");
-    if (ts && (ts.enabled !== tsPref.enabled || (ts.key || "") !== tsPref.key)) { tsPref = { enabled: !!ts.enabled, key: ts.key || "" }; renderTsUi(); }
+    if (ts) { tsPref = tsFrom(ts); renderTsUi(); }
     const lp = (prefs || []).find((p) => p.id === "lang");
     if (lp?.lang && window.I18N && lp.lang !== I18N.lang) { I18N.setLang(lp.lang); renderLangUi(); }
     const idle = (prefs || []).find((p) => p.id === "idle_shutdown");
@@ -396,7 +396,9 @@ window.applySyncedPrefs = applySyncedPrefs;
 
 // ---------------------------------------------------------------- Tailscale link (synced via prefs, id "tailscale")
 // Card in the Server tab: switch + guided steps (device, auth key, use). Cloudflare always stays as fallback.
-let tsPref = { enabled: false, key: "" };
+// The key itself never comes here: only whether one is saved and its last characters.
+const tsFrom = (p) => ({ enabled: !!p.enabled, hasKey: !!p.hasKey, keyEnd: p.keyEnd || "" });
+let tsPref = tsFrom({});
 let tsDevice = null; // tailscale_local_status result for THIS device
 let tsSetupBusy = false, tsSetupMsg = "";
 const TS_KEYS_URL = "https://login.tailscale.com/admin/settings/keys";
@@ -407,7 +409,7 @@ function renderTsUi() {
   chk.checked = !!tsPref.enabled;
   $("tsSteps").hidden = !tsPref.enabled;
   const inp = $("tsKeyInput");
-  if (document.activeElement !== inp) inp.value = tsPref.key || "";
+  inp.placeholder = tsPref.hasKey ? `Chiave salvata: …${tsPref.keyEnd}` : "tskey-auth-…";
   const inUse = typeof snap !== "undefined" && snap?.isRunning && /^http:\/\/100\./.test(snap?.activeUrl || "");
   const st = $("tsState");
   st.textContent = !tsPref.enabled ? "Spento" : inUse ? "In uso" : "Attivo";
@@ -435,8 +437,8 @@ function renderTsUi() {
     dev.textContent = `Collegato ✓ ${tsDevice.ip || ""}${tsDevice.peers ? ` · ${tsDevice.peers} altri dispositivi nella rete` : ""}`;
   }
   // step 2: key
-  $("tsStepKey").classList.toggle("done", !!tsPref.key);
-  $("tsKeyInfo").innerHTML = tsPref.key
+  $("tsStepKey").classList.toggle("done", tsPref.hasKey);
+  $("tsKeyInfo").innerHTML = tsPref.hasKey
     ? "Chiave salvata ✓: le GPU si collegano da sole. È sincronizzata sugli altri dispositivi."
     : "Facoltativa. Senza chiave, a ogni avvio si apre una pagina Tailscale dove approvi la GPU con un clic. Con la chiave (“Generate auth key” con <b>Reusable</b> ed <b>Ephemeral</b>) si collega da sola.";
   // step 3: use
@@ -448,12 +450,17 @@ function renderTsUi() {
         ? "Il server acceso passa a Tailscale entro ~30 secondi, senza ricaricare il modello."
         : "Al prossimo avvio la GPU si collega anche via Tailscale.";
 }
-async function saveTsPref() {
+/** Saves the switch; `key` only when the user changed it ("" = remove the saved one). True when saved. */
+async function saveTsPref(key) {
+  let ok = false;
   try {
-    await invoke("prefs_put", { entry: { id: "tailscale", enabled: !!tsPref.enabled, key: tsPref.key || "" } });
+    await invoke("prefs_put", { entry: { id: "tailscale", enabled: !!tsPref.enabled, ...(key === undefined ? {} : { key }) } });
+    if (key !== undefined) tsPref = { ...tsPref, hasKey: !!key, keyEnd: key.slice(-4) };
     if (typeof scheduleSync === "function") scheduleSync(800);
+    ok = true;
   } catch (e) { notify(errText(e)); }
   renderTsUi();
+  return ok;
 }
 async function refreshTsDevice() {
   try { tsDevice = await invoke("tailscale_local_status"); } catch (_) { tsDevice = { platform: "linux", installed: false }; }
@@ -480,7 +487,7 @@ async function loadTsPref() {
   try {
     const all = (await invoke("prefs_get")) || [];
     const p = all.find((x) => x.id === "tailscale");
-    if (p) tsPref = { enabled: !!p.enabled, key: p.key || "" };
+    if (p) tsPref = tsFrom(p);
     const idle = all.find((x) => x.id === "idle_shutdown");
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
@@ -503,12 +510,16 @@ function wireTailscale() {
       if (tsDevice && tsDevice.platform !== "android" && !tsDevice.online) runTsSetup();
     });
   });
-  const save = () => {
+  const save = async () => {
     const v = $("tsKeyInput").value.trim();
     if (v && !v.startsWith("tskey-")) { notify("La chiave Tailscale inizia con \"tskey-\": copia quella mostrata dopo “Generate key”."); return; }
-    tsPref.key = v;
-    saveTsPref();
-    if (v) notify("Chiave Tailscale salvata.", "ok");
+    if (!v) {
+      if (!tsPref.hasKey) { $("tsKeyInput").focus(); return; }
+      if (!(await askConfirm("Togliere la chiave Tailscale salvata? Senza, approvi ogni GPU con un clic.", "Togli"))) return;
+      if (await saveTsPref("")) notify("Chiave Tailscale tolta.", "ok");
+      return;
+    }
+    if (await saveTsPref(v)) { $("tsKeyInput").value = ""; notify("Chiave Tailscale salvata.", "ok"); }
   };
   $("btnTsKeySave").addEventListener("click", save);
   $("tsKeyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
@@ -636,7 +647,7 @@ function applyGpuEligibility(eligibleList) {
   const curOpt = sg.options[Number(cur)];
   if (curOpt && curOpt.disabled) {
     sg.value = "0";
-    invoke("set_selected_gpu", { gpuIndex: 0 }).catch(() => {});
+    invoke("set_selected_gpu", { index: 0 }).catch((e) => notify(errText(e), "warn"));
   }
   buildSelectMenu("selectGpu", "ddGpuMenu", false);
   if (typeof updateMediaGpuEligibility === "function") updateMediaGpuEligibility(elig);

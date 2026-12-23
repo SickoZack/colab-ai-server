@@ -3,7 +3,9 @@ The same cases are checked in gguf.rs (cache_of_every_kind_of_model): app and VM
 import importlib.util
 import json
 import os
+import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,6 +28,27 @@ class AutoConfig(unittest.TestCase):
             with self.subTest(case["name"]):
                 s = rs.kv_shape(meta_of(case))
                 self.assertEqual([s["elems"], s["swa"], s["window"], s["attn_layers"]], case["expect"])
+
+    def test_new_architectures_are_the_same_in_the_app(self):
+        hub = (ROOT / "src-tauri/src/hub.rs").read_text(encoding="utf-8")
+        listed = hub.split("const AUTHOR_ARCHS: &[&str] = &[")[1].split("]")[0]
+        self.assertEqual(sorted(json.loads(f"[{listed}]")), sorted(rs.ARCH_BUILDS))
+
+    def test_layer_pattern_is_read_from_the_file(self):
+        text = lambda s: struct.pack("<Q", len(s)) + s.encode()
+        pairs = [("general.architecture", "dory2"), ("dory2.layer_pattern", "M-M*"), ("dory2.recurrent_kv_cache_mode", "per_loop"), ("x.other", "y")]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.gguf"
+            p.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(pairs)) + b"".join(text(k) + struct.pack("<I", 8) + text(v) for k, v in pairs))
+            self.assertEqual(rs.read_gguf_meta(str(p)), dict(pairs[:3]))
+
+    def test_chosen_loops_change_the_context(self):
+        meta = meta_of(next(c for c in CASES if c["arch"] == "dory2"))
+        full = rs.kv_shape(meta)["elems"]
+        self.assertEqual(rs.use_loops(meta, None), [])
+        self.assertEqual(rs.use_loops(meta, 2), ["--override-kv", "dory2.num_loops=int:2"])
+        self.assertLess(rs.kv_shape(meta)["elems"], full)
+        self.assertEqual(rs.use_loops({"general.architecture": "llama"}, 2), [])
 
     def test_context_fits_next_to_the_weights(self):
         for case in CASES:

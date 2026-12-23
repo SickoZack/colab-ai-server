@@ -74,7 +74,8 @@ fn parse(b: &[u8]) -> R<Header> {
     for _ in 0..n_kv {
         let k = r.string()?;
         let t = r.u32()?;
-        let v = r.value(t)?;
+        // of the texts, only the ones kv_shape needs (same list as read_gguf_meta in remote_start.py)
+        let v = if t == 8 && (k.ends_with(".layer_pattern") || k.ends_with(".recurrent_kv_cache_mode")) { json!(r.string()?) } else { r.value(t)? };
         meta.insert(k, v);
     }
     let mut tensors = Vec::with_capacity(n_t);
@@ -246,7 +247,9 @@ fn kv_shape(meta: &HashMap<String, Value>, arch: &str) -> KvShape {
     // hybrid models: only some layers have attention
     let recurrent = list("attention.recurrent_layers");
     let every = max("full_attention_interval").filter(|x| *x > 1.0).map(|x| x as usize);
+    let marks = raw("layer_pattern").and_then(|v| v.as_str()); // Dory 2.0: one letter per layer, "*" = attention
     let attention = |i: usize| match (&recurrent, every) {
+        _ if marks.is_some() => marks.and_then(|m| m.as_bytes().get(i)) == Some(&b'*'),
         (Some(r), _) => r.get(i).is_some_and(|x| *x == 0.0),
         (None, Some(e)) => (i + 1).is_multiple_of(e) || (i + 1 == n && !n.is_multiple_of(e)),
         _ => true,
@@ -269,7 +272,12 @@ fn kv_shape(meta: &HashMap<String, Value>, arch: &str) -> KvShape {
         None => period > 1 && i % period != if SWA_DENSE_FIRST.contains(&arch) { 0 } else { period - 1 },
     };
     // a looped part of the network is run more times, each with its own cache
-    let (from, to, passes) = (max("loop.start").unwrap_or(0.0) as usize, max("loop.end").unwrap_or(0.0) as usize, max("loop.count").unwrap_or(1.0).max(1.0));
+    let (mut from, mut to, mut passes) = (max("loop.start").unwrap_or(0.0) as usize, max("loop.end").unwrap_or(0.0) as usize, max("loop.count").unwrap_or(1.0).max(1.0));
+    if let Some(n) = max("num_loops") {
+        from = max("input_layer_count").unwrap_or(0.0) as usize;
+        to = from + max("recurrent_layer_count").unwrap_or(0.0) as usize;
+        passes = if raw("recurrent_kv_cache_mode").and_then(|v| v.as_str()) == Some("last_loop") { 1.0 } else { n };
+    }
     let mut out = KvShape { window, attn_layers: (0..n).filter(|i| attention(*i)).count() as f64, ..Default::default() };
     for i in 0..n.min(own) {
         let h = heads_of(i) * if (from..to).contains(&i) { passes } else { 1.0 };
@@ -306,7 +314,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return Ok(v.clone());
     }
-    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("swaElems").is_some()) {
+    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("loops").is_some()) {
         CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
         return Ok(v.clone());
     }
@@ -343,6 +351,15 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     let g = |k: &str| num(&h, &arch, k);
     let n_layer = g("block_count").unwrap_or(32.0);
     let kv = kv_shape(&h.meta, &arch);
+    // models that repeat their middle part: how many times, the most allowed, and the cache of one repetition
+    let loops = g("num_loops").unwrap_or(0.0);
+    let one_less = |n: f64| {
+        let mut m = h.meta.clone();
+        m.insert(format!("{arch}.num_loops"), json!(n));
+        let s = kv_shape(&m, &arch);
+        s.k + s.v
+    };
+    let loop_elems = if loops > 0.0 { one_less(2.0) - one_less(1.0) } else { 0.0 };
     // sparse-attention indexer keys (one f16 key per attention layer and token)
     let idx_bytes = g("attention.indexer.key_length").map(|k| k * kv.attn_layers * 2.0).unwrap_or(0.0);
     let expert_count = g("expert_count").unwrap_or(0.0);
@@ -353,6 +370,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
         "trainCtx": g("context_length").unwrap_or(32768.0),
         "weightsGiB": weights as f64 / gib, "cpuGiB": offload as f64 / gib, "tokEmbdGiB": tok_embd as f64 / gib,
         "expertsGiB": experts as f64 / gib, "moeLayers": moe_layers.len(), "attnLayers": kv.attn_layers, "idxBytes": idx_bytes,
+        "loops": loops, "maxLoops": g("loop_conditioning.max_loops").unwrap_or(loops), "loopElems": loop_elems,
         "expertCount": expert_count, "expertUsed": expert_used, "tensorCount": tensor_count,
     });
     disk_cache_put(&format!("a:{key}"), &out);
@@ -433,7 +451,7 @@ pub async fn model_quants(model_id: String, ctrl: State<'_, Arc<AppController>>)
     let _ = CACHE_FILE.set(ctrl.data_dir.join("gguf_cache.json"));
     let token = ctrl.auth.get_hf_token().await;
     let (_, mut q, builtin) = quants_for(&model_id, &token).await?;
-    q.sort_by(|a, b| b.size.cmp(&a.size));
+    q.sort_by_key(|x| std::cmp::Reverse(x.size));
     Ok(json!({ "builtin": builtin, "quants": q }))
 }
 

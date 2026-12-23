@@ -110,11 +110,7 @@ pub async fn adblock_state() -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn adblock_set(enabled: bool) -> Result<Value, String> {
-    let Some(path) = prefs_path() else { return Err("Dati dell'app non pronti".into()) };
-    let mut all = read_prefs();
-    all.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(PREF_ID));
-    all.push(json!({ "id": PREF_ID, "enabled": enabled, "updatedAt": chrono::Utc::now().timestamp_millis() }));
-    crate::storage::atomic_write_str(&path, &serde_json::to_string(&all).unwrap_or_else(|_| "[]".into()), true).map_err(|e| e.to_string())?;
+    crate::providers::put_pref(json!({ "id": PREF_ID, "enabled": enabled }))?;
     adblock_state().await
 }
 
