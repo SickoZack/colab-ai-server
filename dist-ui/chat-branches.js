@@ -17,6 +17,7 @@ function slimMessage(m, depth = 0) {
     tps: m.tps ?? null,
     totalTokens: m.totalTokens ?? null,
     workMs: m.workMs ?? null,
+    cacheUse: m.cacheUse || undefined,
     cacheTokens: m.cacheTokens ?? undefined,
     promptTokens: m.promptTokens ?? undefined,
     model: m.model || undefined,

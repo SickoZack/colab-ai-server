@@ -3476,7 +3476,7 @@ async function init() {
     if (msg.workMs == null && msg.startedAt && (msg.content || d.done)) msg.workMs = Date.now() - msg.startedAt;
     if (d.tokensPerSec != null) msg.tps = d.tokensPerSec;
     if (d.totalTokens != null) msg.totalTokens = d.totalTokens;
-    if (d.cacheTokens != null) msg.cacheTokens = d.cacheTokens;
+    if (d.cacheUse) msg.cacheUse = d.cacheUse;
     if (d.promptTokens != null) msg.promptTokens = d.promptTokens;
     if (d.promptTokens != null) {
       lastRealContextTokens = d.promptTokens + (d.totalTokens || 0);
@@ -4015,7 +4015,7 @@ async function resyncAfterResume() {
     if (cs.tokensPerSec != null) msg.tps = cs.tokensPerSec;
     if (cs.totalTokens != null) msg.totalTokens = cs.totalTokens;
     if (cs.promptTokens != null) msg.promptTokens = cs.promptTokens;
-    if (cs.cacheTokens != null) msg.cacheTokens = cs.cacheTokens;
+    if (cs.cacheUse) msg.cacheUse = cs.cacheUse;
     msg.isStreaming = !cs.done;
     if (changed) {
       if (cs.done) { msg._shown = null; persistChats(); renderChat(true); }

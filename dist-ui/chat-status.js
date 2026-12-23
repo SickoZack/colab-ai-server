@@ -21,9 +21,11 @@
     for (let i = chatHistory.length - 1; i >= 0; i--) {
       const m = chatHistory[i];
       if (m.role !== "assistant" || !m.promptTokens) continue;
-      if (m.cacheTokens == null) return { txt: "cache n.d.", tip: "Il servizio di questo modello non dice quanti token ha riusato dalla cache" };
-      const pc = Math.min(100, Math.round((m.cacheTokens / m.promptTokens) * 100));
-      return { txt: `cache ${pc}% · ${fmtTok(m.cacheTokens)} / ${fmtTok(m.promptTokens)}`, tip: "Token del contesto riusati dalla cache nell'ultima risposta: non ricalcolati" };
+      if (!m.cacheUse && m.cacheTokens != null) continue; // up to 1.0.90: only the last request of the answer, misleading
+      if (!m.cacheUse?.prompt) return { txt: "cache n.d.", tip: "Il servizio di questo modello non dice quanti token ha riusato dalla cache" };
+      const { cached, prompt } = m.cacheUse;
+      const pc = Math.min(100, Math.round((cached / prompt) * 100));
+      return { txt: `cache ${pc}% · ${fmtTok(cached)} / ${fmtTok(prompt)}`, tip: "Token del contesto riusati dalla cache in tutti i passi dell'ultima risposta: non ricalcolati" };
     }
     return null;
   }

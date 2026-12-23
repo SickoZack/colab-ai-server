@@ -23,6 +23,16 @@ def meta_of(case):
 
 
 class AutoConfig(unittest.TestCase):
+    def test_ram_for_old_chats(self):
+        # never less than llama-server's own 8 GiB (0 = its default), never what the model or the system needs
+        self.assertEqual(rs.prompt_cache_mib(12.7, 10), 0)
+        self.assertEqual(rs.prompt_cache_mib(0, 0), 0)
+        self.assertEqual(rs.prompt_cache_mib(167, 60), 24576)
+        for ram, model in ((53, 23.4), (51, 20), (83, 20)):
+            mib = rs.prompt_cache_mib(ram, model)
+            self.assertGreater(mib, 8192)
+            self.assertLess(mib / 1024 + model + 6, ram)
+
     def test_cache_of_every_kind_of_model(self):
         for case in CASES:
             with self.subTest(case["name"]):

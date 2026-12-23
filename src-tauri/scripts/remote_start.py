@@ -576,6 +576,32 @@ def failure_reason(tail: str) -> str:
     return lines[-1][:240] if lines else "nessun messaggio da llama-server"
 
 
+def split_size_gib(model_path: str) -> float:
+    """Size of a GGUF, all its parts together."""
+    try:
+        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", os.path.basename(model_path))
+        d = os.path.dirname(model_path)
+        return sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.startswith(stem) and f.endswith(".gguf")) / 1024 ** 3
+    except OSError:
+        return 0.0
+
+
+def total_ram_gib() -> float:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            return int(next(ln for ln in f if ln.startswith("MemTotal:")).split()[1]) / 1024 ** 2
+    except (OSError, StopIteration, ValueError):
+        return 0.0
+
+
+def prompt_cache_mib(ram_gib: float, model_gib: float) -> int:
+    """RAM where llama-server keeps the conversations that are not on the GPU at the moment (a long one takes 2-4 GB).
+    Its default is 8 GiB, too little for a few long chats: they get thrown away and read again from the start.
+    Counted as if the whole model stayed in RAM too (some do, in part). 0 = keep the default: never less than it."""
+    mib = int((ram_gib - model_gib - 6.0) * 0.7 * 1024)
+    return min(mib, 24576) if mib > 8192 else 0
+
+
 def try_launch_llama(
     model_path: str,
     ldd_env: dict[str, str],
@@ -655,6 +681,9 @@ def try_launch_llama(
         cmd.append("--kv-unified")
     if extra_args:
         cmd.extend(extra_args)
+    cram = prompt_cache_mib(total_ram_gib(), split_size_gib(model_path))
+    if cram:
+        cmd.extend(["--cache-ram", str(cram)])
 
     with open("/content/llama.log", "w", encoding="utf-8") as llama_log_f:
         llama_proc = subprocess.Popen(
@@ -670,12 +699,7 @@ def try_launch_llama(
     healthy = False
     # Big models are read from the VM disk (~200 MB/s): 3 min base + ~6 s per GB of the file (all split parts),
     # so a 50 GB model is not killed halfway through loading and retried with a smaller context.
-    try:
-        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", os.path.basename(model_path))
-        d = os.path.dirname(model_path)
-        model_gb = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.startswith(stem) and f.endswith(".gguf")) / 1024 ** 3
-    except OSError:
-        model_gb = 0.0
+    model_gb = split_size_gib(model_path)
     wait_steps = int(min(1500, 180 + model_gb * 6) / 2)
     for i in range(wait_steps):
         if llama_proc.poll() is not None:

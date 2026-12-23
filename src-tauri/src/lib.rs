@@ -3692,16 +3692,19 @@ mod tests {
                     1..=7 => format!(
                         "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c2\",\"function\":{{\"name\":\"fetch_url\",\"arguments\":\"{{\\\"url\\\":\\\"http://127.0.0.1:{port}/page\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
                     ),
-                    // Turn 8 (clean synthesis, thinking still on): burns ONLY reasoning_content, 0 visible content!
+                    // Turn 8 (final answer in the same conversation, so the server's cache is still valid): same tools,
+                    // none may be called, the work done is there. It burns ONLY reasoning_content, 0 visible content!
                     8 => {
-                        assert!(!body_str.contains("\"tool_choice\""), "Synthesis turn must NOT pass tools");
+                        assert!(body_str.contains("\"tool_choice\":\"none\"") && body_str.contains("\"tools\":["), "same tools, not callable");
+                        assert!(body_str.contains("[Fine dei passi]") && body_str.contains("\"role\":\"tool\""));
                         concat!(
                             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Sto riflettendo...\"}}]}\n\n",
                             "data: [DONE]\n\n"
                         ).to_string()
                     }
-                    // Turn 9 (automatic recovery with thinking OFF): emits real visible Markdown!
+                    // Turn 9 (clean request without tools, thinking OFF): emits real visible Markdown!
                     _ => {
+                        assert!(!body_str.contains("\"tool_choice\"") && !body_str.contains("[Fine dei passi]"), "clean request");
                         assert!(body_str.contains("\"enable_thinking\":false"), "Fallback recovery must turn thinking off");
                         concat!(
                             "data: {\"choices\":[{\"delta\":{\"content\":\"Ecco la **risposta finale** completa!\"}}],\"timings\":{\"predicted_per_second\":85.5,\"predicted_n\":12}}\n\n",

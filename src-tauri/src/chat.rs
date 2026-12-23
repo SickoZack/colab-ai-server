@@ -70,8 +70,8 @@ pub struct ChatDeltaEvent {
     pub tokens_per_sec: Option<f64>,
     pub total_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
-    /// Prompt tokens reused from the server cache (llama.cpp `timings.cache_n`)
-    pub cache_tokens: Option<u64>,
+    /// Context reused from the cache over ALL the requests of this answer (the agent makes one per step)
+    pub cache_use: Option<CacheUse>,
     pub tool_step: Option<ToolStep>,
     pub sources: Option<Vec<WebSource>>,
     pub created_files: Option<Vec<CreatedFile>>,
@@ -117,6 +117,22 @@ pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
             body["reasoning_budget_tokens"] = json!(8192);
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
         }
+    }
+}
+
+/// How much of the context sent to the model came from its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CacheUse {
+    pub cached: u64,
+    pub prompt: u64,
+}
+
+impl CacheUse {
+    /// Adds one request. The ones that say nothing about the cache are left out of both numbers.
+    fn add(sum: Option<Self>, cached: Option<u64>, prompt: Option<u64>) -> Option<Self> {
+        let (Some(c), Some(p)) = (cached, prompt) else { return sum };
+        let s = sum.unwrap_or(Self { cached: 0, prompt: 0 });
+        Some(Self { cached: s.cached + c.min(p), prompt: s.prompt + p })
     }
 }
 
@@ -1848,7 +1864,7 @@ fn step_event(
         reasoning_delta: String::new(),
         tokens_per_sec: None,
         total_tokens: None,
-        cache_tokens: None,
+        cache_use: None,
         prompt_tokens: None,
         tool_step: Some(ToolStep { id: step_id.to_string(), kind: kind.into(), label, detail, done }),
         sources,
@@ -1885,8 +1901,7 @@ pub struct ChatStreamState {
     pub tokens_per_sec: Option<f64>,
     pub total_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
-    #[serde(default)]
-    pub cache_tokens: Option<u64>,
+    pub cache_use: Option<CacheUse>,
     pub done: bool,
     pub error: Option<String>,
 }
@@ -1937,8 +1952,8 @@ impl ChatStreamState {
         if ev.prompt_tokens.is_some() {
             self.prompt_tokens = ev.prompt_tokens;
         }
-        if ev.cache_tokens.is_some() {
-            self.cache_tokens = ev.cache_tokens;
+        if ev.cache_use.is_some() {
+            self.cache_use = ev.cache_use;
         }
         if ev.error.is_some() {
             self.error = ev.error.clone();
@@ -2988,7 +3003,7 @@ impl LlmChatClient {
             reasoning_delta: String::new(),
             tokens_per_sec: None,
             total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
             tool_step: Some(ToolStep { id: id.to_string(), kind: "net".into(), label, detail: None, done }),
             sources: None,
@@ -3364,7 +3379,7 @@ impl LlmChatClient {
             reasoning_delta: String::new(),
             tokens_per_sec: None,
             total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
             tool_step: Some(ToolStep { id: prefill_id.clone(), kind: "read".into(), label, detail: None, done }),
             sources: None,
@@ -3485,12 +3500,12 @@ impl LlmChatClient {
                                 if let Some(n) = timings.get("predicted_n").and_then(|v| v.as_u64()) {
                                     final_total_tokens = Some(n);
                                 }
+                                // `prompt_n` = only the tokens really computed, `cache_n` = the reused ones
+                                let cached = timings.get("cache_n").and_then(|v| v.as_u64());
                                 if let Some(p) = timings.get("prompt_n").and_then(|v| v.as_u64()) {
-                                    final_prompt_tokens = Some(p);
+                                    final_prompt_tokens = Some(p + cached.unwrap_or(0));
                                 }
-                                if let Some(c) = timings.get("cache_n").and_then(|v| v.as_u64()) {
-                                    final_cache_tokens = Some(c);
-                                }
+                                final_cache_tokens = cached.or(final_cache_tokens);
                             }
                             if let Some(usage) = j.get("usage") {
                                 if let Some(n) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
@@ -3593,7 +3608,7 @@ impl LlmChatClient {
                                                 reasoning_delta,
                                                 tokens_per_sec: live_tps,
                                                 total_tokens: tok_count,
-            cache_tokens: final_cache_tokens,
+            cache_use: None,
             prompt_tokens: final_prompt_tokens,
                                                 tool_step: None,
                                                 sources: None,
@@ -3612,7 +3627,7 @@ impl LlmChatClient {
                                             reasoning_delta,
                                             tokens_per_sec: live_tps,
                                             total_tokens: tok_count,
-            cache_tokens: final_cache_tokens,
+            cache_use: None,
             prompt_tokens: final_prompt_tokens,
                                             tool_step: None,
                                             sources: None,
@@ -3851,7 +3866,7 @@ impl LlmChatClient {
         let mut last_tps: Option<f64> = None;
         let mut last_tokens: Option<u64> = None;
         let mut last_prompt_tokens: Option<u64> = None;
-        let mut last_cache_tokens: Option<u64> = None;
+        let mut cache_use: Option<CacheUse> = None;
         let mut final_visible_text = String::new();
         let mut cancelled = false;
         let mut need_clean_synthesis = false;
@@ -3977,7 +3992,7 @@ impl LlmChatClient {
             last_tps = res.tps.or(last_tps);
             last_tokens = res.total_tokens.or(last_tokens);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
-            last_cache_tokens = res.cache_tokens.or(last_cache_tokens);
+            cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
             if res.cancelled {
                 cancelled = true;
                 break;
@@ -4007,7 +4022,7 @@ impl LlmChatClient {
                     reasoning_delta: String::new(),
                     tokens_per_sec: last_tps,
                     total_tokens: last_tokens,
-            cache_tokens: last_cache_tokens,
+            cache_use,
             prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -4062,7 +4077,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: last_tps,
                             total_tokens: last_tokens,
-            cache_tokens: last_cache_tokens,
+            cache_use,
             prompt_tokens: last_prompt_tokens,
                             tool_step: None,
                             sources: None,
@@ -4089,7 +4104,7 @@ impl LlmChatClient {
                     reasoning_delta: String::new(),
                     tokens_per_sec: last_tps,
                     total_tokens: last_tokens,
-                    cache_tokens: last_cache_tokens,
+                    cache_use,
                     prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: None,
@@ -4115,7 +4130,7 @@ impl LlmChatClient {
                     reasoning_delta: String::new(),
                     tokens_per_sec: last_tps,
                     total_tokens: last_tokens,
-                    cache_tokens: last_cache_tokens,
+                    cache_use,
                     prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: None,
@@ -4339,7 +4354,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id.clone(),
@@ -4369,7 +4384,7 @@ impl LlmChatClient {
                                     reasoning_delta: String::new(),
                                     tokens_per_sec: None,
                                     total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
                                     tool_step: Some(ToolStep {
                                         id: step_id,
@@ -4395,7 +4410,7 @@ impl LlmChatClient {
                                     reasoning_delta: String::new(),
                                     tokens_per_sec: None,
                                     total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
                                     tool_step: Some(ToolStep {
                                         id: step_id,
@@ -4428,7 +4443,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id.clone(),
@@ -4455,7 +4470,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id,
@@ -4484,7 +4499,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id,
@@ -4588,7 +4603,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id.clone(),
@@ -4621,7 +4636,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id,
@@ -4665,7 +4680,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id.clone(),
@@ -4702,7 +4717,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id,
@@ -4730,7 +4745,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id.clone(),
@@ -4756,7 +4771,7 @@ impl LlmChatClient {
                             reasoning_delta: String::new(),
                             tokens_per_sec: None,
                             total_tokens: None,
-                            cache_tokens: None,
+                            cache_use: None,
                             prompt_tokens: None,
                             tool_step: Some(ToolStep {
                                 id: step_id,
@@ -5003,7 +5018,7 @@ impl LlmChatClient {
                     reasoning_delta: String::new(),
                     tokens_per_sec: None,
                     total_tokens: None,
-            cache_tokens: None,
+            cache_use: None,
             prompt_tokens: None,
                     tool_step: None,
                     sources: None,
@@ -5028,6 +5043,40 @@ impl LlmChatClient {
 
         // the steps of this answer, for the next message (the final text is in the chat itself)
         let steps_done = messages.len() > base_len || compacted;
+
+        // Steps finished without an answer: ask for it in the SAME conversation. The request starts exactly like the
+        // previous one (same tools, same effort), so the server reads only the new line, and the model has all its
+        // work in front of it. A short clean request (below) re-reads everything: only if this one gives nothing.
+        let mut synth_effort_off = false;
+        if !cancelled && any_tools && messages.len() > base_len && (need_clean_synthesis || final_visible_text.is_empty()) {
+            messages.push(json!({ "role": "user", "content": "[Fine dei passi] Non chiamare più strumenti. Scrivi ora la risposta finale all'utente, chiara e completa, in Markdown, basata sul lavoro fatto: cita le fonti web come [n] e indica i percorsi dei file creati o modificati. Se qualcosa è rimasto da fare, dillo." }));
+            let mut body = json!({
+                "model": model_alias,
+                "messages": messages,
+                "stream": true,
+                "stream_options": { "include_usage": true },
+                "temperature": temperature.clamp(0.0, 2.0),
+                "tools": self.all_tool_defs(effective_web, agent_mode),
+                "tool_choice": "none",
+            });
+            apply_reasoning_for_model(&mut body, reasoning_effort, &effort_levels);
+            on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
+            let res = self
+                .run_turn_resilient(&endpoint, body, reasoning_effort, false, &message_id, &mut rx, last_tps, &mut step_counter, &mut on_event)
+                .await;
+            last_tps = res.tps.or(last_tps);
+            last_tokens = res.total_tokens.or(last_tokens);
+            last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
+            cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
+            final_visible_text = strip_tool_xml_for_display(&res.turn_content);
+            cancelled = res.cancelled;
+            need_clean_synthesis = final_visible_text.is_empty();
+            if need_clean_synthesis {
+                messages.pop(); // not part of the conversation: it had no answer
+                // it only thought: next time without thinking. An error (context full, tools refused) says nothing on that
+                synth_effort_off = res.fatal_error.is_none();
+            }
+        }
 
         // Guaranteed Clean Synthesis Turn:
         // Runs whenever we hit max tool rounds OR whenever the model returned 0 visible content
@@ -5056,7 +5105,7 @@ impl LlmChatClient {
 
             // If a non-tool turn previously burned its entire output inside thinking without emitting content,
             // disable thinking on the fallback synthesis so visible text is 100% guaranteed.
-            let synth_effort = if collected_tool_notes.is_empty() {
+            let synth_effort = if synth_effort_off || collected_tool_notes.is_empty() {
                 "off"
             } else {
                 reasoning_effort
@@ -5080,7 +5129,7 @@ impl LlmChatClient {
                 reasoning_delta: String::new(),
                 tokens_per_sec: last_tps,
                 total_tokens: last_tokens,
-            cache_tokens: last_cache_tokens,
+            cache_use,
             prompt_tokens: last_prompt_tokens,
                 tool_step: None,
                 sources: None,
@@ -5106,7 +5155,7 @@ impl LlmChatClient {
             last_tps = synth_res.tps.or(last_tps);
             last_tokens = synth_res.total_tokens.or(last_tokens);
             last_prompt_tokens = synth_res.prompt_tokens.or(last_prompt_tokens);
-            last_cache_tokens = synth_res.cache_tokens.or(last_cache_tokens);
+            cache_use = CacheUse::add(cache_use, synth_res.cache_tokens, synth_res.prompt_tokens);
             final_visible_text = strip_tool_xml_for_display(&synth_res.turn_content);
 
             // Ultra-safe second chance: if thinking STILL consumed everything on synthesis, retry with thinking OFF!
@@ -5131,8 +5180,11 @@ impl LlmChatClient {
                     .await;
                 last_tps = synth_res.tps.or(last_tps);
                 last_tokens = synth_res.total_tokens.or(last_tokens);
+                last_prompt_tokens = synth_res.prompt_tokens.or(last_prompt_tokens);
+                cache_use = CacheUse::add(cache_use, synth_res.cache_tokens, synth_res.prompt_tokens);
                 final_visible_text = strip_tool_xml_for_display(&synth_res.turn_content);
             }
+            cancelled |= synth_res.cancelled;
 
             if let Some(err) = synth_res.fatal_error {
                 save_steps(&messages, base_len, compacted, &message_id);
@@ -5144,7 +5196,7 @@ impl LlmChatClient {
                     reasoning_delta: String::new(),
                     tokens_per_sec: last_tps,
                     total_tokens: last_tokens,
-            cache_tokens: last_cache_tokens,
+            cache_use,
             prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -5194,7 +5246,7 @@ impl LlmChatClient {
             reasoning_delta: String::new(),
             tokens_per_sec: last_tps,
             total_tokens: last_tokens,
-            cache_tokens: last_cache_tokens,
+            cache_use,
             prompt_tokens: last_prompt_tokens,
             tool_step: None,
             sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -5359,7 +5411,7 @@ mod live_agent_test {
                 if let Some(r) = &ev.replace_content { content = r.clone(); } else { content.push_str(&ev.content_delta); }
                 if let Some(e) = &ev.error { println!("ERRORE: {e}"); }
                 if ev.keep_as_note && !content.trim().is_empty() { println!("[{:>5.1}s] nota: {}", t0.elapsed().as_secs_f32(), content.trim().chars().take(160).collect::<String>()); }
-                if ev.done { println!("[{:>5.1}s] fine, {} fonti, {:?} tok/s, cache {:?}", t0.elapsed().as_secs_f32(), n_sources, ev.tokens_per_sec, ev.cache_tokens); }
+                if ev.done { println!("[{:>5.1}s] fine, {} fonti, {:?} tok/s, cache {:?}", t0.elapsed().as_secs_f32(), n_sources, ev.tokens_per_sec, ev.cache_use); }
             },
         ).await;
         println!("--- RISPOSTA ---\n{content}");
@@ -5531,8 +5583,19 @@ mod reliability_tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::cached_from_usage;
+    use super::{cached_from_usage, CacheUse};
     use serde_json::json;
+
+    #[test]
+    fn the_whole_answer_is_counted() {
+        // three steps that reuse almost everything and one that reuses little: the sum, not the last one
+        let mut u = None;
+        for (c, p) in [(Some(0), Some(9_000)), (Some(9_000), Some(10_000)), (None, Some(50_000)), (Some(10_000), Some(11_000))] {
+            u = CacheUse::add(u, c, p);
+        }
+        assert_eq!(u, Some(CacheUse { cached: 19_000, prompt: 30_000 }));
+        assert_eq!(CacheUse::add(None, None, Some(10)), None); // a service that does not say it
+    }
 
     #[test]
     fn cache_reported_by_each_service() {
