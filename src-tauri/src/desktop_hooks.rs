@@ -1,3 +1,4 @@
+use crate::chat::Reasoning;
 #[cfg(target_os = "linux")]
 use crate::catalog::api_key;
 #[cfg(target_os = "linux")]
@@ -181,14 +182,14 @@ fn composed_llm_row(dsh: &std::path::Path) -> Option<String> {
 
 /// Last model the app put on Colab: re-applied when DeepSeek Harness is opened or installed later.
 #[cfg(target_os = "linux")]
-static LAST_SYNC: std::sync::Mutex<Option<(String, crate::catalog::AiModelOption, i64)>> = std::sync::Mutex::new(None);
+static LAST_SYNC: std::sync::Mutex<Option<(String, crate::catalog::AiModelOption, i64, Reasoning)>> = std::sync::Mutex::new(None);
 
 pub fn resync_harness() {
     #[cfg(target_os = "linux")]
     {
         let last = LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((url, model, ctx)) = last {
-            sync_local_desktop_harness(&url, &model, ctx, &mut |_| {});
+        if let Some((url, model, ctx, reasoning)) = last {
+            sync_local_desktop_harness(&url, &model, ctx, &reasoning, &mut |_| {});
         }
     }
 }
@@ -464,6 +465,7 @@ pub fn sync_local_desktop_harness(
     url: &str,
     model: &crate::catalog::AiModelOption,
     ctx_window: i64,
+    reasoning: &Reasoning,
     log: &mut dyn FnMut(String),
 ) {
     let model_alias = model.alias.as_str();
@@ -472,7 +474,7 @@ pub fn sync_local_desktop_harness(
         let Ok(home) = std::env::var("HOME") else {
             return;
         };
-        *LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_string(), model.clone(), ctx_window));
+        *LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_string(), model.clone(), ctx_window, reasoning.clone()));
         let Some(dsh_bin) = find_dsh() else {
             return;
         };
@@ -544,7 +546,7 @@ pub fn sync_local_desktop_harness(
             if let Ok(content) = std::fs::read_to_string(pf) {
                 let name = model.label.rsplit('·').next().unwrap_or(&model.label).trim().to_string();
                 let vision = model.supports_vision;
-                let entry = DshColabModel { id: model_alias, name: &name, ctx_window, vision, remembered: remembered.get(model_alias) };
+                let entry = DshColabModel { id: model_alias, name: &name, ctx_window, vision, remembered: remembered.get(model_alias), reasoning };
                 let new_content = update_dsh_patch_text(&content, &base_v1, &entry);
                 if new_content != content && std::fs::write(pf, new_content).is_ok() {
                     updated += 1;
@@ -578,7 +580,7 @@ pub fn sync_local_desktop_harness(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (url, model_alias, ctx_window, log);
+        let _ = (url, model_alias, ctx_window, reasoning, log);
     }
 }
 
@@ -590,6 +592,97 @@ pub struct DshColabModel<'a> {
     pub vision: bool,
     /// Settings remembered from an earlier time this model was listed (reasoning, inputs, ...)
     pub remembered: Option<&'a Vec<String>>,
+    /// How its thinking is controlled, asked to the server
+    pub reasoning: &'a Reasoning,
+}
+
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The lines of a model with the thinking levels its server declares: the harness shows only the levels written
+/// here, and a level the model does not know makes the server refuse the request. `f` = indentation of its fields.
+fn with_efforts(body: Vec<String>, f: usize, reasoning: &Reasoning) -> Vec<String> {
+    let known: Vec<&str> = match reasoning {
+        Reasoning::Unknown => return body,
+        Reasoning::Levels(l) => EFFORTS.into_iter().filter(|e| l.iter().any(|x| x == e)).collect(),
+        _ => vec![],
+    };
+    let ind = |l: &str| l.len() - l.trim_start().len();
+    let (mut out, mut compat) = (Vec::new(), Vec::new());
+    let mut section = String::new();
+    for l in body {
+        if ind(&l) <= f && !l.trim().is_empty() {
+            section = l.trim().split(':').next().unwrap_or("").to_string();
+            if section == "compat" || section == "reasoningEfforts" {
+                continue;
+            }
+        }
+        match section.as_str() {
+            "reasoningEfforts" => {}
+            "compat" => {
+                let t = l.trim();
+                if !t.is_empty() && !t.starts_with("thinkingFormat:") && !t.starts_with("supportsReasoningEffort:") {
+                    compat.push(l);
+                }
+            }
+            _ => out.push(l),
+        }
+    }
+    let p = " ".repeat(f);
+    let on_off = known.is_empty() && *reasoning != Reasoning::Fixed;
+    if !known.is_empty() {
+        compat.push(format!("{p}  thinkingFormat: openai"));
+        compat.push(format!("{p}  supportsReasoningEffort: true"));
+    } else if on_off {
+        compat.push(format!("{p}  thinkingFormat: qwen-chat-template"));
+    }
+    if !compat.is_empty() {
+        out.push(format!("{p}compat:"));
+        out.append(&mut compat);
+    }
+    if !known.is_empty() || on_off {
+        out.push(format!("{p}reasoningEfforts:"));
+        out.push(format!("{p}  off: none"));
+        out.extend(if on_off { vec!["high"] } else { known }.into_iter().map(|e| format!("{p}  {e}: {e}")));
+    }
+    out
+}
+
+/// Keeps `reasoning:` of the Colab provider (the level used when none is chosen) valid for the listed model.
+/// Without it the harness asks for no thinking at all; with a level the model lacks it refuses to start the answer.
+fn with_default_effort(text: &str) -> String {
+    let ind = |l: &str| l.len() - l.trim_start().len();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut at = 0;
+    while let Some(c) = (at..lines.len()).find(|&i| matches!(lines[i].trim(), "colab-llama:" | "colab:")) {
+        let base = ind(&lines[c]);
+        let end = |lines: &[String]| (c + 1..lines.len()).find(|&i| { let t = lines[i].trim(); !t.is_empty() && !t.starts_with('#') && ind(&lines[i]) <= base }).unwrap_or(lines.len());
+        let stop = end(&lines);
+        let mut offered: Vec<String> = vec![];
+        if let Some(e) = (c..stop).find(|&i| lines[i].trim() == "reasoningEfforts:") {
+            let d = ind(&lines[e]);
+            offered = lines[e + 1..stop].iter().take_while(|l| ind(l) > d).filter_map(|l| l.trim().split(':').next().map(String::from)).filter(|l| EFFORTS.contains(&l.as_str())).collect();
+        }
+        let field = (c + 1..stop).find(|&i| !lines[i].trim().is_empty() && !lines[i].trim().starts_with('#')).map(|i| ind(&lines[i])).unwrap_or(base + 2);
+        let old = (c + 1..stop).find(|&i| ind(&lines[i]) == field && lines[i].trim().starts_with("reasoning:"));
+        let was = old.map(|i| lines[i].trim()["reasoning:".len()..].trim().trim_matches(['"', '\'']).to_string());
+        let want = match was {
+            _ if offered.is_empty() => None,
+            Some(w) if w == "off" || offered.contains(&w) => Some(w),
+            _ => Some(crate::chat::resolve_reasoning_effort("high", &offered)),
+        };
+        if let Some(i) = old {
+            lines.remove(i);
+        }
+        if let Some(w) = want {
+            lines.insert(old.unwrap_or(c + 1), format!("{}reasoning: {w}", " ".repeat(field)));
+        }
+        at = end(&lines).max(c + 1);
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Body lines of every model listed under `colab-llama: models:` (id -> lines after `- id:`).
@@ -738,6 +831,7 @@ pub fn update_dsh_patch_text(content: &str, base_v1: &str, m: &DshColabModel) ->
                     existing = r.clone();
                 }
             }
+            let mut body: Vec<String> = Vec::new();
             for l in &existing {
                 let lt = l.trim();
                 if ind(l) == item_ind + 2 && (lt.starts_with("name:") || lt.starts_with("contextWindow:") || lt.starts_with("maxTokens:")) {
@@ -746,13 +840,14 @@ pub fn update_dsh_patch_text(content: &str, base_v1: &str, m: &DshColabModel) ->
                 if ind(l) == item_ind + 2 && lt.starts_with("input:") {
                     has_input = true;
                 }
-                out.push(l.to_string());
+                body.push(l.to_string());
             }
             if m.vision && !has_input {
-                out.push(format!("{fpad}input:"));
-                out.push(format!("{fpad}  - text"));
-                out.push(format!("{fpad}  - image"));
+                body.push(format!("{fpad}input:"));
+                body.push(format!("{fpad}  - text"));
+                body.push(format!("{fpad}  - image"));
             }
+            out.extend(with_efforts(body, item_ind + 2, m.reasoning));
             continue;
         }
         out.push(line.to_string());
@@ -762,7 +857,7 @@ pub fn update_dsh_patch_text(content: &str, base_v1: &str, m: &DshColabModel) ->
     if content.ends_with('\n') {
         joined.push('\n');
     }
-    joined
+    with_default_effort(&joined)
 }
 
 
@@ -824,6 +919,13 @@ pub async fn install_deepseek_harness(current_url: Option<String>) -> Result<Str
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
         ("desktop_hooks::dsh", |s| { extract_dsh_token_url(s); extract_dsh_token_url(&format!("http://127.0.0.1:3080/?token={s}")); rewrite_dsh_proxy_headers(s, 1, 2, ""); rewrite_dsh_proxy_headers(s, 1, 2, "a=b"); }),
+        ("desktop_hooks::harness file", |s| {
+            let r = Reasoning::Levels(vec!["low".into(), s.to_string()]);
+            for text in [s.to_string(), format!("- id: llm-pi-ai\n  config:\n    providers:\n      colab-llama:\n        models:\n          - id: a\n{s}")] {
+                let t = ensure_colab_provider(&text, "http://x/v1", "k");
+                update_dsh_patch_text(&t, "http://x/v1", &DshColabModel { id: "a", name: s, ctx_window: 1, vision: true, remembered: None, reasoning: &r });
+            }
+        }),
     ]
 }
 
@@ -858,5 +960,74 @@ mod colab_provider_tests {
         assert!(out.contains("  config:\n    providers:\n      colab-llama:"), "{out}");
         let other = "- id: agent-default-model\n  config:\n    model: a\n";
         assert_eq!(ensure_colab_provider(other, URL, "K"), other);
+    }
+}
+
+/// The real DeepSeek Harness of this PC, with its own folder and a small server here: which level does it send?
+#[cfg(all(test, target_os = "linux"))]
+mod live_harness {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn sends_the_level_of_the_model() {
+        let dsh = find_dsh().expect("DeepSeek Harness is installed");
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/v1", l.local_addr().unwrap().port());
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut tmp) = (Vec::new(), [0u8; 16384]);
+                    loop {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_slice(&buf[h + 4..]) {
+                                seen.lock().unwrap().push(v);
+                                break;
+                            }
+                        }
+                        if n == 0 {
+                            return;
+                        }
+                    }
+                    let c = |d: serde_json::Value, f: serde_json::Value| format!("data: {}\n\n", serde_json::json!({ "id": "1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": d, "finish_reason": f }] }));
+                    let body = c(serde_json::json!({ "role": "assistant", "content": "ok" }), serde_json::Value::Null) + &c(serde_json::json!({}), "stop".into()) + "data: [DONE]\n\n";
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").as_bytes()).await;
+                });
+            }
+        });
+        let levels = Reasoning::Levels(vec!["low".into(), "high".into(), "xhigh".into()]);
+        let run = |n: usize, r: Reasoning, chosen: &'static str| {
+            let (dsh, base, bodies) = (dsh.clone(), base.clone(), bodies.clone());
+            async move {
+                let home = std::env::temp_dir().join(format!("daemon-dsh-test-{}-{n}", std::process::id()));
+                std::fs::create_dir_all(&home).unwrap();
+                let id = format!("model-{n}");
+                let t = ensure_colab_provider("- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n", &base, "test");
+                let mut t = update_dsh_patch_text(&t, &base, &DshColabModel { id: &id, name: "M", ctx_window: 65536, vision: false, remembered: None, reasoning: &r });
+                t.push_str(&format!("- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: colab-llama\n    model: {id}\n{chosen}"));
+                std::fs::write(home.join("cordis.patch.yml"), &t).unwrap();
+                let cmd = tokio::process::Command::new(dsh).args(["headless", "say ok"]).env("DSH_HOME", &home).current_dir(&home).kill_on_drop(true).stdin(std::process::Stdio::null()).output();
+                let out = tokio::time::timeout(std::time::Duration::from_secs(50), cmd).await.expect("it ends").unwrap();
+                let _ = std::fs::remove_dir_all(&home);
+                let b = bodies.lock().unwrap().iter().find(|b| b["model"] == id.as_str()).cloned();
+                b.unwrap_or_else(|| panic!("no request {n}: {}\n{t}", String::from_utf8_lossy(&out.stderr)))
+            }
+        };
+        let (a, b, c, d, e, f) = tokio::join!(
+            run(1, levels.clone(), ""),
+            run(2, levels.clone(), "    reasoningEffort: low\n"),
+            run(3, levels.clone(), "    reasoningEffort: \"off\"\n"),
+            run(4, Reasoning::OnOff, ""),
+            run(5, Reasoning::OnOff, "    reasoningEffort: \"off\"\n"),
+            run(6, Reasoning::Fixed, ""),
+        );
+        assert_eq!((&a["reasoning_effort"], &b["reasoning_effort"], &c["reasoning_effort"]), (&"high".into(), &"low".into(), &"none".into()));
+        assert_eq!((&d["chat_template_kwargs"]["enable_thinking"], &e["chat_template_kwargs"]["enable_thinking"]), (&true.into(), &false.into()));
+        assert!(f.get("reasoning_effort").is_none() && f.get("chat_template_kwargs").is_none());
     }
 }

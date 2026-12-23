@@ -636,7 +636,8 @@ impl AppController {
             if model.is_llm() {
                 let ctx = self.inner.lock().await.snapshot.active_ctx;
                 let mut hook_logs = Vec::new();
-                desktop_hooks::sync_local_desktop_harness(&u, model, ctx, &mut |m| hook_logs.push(m));
+                let reasoning = self.chat.reasoning(&u, &model.alias).await;
+                desktop_hooks::sync_local_desktop_harness(&u, model, ctx, &reasoning, &mut |m| hook_logs.push(m));
                 for hl in hook_logs {
                     self.append_log(app, hl).await;
                 }
@@ -935,7 +936,8 @@ impl AppController {
                                 }
                                 if model.is_llm() {
                                     let mut hook_logs = Vec::new();
-                                    desktop_hooks::sync_local_desktop_harness(&url, &model, ctx, &mut |m| hook_logs.push(m));
+                                    let reasoning = self.chat.reasoning(&url, &model.alias).await;
+                                    desktop_hooks::sync_local_desktop_harness(&url, &model, ctx, &reasoning, &mut |m| hook_logs.push(m));
                                     for hl in hook_logs {
                                         self.append_log(app, hl).await;
                                     }
@@ -2403,7 +2405,8 @@ async fn start_or_switch_server(
 
                 // Optional Linux desktop DeepSeek Harness sync
                 let mut hook_logs = Vec::new();
-                desktop_hooks::sync_local_desktop_harness(&final_url, &model, final_ctx, &mut |m| {
+                let reasoning = ctrl.chat.reasoning(&final_url, &model.alias).await;
+                desktop_hooks::sync_local_desktop_harness(&final_url, &model, final_ctx, &reasoning, &mut |m| {
                     hook_logs.push(m);
                 });
                 for hl in hook_logs {
@@ -3424,7 +3427,7 @@ mod tests {
         use crate::desktop_hooks::DshColabModel;
         // known model: one entry, its hand-written settings kept, real context
         let up = update_dsh_patch_text(sample, "https://new.trycloudflare.com/v1",
-            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 524288, vision: false, remembered: None });
+            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 524288, vision: false, remembered: None, reasoning: &crate::chat::Reasoning::Unknown });
         assert!(up.contains("baseURL: https://new.trycloudflare.com/v1"));
         let colab = &up[up.find("colab-llama:").unwrap()..up.find("unsloth:").unwrap()];
         assert_eq!(colab.matches("- id:").count(), 1, "{colab}");
@@ -3434,14 +3437,14 @@ mod tests {
         assert!(up.contains("unsloth:\n        baseURL: http://127.0.0.1:8888/v1"));
         // model added from "I miei modelli": generated entry, with images when it has a vision projector
         let up2 = update_dsh_patch_text(&up, "https://new.trycloudflare.com/v1",
-            &DshColabModel { id: "custom_gemma", name: "gemma-3-27b-it", ctx_window: 131072, vision: true, remembered: None });
+            &DshColabModel { id: "custom_gemma", name: "gemma-3-27b-it", ctx_window: 131072, vision: true, remembered: None, reasoning: &crate::chat::Reasoning::Unknown });
         let colab2 = &up2[up2.find("colab-llama:").unwrap()..up2.find("unsloth:").unwrap()];
         assert_eq!(colab2.matches("- id:").count(), 1, "{colab2}");
         assert!(colab2.contains("- id: custom_gemma\n            name: \"gemma-3-27b-it (Colab)\"\n            contextWindow: 131072\n            maxTokens: 16384\n            input:\n              - text\n              - image"));
         // back to Qwen4: its hand-written settings come back from the memory
         let mem = crate::desktop_hooks::colab_model_blocks(sample);
         let up3 = update_dsh_patch_text(&up2, "https://new.trycloudflare.com/v1",
-            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 262144, vision: false, remembered: mem.get("qwen4-35b-a3b") });
+            &DshColabModel { id: "qwen4-35b-a3b", name: "Qwen4 35B", ctx_window: 262144, vision: false, remembered: mem.get("qwen4-35b-a3b"), reasoning: &crate::chat::Reasoning::Unknown });
         assert!(up3.contains("- id: qwen4-35b-a3b\n            name: \"Qwen4 35B (Colab)\"\n            contextWindow: 262144\n            maxTokens: 16384\n            compat:\n              thinkingFormat: openai"), "{up3}");
     }
 
@@ -4011,6 +4014,40 @@ mod tests {
     }
 
     #[test]
+    fn the_harness_offers_the_levels_of_the_running_model() {
+        use crate::chat::Reasoning;
+        let base = "providers:\n  colab-llama:\n    baseURL: https://old/v1\n    models:\n      - id: a\n  other:\n    reasoning: low\n";
+        let go = |text: &str, id: &str, r: Reasoning, rem: Option<&Vec<String>>| desktop_hooks::update_dsh_patch_text(text, "https://new/v1",
+            &desktop_hooks::DshColabModel { id, name: "A", ctx_window: 8192, vision: true, remembered: rem, reasoning: &r });
+        let lv = |l: &[&str]| Reasoning::Levels(l.iter().map(|s| s.to_string()).collect());
+        // levels of the server, the same words sent back, and thinking stays on when nothing is chosen
+        let a = go(base, "a", lv(&["low", "high", "xhigh"]), None);
+        assert!(a.contains("  colab-llama:\n    reasoning: high\n    baseURL: https://new/v1\n"), "{a}");
+        assert!(a.contains("        compat:\n          thinkingFormat: openai\n          supportsReasoningEffort: true\n        reasoningEfforts:\n          off: none\n          low: low\n          high: high\n          xhigh: xhigh\n"), "{a}");
+        assert!(a.ends_with("  other:\n    reasoning: low\n"), "{a}");
+        assert_eq!(go(&a, "a", lv(&["low", "high", "xhigh"]), None), a, "the second time nothing changes");
+        // a server that does not answer leaves the levels already written
+        assert_eq!(go(&a, "a", Reasoning::Unknown, None), a);
+        // old hand-written levels the model refuses go away, the other switches stay
+        let rem: Vec<String> = ["        compat:", "          thinkingFormat: openai", "          supportsStore: false", "        reasoningEfforts:", "          medium: medium"].iter().map(|s| s.to_string()).collect();
+        let b = go(&a, "b", lv(&["low", "max"]), Some(&rem));
+        assert!(!b.contains("medium") && b.contains("supportsStore: false") && b.matches("compat:").count() == 1, "{b}");
+        assert!(b.contains("    reasoning: max\n"), "{b}");
+        // only on and off
+        let c = go(&b, "c", Reasoning::OnOff, None);
+        assert!(c.contains("thinkingFormat: qwen-chat-template\n        reasoningEfforts:\n          off: none\n          high: high\n") && c.contains("    reasoning: high\n"), "{c}");
+        // nothing to choose: a leftover default would block every answer
+        let d = go(&c, "d", Reasoning::Fixed, None);
+        assert!(!d.contains("reasoningEfforts") && !d.contains("reasoning: high") && d.contains("reasoning: low"), "{d}");
+        // what the server says
+        let p = |t: &str, l: serde_json::Value| crate::chat::parse_reasoning(&serde_json::json!({ "chat_template": t, "chat_template_caps": { "reasoning_effort_levels": l } }));
+        assert_eq!(p("x", serde_json::json!(["low"])), lv(&["low"]));
+        assert_eq!(p("{% if enable_thinking %}", serde_json::json!([])), Reasoning::OnOff);
+        assert_eq!(p("x", serde_json::Value::Null), Reasoning::Fixed);
+        assert_eq!(crate::chat::parse_reasoning(&serde_json::json!({})), Reasoning::Unknown);
+    }
+
+    #[test]
     fn test_dsh_patch_builtin_vision() {
         let base = "      colab-llama:\n        baseURL: https://old/v1\n        models:\n          - id: old\n";
         let m = desktop_hooks::DshColabModel {
@@ -4019,6 +4056,7 @@ mod tests {
             ctx_window: 131_072,
             vision: true,
             remembered: None,
+            reasoning: &crate::chat::Reasoning::Unknown,
         };
         let patched = desktop_hooks::update_dsh_patch_text(base, "https://new/v1", &m);
         assert!(patched.contains("input:\n              - text\n              - image"), "{patched}");

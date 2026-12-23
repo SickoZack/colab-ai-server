@@ -162,6 +162,32 @@ pub fn parse_reasoning_levels(props: &Value) -> Vec<String> {
 static REASONING_LEVELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// How the thinking of the running model is controlled, as its server says (`/props`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reasoning {
+    /// The server did not answer or does not say (e.g. FreeToken)
+    Unknown,
+    /// Nothing to choose: the model never thinks, or always does
+    Fixed,
+    /// Only on or off
+    OnOff,
+    /// These levels, and off
+    Levels(Vec<String>),
+}
+
+pub fn parse_reasoning(props: &Value) -> Reasoning {
+    let levels = parse_reasoning_levels(props);
+    match props["chat_template"].as_str() {
+        _ if !levels.is_empty() => Reasoning::Levels(levels),
+        Some(t) if t.contains("enable_thinking") => Reasoning::OnOff,
+        Some(t) if !t.is_empty() => Reasoning::Fixed,
+        _ => Reasoning::Unknown,
+    }
+}
+
+static REASONING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Reasoning>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 static CTX_SIZES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Does the running llama-server read images (`/props` modalities.vision)?
@@ -442,9 +468,11 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
         let props = resp.json::<Value>().await.unwrap_or(Value::Null);
         CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_ctx_size(&props));
         VISION.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
+        REASONING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_reasoning(&props));
         parse_reasoning_levels(&props)
     } else {
         CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), 0);
+        REASONING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Reasoning::Unknown);
         Vec::new() // server without /props (e.g. FreeToken): remember "unknown"
     };
     REASONING_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, levels.clone());
@@ -2052,6 +2080,19 @@ pub struct LlmChatClient {
 }
 
 impl LlmChatClient {
+    /// How the thinking of the running model is controlled; a server that has just started gets a few tries.
+    pub async fn reasoning(&self, base_url: &str, model_alias: &str) -> Reasoning {
+        let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
+        for wait in [0, 2, 4] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            fetch_reasoning_levels(&self.http, base_url, model_alias).await;
+            if let Some(r) = REASONING.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return r.clone();
+            }
+        }
+        Reasoning::Unknown
+    }
+
     /// Reasoning levels the running model accepts (empty = unknown).
     pub async fn reasoning_levels(&self, base_url: &str, model_alias: &str) -> Vec<String> {
         fetch_reasoning_levels(&self.http, base_url, model_alias).await
