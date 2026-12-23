@@ -127,7 +127,7 @@ impl Conn {
             .await?;
         #[allow(irrefutable_let_patterns)] // on the phone there is no other kind of link
         if let Link::Http { version, .. } = &c.link {
-            *version.lock().unwrap() = hello["protocolVersion"].as_str().unwrap_or(PROTOCOL).to_string();
+            *version.lock().unwrap_or_else(|e| e.into_inner()) = hello["protocolVersion"].as_str().unwrap_or(PROTOCOL).to_string();
         }
         c.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None, Duration::from_secs(20)).await?;
         let mut raw = vec![];
@@ -159,20 +159,20 @@ impl Conn {
             match &self.link {
                 Link::Http { http, url, headers, session, version } => {
                     let mut req = http.post(url).headers(headers.clone()).header("Accept", "application/json, text/event-stream").json(&msg);
-                    if let Some(s) = session.lock().unwrap().clone() {
+                    if let Some(s) = session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                         req = req.header("Mcp-Session-Id", s);
                     }
-                    let v = version.lock().unwrap().clone();
+                    let v = version.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if !v.is_empty() {
                         req = req.header("MCP-Protocol-Version", v);
                     }
                     let res = req.send().await.map_err(|e| if e.is_connect() { "Il plugin non risponde: controlla l'indirizzo.".to_string() } else { format!("Il plugin non risponde: {}", e.without_url()) })?;
                     let code = res.status().as_u16();
-                    if code == 404 && session.lock().unwrap().is_some() {
+                    if code == 404 && session.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                         return Err(EXPIRED.to_string());
                     }
                     if let Some(s) = res.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                        *session.lock().unwrap() = Some(s.to_string());
+                        *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.to_string());
                     }
                     match code {
                         200..=299 => {}
@@ -326,25 +326,25 @@ type Failures = HashMap<String, (String, Instant, String)>;
 static FAILED: LazyLock<Mutex<Failures>> = LazyLock::new(Default::default);
 
 fn current(p: &Plugin) -> Option<Arc<Conn>> {
-    CONNS.lock().unwrap().get(&p.id).filter(|c| !c.dead() && c.plugin.print() == p.print() && c.plugin.name == p.name).cloned()
+    CONNS.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|c| !c.dead() && c.plugin.print() == p.print() && c.plugin.name == p.name).cloned()
 }
 
 fn forget(id: &str) {
-    if let Some(c) = CONNS.lock().unwrap().remove(id) {
+    if let Some(c) = CONNS.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
         c.stop();
     }
-    FAILED.lock().unwrap().remove(id);
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
 }
 
 /// App closing: the programs started here end too.
 pub fn stop_all() {
-    for (_, c) in CONNS.lock().unwrap().drain() {
+    for (_, c) in CONNS.lock().unwrap_or_else(|e| e.into_inner()).drain() {
         c.stop();
     }
 }
 
 async fn ensure(p: &Plugin) -> Result<Arc<Conn>, String> {
-    let lock = LOCKS.lock().unwrap().entry(p.id.clone()).or_default().clone();
+    let lock = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(p.id.clone()).or_default().clone();
     let _one = lock.lock().await;
     if let Some(c) = current(p) {
         return Ok(c);
@@ -353,12 +353,12 @@ async fn ensure(p: &Plugin) -> Result<Arc<Conn>, String> {
     match Conn::open(p.clone()).await {
         Ok(c) => {
             let c = Arc::new(c);
-            CONNS.lock().unwrap().insert(p.id.clone(), c.clone());
+            CONNS.lock().unwrap_or_else(|e| e.into_inner()).insert(p.id.clone(), c.clone());
             Ok(c)
         }
         Err(e) => {
             let e = e.replace(EXPIRED, "Il plugin ha chiuso la sessione.");
-            FAILED.lock().unwrap().insert(p.id.clone(), (e.clone(), Instant::now(), p.print()));
+            FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(p.id.clone(), (e.clone(), Instant::now(), p.print()));
             Err(e)
         }
     }
@@ -370,7 +370,7 @@ pub async fn ready(wait: Duration) -> Vec<Arc<Conn>> {
     let jobs: Vec<_> = want
         .iter()
         .filter(|p| current(p).is_none())
-        .filter(|p| !FAILED.lock().unwrap().get(&p.id).is_some_and(|(_, t, print)| t.elapsed() < RETRY_AFTER && *print == p.print()))
+        .filter(|p| !FAILED.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).is_some_and(|(_, t, print)| t.elapsed() < RETRY_AFTER && *print == p.print()))
         .cloned()
         .map(|p| tokio::spawn(async move { ensure(&p).await.map(|_| ()) }))
         .collect();
@@ -402,7 +402,7 @@ pub struct Info {
 
 /// What is known of a tool of a plugin (None = not a plugin's tool).
 pub fn info(full: &str) -> Option<Info> {
-    let (p, t) = CONNS.lock().unwrap().values().find_map(|c| c.tools.iter().find(|t| t.full == full).map(|t| (c.plugin.clone(), t.clone())))?;
+    let (p, t) = CONNS.lock().unwrap_or_else(|e| e.into_inner()).values().find_map(|c| c.tools.iter().find(|t| t.full == full).map(|t| (c.plugin.clone(), t.clone())))?;
     let trust = plugins().iter().any(|x| x.id == p.id && x.trust);
     Some(Info { plugin: p.name, tool: t.name, read_only: t.read_only, trust })
 }
@@ -460,7 +460,7 @@ mod program {
                     let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
                     match (m.get("method").is_some(), m["id"].as_u64()) {
                         (false, Some(id)) => {
-                            if let Some(tx) = waiting.lock().unwrap().remove(&id) {
+                            if let Some(tx) = waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 let _ = tx.send(m);
                             }
                         }
@@ -473,14 +473,14 @@ mod program {
                     }
                 }
                 ended.store(true, Ordering::SeqCst);
-                waiting.lock().unwrap().clear(); // whoever waits gets an error now
+                waiting.lock().unwrap_or_else(|e| e.into_inner()).clear(); // whoever waits gets an error now
                 let _ = child.wait().await;
             });
             let errors = p.errors.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
-                    let mut e = errors.lock().unwrap();
+                    let mut e = errors.lock().unwrap_or_else(|e| e.into_inner());
                     e.push_str(&l);
                     e.push('\n');
                     let n = e.chars().count();
@@ -495,7 +495,7 @@ mod program {
         pub async fn send(&self, msg: &Value, id: Option<u64>) -> Result<Value, String> {
             let rx = id.map(|id| {
                 let (tx, rx) = oneshot::channel();
-                self.waiting.lock().unwrap().insert(id, tx);
+                self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
                 rx
             });
             let sent = self.input.lock().await.write_all(format!("{msg}\n").as_bytes()).await;
@@ -513,7 +513,7 @@ mod program {
 
         async fn why(&self) -> String {
             tokio::time::sleep(Duration::from_millis(200)).await; // the last lines of the error are still arriving
-            let e = self.errors.lock().unwrap().clone();
+            let e = self.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let n = e.chars().count();
             let tail: String = e.chars().skip(n.saturating_sub(500)).collect();
             if tail.trim().is_empty() { "Il programma del plugin si è chiuso.".into() } else { format!("Il programma del plugin si è chiuso: {}", tail.trim()) }
@@ -536,7 +536,7 @@ fn view(p: &Plugin) -> Value {
         "id": p.id, "name": p.name, "url": p.url, "command": p.command, "hasSecret": !p.secret.is_empty(), "enabled": p.enabled, "trust": p.trust,
         "blocked": blocked(p),
         "tools": c.as_ref().map(|c| c.tools.iter().map(|t| json!({ "name": t.name, "description": clip(&t.description, 160), "readOnly": t.read_only })).collect::<Vec<_>>()),
-        "error": if c.is_some() { None } else { FAILED.lock().unwrap().get(&p.id).filter(|f| f.2 == p.print()).map(|f| f.0.clone()) },
+        "error": if c.is_some() { None } else { FAILED.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|f| f.2 == p.print()).map(|f| f.0.clone()) },
     })
 }
 
@@ -619,6 +619,14 @@ pub async fn plugin_test(id: String) -> Result<Value, String> {
         return Ok(v);
     }
     Ok(view(&p))
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("mcp::parts", |s| { let _ = check_url(s); let _ = headers_from(s); clip(s, 9); let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); tools_from(s, std::slice::from_ref(&v)); text_of(&v); }),
+    ]
 }
 
 #[cfg(test)]

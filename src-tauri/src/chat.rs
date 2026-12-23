@@ -203,7 +203,7 @@ pub fn parse_ctx_size(props: &Value) -> u64 {
 /// The model in use reads pictures (known for the Colab server; API models: the list of the provider does not
 /// say it reliably, so they are not sent any).
 fn sees_pictures(base_url: &str, model_alias: &str) -> bool {
-    VISION.lock().unwrap().get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false)
+    VISION.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false)
 }
 
 pub async fn fetch_ctx_size(http: &Client, base_url: &str, model_alias: &str) -> u64 {
@@ -213,12 +213,12 @@ pub async fn fetch_ctx_size(http: &Client, base_url: &str, model_alias: &str) ->
         return crate::providers::ctx_for(base_url, model_alias).unwrap_or(0);
     }
     let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
-    if let Some(v) = CTX_SIZES.lock().unwrap().get(&key) {
+    if let Some(v) = CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *v;
     }
     // one /props request gives both: fetch_reasoning_levels stores the context size too
     let _ = fetch_reasoning_levels(http, base_url, model_alias).await;
-    CTX_SIZES.lock().unwrap().get(&key).copied().unwrap_or(0)
+    CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied().unwrap_or(0)
 }
 
 /// The to-do list as the model sent it, cleaned up: the list may come as a JSON string, items as plain strings,
@@ -405,7 +405,7 @@ static ANSWERED_BY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>
 
 fn note_answer_model(message_id: &str, chunk: &Value) {
     let Some(m) = chunk["model"].as_str().filter(|m| !m.is_empty()) else { return };
-    let mut l = ANSWERED_BY.lock().unwrap();
+    let mut l = ANSWERED_BY.lock().unwrap_or_else(|e| e.into_inner());
     if l.get(message_id).map(String::as_str) != Some(m) {
         if l.len() > 100 {
             l.clear();
@@ -416,7 +416,7 @@ fn note_answer_model(message_id: &str, chunk: &Value) {
 
 #[tauri::command]
 pub fn answer_model(message_id: String) -> Option<String> {
-    ANSWERED_BY.lock().unwrap().get(&message_id).cloned()
+    ANSWERED_BY.lock().unwrap_or_else(|e| e.into_inner()).get(&message_id).cloned()
 }
 
 /// Asks the running llama-server which reasoning levels its model supports (cached per server + model).
@@ -430,7 +430,7 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
         };
     }
     let key = format!("{}|{model_alias}", base_url.trim_end_matches('/'));
-    if let Some(v) = REASONING_LEVELS.lock().unwrap().get(&key) {
+    if let Some(v) = REASONING_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return v.clone();
     }
     let url = format!("{}/props", base_url.trim_end_matches('/'));
@@ -440,14 +440,14 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
     };
     let levels = if resp.status().is_success() {
         let props = resp.json::<Value>().await.unwrap_or(Value::Null);
-        CTX_SIZES.lock().unwrap().insert(key.clone(), parse_ctx_size(&props));
-        VISION.lock().unwrap().insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
+        CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_ctx_size(&props));
+        VISION.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
         parse_reasoning_levels(&props)
     } else {
-        CTX_SIZES.lock().unwrap().insert(key.clone(), 0);
+        CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), 0);
         Vec::new() // server without /props (e.g. FreeToken): remember "unknown"
     };
-    REASONING_LEVELS.lock().unwrap().insert(key, levels.clone());
+    REASONING_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, levels.clone());
     levels
 }
 
@@ -2338,7 +2338,7 @@ impl LlmChatClient {
     /// "Rispondi subito": ends the thinking and lets the answer start. llama-server does it on the running
     /// request (what was thought stays, the KV cache too); elsewhere the request is made again without thinking.
     pub async fn answer_now(&self) -> Result<(), String> {
-        let live = self.live.lock().unwrap().clone().filter(|l| l.thinking).ok_or("In questo momento il modello non sta ragionando.")?;
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|l| l.thinking).ok_or("In questo momento il modello non sta ragionando.")?;
         if !crate::providers::is_external(&live.endpoint) && !live.id.is_empty() {
             let r = self
                 .http
@@ -2354,13 +2354,13 @@ impl LlmChatClient {
             };
             if ok {
                 // if it keeps thinking anyway, the stream loop falls back to a new request
-                if let Some(l) = self.live.lock().unwrap().as_mut().filter(|l| l.id == live.id) {
+                if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|l| l.id == live.id) {
                     l.asked = Some(std::time::Instant::now());
                 }
                 return Ok(());
             }
         }
-        if self.live.lock().unwrap().as_ref().map(|l| l.thinking && l.id == live.id).unwrap_or(false) {
+        if self.live.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.thinking && l.id == live.id).unwrap_or(false) {
             self.answer_notify.notify_one();
         }
         Ok(())
@@ -2375,6 +2375,14 @@ impl LlmChatClient {
         while !self.stop_asked(rx) {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+    }
+
+    /// After an internal error in an answer: nothing of it may weigh on the next ones.
+    pub async fn reset(&self) {
+        crate::permissions::deny_all();
+        self.in_sub.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.cancel_tx.lock().await = None;
     }
 
     pub async fn cancel(&self) {
@@ -3124,9 +3132,9 @@ impl LlmChatClient {
         use futures_util::FutureExt;
         body["reasoning_control"] = json!(true); // llama-server: the thinking can be ended while it runs
         let _ = self.answer_notify.notified().now_or_never(); // a click that came too late for the last request
-        *self.live.lock().unwrap() = Some(LiveTurn { endpoint: endpoint.to_string(), id: String::new(), thinking: false, asked: None });
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(LiveTurn { endpoint: endpoint.to_string(), id: String::new(), thinking: false, asked: None });
         let r = self.receive_completion(endpoint, body, reasoning_effort, allow_tools, message_id, rx, last_tps, content_prefix, on_event).await;
-        *self.live.lock().unwrap() = None;
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
         r
     }
 
@@ -3464,6 +3472,11 @@ impl LlmChatClient {
                             note_answer_model(message_id, &j);
                             if let Some(pp) = j.get("prompt_progress") {
                                 let total = pp.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                                // how full the context is, as soon as the server knows it (the usage comes only at the end)
+                                if total > 0 && final_prompt_tokens != Some(total) {
+                                    final_prompt_tokens = Some(total);
+                                    on_event(ChatDeltaEvent { prompt_tokens: final_prompt_tokens, ..prefill_step(String::new(), false) }.without_step());
+                                }
                                 let done_n = pp.get("processed").and_then(|v| v.as_u64()).unwrap_or(0)
                                     + pp.get("cache").and_then(|v| v.as_u64()).unwrap_or(0);
                                 // only worth showing for prompts that take a while (big attachments)
@@ -3560,7 +3573,7 @@ impl LlmChatClient {
                                     reasoning.push_str(&reasoning_delta);
                                 }
                                 {
-                                    let mut g = self.live.lock().unwrap();
+                                    let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(l) = g.as_mut() {
                                         if l.id.is_empty() {
                                             l.id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -3993,6 +4006,8 @@ impl LlmChatClient {
             last_tokens = res.total_tokens.or(last_tokens);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
+            // after every step, not only at the end: context used and cache, on screen while the agent works
+            on_event(ChatDeltaEvent { prompt_tokens: res.prompt_tokens, total_tokens: res.total_tokens, cache_use, ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
             if res.cancelled {
                 cancelled = true;
                 break;
@@ -5292,6 +5307,35 @@ fn live_rate(win: &mut std::collections::VecDeque<(std::time::Instant, u64)>, no
     let (t0, n0) = *win.front()?;
     let dt = now.duration_since(t0).as_secs_f64();
     (dt >= 1.0 && n > n0).then(|| (n - n0) as f64 / dt)
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("chat::strip_html_tags", |s| { strip_html_tags(s); }),
+        ("chat::decode_entities", |s| { decode_entities(s); }),
+        ("chat::html_to_text", |s| { html_to_text(s); }),
+        ("chat::extract_readable", |s| { extract_readable(s); }),
+        ("chat::extract_xml_tag", |s| { extract_xml_tag(s, "title"); }),
+        ("chat::brave", |s| { parse_brave_search_html(s, 5); }),
+        ("chat::rss", |s| { parse_rss_sources(s, 5); parse_google_news_rss(s, 5); }),
+        ("chat::wikipedia", |s| { parse_wikipedia_sources(s, "it", 5); }),
+        ("chat::hn", |s| { parse_hn_algolia_sources(s, 5); }),
+        ("chat::ddg", |s| { parse_ddg_lite_html(s, 5); }),
+        ("chat::arxiv", |s| { parse_arxiv_xml(s, 5); }),
+        ("chat::openalex", |s| { parse_openalex_json(s, 5); }),
+        ("chat::github", |s| { parse_github_repos_json(s, 5); }),
+        ("chat::rerank", |s| { let mut l = parse_rss_sources(s, 9); l.extend(parse_ddg_lite_html(s, 9)); rerank_sources(s, l, 5); }),
+        ("chat::tool_calls", |s| { extract_xml_tool_calls(s); extract_text_tool_calls(s, &["web_search", "read_file", "write_file", "run_shell"]); }),
+        ("chat::strip_tool_xml", |s| { strip_tool_xml_for_display(s); }),
+        ("chat::plan", |s| { parse_research_plan(s); }),
+        ("chat::todo", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); let (l, _) = normalize_todo(&v); todo_text(&l); }),
+        ("chat::split_tool_image", |s| { split_tool_image(s); }),
+        ("chat::effort", |s| { pick_fallback_reasoning_effort("high", s); resolve_reasoning_effort(s, &[s.to_string()]); is_network_error(s); is_context_overflow(s); }),
+        ("chat::props", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); parse_ctx_size(&v); parse_reasoning_levels(&v); cached_from_usage(&v); }),
+        ("chat::without_thinking", |s| { without_thinking(json!({ "messages": [{ "role": "user", "content": s }] }), s); }),
+    ]
 }
 
 #[cfg(test)]

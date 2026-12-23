@@ -330,6 +330,14 @@ pub async fn skill_import(url: Option<String>, text: Option<String>, zip: Option
     Ok(parse(&text.unwrap_or_default(), n.trim_end_matches(".md")))
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("skills::parse", |s| { parse(s, "x"); inner_path(s); github_parts(s); github_parts(&format!("https://github.com/{s}")); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

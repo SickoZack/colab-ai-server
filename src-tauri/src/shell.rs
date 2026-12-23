@@ -179,7 +179,7 @@ mod desktop {
         let mut buf = vec![0u8; 16 << 10];
         while let Ok(n) = r.read(&mut buf).await {
             if n == 0 { break; }
-            job.out.lock().unwrap().add(&buf[..n]);
+            job.out.lock().unwrap_or_else(|e| e.into_inner()).add(&buf[..n]);
         }
     }
 
@@ -232,7 +232,7 @@ mod desktop {
             changed: AtomicU32::new(0),
         });
         {
-            let mut l = JOBS.lock().unwrap();
+            let mut l = JOBS.lock().unwrap_or_else(|e| e.into_inner());
             // finished jobs stay readable for a while (the last 20)
             let done: Vec<u32> = l.iter().filter(|j| !j.alive()).map(|j| j.id).collect();
             if done.len() > 20 {
@@ -249,9 +249,9 @@ mod desktop {
             let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
             // the last lines are still in the pipes; a server left in the background keeps them open
             let _ = tokio::time::timeout(Duration::from_millis(1500), async { let _ = ro.await; let _ = re.await; }).await;
-            *j.code.lock().unwrap() = Some(code);
-            *j.ended_after.lock().unwrap() = Some(j.started.elapsed());
-            let w = j.watch.lock().unwrap().take();
+            *j.code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+            *j.ended_after.lock().unwrap_or_else(|e| e.into_inner()) = Some(j.started.elapsed());
+            let w = j.watch.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(w) = w {
                 let cmd = j.command.clone();
                 let n = tokio::task::spawn_blocking(move || crate::journal::global().changed_since(w, &cmd)).await.unwrap_or(0);
@@ -272,10 +272,10 @@ mod desktop {
             !self.ended() || self.group.alive()
         }
         pub fn output(&self) -> String {
-            self.out.lock().unwrap().text()
+            self.out.lock().unwrap_or_else(|e| e.into_inner()).text()
         }
         fn seconds(&self) -> u64 {
-            self.ended_after.lock().unwrap().unwrap_or_else(|| self.started.elapsed()).as_secs()
+            self.ended_after.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| self.started.elapsed()).as_secs()
         }
         pub fn info(&self) -> JobInfo {
             JobInfo { id: self.id, command: self.command.clone(), seconds: self.started.elapsed().as_secs(), running: self.alive() }
@@ -320,7 +320,7 @@ mod desktop {
             } else if !self.ended() {
                 format!("Il comando #{0} è ancora in esecuzione da {secs} s e continua in background. Usa shell_job con id {0}: action \"wait\" per aspettarlo, \"status\" per leggere l'output, \"stop\" per fermarlo.", self.id)
             } else {
-                let mut h = format!("Exit code: {}", self.code.lock().unwrap().unwrap_or(-1));
+                let mut h = format!("Exit code: {}", self.code.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(-1));
                 if secs >= 5 { h.push_str(&format!(" · {secs} s")); }
                 if self.group.alive() {
                     h.push_str(&format!("\nAlcuni programmi avviati restano accesi in background (comando #{0}): per chiuderli usa shell_job con id {0} e action \"stop\".", self.id));
@@ -331,32 +331,32 @@ mod desktop {
         }
 
         pub fn succeeded(&self) -> bool {
-            self.ended() && *self.code.lock().unwrap() == Some(0)
+            self.ended() && *self.code.lock().unwrap_or_else(|e| e.into_inner()) == Some(0)
         }
     }
 
     pub fn job(id: u32) -> Option<Arc<Job>> {
-        JOBS.lock().unwrap().iter().find(|j| j.id == id).cloned()
+        JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|j| j.id == id).cloned()
     }
 
     /// The newest job still running (the agent forgot the number).
     pub fn latest() -> Option<Arc<Job>> {
-        let l = JOBS.lock().unwrap();
+        let l = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         l.iter().rev().find(|j| j.alive()).or_else(|| l.last()).cloned()
     }
 
     pub fn running() -> Vec<JobInfo> {
-        JOBS.lock().unwrap().iter().filter(|j| j.alive()).map(|j| j.info()).collect()
+        JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).map(|j| j.info()).collect()
     }
 
     pub async fn stop_all() {
-        let l: Vec<Arc<Job>> = JOBS.lock().unwrap().iter().filter(|j| j.alive()).cloned().collect();
+        let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).cloned().collect();
         futures_util::future::join_all(l.iter().map(|j| j.stop())).await;
     }
 
     /// The app is closing: nothing it started stays behind.
     pub fn kill_all_now() {
-        let l: Vec<Arc<Job>> = JOBS.lock().unwrap().iter().filter(|j| j.alive()).cloned().collect();
+        let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).cloned().collect();
         if l.is_empty() { return; }
         for j in &l { j.group.ask(); }
         std::thread::sleep(Duration::from_millis(400));
@@ -543,6 +543,14 @@ mod desktop {
             assert!(!j.alive());
         }
     }
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("shell::output", |s| { let c = clean_output(s); head_tail(&c, 20, 20, "log"); head_tail(&c.repeat(9), 90, 90, "log"); }),
+    ]
 }
 
 #[cfg(test)]

@@ -1658,7 +1658,7 @@ pub async fn fetch_model_header(client: &reqwest::Client, url: &str, bearer: &st
     use std::sync::Mutex;
     static CACHE: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
     let key = url.split("token=").next().unwrap_or(url).to_string();
-    if let Some((_, v)) = CACHE.lock().unwrap().iter().find(|(u, _)| *u == key) {
+    if let Some((_, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(u, _)| *u == key) {
         return Ok(v.clone());
     }
     let mut n = 262_144usize;
@@ -1690,7 +1690,7 @@ pub async fn fetch_model_header(client: &reqwest::Client, url: &str, bearer: &st
             }
         }
     };
-    let mut c = CACHE.lock().unwrap();
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if c.len() >= 12 {
         c.remove(0);
     }
@@ -2058,6 +2058,15 @@ pub fn pair_wan_variants(variants: Vec<MediaVariant>, low_urls: &mut BTreeMap<St
         }
     }
     out
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("media_meta::names", |s| { is_ltx2_text(s); new_family_from_text(s); is_partial_shard(s); needs_blackwell(s); lora_base_from_text(s); model_lora_base(s, s, s); lora_target(s, s); default_params_for(s, s, vec![s.to_string()]); }),
+        ("media_meta::headers", |s| { let _ = parse_safetensors_header(s.as_bytes()); parse_gguf_arch_bytes(s.as_bytes()); let mut g = b"GGUF".to_vec(); g.extend(s.as_bytes()); parse_gguf_arch_bytes(&g); let _ = crate::media_family::gguf_header(&g); let mut t = 40u64.to_le_bytes().to_vec(); t.extend(s.as_bytes()); let _ = parse_safetensors_header(&t); }),
+    ]
 }
 
 #[cfg(test)]

@@ -151,6 +151,14 @@ pub async fn api_image_generate(prompt: String, width: Option<u64>, height: Opti
     Ok(json!({ "names": names, "model": model, "provider": provider }))
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("image_api::data_url", |s| { from_data_url(s); from_data_url(&format!("data:image/png;base64,{s}")); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

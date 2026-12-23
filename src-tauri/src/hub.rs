@@ -71,7 +71,7 @@ pub fn init(data_dir: &std::path::Path) {
     if let Ok(s) = std::fs::read_to_string(&p) {
         if let Ok(mut v) = serde_json::from_str::<Vec<CustomModel>>(&s) {
             drop_patch_quants(&mut v);
-            *STORE.write().unwrap() = v;
+            *STORE.write().unwrap_or_else(|e| e.into_inner()) = v;
         }
     }
     let _ = STORE_PATH.set(p);
@@ -79,7 +79,7 @@ pub fn init(data_dir: &std::path::Path) {
 
 fn save() -> Result<(), String> {
     let Some(p) = STORE_PATH.get() else { return Ok(()) };
-    let data = serde_json::to_vec_pretty(&*STORE.read().unwrap()).unwrap_or_default();
+    let data = serde_json::to_vec_pretty(&*STORE.read().unwrap_or_else(|e| e.into_inner())).unwrap_or_default();
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, data).map_err(|e| format!("Catalogo non salvato: {e}"))?;
     std::fs::rename(&tmp, p).map_err(|e| format!("Catalogo non salvato: {e}"))
@@ -106,11 +106,11 @@ pub fn sync_apply(list: &[Value]) {
     drop_patch_quants(&mut models);
     models.sort_by_key(|m| m.added_ts);
     let same = {
-        let cur = STORE.read().unwrap();
+        let cur = STORE.read().unwrap_or_else(|e| e.into_inner());
         serde_json::to_string(&*cur).ok() == serde_json::to_string(&models).ok()
     };
     if !same {
-        *STORE.write().unwrap() = models;
+        *STORE.write().unwrap_or_else(|e| e.into_inner()) = models;
         let _ = save();
     }
 }
@@ -535,7 +535,7 @@ pub fn is_patch_file(path: &str) -> bool {
 /// Removes one version from a downloaded model (found not to be a whole model). True if something changed.
 pub fn drop_quant(model_id: &str, quant: &str) -> bool {
     let changed = {
-        let mut st = STORE.write().unwrap();
+        let mut st = STORE.write().unwrap_or_else(|e| e.into_inner());
         match st.iter_mut().find(|m| m.id == model_id) {
             Some(m) => {
                 let before = m.quants.len();
@@ -855,7 +855,7 @@ pub async fn hub_search(
         }
         None => hf_models_page(&build_url(&q), &token).await?,
     };
-    let added: Vec<String> = STORE.read().unwrap().iter().map(|m| m.repo.clone()).collect();
+    let added: Vec<String> = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.repo.clone()).collect();
     let items: Vec<Value> = raw
         .into_iter()
         .filter(|m| {
@@ -989,7 +989,7 @@ async fn civitai_search(
         }
     };
     let v = civitai_get(&url, &token).await?;
-    let added: Vec<String> = STORE.read().unwrap().iter().map(|m| m.repo.clone()).collect();
+    let added: Vec<String> = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.repo.clone()).collect();
     let next = v.pointer("/metadata/nextPage").and_then(|x| x.as_str()).map(String::from);
     let items: Vec<Value> = v
         .get("items")
@@ -1193,7 +1193,7 @@ pub async fn hub_inspect(repo: String, ctrl: State<'_, Arc<AppController>>) -> R
         }
     }
 
-    let existing = STORE.read().unwrap().iter().find(|m| m.repo == active_repo).cloned();
+    let existing = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.repo == active_repo).cloned();
     if let Some(ref ex) = existing {
         if ex.mmproj.is_some() {
             mmproj = ex.mmproj.clone();
@@ -1399,6 +1399,14 @@ fn not_a_chat_model(arch: &str) -> Option<&'static str> {
     None
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("hub::names", |s| { is_unquantized(s); slug(s); display_name(s); split_suffix(s); quant_label(s); split_total(s); let _ = valid_repo(s); slug_image(s); slug_video(s); estimate_media_fit(s, s, "image"); }),
+    ]
+}
+
 #[cfg(test)]
 mod chat_model_tests {
     use super::*;
@@ -1466,7 +1474,7 @@ async fn inspect_civitai_media(model_id: u64, ver_hint: Option<u64>, ctrl: &AppC
         .or_else(|| versions.first())
         .unwrap();
     let base_model = chosen_ver.get("baseModel").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let added_any = STORE.read().unwrap().iter().any(|m| m.repo == repo_id);
+    let added_any = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.repo == repo_id);
     // CivitAI says what the file is: adapters (LoRA, LyCORIS, DoRA...) are not full models
     let mtype = info.get("type").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
     if ["lora", "locon", "lycoris", "dora", "textualinversion", "hypernetwork", "controlnet", "vae", "upscaler", "motionmodule"].contains(&mtype.as_str()) {
@@ -1617,7 +1625,7 @@ async fn inspect_civitai_media(model_id: u64, ver_hint: Option<u64>, ctrl: &AppC
     let companions_t4 = media_meta::companions_for(&arch, &packaging, 15.0, &repo_id, &[]);
     let defaults = media_meta::default_params_for(&arch, &name, trigger_words);
     let per_gpu = media_meta::media_per_gpu(&variants, &arch);
-    let added = STORE.read().unwrap().iter().any(|m| m.repo == repo_id);
+    let added = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.repo == repo_id);
     let default_file = media_meta::pick_media_variant(&variants, &arch, 22.5)
         .or_else(|| media_meta::pick_media_variant(&variants, &arch, 40.0))
         .map(|(v, _)| v.file.clone())
@@ -1838,7 +1846,7 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
         }
         if found.is_empty() && !loras.is_empty() && why_not.is_none() {
             let (file, p) = loras.remove(0);
-            let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
+            let added = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.repo == repo);
             return Ok(problem_json(&repo, "hf", &format!("https://huggingface.co/{repo}"), &display_name(&repo), &kind, &p, &file, &format!("{repo}::{file}"), added));
         }
         media_meta::sanitize_variants(&mut variants, "unet");
@@ -1882,7 +1890,7 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
     let companions = |vram: f64| if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, vram, &src, tree) };
     let defaults = media_meta::default_params_for(&arch, &format!("{hint_text} {default_file}"), trigger_words);
     let per_gpu = media_meta::media_per_gpu_for(&variants, &arch, &default_file);
-    let added = STORE.read().unwrap().iter().any(|m| m.repo == repo);
+    let added = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.repo == repo);
 
     Ok(json!({
         "repo": repo,
@@ -2066,7 +2074,7 @@ pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> 
         media_spec: Some(media_spec),
     };
     {
-        let mut st = STORE.write().unwrap();
+        let mut st = STORE.write().unwrap_or_else(|e| e.into_inner());
         st.retain(|x| x.repo != repo && x.id != m.id);
         st.insert(0, m.clone());
     }
@@ -2201,7 +2209,7 @@ pub async fn add_repo_with_mmproj(repo: &str, token: &str, mmproj_override: Opti
         ..Default::default()
     };
     {
-        let mut st = STORE.write().unwrap();
+        let mut st = STORE.write().unwrap_or_else(|e| e.into_inner());
         st.retain(|x| x.repo != repo && x.id != m.id);
         st.insert(0, m.clone());
     }
@@ -2506,7 +2514,7 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
         }
     }
     {
-        let mut st = STORE.write().unwrap();
+        let mut st = STORE.write().unwrap_or_else(|e| e.into_inner());
         for u in updated {
             if let Some(x) = st.iter_mut().find(|x| x.id == u.id) {
                 *x = u;
@@ -2690,7 +2698,7 @@ pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Resu
             return Err("Questo modello è acceso adesso: spegnilo prima di toglierlo.".into());
         }
     }
-    STORE.write().unwrap().retain(|m| m.id != id);
+    STORE.write().unwrap_or_else(|e| e.into_inner()).retain(|m| m.id != id);
     save()?;
     crate::sync::add_tombstone(&ctrl, &id);
     Ok(json!({"models": crate::catalog::all_models()}))

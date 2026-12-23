@@ -83,14 +83,14 @@ pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
 
 /// Answer from the UI to a question; unknown ids (already answered / stopped) are ignored.
 pub fn answer(id: &str, allow: bool) {
-    if let Some(tx) = pending().lock().unwrap().remove(id) {
+    if let Some(tx) = pending().lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
         let _ = tx.send(allow);
     }
 }
 
 /// Stop pressed: every open question counts as "no".
 pub fn deny_all() {
-    for (_, tx) in pending().lock().unwrap().drain() {
+    for (_, tx) in pending().lock().unwrap_or_else(|e| e.into_inner()).drain() {
         let _ = tx.send(false);
     }
 }
@@ -514,12 +514,12 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
 /// Asks the UI and waits (10 minutes max, Stop = no). Returns true when allowed.
 pub async fn ask(id: &str, emit_open: impl FnOnce()) -> bool {
     let (tx, rx) = oneshot::channel();
-    pending().lock().unwrap().insert(id.to_string(), tx);
+    pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), tx);
     emit_open();
     match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
         Ok(Ok(v)) => v,
         _ => {
-            pending().lock().unwrap().remove(id);
+            pending().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             false
         }
     }
@@ -527,6 +527,14 @@ pub async fn ask(id: &str, emit_open: impl FnOnce()) -> bool {
 
 pub fn interactive() -> bool {
     INTERACTIVE.load(Ordering::Relaxed)
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("permissions::shell", |s| { let w = Path::new("/home/x/lavoro"); #[cfg(not(windows))] bash_risk(s, w); base(s); expand(s, w); win_outside(s, r"C:\lavoro"); secret_place(s); vital(s); clip(s, 20); }),
+    ]
 }
 
 #[cfg(test)]

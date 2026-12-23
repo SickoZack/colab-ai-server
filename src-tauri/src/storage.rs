@@ -93,6 +93,16 @@ pub fn read_list(path: &Path) -> Vec<serde_json::Value> {
 }
 
 /// Initializes `<data_dir>/logs/app.log` and installs a non-intrusive panic logger.
+static TELL: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+
+/// `tell` runs after every internal error, so the user knows why something stopped.
+pub fn on_internal_error(tell: impl Fn() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if TELL.set(tx).is_ok() {
+        std::thread::spawn(move || while rx.recv().is_ok() { tell(); });
+    }
+}
+
 pub fn init_logging(data_dir: &Path) {
     let dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&dir);
@@ -100,6 +110,9 @@ pub fn init_logging(data_dir: &Path) {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             log_event("PANIC", "rust", &format!("{info}"));
+            if let Some(tx) = TELL.get() {
+                let _ = tx.send(()); // the page is told from another thread: this one may hold any lock
+            }
             prev_hook(info);
         }));
         log_event("INFO", "app", &format!("Avvio Daemon v{}", env!("CARGO_PKG_VERSION")));

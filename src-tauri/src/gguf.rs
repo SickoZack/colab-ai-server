@@ -181,12 +181,12 @@ fn disk_cache_read_locked() -> HashMap<String, Value> {
 
 /// Facts already read survive restarts: opening the sheet again is instant.
 fn disk_cache() -> HashMap<String, Value> {
-    let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap();
+    let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     disk_cache_read_locked()
 }
 fn disk_cache_put(key: &str, v: &Value) {
     if let Some(p) = CACHE_FILE.get() {
-        let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap();
+        let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         let mut m = disk_cache_read_locked();
         m.insert(key.to_string(), v.clone());
         let tmp = p.with_extension("json.tmp");
@@ -305,17 +305,17 @@ fn window_elems(v: &Value, vram_mb: u64) -> f64 {
 /// Architecture facts + per-tensor sizes of one model version (all its files).
 async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, String> {
     let key = format!("{repo}|{}", files.join(","));
-    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(v.clone());
     }
     // one download at a time: concurrent requests for the same model wait and then hit the cache
     static BUSY: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _guard = BUSY.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(v.clone());
     }
     if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("loops").is_some()) {
-        CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
+        CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, v.clone());
         return Ok(v.clone());
     }
     let mut first: Option<(Header, String)> = None;
@@ -374,7 +374,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
         "expertCount": expert_count, "expertUsed": expert_used, "tensorCount": tensor_count,
     });
     disk_cache_put(&format!("a:{key}"), &out);
-    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, out.clone());
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, out.clone());
     Ok(out)
 }
 
@@ -427,21 +427,21 @@ async fn quants_for_raw(model_id: &str, token: &str) -> Result<(String, Vec<hub:
         return Ok((m.repo, m.quants, false));
     }
     let repo = builtin_repo(model_id).ok_or("Impostazioni non disponibili per questo modello.")?;
-    if let Some(q) = QUANTS.get_or_init(Default::default).lock().unwrap().get(repo) {
+    if let Some(q) = QUANTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(repo) {
         return Ok((repo.to_string(), q.clone(), true));
     }
     if let Some(q) = disk_cache().get(&format!("q:{repo}")).and_then(|v| serde_json::from_value::<Vec<hub::Quant>>(v.clone()).ok()) {
-        QUANTS.get_or_init(Default::default).lock().unwrap().insert(repo.to_string(), q.clone());
+        QUANTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), q.clone());
         return Ok((repo.to_string(), q, true));
     }
     static BUSY_Q: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _guard = BUSY_Q.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-    if let Some(q) = QUANTS.get_or_init(Default::default).lock().unwrap().get(repo) {
+    if let Some(q) = QUANTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(repo) {
         return Ok((repo.to_string(), q.clone(), true));
     }
     let (_, quants, _) = hub::inspect(repo, token).await?;
     disk_cache_put(&format!("q:{repo}"), &json!(quants));
-    QUANTS.get_or_init(Default::default).lock().unwrap().insert(repo.to_string(), quants.clone());
+    QUANTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), quants.clone());
     Ok((repo.to_string(), quants, true))
 }
 
@@ -733,6 +733,14 @@ pub fn estimate_speed_and_fit(arch: &Value, vram_mb: u64) -> FitEstimate {
         label,
         active_gib: (active_gib * 10.0).round() / 10.0,
     }
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("gguf::header", |s| { for n in [3u32, 2] { let mut g = b"GGUF".to_vec(); g.extend(n.to_le_bytes()); g.extend(s.as_bytes()); let _ = parse(&g); architecture(&g); } }),
+    ]
 }
 
 #[cfg(test)]

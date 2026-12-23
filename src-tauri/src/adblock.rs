@@ -206,6 +206,14 @@ pub fn apply_webkit(view: &webkit2gtk::WebView) {
     }
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("adblock::host", |s| { is_blocked(&["ads.com".to_string()], s); regex_escape(s); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

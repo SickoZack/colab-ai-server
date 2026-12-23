@@ -116,7 +116,7 @@ fn first_time(url: &str) -> bool {
         return false;
     }
     {
-        let mut seen = SEEN.lock().unwrap();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if seen.iter().any(|u| u == url) {
             return false;
         }
@@ -289,6 +289,14 @@ pub async fn tailscale_local_setup(app: tauri::AppHandle) -> Result<Value, Strin
         Some(126) | Some(127) => "Operazione annullata: password non inserita.".into(),
         _ => format!("Tailscale non si è collegato. {}", tail.join(" ").chars().take(300).collect::<String>()),
     })
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("tailscale::is_ts", |s| { is_ts(s); is_ts(&format!("http://100.{s}")); }),
+    ]
 }
 
 #[cfg(test)]

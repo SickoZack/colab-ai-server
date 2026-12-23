@@ -22,6 +22,7 @@
       const m = chatHistory[i];
       if (m.role !== "assistant" || !m.promptTokens) continue;
       if (!m.cacheUse && m.cacheTokens != null) continue; // up to 1.0.90: only the last request of the answer, misleading
+      if (!m.cacheUse?.prompt && m.isStreaming) return null; // known after the first step
       if (!m.cacheUse?.prompt) return { txt: "cache n.d.", tip: "Il servizio di questo modello non dice quanti token ha riusato dalla cache" };
       const { cached, prompt } = m.cacheUse;
       const pc = Math.min(100, Math.round((cached / prompt) * 100));

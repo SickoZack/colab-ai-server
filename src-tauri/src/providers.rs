@@ -372,6 +372,14 @@ pub async fn providers_models(id: String, quiet: Option<bool>) -> Result<Vec<Str
     Ok(names)
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("providers::urls", |s| { api_url(s, "models"); normalize_base(s); let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); ctx_of_model(&v); thinking_of_model(&v, s); makes_images(&v, s); public_view(&v); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -46,7 +46,7 @@ pub fn api_key() -> String {
         return std::env::var("COLAB_SERVER_KEY").unwrap_or_default();
     };
     let mtime = std::fs::metadata(dir.join("prefs.json")).and_then(|m| m.modified()).ok();
-    let mut c = KEY_CACHE.lock().unwrap();
+    let mut c = KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if c.0 != mtime || c.1.is_empty() {
         if let Some(k) = read_key(dir) {
             *c = (mtime, k);

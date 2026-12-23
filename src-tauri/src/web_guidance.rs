@@ -238,6 +238,14 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("web_guidance::words", |s| { words(s); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

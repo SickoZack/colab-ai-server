@@ -184,7 +184,7 @@ impl Journal {
     }
 
     pub fn set_dir(&self, dir: PathBuf) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.list = read_list(&dir);
         s.next = s.list.iter().map(|e| e.seq + 1).max().unwrap_or(1);
         s.dir = dir;
@@ -192,16 +192,16 @@ impl Journal {
 
     /// The chat answer the next changes belong to.
     pub fn set_message(&self, id: &str) {
-        self.0.lock().unwrap().msg = id.to_string();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).msg = id.to_string();
     }
 
     pub fn message(&self) -> String {
-        self.0.lock().unwrap().msg.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).msg.clone()
     }
 
     /// Call before changing `paths`; then `settle` once they are written.
     pub fn record(&self, paths: &[PathBuf], action: &str) -> Vec<u64> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let msg = s.msg.clone();
         let out = paths.iter().map(|p| s.push(p, action, &msg, p.is_file().then_some(p.as_path()), p.exists() && !p.is_file())).collect();
         s.save();
@@ -210,7 +210,7 @@ impl Journal {
 
     /// The change was made (`ok`) or failed: a failed one leaves nothing to undo.
     pub fn settle(&self, seqs: &[u64], ok: bool) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if ok {
             for e in s.list.iter_mut().filter(|e| seqs.contains(&e.seq)) {
                 e.after = stamp(&e.path);
@@ -230,12 +230,12 @@ impl Journal {
 
     /// How many changes "Annulla" can take back.
     pub fn count(&self) -> usize {
-        self.0.lock().unwrap().list.iter().filter(|e| e.msg != "undo" && e.before != Before::Lost).count()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|e| e.msg != "undo" && e.before != Before::Lost).count()
     }
 
     /// Takes back the agent's last change (only below `within`, when given).
     pub fn undo_last(&self, within: Option<&Path>) -> Result<String, String> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let ws = within.map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
         let i = s
             .list
@@ -270,7 +270,7 @@ impl Journal {
 
     /// What "Riavvolgi" would do to the files changed by these answers.
     pub fn preview(&self, msgs: &[String]) -> Vec<Change> {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Self::firsts(&s, msgs)
             .into_iter()
             .filter(|(a, _)| !(a.before == Before::Missing && !a.path.exists()))
@@ -285,7 +285,7 @@ impl Journal {
 
     /// Puts every file changed by these answers back as it was before them. Returns (restored, problems).
     pub fn rewind(&self, msgs: &[String]) -> (usize, Vec<String>) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (mut ok, mut bad) = (0, Vec::new());
         let mut done: Vec<PathBuf> = Vec::new();
         for (first, _) in Self::firsts(&s, msgs) {
@@ -310,7 +310,7 @@ impl Journal {
     /// copied again), or just the list of its files when it is too big.
     pub fn watch(&self, ws: &Path) -> Option<Watch> {
         let files = scan(ws, SCAN_FILES)?;
-        let (dir, msg) = { let s = self.0.lock().unwrap(); (s.dir.clone(), s.msg.clone()) };
+        let (dir, msg) = { let s = self.0.lock().unwrap_or_else(|e| e.into_inner()); (s.dir.clone(), s.msg.clone()) };
         let small = files.len() <= SHADOW_FILES && files.values().map(|x| x.0).sum::<u64>() <= SHADOW_BYTES;
         let shadow = small.then(|| dir.join("shadow").join(hex(ws)));
         if let Some(sh) = &shadow {
@@ -335,7 +335,7 @@ impl Journal {
     pub fn changed_since(&self, w: Watch, cmd: &str) -> usize {
         let Some(after) = scan(&w.ws, SCAN_FILES) else { return 0 };
         let action = format!("comando `{}`", cmd.chars().take(60).collect::<String>());
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         // what write_file / edit_file recorded in the meantime is already there
         let own: HashMap<PathBuf, Option<(u64, u64)>> = s.list.iter().map(|e| (e.path.clone(), e.after)).collect();
@@ -440,7 +440,7 @@ mod tests {
         write(&j, &a, "due");
         write(&j, &a, "tre");
         write(&j, &b, "nuovo");
-        let dir = j.0.lock().unwrap().dir.clone();
+        let dir = j.0.lock().unwrap_or_else(|e| e.into_inner()).dir.clone();
         let j = Journal::open(dir); // the app was restarted
         let pv = j.preview(&["m2".into()]);
         assert_eq!(pv.iter().map(|c| (c.name.as_str(), c.what.as_str(), c.touched)).collect::<Vec<_>>(), [("a.txt", "restore", false), ("b.txt", "remove", false)]);
@@ -462,7 +462,7 @@ mod tests {
         assert!(j.preview(&["m1".into()])[0].touched);
         j.rewind(&["m1".into()]);
         assert!(!a.exists());
-        let s = j.0.lock().unwrap();
+        let s = j.0.lock().unwrap_or_else(|e| e.into_inner());
         let Before::Saved(f) = &s.list.last().unwrap().before else { panic!() };
         assert_eq!(read(&s.dir.join(f)), "poi l'utente ha scritto qui");
     }

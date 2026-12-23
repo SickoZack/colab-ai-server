@@ -960,6 +960,11 @@ function chatCtxInfo() {
   return s?.activeCtx > 0 ? { max: s.activeCtx, known: true } : { max: 131072, known: false };
 }
 
+let ctxMeterTimer = 0;
+/** During an answer: at most twice a second. */
+function liveContextMeter() {
+  if (!ctxMeterTimer) ctxMeterTimer = setTimeout(() => { ctxMeterTimer = 0; updateContextMeter(); }, 500);
+}
 function updateContextMeter(hintText = null) {
   const snap = chatSnap();
   const lbl = $("ctxLabel");
@@ -2637,10 +2642,12 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     (last || mdDiv).appendChild(dot);
   }
   el.appendChild(mdDiv);
-  if (!working && msg.statusNote && !msg.content) {
+  // an empty answer never stays without a reason: closed app, or still being written on another device
+  const cut = !working && !msg.content && !msg.statusNote && !(msg.timeline || []).some((x) => x.t === "note");
+  if (!working && !msg.content && (msg.statusNote || cut)) {
     const note = document.createElement("div");
     note.className = "msg-note";
-    note.textContent = msg.statusNote;
+    note.textContent = msg.statusNote || "Risposta interrotta: l'app si è chiusa prima della fine. Premi Rigenera per riprovare.";
     el.appendChild(note);
   }
 
@@ -3405,6 +3412,7 @@ async function init() {
   });
   await listen("access-request", (ev) => Access.ask(ev.payload));
   await listen("state-update", (ev) => renderSnapshot(ev.payload));
+  await listen("internal-error", (ev) => notify(String(ev.payload || "")));
   await listen("confirm-close", () => {
     $("modalCloseConfirm").style.display = "flex";
   });
@@ -3480,6 +3488,7 @@ async function init() {
     if (d.promptTokens != null) msg.promptTokens = d.promptTokens;
     if (d.promptTokens != null) {
       lastRealContextTokens = d.promptTokens + (d.totalTokens || 0);
+      if (!d.done) liveContextMeter(); // it follows the agent's steps, not only the end of the answer
     }
     if (d.error) msg.content += (msg.content ? "\n\n" : "") + `⚠ ${d.error}`;
     if (d.done) {
@@ -4014,7 +4023,11 @@ async function resyncAfterResume() {
     if (cs.createdFiles?.length) msg.createdFiles = cs.createdFiles;
     if (cs.tokensPerSec != null) msg.tps = cs.tokensPerSec;
     if (cs.totalTokens != null) msg.totalTokens = cs.totalTokens;
-    if (cs.promptTokens != null) msg.promptTokens = cs.promptTokens;
+    if (cs.promptTokens != null) {
+      msg.promptTokens = cs.promptTokens;
+      lastRealContextTokens = cs.promptTokens + (cs.totalTokens || 0);
+      liveContextMeter();
+    }
     if (cs.cacheUse) msg.cacheUse = cs.cacheUse;
     msg.isStreaming = !cs.done;
     if (changed) {

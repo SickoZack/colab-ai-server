@@ -11,6 +11,8 @@ pub mod skills;
 pub mod steplog;
 #[cfg(test)]
 mod agent_e2e;
+#[cfg(test)]
+mod fuzz;
 pub mod gguf;
 pub mod hub;
 pub mod sync;
@@ -458,7 +460,7 @@ impl AppController {
                 for (marker, slot) in [("METRICS_JSON=", 0usize), ("DISCOVER_JSON=", 1usize)] {
                     if let Some(pos) = line.find(marker) {
                         if let Ok(j) = serde_json::from_str::<Value>(line[pos + marker.len()..].trim()) {
-                            let mut g = found_cb.lock().unwrap();
+                            let mut g = found_cb.lock().unwrap_or_else(|e| e.into_inner());
                             if slot == 0 {
                                 g.0 = Some(j);
                             } else {
@@ -469,7 +471,7 @@ impl AppController {
                 }
             })
             .await;
-        let (metrics, disc) = found.lock().unwrap().clone();
+        let (metrics, disc) = found.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(m) = metrics {
             let mut st = self.inner.lock().await;
             st.snapshot.metrics = parse_metrics_json(&m);
@@ -531,10 +533,10 @@ impl AppController {
         let res = self
             .jupyter
             .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &env, 75, move |l| {
-                lines_cb.lock().unwrap().push(l);
+                lines_cb.lock().unwrap_or_else(|e| e.into_inner()).push(l);
             })
             .await;
-        let lines = lines.lock().unwrap().clone();
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if res.is_err() || !lines.iter().any(|l| l.trim() == "HEARTBEAT_OK") {
             return; // transient Jupyter/WebSocket problem: never change state on partial output
         }
@@ -670,8 +672,8 @@ impl AppController {
     }
 
     pub fn spawn_idle_sync_watcher(self: &Arc<Self>, app: AppHandle) {
-        let ctrl = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
+        let (ctrl, ctrl2, app2) = (Arc::clone(self), Arc::clone(self), app.clone());
+        let watch = async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(6));
             // Skip immediate tick 0 because init() calls refresh_status right away
             interval.tick().await;
@@ -688,6 +690,12 @@ impl AppController {
                     continue;
                 }
                 ctrl.sync_from_colab_once(&app, true).await;
+            }
+        };
+        tauri::async_runtime::spawn(async move {
+            if guarded(watch).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                ctrl2.spawn_idle_sync_watcher(app2);
             }
         });
     }
@@ -809,10 +817,10 @@ impl AppController {
                                 let _ = self
                                     .jupyter
                                     .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &env, 75, move |l| {
-                                        lines_cb.lock().unwrap().push(l);
+                                        lines_cb.lock().unwrap_or_else(|e| e.into_inner()).push(l);
                                     })
                                     .await;
-                                let out_lines = lines.lock().unwrap().clone();
+                                let out_lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 for l in &out_lines {
                                     if let Some(u) = l.trim().strip_prefix("TS_LOGIN_URL=") {
                                         if tailscale::ask_login(app, u) {
@@ -1067,8 +1075,8 @@ impl AppController {
     }
 
     fn spawn_background_monitors(self: &Arc<Self>, app: AppHandle) {
-        let ctrl = Arc::clone(self);
-        tokio::spawn(async move {
+        let (ctrl, ctrl2, app2) = (Arc::clone(self), Arc::clone(self), app.clone());
+        let monitor = async move {
             let (tx, mut rx) = watch::channel(false);
             {
                 let mut st = ctrl.inner.lock().await;
@@ -1235,7 +1243,7 @@ impl AppController {
                                     let tunnel_fails = Arc::clone(&hb_tunnel_fails);
                                     let model_hb = model_by_id(&model_id);
                                     tokio::spawn(async move {
-                                        ctrl_hb.run_heartbeat(&app_hb, &asg, &model_hb, &down_streak, &tunnel_fails, false).await;
+                                        guarded(ctrl_hb.run_heartbeat(&app_hb, &asg, &model_hb, &down_streak, &tunnel_fails, false)).await;
                                         flag.store(false, Ordering::SeqCst);
                                     });
                                 }
@@ -1243,6 +1251,13 @@ impl AppController {
                         }
                     }
                 }
+            }
+        };
+        // it also switches off a forgotten GPU: after an internal error it starts again
+        tokio::spawn(async move {
+            if guarded(monitor).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                ctrl2.spawn_background_monitors(app2);
             }
         });
     }
@@ -1661,7 +1676,7 @@ async fn start_or_switch_server(
     ctrl.emit_snapshot(&app).await;
 
     tokio::spawn(async move {
-        let result: Result<(), String> = async {
+        let start = async {
             // 1. Obtain or reuse GPU assignment (always refreshing proxy_token from Colab!)
             let mut reused_existing_gpu = false;
             let assignment = if let Some(asg) = existing_asg {
@@ -2220,7 +2235,7 @@ async fn start_or_switch_server(
                                     }));
                                 }
                                 let ts = j.get("ts_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                *ready_cb.lock().unwrap() = (url, ctx, ts);
+                                *ready_cb.lock().unwrap_or_else(|e| e.into_inner()) = (url, ctx, ts);
                             }
                             return;
                         }
@@ -2240,7 +2255,7 @@ async fn start_or_switch_server(
                 return Err("Avvio annullato.".into());
             }
 
-            let (mut final_url, mut final_ctx, ready_ts) = ready.lock().unwrap().clone();
+            let (mut final_url, mut final_ctx, ready_ts) = ready.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if !ready_ts.is_empty() {
                 if tailscale::reachable_at_start(&ready_ts, model.is_llm()).await {
                     ctrl.append_log(&app, format!("Collegamento via Tailscale: {ready_ts}")).await;
@@ -2369,10 +2384,10 @@ async fn start_or_switch_server(
                     let _ = ctrl
                         .jupyter
                         .execute_python_side(&assignment.proxy_url, &assignment.proxy_token, SCRIPT_REMOTE_HEARTBEAT, &rot_env, 75, move |l| {
-                            rot_cb.lock().unwrap().push(l);
+                            rot_cb.lock().unwrap_or_else(|e| e.into_inner()).push(l);
                         })
                         .await;
-                    let new_u = rot_lines.lock().unwrap().iter().find_map(|l| {
+                    let new_u = rot_lines.lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|l| {
                         let t = l.trim();
                         t.strip_prefix("NEW_URL=").map(|u| u.trim().to_string())
                     });
@@ -2427,8 +2442,8 @@ async fn start_or_switch_server(
                 &format!("{} attivo su {}", model.badge_tag, assignment.accelerator),
             );
             Ok(())
-        }
-        .await;
+        };
+        let result: Result<(), String> = guarded(start).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()));
 
         if let Err(err) = result {
             // stopped by the user: not an error
@@ -2575,7 +2590,7 @@ async fn send_chat_message(
     }
     ctrl_state.emit_snapshot(&app).await;
 
-    *ctrl_state.chat_state.lock().unwrap() = crate::chat::ChatStreamState::start(&message_id);
+    *ctrl_state.chat_state.lock().unwrap_or_else(|e| e.into_inner()) = crate::chat::ChatStreamState::start(&message_id);
     let chat_state = Arc::clone(&ctrl_state.chat_state);
     let ctrl = Arc::clone(&ctrl_state);
     let use_deep = deep_research.unwrap_or(false);
@@ -2596,7 +2611,7 @@ async fn send_chat_message(
     let chat_state_after = Arc::clone(&chat_state);
     let handle = tokio::spawn(async move {
         let app_ev = app.clone();
-        ctrl.chat
+        let answer = ctrl.chat
             .stream_chat(
                 &url,
                 &alias,
@@ -2609,12 +2624,21 @@ async fn send_chat_message(
                 temp,
                 message_id,
                 move |ev| {
-                    chat_state.lock().unwrap().apply(&ev);
+                    chat_state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
                     let _ = app_ev.emit("chat-delta", ev);
                 },
-            )
-            .await;
-        let last_err = chat_state_after.lock().unwrap().error.clone().unwrap_or_default();
+            );
+        if guarded(answer).await.is_none() {
+            ctrl.chat.reset().await;
+            // the text written so far stays; the chat says why it stopped
+            let mut st = chat_state_after.lock().unwrap_or_else(|e| e.into_inner());
+            st.error = Some(INTERNAL_ERROR.into());
+            st.done = true;
+            let id = st.message_id.clone();
+            drop(st);
+            let _ = app.emit("chat-delta", serde_json::json!({ "messageId": id, "contentDelta": "", "keepAsNote": false, "reasoningDelta": "", "done": true, "error": INTERNAL_ERROR }));
+        }
+        let last_err = chat_state_after.lock().unwrap_or_else(|e| e.into_inner()).error.clone().unwrap_or_default();
         {
             let mut st = ctrl.inner.lock().await;
             st.snapshot.is_chat_streaming = false;
@@ -2647,7 +2671,7 @@ async fn send_chat_message(
             }
         }
     });
-    *CHAT_TASK.lock().unwrap() = Some(handle);
+    *CHAT_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 
     Ok(())
 }
@@ -2658,7 +2682,7 @@ async fn send_chat_message(
 async fn get_chat_stream_state(
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<crate::chat::ChatStreamState, String> {
-    let mut st = ctrl.chat_state.lock().unwrap().clone();
+    let mut st = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // If the stream task already ended (e.g. stopped) make sure the UI never waits forever
     if !st.done && !ctrl.inner.lock().await.snapshot.is_chat_streaming && !st.message_id.is_empty() {
         st.done = true;
@@ -3094,10 +3118,19 @@ fn get_undo_count() -> usize {
 
 static CHAT_TASK: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
+const INTERNAL_ERROR: &str = "Errore interno di Daemon: questa operazione si è fermata, l'app resta aperta. Riprova; il dettaglio è nel log diagnostico.";
+
+/// Runs `f`; `None` if it hit an internal error (a panic, already written in app.log by the hook). The caller
+/// says so to the user and puts its own state right, instead of leaving something spinning for ever.
+async fn guarded<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
+    use futures_util::FutureExt;
+    std::panic::AssertUnwindSafe(f).catch_unwind().await.ok()
+}
+
 /// Stops the answer still running (if any) and waits for it to end; after 15 s it is dropped (that closes its
 /// request, so the server frees the slot) and the app gets its "done", so no bubble stays spinning.
 async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>) {
-    let Some(h) = CHAT_TASK.lock().unwrap().take() else { return };
+    let Some(h) = CHAT_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     if h.is_finished() {
         return;
     }
@@ -3105,9 +3138,9 @@ async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>) {
     let abort = h.abort_handle();
     if tokio::time::timeout(std::time::Duration::from_secs(15), h).await.is_err() {
         abort.abort();
-        let old_id = ctrl.chat_state.lock().unwrap().message_id.clone();
+        let old_id = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner()).message_id.clone();
         if !old_id.is_empty() {
-            let mut st = ctrl.chat_state.lock().unwrap();
+            let mut st = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner());
             st.done = true;
             drop(st);
             let _ = app.emit("chat-delta", serde_json::json!({ "messageId": old_id, "contentDelta": "", "keepAsNote": false, "reasoningDelta": "", "done": true }));
@@ -3151,6 +3184,8 @@ pub fn run() {
                     .app_data_dir()
                     .unwrap_or_else(|_| std::env::temp_dir().join("colab-ai-server-rust"))
             };
+            let page = app.handle().clone();
+            storage::on_internal_error(move || { let _ = page.emit("internal-error", INTERNAL_ERROR); });
             journal::global().set_dir(data_dir.join("undo"));
             let controller = Arc::new(AppController::new(data_dir.clone()));
             let media = Arc::new(AppController::new_slot(data_dir, Some(&controller)));
@@ -3739,13 +3774,13 @@ mod tests {
                 0.7,
                 "m-test-1".into(),
                 move |ev| {
-                    ev_cb.lock().unwrap().push(ev);
+                    ev_cb.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
                 },
             )
             .await;
 
         let _ = srv.await;
-        let evs = events.lock().unwrap();
+        let evs = events.lock().unwrap_or_else(|e| e.into_inner());
         let last = evs.last().expect("must emit final event");
         assert!(last.done, "final event must have done=true");
         assert!(last.error.is_none(), "must have no error: {:?}", last.error);
@@ -3803,7 +3838,7 @@ mod tests {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     continue;
                 }
-                bodies_srv.lock().unwrap().push(req);
+                bodies_srv.lock().unwrap_or_else(|e| e.into_inner()).push(req);
                 let k = n_srv.fetch_add(1, AtOrd::SeqCst);
                 match k {
                     // 1st: connection dropped before any byte of answer
@@ -3854,7 +3889,7 @@ mod tests {
         assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
         assert_eq!(last.replace_content.as_deref(), Some("Parte uno, parte due."));
         assert_eq!(n_req.load(AtOrd::SeqCst), 3);
-        let reqs = bodies.lock().unwrap();
+        let reqs = bodies.lock().unwrap_or_else(|e| e.into_inner());
         let cont_body: serde_json::Value =
             serde_json::from_str(&reqs[2][reqs[2].find("\r\n\r\n").unwrap() + 4..]).unwrap();
         let last_msg = cont_body["messages"].as_array().unwrap().last().unwrap().clone();
@@ -4020,6 +4055,25 @@ mod tests {
                 .args(["-f", "[n]ode.*/dsh web"])
                 .status();
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    #[tokio::test]
+    async fn an_internal_error_stays_in_its_operation() {
+        assert_eq!(super::guarded(async { 7 }).await, Some(7));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(1));
+        let s2 = shared.clone();
+        let r = super::guarded(async move {
+            tokio::task::yield_now().await;
+            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+            *g = 2;
+            let text = "İ";
+            let _ = &text[..1 + *g - 2]; // the kind of mistake that used to close the app
+        }).await;
+        assert_eq!(r, None);
+        assert_eq!(*shared.lock().unwrap_or_else(|e| e.into_inner()), 2); // still usable afterwards
     }
 }
 

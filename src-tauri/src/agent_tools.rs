@@ -230,14 +230,14 @@ mod desktop {
     }
 
     fn agent_busy() -> bool {
-        BUSY_UNTIL.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t)
+        BUSY_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t)
     }
 
     /// Where the page goes when it is not on screen but must keep working: past the top left corner, at its usual
     /// size. A hidden view gets no clicks, and one that is all outside the window stops drawing (no scrolling, no
     /// animations): one transparent pixel stays inside.
     fn parked(app: &AppHandle) -> (f64, f64, f64, f64) {
-        let (_, _, w, h) = RECT.lock().unwrap().unwrap_or_else(|| default_rect(app));
+        let (_, _, w, h) = RECT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| default_rect(app));
         (1.0 - w, 1.0 - h, w, h)
     }
 
@@ -270,7 +270,7 @@ mod desktop {
     /// Before every action of the agent: a page that is off the screen must be able to work.
     pub async fn wake(app: &AppHandle) {
         let was = agent_busy();
-        *BUSY_UNTIL.lock().unwrap() = Some(std::time::Instant::now() + BUSY_FOR);
+        *BUSY_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + BUSY_FOR);
         if was {
             return;
         }
@@ -329,10 +329,10 @@ mod desktop {
                     .unwrap_or_else(|| super::file_name_from_url(url.as_str(), ""));
                 let path = super::free_path(&dir, &name);
                 *destination = path.clone();
-                super::downloads().lock().unwrap().push(super::Download { url: url.to_string(), path: path.display().to_string(), done: false, ok: false });
+                super::downloads().lock().unwrap_or_else(|e| e.into_inner()).push(super::Download { url: url.to_string(), path: path.display().to_string(), done: false, ok: false });
             }
             tauri::webview::DownloadEvent::Finished { url, path, success } => {
-                let mut d = super::downloads().lock().unwrap();
+                let mut d = super::downloads().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(x) = d.iter_mut().rev().find(|x| x.url == url.as_str() && !x.done) {
                     x.done = true;
                     x.ok = success;
@@ -360,7 +360,7 @@ mod desktop {
         ctx.connect_download_started(|_, dl| {
             let url = dl.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
             // listed right away (the agent waits for it), path filled in when known
-            super::downloads().lock().unwrap().push(super::Download { url: url.clone(), path: String::new(), done: false, ok: false });
+            super::downloads().lock().unwrap_or_else(|e| e.into_inner()).push(super::Download { url: url.clone(), path: String::new(), done: false, ok: false });
             let url2 = url.clone();
             dl.connect_decide_destination(move |d, suggested| {
                 let dir = super::downloads_dir();
@@ -368,20 +368,20 @@ mod desktop {
                 let name = if suggested.trim().is_empty() { super::file_name_from_url(&url2, "") } else { suggested.replace('/', "_") };
                 let path = super::free_path(&dir, &name);
                 d.set_destination(&path.to_string_lossy());
-                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == url2 && !x.done) {
+                if let Some(x) = super::downloads().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().rev().find(|x| x.url == url2 && !x.done) {
                     x.path = path.display().to_string();
                 }
                 true
             });
             let (u1, u2) = (url.clone(), url);
             dl.connect_failed(move |_, _| {
-                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == u1 && !x.done) {
+                if let Some(x) = super::downloads().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().rev().find(|x| x.url == u1 && !x.done) {
                     x.done = true;
                     x.ok = false;
                 }
             });
             dl.connect_finished(move |d| {
-                if let Some(x) = super::downloads().lock().unwrap().iter_mut().rev().find(|x| x.url == u2 && !x.done) {
+                if let Some(x) = super::downloads().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().rev().find(|x| x.url == u2 && !x.done) {
                     x.done = true;
                     x.ok = true;
                     if let Some(p) = d.destination() {
@@ -416,12 +416,12 @@ mod desktop {
         let _ = app.emit("agent-browser-dock", json!({ "open": !hidden, "hidden": hidden, "url": url.as_str() }));
         // the UI answers with the panel area; fall back to the right side of the window
         for _ in 0..15 {
-            if hidden || RECT.lock().unwrap().is_some() {
+            if hidden || RECT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let (x, y, w, h) = if hidden { parked(app) } else { RECT.lock().unwrap().unwrap_or_else(|| default_rect(app)) };
+        let (x, y, w, h) = if hidden { parked(app) } else { RECT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| default_rect(app)) };
         let win = app.get_window("main").ok_or("Finestra principale non trovata")?;
         tokio::task::spawn_blocking(move || {
             win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -772,7 +772,7 @@ mod desktop {
 
     pub fn bounds(app: &AppHandle, x: f64, y: f64, w: f64, h: f64, visible: bool) {
         if visible && w > 20.0 && h > 20.0 {
-            *RECT.lock().unwrap() = Some((x, y, w, h));
+            *RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, w, h));
         }
         if is_window(app) {
             return;
@@ -878,7 +878,7 @@ async fn shot_raw(app: &AppHandle, vp: &str) -> Result<String, String> {
     let v: Vec<f64> = serde_json::from_str(vp).unwrap_or_else(|_| vec![1000.0, 800.0]);
     let (cw, ch) = (v.first().copied().unwrap_or(1000.0).max(50.0), v.get(1).copied().unwrap_or(800.0).max(50.0));
     let (png, w, _h) = desktop::screenshot(app, cw, ch, 1280.0).await?;
-    *SHOT_SCALE.lock().unwrap() = w as f64 / cw;
+    *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()) = w as f64 / cw;
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
 }
 
@@ -887,7 +887,7 @@ async fn shot_raw(app: &AppHandle, _vp: &str) -> Result<String, String> {
     let raw = via_ui(app, "shot", "1280").await?;
     let v: Value = serde_json::from_str(&raw).map_err(|_| "Foto non riuscita".to_string())?;
     let (w, css) = (v["w"].as_f64().unwrap_or(1.0), v["cssW"].as_f64().unwrap_or(1.0).max(1.0));
-    *SHOT_SCALE.lock().unwrap() = w / css;
+    *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()) = w / css;
     v["img"].as_str().map(String::from).ok_or_else(|| "Foto non riuscita".to_string())
 }
 
@@ -1039,7 +1039,7 @@ async fn b_downloads(app: &AppHandle) -> Vec<Download> {
     #[cfg(any(target_os = "linux", windows))]
     {
         let _ = app;
-        downloads().lock().unwrap().clone()
+        downloads().lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -1081,7 +1081,7 @@ async fn observe(app: &AppHandle, note: &str) -> Result<String, String> {
     let text = snapshot(app).await?;
     match b_shot(app).await {
         Ok(img) => {
-            let k = *SHOT_SCALE.lock().unwrap();
+            let k = *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner());
             Ok(format!("{note}{text}\n\n(Foto della pagina allegata: i numeri arancioni sono gli elementi. Per cliccare un punto senza numero usa browser_click con x,y in pixel della foto{}.){IMG_MARK}{img}", if (k - 1.0).abs() > 0.01 { format!(", scala {k:.2}") } else { String::new() }))
         }
         Err(_) => Ok(format!("{note}{text}")),
@@ -1096,7 +1096,7 @@ async fn target_point(app: &AppHandle, a: &Value, el_key: &str, xk: &str, yk: &s
         tokio::time::sleep(Duration::from_millis(250)).await; // after scrolling into view
         return Ok((v[0], v[1]));
     }
-    let k = SHOT_SCALE.lock().unwrap().max(0.05);
+    let k = SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()).max(0.05);
     match (a.get(xk).and_then(|v| v.as_f64()), a.get(yk).and_then(|v| v.as_f64())) {
         (Some(x), Some(y)) => Ok((x / k, y / k)),
         _ => Err(format!("Indica `{el_key}` (numero) oppure `{xk}` e `{yk}` (pixel della foto)")),
@@ -1500,7 +1500,7 @@ impl ToolHost for AppToolHost {
                 }
                 "browser_drag" => {
                     let (x1, y1) = target_point(&app, &args, "from_element", "from_x", "from_y").await?;
-                    let k = SHOT_SCALE.lock().unwrap().max(0.05);
+                    let k = SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()).max(0.05);
                     let (x2, y2) = (args["to_x"].as_f64().unwrap_or(0.0) / k, args["to_y"].as_f64().unwrap_or(0.0) / k);
                     b_input(&app, "drag", json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2 })).await?;
                     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1683,7 +1683,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             if let (Some(wv), Some(mw)) = (tauri::Manager::get_webview(&app, desktop::LABEL), tauri::Manager::get_window(&app, "main")) {
                 let f = mw.scale_factor().unwrap_or(1.0);
                 rep.push_str(&format!("main webview {:?} · ", tauri::Manager::get_webview(&app, "main").and_then(|m| m.size().ok()).map(|s| (s.width, s.height))));
-                rep.push_str(&format!("finestra {:?} · browser pos {:?} size {:?} · scala {f} · rect UI {:?}\n", mw.inner_size().ok().map(|s| (s.width, s.height)), wv.position().ok().map(|p| (p.x, p.y)), wv.size().ok().map(|s| (s.width, s.height)), *desktop::RECT.lock().unwrap()));
+                rep.push_str(&format!("finestra {:?} · browser pos {:?} size {:?} · scala {f} · rect UI {:?}\n", mw.inner_size().ok().map(|s| (s.width, s.height)), wv.position().ok().map(|p| (p.x, p.y)), wv.size().ok().map(|s| (s.width, s.height)), *desktop::RECT.lock().unwrap_or_else(|e| e.into_inner())));
             }
             hold("agganciato").await;
             // a page that doesn't limit by itself what it may load
@@ -1742,7 +1742,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             step("scroll su", &r, &mut rep);
             let pos = b_eval(&app, "(function(){var r=document.getElementById('r').getBoundingClientRect();return JSON.stringify([r.left+4,r.top+r.height/2,r.right-4])})()").await.unwrap_or_default();
             if let Ok(v) = serde_json::from_str::<Vec<f64>>(&pos) {
-                let k = *SHOT_SCALE.lock().unwrap();
+                let k = *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner());
                 let r = host.call("browser_drag", json!({ "from_x": v[0] * k, "from_y": v[1] * k, "to_x": v[2] * k, "to_y": v[1] * k })).await.map(|_| "ok".to_string());
                 step("drag", &r, &mut rep);
             }
@@ -1835,6 +1835,14 @@ pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), St
         let _ = (action, app);
         Ok(())
     }
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("agent_tools::parts", |s| { type_js(1, s, true); insert_text_js(s); fetch_b64_js(s); file_name_from_url(s, "png"); file_name_from_url(&format!("https://a.it/{s}"), "png"); let _ = cdp_key(s); normalize_url(s); }),
+    ]
 }
 
 #[cfg(test)]

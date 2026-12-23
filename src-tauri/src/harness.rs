@@ -1368,6 +1368,20 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
     ))
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("harness::rtf", |s| { strip_rtf_basic(s); }),
+        ("harness::closest_lines", |s| { let k = s.chars().skip(3).take(40).collect::<String>(); closest_lines(s, &k); }),
+        ("harness::clip_lines", |s| { clip_lines(s.to_string(), 1, 9); }),
+        ("harness::glob", |s| { let _ = glob_to_regex(s); }),
+        ("harness::diff", |s| { let r: String = s.chars().rev().collect(); format_unified_diff("a", s, &r); }),
+        ("harness::replace", |s| { let k = s.chars().skip(2).take(9).collect::<String>(); find_ranges(s, &k); let _ = replace_unique(s, &k, "İ", true, "a"); let _ = replace_unique(s, &format!("{k} \n"), "", false, "a"); }),
+        ("harness::files", |s| { for e in ["docx", "xlsx", "pptx", "odt", "rtf", "zip", "epub", "csv", "json", "png", "bin"] { let _ = extract_any_bytes(&format!("a.{e}"), s.as_bytes()); extract_embedded_images(&format!("a.{e}"), s.as_bytes()); } }),
+    ]
+}
+
 #[cfg(test)]
 mod attachment_tests {
     use super::*;

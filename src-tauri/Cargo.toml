@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.91"
+version = "1.0.92"
 description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"
@@ -33,7 +33,8 @@ dom_smoothie = "0.20"
 regex = "1"
 
 [profile.release]
-panic = "abort"
+# an internal error ends the operation it happened in, not the app (see guarded in lib.rs)
+panic = "unwind"
 codegen-units = 1
 lto = true
 opt-level = "s"

@@ -237,6 +237,17 @@ pub fn approx_tokens(messages: &[Value]) -> usize {
     messages.iter().map(|m| m.to_string().chars().count()).sum::<usize>() * 2 / 7
 }
 
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("compact::prompt", |s| { prompt(s, s); }),
+        ("compact::join", |s| { join_summary(s, &[s.to_string()], &[s.to_string()]); }),
+        ("compact::anchors", |s| { trim_punct(s); anchors(s); }),
+        ("compact::message", |s| { let m = serde_json::json!({ "role": "tool", "content": s }); message_text(&m, 50); is_tool_result(&m); }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

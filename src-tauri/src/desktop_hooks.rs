@@ -186,7 +186,7 @@ static LAST_SYNC: std::sync::Mutex<Option<(String, crate::catalog::AiModelOption
 pub fn resync_harness() {
     #[cfg(target_os = "linux")]
     {
-        let last = LAST_SYNC.lock().unwrap().clone();
+        let last = LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((url, model, ctx)) = last {
             sync_local_desktop_harness(&url, &model, ctx, &mut |_| {});
         }
@@ -472,7 +472,7 @@ pub fn sync_local_desktop_harness(
         let Ok(home) = std::env::var("HOME") else {
             return;
         };
-        *LAST_SYNC.lock().unwrap() = Some((url.to_string(), model.clone(), ctx_window));
+        *LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_string(), model.clone(), ctx_window));
         let Some(dsh_bin) = find_dsh() else {
             return;
         };
@@ -817,6 +817,14 @@ pub async fn install_deepseek_harness(current_url: Option<String>) -> Result<Str
         let _ = current_url;
         Err("DeepSeek Harness si installa solo sul PC Linux.".into())
     }
+}
+
+/// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
+    vec![
+        ("desktop_hooks::dsh", |s| { extract_dsh_token_url(s); extract_dsh_token_url(&format!("http://127.0.0.1:3080/?token={s}")); rewrite_dsh_proxy_headers(s, 1, 2, ""); rewrite_dsh_proxy_headers(s, 1, 2, "a=b"); }),
+    ]
 }
 
 #[cfg(test)]

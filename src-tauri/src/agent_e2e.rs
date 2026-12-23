@@ -62,9 +62,12 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
     }
     // the number of the last command, for the scripted calls that need it
     let job = body["messages"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()).and_then(|t| t.split('#').nth(1).or(t.split("id ").nth(1))).map(|t| t.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).unwrap_or_default();
-    seen.bodies.lock().unwrap().push(body);
+    // like llama-server: how much it has to read at the start, the usage at the end; each request is 100 tokens longer
+    let n = { let mut b = seen.bodies.lock().unwrap(); b.push(body); b.len() as u64 };
+    let (total, cached) = (900 + n * 100, if n == 1 { 0 } else { 800 + n * 100 });
     let turn = { let mut t = turns.lock().unwrap(); if t.is_empty() { Turn::Say("(fine)") } else { t.remove(0) } };
     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
+    let _ = s.write_all(format!("data: {}\n\n", json!({ "choices": [], "prompt_progress": { "total": total, "cache": cached, "processed": 0 } })).as_bytes()).await;
     let out = match turn {
         Turn::Say(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop")),
         Turn::Call(n, a) => chunk(json!({ "tool_calls": [{ "index": 0, "id": "", "function": { "name": n, "arguments": a.replace("JOB", &job) } }] }), Value::Null) + &chunk(json!({}), json!("tool_calls")),
@@ -76,7 +79,8 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
             chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop"))
         }
     };
-    let _ = s.write_all((out + "data: [DONE]\n\n").as_bytes()).await;
+    let usage = format!("data: {}\n\n", json!({ "choices": [], "usage": { "prompt_tokens": total, "completion_tokens": 7, "prompt_tokens_details": { "cached_tokens": cached } } }));
+    let _ = s.write_all((out + &usage + "data: [DONE]\n\n").as_bytes()).await;
 }
 
 struct Rig {
@@ -143,6 +147,25 @@ async fn the_next_message_continues_the_same_conversation() {
     assert_eq!(b[..a.len()], a[..], "the server finds the whole previous conversation in its cache");
     assert_eq!(last["tools"], next["tools"]);
     assert!(!b[0]["content"].as_str().unwrap().contains("2026-"), "no time in the system prompt");
+}
+
+#[tokio::test]
+async fn the_context_grows_on_screen_while_the_agent_works() {
+    let r = rig(vec![
+        Turn::Call("write_file", json!({ "path": "a.txt", "content": "uno" }).to_string()),
+        Turn::Call("read_file", json!({ "path": "a.txt" }).to_string()),
+        Turn::Say("Fatto."),
+    ], true).await;
+    r.send(vec![m("user", "scrivi a.txt", "u1")], "e2e-ctx").await;
+    let ev = r.events.lock().unwrap();
+    let mut during: Vec<u64> = ev.iter().filter(|e| !e.done).filter_map(|e| e.prompt_tokens).collect();
+    during.dedup();
+    assert_eq!(during, [1000, 1100, 1200], "known at every step, before the end");
+    // the first one arrives before the first tool runs
+    let (ctx, step) = (ev.iter().position(|e| e.prompt_tokens.is_some()), ev.iter().position(|e| e.tool_step.is_some()));
+    assert!(ctx < step, "{ctx:?} {step:?}");
+    // the cache figure is the sum of the three requests
+    assert_eq!(ev.last().unwrap().cache_use, Some(crate::chat::CacheUse { cached: 2100, prompt: 3300 }));
 }
 
 #[tokio::test]
