@@ -242,11 +242,7 @@ pub fn rewrite_dsh_proxy_headers(
         if lower.starts_with("host:") {
             out.push_str(&format!("Host: {target_authority}\r\n"));
             saw_host = true;
-        } else if lower.starts_with("origin:") {
-            let rewritten = line.replace(&proxy_authority, &target_authority);
-            out.push_str(&rewritten);
-            out.push_str("\r\n");
-        } else if lower.starts_with("referer:") {
+        } else if lower.starts_with("origin:") || lower.starts_with("referer:") {
             let rewritten = line.replace(&proxy_authority, &target_authority);
             out.push_str(&rewritten);
             out.push_str("\r\n");

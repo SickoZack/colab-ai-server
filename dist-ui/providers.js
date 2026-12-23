@@ -343,7 +343,7 @@
     inject();
     el("chatModelInfo")?.addEventListener("click", openPop);
     load();
-    setInterval(load, 60000); // changes synced from the other devices
+    setInterval(() => { if (!document.hidden) load(); }, 60000); // changes synced from the other devices
   }
   // picture models of all providers, for Settings → Immagini via API
   function imageModels() {

@@ -1176,7 +1176,7 @@ pub fn family_key(file: &str) -> String {
     };
     let mut out: Vec<&str> = vec![];
     let mut after_q = false;
-    for t in stem.split(|c: char| c == '-' || c == '_' || c == ' ').filter(|t| !t.is_empty()) {
+    for t in stem.split(['-', '_', ' ']).filter(|t| !t.is_empty()) {
         if PREC.contains(&t) || is_q(t) {
             after_q = is_q(t);
             continue;
@@ -1192,7 +1192,7 @@ pub fn family_key(file: &str) -> String {
 
 /// In a repo that holds several different models (a "collection" like Comfy-Org/Wan_2.2_ComfyUI_Repackaged),
 /// the automatic choice per GPU stays inside the model the user picked (`anchor`).
-pub fn same_family<'a>(variants: &'a [MediaVariant], anchor: &str) -> Vec<MediaVariant> {
+pub fn same_family(variants: &[MediaVariant], anchor: &str) -> Vec<MediaVariant> {
     if anchor.is_empty() {
         return variants.to_vec();
     }
@@ -1551,20 +1551,7 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
     // If it's a pure diffusers multi-folder repo (has model_index.json and no standalone weights),
     // synthesize a Diffusers pipeline variant using total repo weights size.
     if has_model_index && variants.is_empty() {
-        let total_size: u64 = tree
-            .iter()
-            .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("file"))
-            .filter(|f| {
-                let p = f.get("path").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
-                p.ends_with(".safetensors") || p.ends_with(".bin")
-            })
-            .map(|f| {
-                f.pointer("/lfs/size")
-                    .and_then(|s| s.as_u64())
-                    .or_else(|| f.get("size").and_then(|s| s.as_u64()))
-                    .unwrap_or(0)
-            })
-            .sum();
+        let total_size = diffusers_size(tree);
         variants.push(MediaVariant {
             name: format!("{} (Diffusers)", repo.rsplit('/').next().unwrap_or(repo)),
             file: "model_index.json".into(),
@@ -1581,6 +1568,40 @@ pub fn collect_media_variants(tree: &[Value], has_model_index: bool, repo: &str)
 
     variants.sort_by_key(|v| v.size);
     variants
+}
+
+/// What Diffusers really downloads of a repository: the weights inside each component folder ("vae/…"), in one format.
+/// Not the loose files beside them, nor whole copies of the model left in a subfolder.
+fn diffusers_size(tree: &[Value]) -> u64 {
+    let files: Vec<(String, u64)> = tree
+        .iter()
+        .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("file"))
+        .filter_map(|f| {
+            let size = f.pointer("/lfs/size").and_then(|s| s.as_u64()).or_else(|| f.get("size").and_then(|s| s.as_u64()))?;
+            Some((f.get("path")?.as_str()?.to_ascii_lowercase(), size))
+        })
+        .filter(|(p, _)| p.ends_with(".safetensors") || p.ends_with(".bin"))
+        .collect();
+    // "model.fp16.safetensors", "model.fp16-00001-of-00002.safetensors": a second copy, used only on request
+    let is_variant = |p: &str| [".fp16", ".non_ema", ".bf16", ".fp8"].iter().any(|v| p.contains(v));
+    let mut dirs: std::collections::BTreeMap<&str, Vec<&(String, u64)>> = Default::default();
+    for f in &files {
+        if let Some((dir, name)) = f.0.split_once('/') {
+            if !name.contains('/') {
+                dirs.entry(dir).or_default().push(f);
+            }
+        }
+    }
+    let sum: u64 = dirs
+        .values()
+        .map(|l| {
+            let st = l.iter().any(|f| f.0.ends_with(".safetensors"));
+            let of_format: Vec<_> = l.iter().filter(|f| !st || f.0.ends_with(".safetensors")).collect();
+            let plain = of_format.iter().any(|f| !is_variant(&f.0));
+            of_format.iter().filter(|f| !plain || !is_variant(&f.0)).map(|f| f.1).sum::<u64>()
+        })
+        .sum();
+    if sum > 0 { sum } else { files.iter().map(|f| f.1).sum() }
 }
 
 /// Parses a CivitAI URL or shorthand (`civitai:12345`) into `(model_id, optional_version_id)`.
@@ -1980,6 +2001,7 @@ pub fn problem_message(p: &WeightProblem, hint: &str) -> (String, Option<&'stati
             let (label, fam) = lora_target(base, hint);
             let msg = match fam {
                 Some(_) => format!("È un LoRA per {label}: l'ho messo tra i LoRA, lo scegli nello Studio quando usi {label}."),
+                None if label == "un altro modello" => "È un LoRA (un'aggiunta per un altro modello, che la pagina non indica): l'ho messo tra i LoRA, lo scegli nello Studio quando usi il suo modello di base.".into(),
                 None => format!("È un LoRA per {label}: l'ho messo tra i LoRA, lo scegli nello Studio quando usi un modello {label}."),
             };
             (msg, fam, label)
@@ -2041,6 +2063,17 @@ pub fn pair_wan_variants(variants: Vec<MediaVariant>, low_urls: &mut BTreeMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffusers_size_counts_each_part_once() {
+        let f = |p: &str, s: u64| json!({ "type": "file", "path": p, "size": s });
+        let tree = [f("model_index.json", 1), f("whole-model-fp8.safetensors", 70), f("text_encoder/model-00001-of-00002.safetensors", 10),
+            f("text_encoder/model-00002-of-00002.safetensors", 10), f("text_encoder/pytorch_model.bin", 20), f("transformer/diffusion_pytorch_model.safetensors", 30),
+            f("transformer/diffusion_pytorch_model.fp16.safetensors", 15), f("vae/diffusion_pytorch_model.safetensors", 2), f("vae/transformer/diffusion_pytorch_model.safetensors", 30)];
+        assert_eq!(diffusers_size(&tree), 52);
+        assert_eq!(diffusers_size(&[f("model.safetensors", 9)]), 9);
+    }
+
 
     fn tree(files: &[(&str, u64)]) -> Vec<Value> {
         files.iter().map(|(p, sz)| json!({"type": "file", "path": p, "size": sz, "lfs": {"size": sz}})).collect()

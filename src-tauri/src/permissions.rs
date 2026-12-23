@@ -2,6 +2,7 @@
 //! - Chiedi: reading and searching are free; writing files, running commands and acting on pages ask first.
 //! - Auto: works alone inside the working folder; asks for anything risky or outside it.
 //! - Accesso completo: never asks.
+//!
 //! Auto is a rule check on what the agent is about to do, not a sandbox: a script can still do more than its command line shows.
 use serde_json::Value;
 use std::collections::HashMap;
@@ -413,7 +414,7 @@ pub fn never(name: &str, args: &Value, _ws: &Path) -> Option<String> {
         match prog.trim_end_matches(".exe") {
             "rm" | "remove-item" | "ri" | "rd" | "rmdir" | "del" | "erase" if deep && target.is_some() => return Some(format!("cancellerebbe {}", target.unwrap())),
             "chmod" | "chown" if deep && target.is_some() => return Some(format!("cambierebbe i permessi di tutto {}", target.unwrap())),
-            "find" if target.is_some() && args.iter().any(|a| *a == "-delete") => return Some(format!("cancellerebbe i file di {}", target.unwrap())),
+            "find" if target.is_some() && args.contains(&"-delete") => return Some(format!("cancellerebbe i file di {}", target.unwrap())),
             "mv" | "move-item" if args.first().map(|a| vital(a)).unwrap_or(false) => return Some(format!("sposterebbe {}", args[0])),
             "dd" if args.iter().any(|a| a.starts_with("of=/dev/") && !a.starts_with("of=/dev/null")) => return Some("scriverebbe direttamente su un disco".into()),
             p if p == "mkfs" || p.starts_with("mkfs.") || matches!(p, "wipefs" | "format" | "format-volume" | "clear-disk" | "diskpart") => return Some("formatterebbe un disco".into()),

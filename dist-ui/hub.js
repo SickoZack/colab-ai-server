@@ -22,7 +22,7 @@ const Hub = (() => {
   const ago = (iso) => {
     if (!iso) return "";
     const d = (Date.now() - Date.parse(iso)) / 86400000;
-    return d < 1 ? "oggi" : d < 2 ? "ieri" : d < 31 ? `${Math.floor(d)} giorni fa` : d < 365 ? `${Math.floor(d / 30)} mesi fa` : `${Math.floor(d / 365)} anni fa`;
+    return d < 1 ? "oggi" : d < 2 ? "ieri" : d < 31 ? `${Math.floor(d)} giorni fa` : d < 60 ? "1 mese fa" : d < 365 ? `${Math.floor(d / 30)} mesi fa` : d < 730 ? "1 anno fa" : `${Math.floor(d / 365)} anni fa`;
   };
   // small line icons for the model rows (no text symbols: every font draws those differently)
   const mini = (d) => `<svg class="ic mini" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
@@ -204,7 +204,7 @@ const Hub = (() => {
     const info = () => (isMedia ? openMediaSheet(m.repo, m.source || "hf", m.kind) : openSheet(m.repo));
     return modelRow({
       name: m.name, meta, dot: m.problem ? "warn" : "ok", title: m.problem || m.repo,
-      main: m.problem ? null : { label: "Usa", run: () => useModel(m.id) },
+      main: m.loraFamily && m.loraUrl ? { label: "Sposta nei LoRA", run: () => moveToLoras(m) } : m.problem ? null : { label: "Usa", run: () => useModel(m.id) },
       menu: [{ label: "Dettagli", run: info }, { label: "Togli dai miei modelli", danger: true, run: () => removeModel(m) }],
       onOpen: info,
     });
@@ -266,23 +266,6 @@ const Hub = (() => {
     }
     const spec = { ...d, file: d.defaultFile || usable[0].file };
     return invoke("hub_add_media", { spec });
-  }
-
-  function appendHidden(box, builtins, hidden) {
-    const gone = builtins.filter((m) => hidden.has(m.id));
-    if (!gone.length) return;
-    const d = document.createElement("details");
-    d.className = "hub-hidden";
-    d.innerHTML = `<summary>Tolti dalla lista · ${gone.length}</summary>`;
-    for (const m of gone) {
-      const row = document.createElement("div");
-      row.className = "hub-item";
-      row.innerHTML = `<div class="hub-item-main"><div class="hub-item-name"></div><div class="hub-item-meta">Originale dell'app</div></div><div class="hub-item-side"><button class="btn-chip accent">Rimetti</button></div>`;
-      row.querySelector(".hub-item-name").textContent = splitModelLabel(m.label).name;
-      row.querySelector("button").addEventListener("click", () => { setModelHidden(m.id, false); refreshMine(); });
-      d.appendChild(row);
-    }
-    box.appendChild(d);
   }
 
   function useModel(id) {

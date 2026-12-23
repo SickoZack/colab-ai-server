@@ -634,7 +634,7 @@ impl AppController {
             if model.is_llm() {
                 let ctx = self.inner.lock().await.snapshot.active_ctx;
                 let mut hook_logs = Vec::new();
-                desktop_hooks::sync_local_desktop_harness(&u, &model, ctx, &mut |m| hook_logs.push(m));
+                desktop_hooks::sync_local_desktop_harness(&u, model, ctx, &mut |m| hook_logs.push(m));
                 for hl in hook_logs {
                     self.append_log(app, hl).await;
                 }
@@ -1125,7 +1125,7 @@ impl AppController {
                         } else {
                             idle_secs += 1;
                         }
-                        if tick_count % 15 == 0 {
+                        if tick_count.is_multiple_of(15) {
                             let limit_min = read_idle_shutdown_minutes(&ctrl.data_dir);
                             if limit_min > 0 {
                                 let limit_s = limit_min * 60;
@@ -1180,7 +1180,7 @@ impl AppController {
                         }
 
                         // Every 25s: Colab usage + detect remote shutdown + LLM heartbeat
-                        if tick_count % 25 == 0 {
+                        if tick_count.is_multiple_of(25) {
                             let mut slot_gone = false;
                             if let Some(u) = ctrl.refresh_usage_internal(&app).await {
                                 if u.active_assignments == Some(0) {
@@ -1609,7 +1609,7 @@ async fn start_or_switch_server(
         // "Solo GPU" keeps the GPU-only list; GPU + RAM, FreeToken (falls back to llama.cpp + RAM) and Automatico
         // (picks the RAM when the GPU alone is not enough) may use the machine RAM
         if let Some(cm) = hub::custom_spec(&model.id) {
-            if engine != "gpu" && (use_ram || !engine.is_empty() || ms.as_ref().map_or(true, |s| s.get("cpuMoe").is_none())) {
+            if engine != "gpu" && (use_ram || !engine.is_empty() || ms.as_ref().is_none_or(|s| s.get("cpuMoe").is_none())) {
                 model.excluded_gpus = hub::excluded_gpus(&cm.quants, true);
             } else {
                 // all on the GPU: a model with Engram keeps it in RAM, only the rest has to fit
@@ -2425,7 +2425,9 @@ async fn start_or_switch_server(
         .await;
 
         if let Err(err) = result {
-            ctrl.append_log(&app, format!("Errore avvio: {err}")).await;
+            // stopped by the user: not an error
+            let line = if err.contains("annullat") { err } else { format!("Errore avvio: {err}") };
+            ctrl.append_log(&app, line).await;
             {
                 let mut st = ctrl.inner.lock().await;
                 st.snapshot.is_starting = false;
@@ -3240,8 +3242,6 @@ pub fn run() {
             sync::model_settings_put,
             permission_set,
             tool_approval_answer,
-            hub::hub_inspect_image,
-            hub::hub_add_image,
             hub::hub_inspect_media,
             hub::hub_add_media,
             hub::media_model_profile,
@@ -3286,7 +3286,6 @@ pub fn run() {
             open_deepseek_harness,
             force_close_app,
             media::media_api,
-            media::media_remote_file,
             media::media_save_result,
             media::media_local_list,
             media::media_local_read,

@@ -460,6 +460,19 @@ def cpu_moe_steps(model_path: str) -> list[int]:
     return out
 
 
+def failure_reason(tail: str) -> str:
+    """The line of llama-server's log that says why it stopped (not the last one: that is often a warning,
+    a stack address or a generic "exiting due to model loading error")."""
+    skip = ("exiting due to", "warnings.warn", "resource_tracker", "unused tensor", "llama-server(+", ".so(", "[0x")
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and not any(k in ln for k in skip)]
+    for keys in (("out of memory", "failed to allocate", "unable to allocate"), ("unknown model architecture", "unsupported", "not supported", "invalid argument"),
+                 ("error", "failed", "assert", "exception", "fallito")):
+        for ln in lines:
+            if any(k in ln.lower() for k in keys):
+                return re.sub(r"^[\d.]+ [A-Z] ", "", ln)[:240]
+    return lines[-1][:240] if lines else "nessun messaggio da llama-server"
+
+
 def try_launch_llama(
     model_path: str,
     ldd_env: dict[str, str],
@@ -564,7 +577,7 @@ def try_launch_llama(
     for i in range(wait_steps):
         if llama_proc.poll() is not None:
             with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
-                tail = f.read()[-2000:]
+                tail = f.read()[-6000:]
             return False, tail
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2) as resp:
@@ -646,7 +659,7 @@ def try_launch_llama(
         return True, ""
     except Exception as smoke_exc:
         with open("/content/llama.log", encoding="utf-8", errors="replace") as f:
-            tail = f.read()[-2000:]
+            tail = f.read()[-6000:]
         force_kill_pattern("llama-server", wait_s=2.0)
         return False, f"Smoke test inferenza fallito ({smoke_exc})\n{tail}"
 
@@ -1252,8 +1265,7 @@ fi
                 log(f"Avviato con successo a contesto={ctx} token (kv={ck}/{cv}{vis_tag}{spec_tag}{par_tag})!")
                 break
             last_err = err_tail
-            err_lines = [ln.strip() for ln in err_tail.splitlines() if ln.strip()]
-            brief_err = err_lines[-1][:180] if err_lines else "errore sconosciuto"
+            brief_err = failure_reason(err_tail)
             low_err = err_tail.lower()
             is_oom = any(k in low_err for k in ("out of memory", "cuda_error_out_of_memory", "failed to allocate", "not enough", "vram"))
             if not is_oom and any(k in low_err for k in ("invalid argument", "unknown argument", "error while handling argument", "failed to load", "mtmd", "mmproj", "spec-type", "draft")):
@@ -1325,7 +1337,8 @@ fi
                 last_err = err_tail2
 
     if chosen_ctx is None:
-        raise RuntimeError(f"Impossibile avviare llama-server:\n{last_err}")
+        log("Ultime righe di llama-server:\n" + "\n".join(last_err.strip().splitlines()[-8:]))
+        raise RuntimeError(f"Il modello non parte: {failure_reason(last_err)}")
 
     mem_line = run_checked(
         ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]
@@ -1441,14 +1454,15 @@ def custom_pick_quant(quants: list, vram_mb: int, host_ram_gb: float = 0.0, all_
         return u in ("F16", "BF16", "F32") or u.endswith(("-F16", "-BF16", "-F32"))
     has_q = any(not unq(q["name"]) for q in quants)
     # Engram (per-layer token embeddings) stays in the machine RAM: only the rest counts against the GPU (estimate from the app)
-    on_gpu = lambda q: q["size"] - float(engram.get(q["name"], 0.0)) * 1024 ** 3
+    # with "use the RAM too" the budget already counts the RAM, where the Engram takes its room like the experts (hub.rs, pick_quant_ram)
+    on_gpu = lambda q: q["size"] - (0.0 if host_ram_gb else float(engram.get(q["name"], 0.0))) * 1024 ** 3
     ok = [q for q in quants if 0 < q["size"] and on_gpu(q) <= budget and (not has_q or not unq(q["name"]))
           and (not all_experts_in_ram or q["size"] <= ram_offload_budget_gib(host_ram_gb) / 0.9 * 1024 ** 3)]
     def score(q):  # legacy Q4_0/Q4_1/Q5_0/Q5_1 lose to K/IQ quants of similar size (same rule as hub.rs)
         u = q["name"].upper()
         legacy = any(u == l or u.endswith("-" + l) for l in ("Q4_0", "Q4_1", "Q5_0", "Q5_1"))
         return q["size"] * 0.85 if legacy else q["size"]
-    return max(ok, key=score) if ok else None
+    return max(reversed(ok), key=score) if ok else None  # same size: the last one, like hub.rs
 
 
 def read_gguf_meta(path: str) -> dict:
@@ -1499,43 +1513,84 @@ def candidates_orig_below(want, base, ck, cv, b, ub):
     return [(c, ck, cv, b, ub) for c in (int(want * 0.75), int(want * 0.5), int(want * 0.25)) if c >= 4096]
 
 
+# Every how many layers one sees the whole context, for the architectures whose file does not say it
+# (llama.cpp b13045, load_swa_pattern in src/models). Same table as gguf.rs.
+SWA_EVERY = {"afmoe": 4, "cohere2": 4, "cohere2moe": 4, "ergo": 4, "exaone-moe": 4, "exaone4": 4, "gemma-embedding": 6,
+             "gemma-embedding2": 6, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "gpt-oss": 2, "laguna": 4, "limite": 4, "llama4": 4,
+             "mellum": 4, "muse-glimmer": 4, "olmo2": 4, "plamo3": 8, "quark": 4, "ricursive": 5, "smallthinker": 4}
+SWA_DENSE_FIRST = ("cohere2moe", "laguna", "smallthinker")  # the full layer opens each group instead of closing it
+
+
+def kv_shape(meta: dict) -> dict:
+    """What the conversation cache needs: elements per token of context, and per cell of the window for the layers
+    that only see a window. Layer by layer, as llama.cpp allocates it (same rule as kv_shape in gguf.rs): layers
+    without attention or that reuse another layer's cache need nothing, looped layers one cache per pass."""
+    arch = meta.get("general.architecture", "")
+    raw = lambda k: meta.get(f"{arch}.{k}")
+
+    def top(k, d=None):
+        v = raw(k)
+        if isinstance(v, list):
+            v = max(v) if v else None
+        return d if v is None else v
+
+    n = int(top("block_count", 32))
+    heads = max(1, top("attention.head_count", 32))
+    k_len = top("attention.key_length") or top("embedding_length", 4096) / heads
+    v_len = top("attention.value_length") or k_len
+    swa_len = top("attention.key_length_swa", k_len) + top("attention.value_length_swa", v_len)
+    rec, every = raw("attention.recurrent_layers"), int(top("full_attention_interval", 0))
+
+    def attention(i):  # hybrid models: only some layers have attention
+        if isinstance(rec, list):
+            return i < len(rec) and not rec[i]
+        if every > 1:
+            return (i + 1) % every == 0 or (i + 1 == n and n % every != 0)
+        return True
+
+    hkv, one = raw("attention.head_count_kv"), top("attention.head_count_kv", heads)
+
+    def heads_of(i):
+        if isinstance(hkv, list):
+            return hkv[i] if i < len(hkv) else 0
+        return one if attention(i) else 0
+
+    own = 20 if arch == "gemma3n" else n - int(top("attention.shared_kv_layers", 0))  # the others read their cache
+    window = int(top("attention.sliding_window", {"gemma2": 4096, "llama4": 8192}.get(arch, 0)))
+    pattern, period = raw("attention.sliding_window_pattern"), int(top("attention.sliding_window_pattern", SWA_EVERY.get(arch, 1)))
+
+    def local(i):
+        if not window or arch == "phi3":
+            return False
+        if isinstance(pattern, list):
+            return i < len(pattern) and bool(pattern[i])
+        return period > 1 and i % period != (0 if arch in SWA_DENSE_FIRST else period - 1)
+
+    loop, passes = range(int(top("loop.start", 0)), int(top("loop.end", 0))), max(1, int(top("loop.count", 1)))
+    elems = swa = 0
+    for i in range(min(n, own)):
+        h = heads_of(i) * (passes if i in loop else 1)
+        if local(i):
+            swa += h * swa_len
+        else:
+            elems += h * (k_len + v_len)
+    return {"elems": elems, "swa": swa, "window": window, "attn_layers": sum(1 for i in range(n) if attention(i))}
+
+
 def custom_ctx_candidates(meta: dict, weights_gib: float, extra_gib: float, vram_mb: int) -> tuple[list, str]:
     """Largest context the KV cache can hold next to the weights, then smaller steps for the fallback loop."""
     arch = meta.get("general.architecture", "")
     g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
     n_layer = int(g("block_count", 32) or 32)
-    n_head = g("attention.head_count", 32)
-    n_head = (max(n_head) if isinstance(n_head, list) else n_head) or 32
-    hkv = g("attention.head_count_kv", n_head)
-    emb = int(g("embedding_length", 4096) or 4096)
-    k_len = int(g("attention.key_length", 0) or emb // int(n_head))
-    v_len = int(g("attention.value_length", 0) or k_len)
-    rec = g("attention.recurrent_layers")
-    interval = int(g("full_attention_interval", 0) or 0)
-    if isinstance(rec, list):
-        attn_layers = sum(1 for x in rec if not x)  # hybrid models: only full-attention layers keep a KV cache
-    elif interval > 1:
-        attn_layers = -(-n_layer // interval)
-    else:
-        attn_layers = n_layer
-    if isinstance(hkv, list):
-        kv_heads_total = sum(int(x) for x in hkv)  # hybrid models: SSM layers have 0 KV heads
-    else:
-        kv_heads_total = int(hkv or n_head) * attn_layers
-    kv_elems = max(1, kv_heads_total * (k_len + v_len))
+    kv = kv_shape(meta)
+    kv_elems = max(1, int(kv["elems"]))
     idx_len = int(g("attention.indexer.key_length", 0) or 0)
     if idx_len:
-        kv_elems += attn_layers * idx_len * 2  # sparse-attention indexer keys (f16), counted in q8 units
+        kv_elems += int(kv["attn_layers"]) * idx_len * 2  # sparse-attention indexer keys (f16), counted in q8 units
     train_ctx = int(g("context_length", 32768) or 32768)
-    # Sliding-window attention: llama.cpp keeps only the window for local layers (swa-full off), so only the
-    # global layers grow with the context. Share of local layers per architecture (as llama.cpp sets it).
-    swa_share = {"gemma3": 5 / 6, "gemma3n": 4 / 5, "gemma2": 1 / 2, "cohere2": 3 / 4, "gpt-oss": 1 / 2,
-                 "llama4": 3 / 4, "exaone4": 3 / 4, "smallthinker": 3 / 4, "gemma-embedding": 5 / 6}.get(arch, 0.0)
-    window = int(g("attention.sliding_window", 0) or 0)
-    fixed_gib = 0.0
-    if swa_share and window:
-        fixed_gib = kv_elems * swa_share * (window + 1024) * 1.0625 / 1024 ** 3  # window + one ubatch
-        kv_elems = max(1, int(kv_elems * (1 - swa_share)))
+    # window layers: llama.cpp keeps the window of each conversation, plus one batch
+    cells = -(-(kv["window"] * parallel_slots_for(vram_mb) + 512) // 256) * 256
+    fixed_gib = kv["swa"] * cells * 1.0625 / 1024 ** 3
     vram_gib = vram_mb / 1024.0
     free_gib = vram_gib - weights_gib - extra_gib - (1.0 + 0.06 * weights_gib) - fixed_gib  # compute buffers + CUDA context
     max_ctx = int(free_gib * 1024 ** 3 / (kv_elems * 1.0625)) if free_gib > 0 else 0  # q8_0 K and V

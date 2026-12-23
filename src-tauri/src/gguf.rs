@@ -87,7 +87,7 @@ fn parse(b: &[u8]) -> R<Header> {
         tensors.push((name, off));
     }
     let align = meta.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32).max(1);
-    let data_start = (r.p as u64 + align - 1) / align * align;
+    let data_start = (r.p as u64).div_ceil(align) * align;
     Ok(Header { meta, tensors, data_start })
 }
 
@@ -205,6 +205,95 @@ fn num(h: &Header, arch: &str, k: &str) -> Option<f64> {
     }
 }
 
+/// What the conversation cache of a model needs: elements per token of context (K and V of the layers that see all
+/// of it) and of the layers that only see a window (`swa`, elements per cell of that window).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct KvShape {
+    k: f64,
+    v: f64,
+    swa: f64,
+    window: f64,
+    attn_layers: f64,
+}
+
+/// Every how many layers one sees the whole context, for the architectures whose file does not say it
+/// (llama.cpp b13045, load_swa_pattern in src/models). Same table as remote_start.py.
+const SWA_EVERY: &[(&str, usize)] = &[
+    ("afmoe", 4), ("cohere2", 4), ("cohere2moe", 4), ("ergo", 4), ("exaone-moe", 4), ("exaone4", 4), ("gemma-embedding", 6),
+    ("gemma-embedding2", 6), ("gemma2", 2), ("gemma3", 6), ("gemma3n", 5), ("gpt-oss", 2), ("laguna", 4), ("limite", 4), ("llama4", 4),
+    ("mellum", 4), ("muse-glimmer", 4), ("olmo2", 4), ("plamo3", 8), ("quark", 4), ("ricursive", 5), ("smallthinker", 4),
+];
+
+/// Architectures where the full layer opens each group instead of closing it.
+const SWA_DENSE_FIRST: &[&str] = &["cohere2moe", "laguna", "smallthinker"];
+
+/// Layer by layer, as llama.cpp allocates it: layers without attention or that reuse another layer's cache need
+/// nothing, sliding-window layers only the window, looped layers one cache per pass. Same rule as `kv_shape` in
+/// remote_start.py (tests/test_auto_config.py checks both on the same models).
+fn kv_shape(meta: &HashMap<String, Value>, arch: &str) -> KvShape {
+    let raw = |k: &str| meta.get(&format!("{arch}.{k}"));
+    let max = |k: &str| match raw(k)? {
+        Value::Number(n) => n.as_f64(),
+        Value::Array(a) => a.iter().filter_map(|x| x.as_f64()).reduce(f64::max),
+        _ => None,
+    };
+    let list = |k: &str| raw(k).and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect::<Vec<_>>());
+    let n = max("block_count").unwrap_or(32.0) as usize;
+    let heads = max("attention.head_count").unwrap_or(32.0).max(1.0);
+    let k_len = max("attention.key_length").filter(|x| *x > 0.0).unwrap_or(max("embedding_length").unwrap_or(4096.0) / heads);
+    let v_len = max("attention.value_length").filter(|x| *x > 0.0).unwrap_or(k_len);
+    let swa_len = max("attention.key_length_swa").unwrap_or(k_len) + max("attention.value_length_swa").unwrap_or(v_len);
+    // hybrid models: only some layers have attention
+    let recurrent = list("attention.recurrent_layers");
+    let every = max("full_attention_interval").filter(|x| *x > 1.0).map(|x| x as usize);
+    let attention = |i: usize| match (&recurrent, every) {
+        (Some(r), _) => r.get(i).is_some_and(|x| *x == 0.0),
+        (None, Some(e)) => (i + 1).is_multiple_of(e) || (i + 1 == n && !n.is_multiple_of(e)),
+        _ => true,
+    };
+    let kv_heads = list("attention.head_count_kv");
+    let one = max("attention.head_count_kv").unwrap_or(heads);
+    let heads_of = |i: usize| match &kv_heads {
+        Some(l) => l.get(i).copied().unwrap_or(0.0),
+        None => if attention(i) { one } else { 0.0 },
+    };
+    let own = match arch {
+        "gemma3n" => 20, // the other layers read the cache of these
+        _ => n.saturating_sub(max("attention.shared_kv_layers").unwrap_or(0.0) as usize),
+    };
+    let window = max("attention.sliding_window").unwrap_or(match arch { "gemma2" => 4096.0, "llama4" => 8192.0, _ => 0.0 });
+    let pattern = list("attention.sliding_window_pattern");
+    let period = max("attention.sliding_window_pattern").map(|x| x as usize).or_else(|| SWA_EVERY.iter().find(|a| a.0 == arch).map(|a| a.1)).unwrap_or(1);
+    let local = |i: usize| window > 0.0 && arch != "phi3" && match &pattern {
+        Some(p) => p.get(i).is_some_and(|x| *x != 0.0),
+        None => period > 1 && i % period != if SWA_DENSE_FIRST.contains(&arch) { 0 } else { period - 1 },
+    };
+    // a looped part of the network is run more times, each with its own cache
+    let (from, to, passes) = (max("loop.start").unwrap_or(0.0) as usize, max("loop.end").unwrap_or(0.0) as usize, max("loop.count").unwrap_or(1.0).max(1.0));
+    let mut out = KvShape { window, attn_layers: (0..n).filter(|i| attention(*i)).count() as f64, ..Default::default() };
+    for i in 0..n.min(own) {
+        let h = heads_of(i) * if (from..to).contains(&i) { passes } else { 1.0 };
+        if local(i) {
+            out.swa += h * swa_len;
+        } else {
+            out.k += h * k_len;
+            out.v += h * v_len;
+        }
+    }
+    out
+}
+
+/// Conversations at the same time on a GPU: same tiers as `parallel_slots_for` in remote_start.py.
+fn slots_for(vram_mb: u64) -> f64 {
+    if vram_mb < 20_000 { 2.0 } else if vram_mb < 30_000 { 3.0 } else { 4.0 }
+}
+
+/// Elements the window layers keep: llama.cpp gives each conversation its window, plus one batch.
+fn window_elems(v: &Value, vram_mb: u64) -> f64 {
+    let w = v["window"].as_f64().unwrap_or(0.0);
+    v["swaElems"].as_f64().unwrap_or(0.0) * ((w * slots_for(vram_mb) + 512.0) / 256.0).ceil() * 256.0
+}
+
 /// Architecture facts + per-tensor sizes of one model version (all its files).
 async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, String> {
     let key = format!("{repo}|{}", files.join(","));
@@ -217,7 +306,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
         return Ok(v.clone());
     }
-    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("expertCount").is_some() && v.get("tensorCount").is_some()) {
+    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("swaElems").is_some()) {
         CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
         return Ok(v.clone());
     }
@@ -253,49 +342,17 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     let (h, arch) = first.ok_or("Nessun file.")?;
     let g = |k: &str| num(&h, &arch, k);
     let n_layer = g("block_count").unwrap_or(32.0);
-    let n_head = g("attention.head_count").unwrap_or(32.0).max(1.0);
-    let emb = g("embedding_length").unwrap_or(4096.0);
-    let k_len = g("attention.key_length").unwrap_or(emb / n_head);
-    let v_len = g("attention.value_length").unwrap_or(k_len);
-    let kv_per_layer = match h.meta.get(&format!("{arch}.attention.head_count_kv")) {
-        Some(Value::Array(a)) => None.or(Some(a.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())),
-        _ => None,
-    };
-    let kv_heads = g("attention.head_count_kv").unwrap_or(n_head);
-    // Hybrid models (Qwen3-Next / Qwen4 style: linear-attention or SSM layers + a full-attention layer every few):
-    // only the full-attention layers keep a KV cache that grows with the context.
-    let attn_layers = if let Some(Value::Array(r)) = h.meta.get(&format!("{arch}.attention.recurrent_layers")) {
-        r.iter().filter(|x| x.as_f64().unwrap_or(0.0) == 0.0).count() as f64
-    } else if let Some(iv) = g("full_attention_interval").filter(|v| *v > 1.0) {
-        (n_layer / iv).ceil()
-    } else {
-        n_layer
-    };
-    let kv_heads_total = match &kv_per_layer {
-        Some(v) => v.iter().sum::<f64>(),
-        None => kv_heads * attn_layers,
-    };
+    let kv = kv_shape(&h.meta, &arch);
     // sparse-attention indexer keys (one f16 key per attention layer and token)
-    let idx_bytes = g("attention.indexer.key_length").map(|k| k * attn_layers * 2.0).unwrap_or(0.0);
-    let swa_share = match arch.as_str() {
-        "gemma3" => 5.0 / 6.0, "gemma3n" => 0.8, "gemma2" => 0.5, "cohere2" => 0.75, "gpt-oss" => 0.5,
-        "llama4" => 0.75, "exaone4" => 0.75, "smallthinker" => 0.75, "gemma-embedding" => 5.0 / 6.0, _ => 0.0,
-    };
-    let window = g("attention.sliding_window").unwrap_or(0.0);
-    let (mut k_el, mut v_el, mut fixed_el) = (kv_heads_total * k_len, kv_heads_total * v_len, 0.0);
-    if swa_share > 0.0 && window > 0.0 {
-        fixed_el = (k_el + v_el) * swa_share * (window + 1024.0); // elements kept for the local layers
-        k_el *= 1.0 - swa_share;
-        v_el *= 1.0 - swa_share;
-    }
+    let idx_bytes = g("attention.indexer.key_length").map(|k| k * kv.attn_layers * 2.0).unwrap_or(0.0);
     let expert_count = g("expert_count").unwrap_or(0.0);
     let expert_used = g("expert_used_count").unwrap_or(0.0);
     let gib = 1024f64.powi(3);
     let out = json!({
-        "arch": arch, "layers": n_layer, "kElems": k_el, "vElems": v_el, "fixedElems": fixed_el,
+        "arch": arch, "layers": n_layer, "kElems": kv.k, "vElems": kv.v, "swaElems": kv.swa, "window": kv.window,
         "trainCtx": g("context_length").unwrap_or(32768.0),
         "weightsGiB": weights as f64 / gib, "cpuGiB": offload as f64 / gib, "tokEmbdGiB": tok_embd as f64 / gib,
-        "expertsGiB": experts as f64 / gib, "moeLayers": moe_layers.len(), "attnLayers": attn_layers, "idxBytes": idx_bytes,
+        "expertsGiB": experts as f64 / gib, "moeLayers": moe_layers.len(), "attnLayers": kv.attn_layers, "idxBytes": idx_bytes,
         "expertCount": expert_count, "expertUsed": expert_used, "tensorCount": tensor_count,
     });
     disk_cache_put(&format!("a:{key}"), &out);
@@ -537,6 +594,7 @@ pub async fn model_arch(
     };
     let (eng, q_engram) = eng;
     v["engine"] = json!(eng);
+    v["fixedElems"] = json!(window_elems(&v, vram_mb));
     let gib = 1024f64.powi(3);
     let cpu = v["cpuGiB"].as_f64().unwrap_or(0.0);
     let engram_model = has_engram_offload(&model_id) || (!builtin && cpu > 0.05);
@@ -663,6 +721,21 @@ pub fn estimate_speed_and_fit(arch: &Value, vram_mb: u64) -> FitEstimate {
 mod tests {
     use super::*;
 
+    /// The same models as tests/test_auto_config.py: the app and the VM must compute the same cache.
+    #[test]
+    fn cache_of_every_kind_of_model() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../../tests/kv_cases.json")).unwrap();
+        assert!(cases.len() >= 8);
+        for c in cases {
+            let arch = c["arch"].as_str().unwrap();
+            let meta = c["meta"].as_object().unwrap().iter().map(|(k, v)| (format!("{arch}.{k}"), v.clone())).collect();
+            let s = kv_shape(&meta, arch);
+            let e = c["expect"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(vec![s.k + s.v, s.swa, s.window, s.attn_layers], e, "{}", c["name"]);
+        }
+        assert_eq!(window_elems(&json!({ "window": 1024.0, "swaElems": 10.0 }), 15_360), 10.0 * 2560.0);
+    }
+
     #[test]
     fn speed_and_fit_estimates_moe_and_offload() {
         // MoE model (Qwen4-35B-A3B-like): 18 GiB total, 14 GiB experts (8 of 128 active)
@@ -710,6 +783,63 @@ mod tests {
         }
     }
 
+    /// Automatic configuration on many real models, only their headers are read:
+    /// `AUTO_LIST=repos.txt AUTO_SHARD=0/4 AUTO_OUT=out.jsonl cargo test --lib live_auto_many -- --ignored --nocapture`
+    /// Each line of the output has the facts, the metadata the VM reads and the choice for every GPU
+    /// (tests/auto_config.py compares it with remote_start.py).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_auto_many() {
+        let list = std::fs::read_to_string(std::env::var("AUTO_LIST").expect("AUTO_LIST")).unwrap();
+        let shard = std::env::var("AUTO_SHARD").unwrap_or("0/1".into());
+        let (i, n) = shard.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+        let mut out = std::fs::File::create(std::env::var("AUTO_OUT").expect("AUTO_OUT")).unwrap();
+        for repo in list.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate().filter(|(k, _)| k % n == i).map(|(_, r)| r) {
+            let line = match tokio::time::timeout(std::time::Duration::from_secs(60), auto_facts(repo)).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => json!({ "repo": repo, "error": e }),
+                Err(_) => json!({ "repo": repo, "error": "tempo scaduto" }),
+            };
+            std::io::Write::write_all(&mut out, format!("{line}\n").as_bytes()).unwrap();
+        }
+    }
+
+    async fn auto_facts(repo: &str) -> Result<Value, String> {
+        let (_, quants, mmproj) = hub::inspect(repo, "").await?;
+        let quants = real_versions(quants);
+        let reference = hub::pick_quant(&quants, 15.0).or_else(|| quants.iter().filter(|x| x.size > 0).min_by_key(|x| x.size)).ok_or("nessuna versione")?.clone();
+        let check = hub::llm_file_check(repo, &quants, "").await;
+        if std::env::var("AUTO_LIGHT").is_ok() {
+            return Ok(json!({ "repo": repo, "check": format!("{check:?}") })); // what "Aggiungi" would say, 64 KB per model
+        }
+        let v = analyse(repo, &reference.files, "").await?;
+        let (h, _, arch) = fetch_header(repo, &reference.files[0], "").await?;
+        let meta: HashMap<&String, &Value> = h.meta.iter().filter(|(k, _)| k.starts_with(&format!("{arch}."))).collect();
+        let moe = v["expertCount"].as_f64().unwrap_or(0.0) > 0.0 && v["moeLayers"].as_u64().unwrap_or(0) > 0;
+        let cpu = v["cpuGiB"].as_f64().unwrap_or(0.0);
+        let engram = if cpu > 0.05 { engram_estimates(&quants, &reference, cpu) } else { HashMap::new() };
+        let less = engram_less(&quants, &engram);
+        let gpus: Vec<Value> = hub::GPUS
+            .iter()
+            .map(|(g, vram)| {
+                let ram = hub::host_ram_gib(g);
+                let eng = hub::auto_engine(&quants, &less, *vram, ram, moe, &arch);
+                let q = match eng {
+                    "freetoken" => hub::pick_quant_freetoken(&quants, *vram, ram),
+                    "ram" => hub::pick_quant_ram(&quants, *vram, ram),
+                    _ => hub::pick_quant(&less, *vram),
+                };
+                json!({ "gpu": g, "vram": vram, "ram": ram, "engine": eng, "version": q.map(|q| q.name.clone()), "sizeGiB": q.map(|q| q.size as f64 / 1024f64.powi(3)) })
+            })
+            .collect();
+        Ok(json!({
+            "repo": repo, "arch": arch, "facts": v, "meta": meta, "moe": moe, "mmproj": mmproj, "incomplete": incomplete_reason(&v),
+            "check": match check { Ok(None) => Value::Null, Ok(Some(m)) => json!(m), Err(e) => json!(format!("errore: {e}")) },
+            "versions": quants.iter().map(|q| json!({ "name": q.name, "size": q.size, "files": q.files.len() })).collect::<Vec<_>>(),
+            "engram": engram, "gpus": gpus,
+        }))
+    }
+
     #[tokio::test]
     #[ignore = "network"]
     async fn auto_for_hub_models() {
@@ -721,12 +851,12 @@ mod tests {
             let reference = hub::pick_quant(&quants, 15.0).or_else(|| quants.iter().min_by_key(|x| x.size)).unwrap().clone();
             let t0 = std::time::Instant::now();
             let a = match analyse(repo, &reference.files, tok).await { Ok(a) => a, Err(e) => { println!("{repo}: {e}"); continue } };
-            println!("{repo}: arch={} attn={} k={} v={} fixed={} train={} ({:?})", a["arch"], a["attnLayers"], a["kElems"], a["vElems"], a["fixedElems"], a["trainCtx"], t0.elapsed());
+            println!("{repo}: arch={} attn={} k={} v={} swa={} train={} ({:?})", a["arch"], a["attnLayers"], a["kElems"], a["vElems"], a["swaElems"], a["trainCtx"], t0.elapsed());
             for (g, vram) in [("T4", 15.0f64), ("L4", 22.49), ("A100", 40.0)] {
                 let Some(q) = hub::pick_quant(&quants, vram) else { println!("   {g}: nessuna versione entra"); continue };
                 let w = q.size as f64 / gib;
                 let per = (a["kElems"].as_f64().unwrap() + a["vElems"].as_f64().unwrap()) * 1.0625 / gib;
-                let sys = 1.0 + 0.06 * w + a["fixedElems"].as_f64().unwrap() * 1.0625 / gib;
+                let sys = 1.0 + 0.06 * w + window_elems(&a, (vram * 1024.0) as u64) * 1.0625 / gib;
                 let fit = ((vram - w - sys) / per) as i64;
                 let cap = (a["trainCtx"].as_f64().unwrap() as i64).min(if vram >= 70.0 { 524288 } else { 262144 });
                 println!("   {g}: {} {:.1} GB -> contesto auto {}", q.name, w, fit.min(cap));

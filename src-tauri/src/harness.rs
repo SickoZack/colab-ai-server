@@ -354,7 +354,7 @@ pub fn extract_zip_bytes(archive_name: &str, data: &[u8]) -> Result<String, Stri
         }
 
         let mut buf = Vec::new();
-        let limit = (sz.min(256 * 1024)) as u64;
+        let limit = sz.min(256 * 1024);
         if file.by_ref().take(limit).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
             // Also extract nested .docx / .odt inside a .zip!
             if lower.ends_with(".docx") || lower.ends_with(".odt") || lower.ends_with(".xlsx") || lower.ends_with(".pptx") {
@@ -882,8 +882,8 @@ pub fn tool_read_file_range(
         let s = start_line.unwrap_or(1).max(1).min(total);
         let e = end_line.unwrap_or((s + 249).min(total)).max(s).min(total);
         let mut out = format!("=== {} (righe {s}-{e} di {total}) ===\n", p.display());
-        for idx in (s - 1)..e {
-            out.push_str(&format!("{:>5} | {}\n", idx + 1, lines[idx]));
+        for (idx, line) in lines.iter().enumerate().take(e).skip(s - 1) {
+            out.push_str(&format!("{:>5} | {line}\n", idx + 1));
         }
         return Ok(clip_lines(out, s, total));
     }
@@ -1297,9 +1297,8 @@ pub fn tool_edit_file_multi(workspace: &Path, raw_path: &str, edits: &[(String, 
             let before = std::fs::read(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
             let mut n = 0;
             for (f, r) in edits {
-                n += edit_docx_text(&p, f, r).map_err(|e| {
+                n += edit_docx_text(&p, f, r).inspect_err(|_| {
                     let _ = std::fs::write(&p, &before); // all or none
-                    e
                 })?;
             }
             Ok(n)

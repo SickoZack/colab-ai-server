@@ -216,8 +216,94 @@ mod desktop {
     /// panel area reported by the UI, logical px inside the main window
     pub static RECT: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
 
+    /// The user hid the panel: the page stays alive and the agent keeps using it; new pages don't bring it back.
+    static HIDDEN: AtomicBool = AtomicBool::new(false);
+    /// The panel is not on screen now (hidden, or covered by a menu of the app).
+    static AWAY: AtomicBool = AtomicBool::new(false);
+    /// Until when the agent is taken to be at work on the page.
+    static BUSY_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    const BUSY_FOR: Duration = Duration::from_secs(90);
+
     fn is_window(app: &AppHandle) -> bool {
         app.get_webview_window(LABEL).is_some()
+    }
+
+    fn agent_busy() -> bool {
+        BUSY_UNTIL.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// Where the page goes when it is not on screen but must keep working: past the top left corner, at its usual
+    /// size. A hidden view gets no clicks, and one that is all outside the window stops drawing (no scrolling, no
+    /// animations): one transparent pixel stays inside.
+    fn parked(app: &AppHandle) -> (f64, f64, f64, f64) {
+        let (_, _, w, h) = RECT.lock().unwrap().unwrap_or_else(|| default_rect(app));
+        (1.0 - w, 1.0 - h, w, h)
+    }
+
+    /// The pixel left inside the window must not be seen (WebView2 has no such setting: there it is one plain pixel).
+    fn see_through(wv: &tauri::Webview, on: bool) {
+        #[cfg(target_os = "linux")]
+        let _ = wv.with_webview(move |pv| {
+            use gtk::prelude::WidgetExt;
+            pv.inner().set_opacity(if on { 0.01 } else { 1.0 });
+        });
+        #[cfg(not(target_os = "linux"))]
+        let _ = (wv, on);
+    }
+
+    /// Takes the page off the screen: parked while the agent uses it, really hidden (no CPU) otherwise.
+    fn put_away(app: &AppHandle) {
+        AWAY.store(true, Ordering::SeqCst);
+        let Some(wv) = app.get_webview(LABEL).filter(|_| !is_window(app)) else { return };
+        if agent_busy() {
+            let (x, y, w, h) = parked(app);
+            see_through(&wv, true);
+            let _ = wv.set_position(LogicalPosition::new(x, y));
+            let _ = wv.set_size(LogicalSize::new(w, h));
+            let _ = wv.show();
+        } else {
+            let _ = wv.hide();
+        }
+    }
+
+    /// Before every action of the agent: a page that is off the screen must be able to work.
+    pub async fn wake(app: &AppHandle) {
+        let was = agent_busy();
+        *BUSY_UNTIL.lock().unwrap() = Some(std::time::Instant::now() + BUSY_FOR);
+        if was {
+            return;
+        }
+        if AWAY.load(Ordering::SeqCst) && app.get_webview(LABEL).is_some() {
+            put_away(app);
+            tokio::time::sleep(Duration::from_millis(250)).await; // the page lays itself out again
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while agent_busy() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if AWAY.load(Ordering::SeqCst) {
+                put_away(&app);
+            }
+        });
+    }
+
+    /// "Nascondi": the panel goes away, the page and the agent's work stay.
+    pub fn hide(app: &AppHandle) {
+        HIDDEN.store(true, Ordering::SeqCst);
+        put_away(app);
+        let _ = app.emit("agent-browser-dock", json!({ "open": false, "hidden": true }));
+    }
+
+    /// The user wants to see the browser again; false when there is no page to show.
+    pub fn unhide(app: &AppHandle) -> bool {
+        HIDDEN.store(false, Ordering::SeqCst);
+        let there = app.get_webview(LABEL).is_some();
+        if there && !is_window(app) {
+            let url = current_url(app).map(|u| u.to_string());
+            let _ = app.emit("agent-browser-dock", json!({ "open": true, "url": url }));
+        }
+        there
     }
 
     fn default_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
@@ -324,15 +410,17 @@ mod desktop {
     }
 
     async fn build_docked(app: &AppHandle, url: tauri::Url) -> Result<(), String> {
-        let _ = app.emit("agent-browser-dock", json!({ "open": true, "url": url.as_str() }));
+        let hidden = HIDDEN.load(Ordering::SeqCst);
+        AWAY.store(hidden, Ordering::SeqCst);
+        let _ = app.emit("agent-browser-dock", json!({ "open": !hidden, "hidden": hidden, "url": url.as_str() }));
         // the UI answers with the panel area; fall back to the right side of the window
         for _ in 0..15 {
-            if RECT.lock().unwrap().is_some() {
+            if hidden || RECT.lock().unwrap().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let (x, y, w, h) = RECT.lock().unwrap().unwrap_or_else(|| default_rect(app));
+        let (x, y, w, h) = if hidden { parked(app) } else { RECT.lock().unwrap().unwrap_or_else(|| default_rect(app)) };
         let win = app.get_window("main").ok_or("Finestra principale non trovata")?;
         tokio::task::spawn_blocking(move || {
             win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
@@ -350,7 +438,8 @@ mod desktop {
             if let Some(w) = app.get_webview_window(LABEL) {
                 let _ = w.show();
             } else {
-                let _ = app.emit("agent-browser-dock", json!({ "open": true, "url": parsed.as_str() }));
+                let hidden = HIDDEN.load(Ordering::SeqCst);
+                let _ = app.emit("agent-browser-dock", json!({ "open": !hidden, "hidden": hidden, "url": parsed.as_str() }));
             }
             return Ok(());
         }
@@ -374,6 +463,9 @@ mod desktop {
                     }
                 });
             }
+        }
+        if r.is_ok() && AWAY.load(Ordering::SeqCst) {
+            put_away(app); // born hidden
         }
         r
     }
@@ -680,14 +772,15 @@ mod desktop {
         if is_window(app) {
             return;
         }
-        if let Some(wv) = app.get_webview(LABEL) {
-            if visible && w > 20.0 && h > 20.0 {
-                let _ = wv.set_position(LogicalPosition::new(x, y));
-                let _ = wv.set_size(LogicalSize::new(w, h));
-                let _ = wv.show();
-            } else {
-                let _ = wv.hide();
+        if !visible || w <= 20.0 || h <= 20.0 || HIDDEN.load(Ordering::SeqCst) {
+            put_away(app);
+        } else if let Some(wv) = app.get_webview(LABEL) {
+            if AWAY.swap(false, Ordering::SeqCst) {
+                see_through(&wv, false);
             }
+            let _ = wv.set_position(LogicalPosition::new(x, y));
+            let _ = wv.set_size(LogicalSize::new(w, h));
+            let _ = wv.show();
         }
     }
 
@@ -697,6 +790,8 @@ mod desktop {
 
     pub async fn detach(app: &AppHandle) -> Result<(), String> {
         DOCKED.store(false, Ordering::SeqCst);
+        HIDDEN.store(false, Ordering::SeqCst);
+        AWAY.store(false, Ordering::SeqCst);
         let url = current_url(app);
         if !is_window(app) {
             if let Some(wv) = app.get_webview(LABEL) {
@@ -715,6 +810,7 @@ mod desktop {
 
     pub async fn attach(app: &AppHandle) -> Result<(), String> {
         DOCKED.store(true, Ordering::SeqCst);
+        HIDDEN.store(false, Ordering::SeqCst);
         let url = current_url(app);
         if let Some(w) = app.get_webview_window(LABEL) {
             let _ = w.close();
@@ -725,6 +821,7 @@ mod desktop {
     }
 
     pub fn close(app: &AppHandle) {
+        HIDDEN.store(false, Ordering::SeqCst);
         if let Some(w) = app.get_webview_window(LABEL) {
             let _ = w.close();
         } else if let Some(wv) = app.get_webview(LABEL) {
@@ -1113,6 +1210,11 @@ async fn snapshot(app: &AppHandle) -> Result<String, String> {
 /// Opens the in-app browser for the user (button in the chat), no agent involved.
 #[tauri::command]
 pub async fn open_agent_browser(url: Option<String>, app: AppHandle) -> Result<(), String> {
+    // the user wants to see it: a page that was only hidden comes back as it is
+    #[cfg(any(target_os = "linux", windows))]
+    if desktop::unhide(&app) && url.as_deref().unwrap_or("").trim().is_empty() {
+        return Ok(());
+    }
     let u = url.filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://duckduckgo.com/".into());
     b_open(&app, &normalize_url(&u)).await
 }
@@ -1302,6 +1404,10 @@ impl ToolHost for AppToolHost {
             if let Some(r) = crate::mcp::call(&plugins, &name, args.clone()).await {
                 return r;
             }
+            #[cfg(any(target_os = "linux", windows))]
+            if name.starts_with("browser_") || name == "preview_app" {
+                desktop::wake(&app).await;
+            }
             match name.as_str() {
                 "skill_read" => crate::skills::tool_read(args["name"].as_str().unwrap_or(""), args["file"].as_str().unwrap_or("")),
                 "skill_save" => {
@@ -1375,10 +1481,15 @@ impl ToolHost for AppToolHost {
                     let vp: Vec<f64> = serde_json::from_str(&b_eval(&app, "JSON.stringify([innerWidth,innerHeight])").await?).unwrap_or_else(|_| vec![800.0, 600.0]);
                     let (cx, cy) = if args.get("x").is_some() { target_point(&app, &args, "element", "x", "y").await? } else { (vp[0] / 2.0, vp[1] / 2.0) };
                     let dy = vp[1] * amount * if up { -1.0 } else { 1.0 };
-                    if b_input(&app, "scroll", json!({ "x": cx, "y": cy, "dy": dy })).await.is_err() {
-                        b_eval(&app, &format!("(function(){{window.scrollBy(0,{dy});return 'ok'}})()")).await?;
-                    }
+                    // the part of the page under the pointer that scrolls: if the wheel did not move it, move it directly
+                    let find = format!("(function(x,y){{let e=document.elementFromPoint(x,y);const r=document.scrollingElement;while(e&&e!==document.body&&e!==r&&!(e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)))e=e.parentElement;window.__abScroll=(!e||e===document.body)?r:e;return String(window.__abScroll?.scrollTop??0)}})({cx},{cy})");
+                    let at = b_eval(&app, &find).await.unwrap_or_default();
+                    let _ = b_input(&app, "scroll", json!({ "x": cx, "y": cy, "dy": dy })).await;
                     tokio::time::sleep(Duration::from_millis(400)).await;
+                    if b_eval(&app, "String(window.__abScroll?.scrollTop??0)").await.unwrap_or_default() == at {
+                        b_eval(&app, &format!("(function(){{(window.__abScroll||window).scrollBy({{top:{dy},behavior:'instant'}});return 'ok'}})()")).await?;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                     observe(&app, "").await
                 }
                 "browser_drag" => {
@@ -1500,6 +1611,7 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
 /// COLAB_AB_SELFTEST=/path/report.txt [COLAB_AB_PREVIEW=/path/index.html]; it drives the
 /// real tools, writes what they returned and quits.
 /// Self-test pause so a screenshot can be taken (COLAB_AB_HOLD=seconds); writes a marker file
+#[cfg(any(target_os = "linux", windows))]
 async fn hold(tag: &str) {
     if let Some(secs) = std::env::var("COLAB_AB_HOLD").ok().and_then(|s| s.parse::<u64>().ok()) {
         let _ = std::fs::write(std::env::temp_dir().join("colab-ab-hold"), tag);
@@ -1571,6 +1683,14 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             let r = host.call("browser_read", json!({})).await.map(|s| s.lines().take(2).collect::<Vec<_>>().join(" | "));
             step("read dopo attach", &r, &mut rep);
             hold("riagganciato").await;
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if std::env::var("COLAB_AB_HIDE").is_ok() {
+            desktop::hide(&app); // from here on every step below works on a hidden browser
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let p = tauri::Manager::get_webview(&app, desktop::LABEL).and_then(|w| w.position().ok()).map(|p| (p.x, p.y));
+            rep.push_str(&format!("nascosto: posizione {p:?}\n"));
+            hold("nascosto").await;
         }
         // real mouse / keyboard / screenshot / downloads on a test page that logs what it receives
         if let Ok(u) = std::env::var("COLAB_AB_INPUT") {
@@ -1672,7 +1792,7 @@ pub fn agent_browser_bounds(x: f64, y: f64, w: f64, h: f64, visible: bool, app: 
     let _ = (x, y, w, h, visible, app);
 }
 
-/// "Scollega" / "Riaggancia" / close for the in-app browser.
+/// "Scollega" / "Riaggancia" / "Nascondi" / close for the in-app browser.
 #[tauri::command]
 pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), String> {
     #[cfg(any(target_os = "linux", windows))]
@@ -1680,6 +1800,10 @@ pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), St
         match action.as_str() {
             "detach" => desktop::detach(&app).await,
             "attach" => desktop::attach(&app).await,
+            "hide" => {
+                desktop::hide(&app);
+                Ok(())
+            }
             _ => {
                 desktop::close(&app);
                 Ok(())

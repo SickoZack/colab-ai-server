@@ -11,7 +11,9 @@ use serde::Serialize;
 pub const DEFAULT_WAIT: u64 = 120;
 pub const MAX_WAIT: u64 = 600;
 /// What the model reads of an output: the first lines and the end.
+#[cfg(not(target_os = "android"))]
 const HEAD_CHARS: usize = 1500;
+#[cfg(not(target_os = "android"))]
 const TAIL_CHARS: usize = 6500;
 
 #[derive(Clone, Debug, Serialize)]

@@ -369,7 +369,8 @@ impl ColabJupyterClient {
                                     }
                                     "execute_reply" => {
                                         let status = content.and_then(|c| c.get("status")).and_then(|v| v.as_str()).unwrap_or("");
-                                        if status == "error" {
+                                        // the "error" message with the same text usually came first
+                                        if status == "error" && succeeded {
                                             succeeded = false;
                                             let ename = content.and_then(|c| c.get("ename")).and_then(|v| v.as_str()).unwrap_or("Error");
                                             let evalue = content.and_then(|c| c.get("evalue")).and_then(|v| v.as_str()).unwrap_or("");
@@ -414,5 +415,11 @@ impl ColabJupyterClient {
             guard.retain(|s| !s.is_closed());
         }
         Ok(succeeded)
+    }
+}
+
+impl Default for ColabJupyterClient {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -107,6 +107,20 @@ pub struct ColabApiClient {
     http: Client,
 }
 
+/// What went wrong, in one line: Google answers with a whole web page, which says nothing to the user.
+/// The "HTTP code" stays in the text: the search for a GPU looks for it.
+fn http_error_text(code: u16, assign: bool, body: &str) -> String {
+    match code {
+        503 if assign => return "nessuna GPU di questo tipo libera su Colab in questo momento, HTTP 503".into(),
+        412 if assign => return "l'account ha già il massimo di GPU accese, HTTP 412".into(),
+        _ => {}
+    }
+    let body = body.trim();
+    let detail: String = if body.starts_with('<') { String::new() } else { body.chars().take(200).collect() };
+    let reason = reqwest::StatusCode::from_u16(code).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+    format!("HTTP {code} {reason}{}{detail}", if detail.is_empty() { "" } else { ": " }).trim().to_string()
+}
+
 impl ColabApiClient {
     pub fn new(auth: Arc<ColabAuth>) -> Self {
         let http = crate::http_client_builder()
@@ -161,14 +175,9 @@ impl ColabApiClient {
             }
             let body = resp.text().await.unwrap_or_default();
             if !status.is_success() {
-                let preview: String = body.chars().take(200).collect();
                 return Err(ColabError {
                     code: status.as_u16(),
-                    message: format!(
-                        "HTTP {} {}: {preview}",
-                        status.as_u16(),
-                        status.canonical_reason().unwrap_or("")
-                    ),
+                    message: http_error_text(status.as_u16(), url.contains("/tun/m/assign"), &body),
                 });
             }
             return Ok(strip_xssi(&body).to_string());
@@ -348,7 +357,7 @@ impl ColabApiClient {
         let post_res = self.authorized_request(&url_str, true, Some(xsrf)).await;
         let post_body = match post_res {
             Ok(b) => b,
-            Err(err) if matches!(err.code, 502 | 503 | 504) => {
+            Err(err) if matches!(err.code, 502..=504) => {
                 // Slow VM boot may outlive the POST; reconcile with GET on the same nbh just like colab-cli
                 if let Ok(rec_body) = self.authorized_request(&url_str, false, None).await {
                     if let Ok(rec_json) = serde_json::from_str::<Value>(&rec_body) {
@@ -482,5 +491,18 @@ impl ColabApiClient {
         let text = resp.text().await.ok()?;
         let j: Value = serde_json::from_str(&text).ok()?;
         Some(parse_metrics_json(&j))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_are_one_short_line() {
+        let page = "<!DOCTYPE html><html lang=en><title>Error 503</title>";
+        assert_eq!(http_error_text(500, false, page), "HTTP 500 Internal Server Error");
+        assert!(http_error_text(412, true, page).contains("HTTP 412") && !http_error_text(503, true, page).contains('<'));
+        assert_eq!(http_error_text(400, false, "{\"e\":1}"), "HTTP 400 Bad Request: {\"e\":1}");
     }
 }

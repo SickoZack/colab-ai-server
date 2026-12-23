@@ -4,6 +4,7 @@
 //!   answers with `data[].b64_json` or `data[].url`;
 //! - chat with `modalities: ["image","text"]` (OpenRouter, Gemini image models): the answer message carries
 //!   `images[].image_url.url`, a data URL.
+//!
 //! The pictures go to the same gallery as the GPU ones (so they are synced too) and, for the agent, to
 //! generati/ in the working folder.
 

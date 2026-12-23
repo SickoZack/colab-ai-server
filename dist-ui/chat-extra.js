@@ -254,16 +254,18 @@ function startEditMessage(idx, el) {
 // So the browser can stay hidden and the globe still tells whether the agent is browsing.
 const BR_HOLD_MS = 7000; // the model thinks between two browser actions: stay "live" across those pauses
 let brOpened = false, brShown = false, brLastAct = 0, brLive = null, brTimer = null;
+const chatRunning = () => chatHistory.some((m) => m.role === "assistant" && m.isStreaming);
+/** An answer is running and has already used the browser: the agent may need the page again. */
+const agentBrowsing = () => chatRunning() && brOpened;
 function updateBrowserBtn() {
   const btn = $("btnBrowser");
   if (!btn) return;
-  const streaming = chatHistory.some((m) => m.role === "assistant" && m.isStreaming);
-  const live = streaming && Date.now() - brLastAct < BR_HOLD_MS;
+  const live = chatRunning() && Date.now() - brLastAct < BR_HOLD_MS;
   const open = brShown || bpOpen || bpDetached;
   btn.classList.toggle("br-live", live);
   btn.classList.toggle("br-idle", !live && brOpened);
   btn.classList.toggle("br-shown", open);
-  btn.title = live ? (open ? "L'agente sta navigando" : "L'agente sta navigando: tocca per guardare")
+  btn.title = live ? (open ? "L'agente sta navigando: tocca per nascondere il browser" : "L'agente sta navigando: tocca per guardare")
     : brOpened ? (open ? "Browser in pausa: tocca per nasconderlo" : "Browser in pausa: tocca per aprirlo")
     : "Browser integrato (l'agente lo usa per siti dinamici e per provare le app)";
   btn.setAttribute("aria-label", btn.title);
@@ -320,7 +322,7 @@ function wireAgentBrowser() {
     const br = window.AndroidAgentBrowser;
     if (br) { br.show(!brShown); return; } // the globe shows the browser, or hides it when it is in front
     try {
-      if (bpOpen) await invoke("agent_browser_dock", { action: "close" });
+      if (bpOpen) await invoke("agent_browser_dock", { action: "hide" }); // the page stays: the globe brings it back
       else if (bpDetached) { bpDetached = false; await invoke("agent_browser_dock", { action: "attach" }); }
       else await invoke("open_agent_browser", { url: null });
     } catch (e) { notify(errText(e)); }
@@ -333,7 +335,7 @@ function wireAgentBrowser() {
 
 // ---------------------------------------------------------------- docked browser panel (Linux)
 // The page is a native webview that Rust lays over #bpSlot: the UI only reports where the slot is.
-let bpOpen = false, bpDetached = false, bpCovered = false;
+let bpOpen = false, bpDetached = false, bpCovered = false, bpWatch = null;
 function bpReport() {
   const panel = $("browserPanel"), slot = $("bpSlot");
   if (!panel || !slot) return;
@@ -350,6 +352,8 @@ function bpNarrow() {
 function setBrowserOpen(open, url) {
   bpOpen = open;
   if (open) brOpened = true;
+  clearInterval(bpWatch);
+  if (open) bpWatch = setInterval(bpCheckCovered, 250);
   setTimeout(updateBrowserBtn, 0);
   $("browserPanel").hidden = !open;
   document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
@@ -385,17 +389,24 @@ function wireBrowserPanel() {
       notify("Browser aperto in una finestra separata. Premi il globo nella chat per riagganciarlo.", "info", 6000);
       return;
     }
-    if (p.open) bpDetached = false;
+    if (p.open || p.hidden) bpDetached = false;
+    if (p.hidden) brOpened = true;
     setBrowserOpen(!!p.open, p.url);
   });
   listen("agent-browser-url", (ev) => { if (ev.payload) $("bpUrl").textContent = ev.payload; });
-  $("bpClose").addEventListener("click", () => invoke("agent_browser_dock", { action: "close" }).catch((e) => notify(errText(e))));
-  $("bpDetach").addEventListener("click", () => invoke("agent_browser_dock", { action: "detach" }).catch((e) => notify(errText(e))));
+  const dock = (action) => invoke("agent_browser_dock", { action }).catch((e) => notify(errText(e)));
+  $("bpHide").addEventListener("click", () => dock("hide"));
+  // closing would take the page away from the agent: while it works, × only hides
+  $("bpClose").addEventListener("click", () => {
+    if (!agentBrowsing()) { brOpened = false; dock("close"); return; }
+    dock("hide");
+    notify("Browser nascosto: l'agente continua a usarlo. Per rivederlo premi il globo nella chat.", "info", 5000);
+  });
+  $("bpDetach").addEventListener("click", () => dock("detach"));
   new ResizeObserver(() => bpReport()).observe($("bpSlot"));
-  new ResizeObserver(bpNarrow).observe(document.querySelector(".main-area"));
+  new ResizeObserver(() => requestAnimationFrame(bpNarrow)).observe(document.querySelector(".main-area"));
   window.addEventListener("resize", bpReport);
   document.addEventListener("visibilitychange", bpReport);
-  setInterval(bpCheckCovered, 250);
   // drag the left edge to change the width
   const grip = $("bpResize");
   grip.addEventListener("pointerdown", (e) => {

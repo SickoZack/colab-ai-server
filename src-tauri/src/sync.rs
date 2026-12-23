@@ -284,7 +284,7 @@ pub fn memory_save_dir(data_dir: &std::path::Path, text: &str, category: &str) -
         "category": if cat.is_empty() { "generale" } else { cat.as_str() },
         "updatedAt": now,
     });
-    let merged = merge_by_id(&existing, &[entry.clone()], &HashMap::new());
+    let merged = merge_by_id(&existing, std::slice::from_ref(&entry), &HashMap::new());
     crate::storage::atomic_write_str(
         &memory_path_for(data_dir),
         &serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
@@ -749,10 +749,10 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         return Err("Accedi con Google per sincronizzare le chat.".into());
     }
     let mut token = ctrl.auth.get_valid_access_token().await?;
-    let mut quota_project = resolve_drive_quota_project(&ctrl, &token, true).await;
+    let mut quota_project = resolve_drive_quota_project(ctrl, &token, true).await;
     let path = ctrl.data_dir.join("chats_store.json");
     let local: Vec<Value> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let mut tomb = read_tombstones(&ctrl);
+    let mut tomb = read_tombstones(ctrl);
     let id = match find_file_meta(&token, quota_project.as_deref()).await {
         Ok(meta) => meta.map(|(i, _)| i),
         Err((401, _)) => {
@@ -764,8 +764,8 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         }
         Err((403, _)) => {
             // Cached project may have lost Drive API access: clear and re-discover once.
-            clear_quota_project(&ctrl);
-            quota_project = resolve_drive_quota_project(&ctrl, &token, true).await;
+            clear_quota_project(ctrl);
+            quota_project = resolve_drive_quota_project(ctrl, &token, true).await;
             find_file_meta(&token, quota_project.as_deref())
                 .await
                 .map_err(|(_, m)| m)?
@@ -799,20 +799,20 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
             }
         }
     }
-    let loras = merge_by_id(&read_loras(&ctrl), &remote_loras, &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&lora_path(&ctrl), &serde_json::to_string(&loras).unwrap_or_else(|_| "[]".into()), true);
-    let msettings = merge_by_id(&read_settings(&ctrl), &remote_settings, &HashMap::new());
-    let _ = crate::storage::atomic_write_str(&settings_path(&ctrl), &serde_json::to_string(&msettings).unwrap_or_else(|_| "[]".into()), true);
+    let loras = merge_by_id(&read_loras(ctrl), &remote_loras, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&lora_path(ctrl), &serde_json::to_string(&loras).unwrap_or_else(|_| "[]".into()), true);
+    let msettings = merge_by_id(&read_settings(ctrl), &remote_settings, &HashMap::new());
+    let _ = crate::storage::atomic_write_str(&settings_path(ctrl), &serde_json::to_string(&msettings).unwrap_or_else(|_| "[]".into()), true);
     let custom = merge_by_id(&crate::hub::sync_values(), &remote_custom, &tomb);
     crate::hub::sync_apply(&custom);
-    let prefs = merge_by_id(&read_prefs(&ctrl), &remote_prefs, &HashMap::new());
+    let prefs = merge_by_id(&read_prefs(ctrl), &remote_prefs, &HashMap::new());
     let merged = merge(&local, &remote, &tomb, &kept_chats(&prefs));
-    let _ = crate::storage::atomic_write_str(&prefs_path(&ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
+    let _ = crate::storage::atomic_write_str(&prefs_path(ctrl), &serde_json::to_string(&prefs).unwrap_or_else(|_| "[]".into()), true);
     let memories = merge_by_id(&read_memories_dir(&ctrl.data_dir), &remote_memories, &HashMap::new());
     let _ = crate::storage::atomic_write_str(&memory_path_for(&ctrl.data_dir), &serde_json::to_string(&memories).unwrap_or_else(|_| "[]".into()), true);
     // gallery index (files travel apart, see gallery_drive_sync); newest entry wins, deletions stick
-    let gallery = merge_by_id(&crate::media::index_for_sync(&ctrl), &remote_gallery, &tomb);
-    crate::media::apply_synced_index(&ctrl, &gallery);
+    let gallery = merge_by_id(&crate::media::index_for_sync(ctrl), &remote_gallery, &tomb);
+    crate::media::apply_synced_index(ctrl, &gallery);
     let hints_path = ctrl.data_dir.join("launch_hints.json");
     let local_hints: Value = crate::storage::read_json_with_backup(&hints_path).unwrap_or(json!({}));
     let hints = merge_hints(&local_hints, &remote_hints);
@@ -820,7 +820,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     // tombstones older than 60 days are forgotten
     let cutoff = chrono::Utc::now().timestamp_millis() - 60 * 24 * 3600 * 1000;
     tomb.retain(|_, t| *t > cutoff);
-    write_tombstones(&ctrl, &tomb);
+    write_tombstones(ctrl, &tomb);
     let merged_json = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
     let _ = crate::storage::atomic_write_str(&path, &merged_json, true);
     let changed_remote = serde_json::to_string(&remote).unwrap_or_default() != merged_json

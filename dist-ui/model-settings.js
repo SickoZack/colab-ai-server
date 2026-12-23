@@ -692,7 +692,7 @@
     el("msMoe")?.addEventListener("input", () => { st.cpuMoe = parseInt(el("msMoe").value, 10) || undefined; render(); });
     el("selectModel")?.addEventListener("change", updateState);
     setTimeout(reload, 1500);
-    setInterval(reload, 60000);
+    setInterval(() => { if (!document.hidden) reload(); }, 60000);
     setInterval(() => { if (!document.hidden) updateState(); }, 2000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);

@@ -190,7 +190,7 @@ impl ColabAuth {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("OAuth HTTP {}: {}", status.as_u16(), &body.chars().take(240).collect::<String>()));
+            return Err(format!("OAuth HTTP {}: {}", status.as_u16(), body.chars().take(240).collect::<String>()));
         }
 
         let json: serde_json::Value =

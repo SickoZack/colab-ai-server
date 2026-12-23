@@ -211,18 +211,6 @@ async fn fetch_file(base: &str, name: &str, thumb: bool) -> Result<Vec<u8>, Stri
         .map_err(|_| "Download dell'immagine interrotto.".into())
 }
 
-/// Thumbnail (or full file) from the VM as base64, for images not yet in the local gallery.
-#[tauri::command]
-pub async fn media_remote_file(
-    name: String,
-    thumb: bool,
-    ctrl: State<'_, Arc<AppController>>,
-) -> Result<String, String> {
-    let name = safe_name(&name)?;
-    let base = media_base_url(&ctrl).await?;
-    Ok(STANDARD.encode(fetch_file(&base, &name, thumb).await?))
-}
-
 /// Downloads a finished result (full + thumbnail) into the local gallery with its settings.
 #[tauri::command]
 pub async fn media_save_result(

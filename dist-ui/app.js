@@ -752,6 +752,13 @@ async function noteRealModel(msg) {
 const SoundFX = (() => {
   let ctx = null;
   let bus = null; // dry + room
+  let quietAt = 0, quietTimer = null;
+  // The audio engine works even in silence (5-6% of a processor core): it sleeps when the last sound has faded
+  function sleepAfter(seconds) {
+    quietAt = Math.max(quietAt, performance.now() + seconds * 1000 + 1700); // the room's tail
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => { if (ctx?.state === "running") ctx.suspend().catch(() => {}); }, quietAt - performance.now());
+  }
   function getCtx() {
     if (!soundEnabled) return null;
     try {
@@ -803,6 +810,7 @@ const SoundFX = (() => {
     g.gain.linearRampToValueAtTime(0, t + a + dur + 0.01);
     x.connect(g); g.connect(bus);
     x.start(t); x.stop(t + a + dur + 0.03);
+    sleepAfter(ms / 1000 + a + dur + 0.1);
   }
   function drop(f, ms, vol, dur = 0.12) {
     tone(f * 0.62, ms, dur, vol, { to: f, glide: 0.035, a: 0.002 });
@@ -1608,15 +1616,6 @@ function resizeDataUrl(dataUrl, maxDim = 1280) {
       resolve(canvas.toDataURL("image/jpeg", 0.85));
     };
     img.src = dataUrl;
-  });
-}
-
-function resizeImageToDataUrl(file, maxDim = 1280) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = reject;
-    reader.onload = () => resizeDataUrl(reader.result, maxDim).then(resolve, reject);
-    reader.readAsDataURL(file);
   });
 }
 
@@ -3742,11 +3741,16 @@ async function init() {
 
   // Confirm close modal
   $("btnCloseStopGpu").addEventListener("click", async () => {
+    const stopLabel = $("btnCloseStopGpu").textContent;
     $("btnCloseStopGpu").disabled = true;
     $("btnCloseStopGpu").textContent = "Spegnimento GPU in corso...";
-    await invoke("force_close_app", { stopGpu: true });
+    try { await invoke("force_close_app", { stopGpu: true }); } catch (e) {
+      notify(errText(e));
+      $("btnCloseStopGpu").disabled = false;
+      $("btnCloseStopGpu").textContent = stopLabel;
+    }
   });
-  $("btnCloseKeepGpu").addEventListener("click", () => invoke("force_close_app", { stopGpu: false }));
+  $("btnCloseKeepGpu").addEventListener("click", () => invoke("force_close_app", { stopGpu: false }).catch((e) => notify(errText(e))));
   $("btnCloseCancel").addEventListener("click", () => { $("modalCloseConfirm").style.display = "none"; });
 
   // Chat
@@ -3921,9 +3925,11 @@ async function init() {
   });
 
   // Load initial state, saved chats & refresh Colab status
-  const initRes = await invoke("get_initial_state");
-  for (const l of initRes.logs || []) appendLogLine(l);
-  renderSnapshot(initRes.snapshot);
+  try {
+    const initRes = await invoke("get_initial_state");
+    for (const l of initRes.logs || []) appendLogLine(l);
+    renderSnapshot(initRes.snapshot);
+  } catch (e) { notify(`Stato del server non letto: ${errText(e)}`); } // the rest of the app must start anyway
   try {
     const rawChats = await invoke("load_chats");
     const parsed = JSON.parse(rawChats);

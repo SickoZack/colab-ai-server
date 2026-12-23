@@ -326,6 +326,7 @@ pub fn is_context_overflow(err: &str) -> bool {
 /// - OpenRouter: `reasoning: {effort}` (none … max), mapped by OpenRouter to every model family;
 /// - Google AI Studio: `reasoning_effort` none / low / medium / high;
 /// - the others (OpenAI-compatible): `reasoning_effort` minimal … high ("off" is left out: not every API knows "none").
+///
 /// `_no_reasoning` (set after a 400 about reasoning) drops the level altogether.
 pub fn body_for(url: &str, body: &Value) -> Value {
     if !crate::providers::is_external(url) {
@@ -468,7 +469,7 @@ pub fn apply_reasoning_for_model(body: &mut Value, reasoning_effort: &str, level
         return;
     }
     let sent = body["reasoning_effort"].as_str().unwrap_or("").to_string();
-    if !levels.iter().any(|l| *l == sent) {
+    if !levels.contains(&sent) {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("reasoning_effort");
         }
@@ -2725,7 +2726,7 @@ impl LlmChatClient {
         const MARK: &str = SUMMARY_MARK;
         let (sys_base, previous) = match sys.find(MARK) {
             Some(i) => {
-                let prev = sys[i..].splitn(2, "]\n").nth(1).unwrap_or("");
+                let prev = sys[i..].split_once("]\n").map(|x| x.1).unwrap_or("");
                 // the to-do list is appended after the summary (keep_todo_in_system): not part of it
                 let prev = prev.split("\n\n[Lista dei passi attuale").next().unwrap_or("");
                 (sys[..i].to_string(), prev.to_string())
@@ -2772,8 +2773,6 @@ impl LlmChatClient {
         let j: Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(j.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
     }
-
-    /// Compacts a long chat transcript into a dense, lossless Italian context summary using the active LLM.
 
     /// One summary request; `user` already holds the sections and the text.
     async fn summary_request(&self, endpoint: &str, model_alias: &str, system: &str, user: &str) -> Result<String, String> {
@@ -5206,6 +5205,12 @@ impl LlmChatClient {
         }
         let mut guard = self.cancel_tx.lock().await;
         *guard = None;
+    }
+}
+
+impl Default for LlmChatClient {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -162,7 +162,7 @@ pub fn ram_offload_budget_gib(host_ram_gib: f64) -> f64 {
 }
 
 /// Like `pick_quant`, but with "use the RAM too": the weights may also fill the RAM budget (MoE experts).
-pub fn pick_quant_ram<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> Option<&'a Quant> {
+pub fn pick_quant_ram(quants: &[Quant], vram_gib: f64, ram_gib: f64) -> Option<&Quant> {
     let extra = ram_offload_budget_gib(ram_gib);
     // pick_quant's budget is vram*0.8-1: express the extra room in the same units
     pick_quant(quants, vram_gib + extra / 0.8)
@@ -170,7 +170,7 @@ pub fn pick_quant_ram<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> O
 
 /// FreeToken keeps EVERY expert in the machine RAM (the GPU only caches the most used ones): the version must
 /// also fit there. Experts are ~90% of a MoE file. Same rule as remote_start.py.
-pub fn pick_quant_freetoken<'a>(quants: &'a [Quant], vram_gib: f64, ram_gib: f64) -> Option<&'a Quant> {
+pub fn pick_quant_freetoken(quants: &[Quant], vram_gib: f64, ram_gib: f64) -> Option<&Quant> {
     let ram_cap = (ram_offload_budget_gib(ram_gib) / 0.9 * 1024f64.powi(3)) as u64;
     let fits: Vec<Quant> = quants.iter().filter(|q| q.size <= ram_cap).cloned().collect();
     let best = pick_quant_ram(&fits, vram_gib, ram_gib)?.name.clone();
@@ -529,7 +529,7 @@ pub fn quant_label(stem: &str) -> String {
 /// A GGUF that is only a patch for another model ("patch-unsloth-Q2/…-patch-Q2-1.gguf", "…-UD-IQ1_S-patch.gguf"):
 /// it has no full model inside and must be applied by hand, so it is never offered as a version.
 pub fn is_patch_file(path: &str) -> bool {
-    path.to_ascii_lowercase().split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ' ')).any(|t| t == "patch" || t == "patches")
+    path.to_ascii_lowercase().split(['/', '-', '_', '.', ' ']).any(|t| t == "patch" || t == "patches")
 }
 
 /// Removes one version from a downloaded model (found not to be a whole model). True if something changed.
@@ -569,7 +569,7 @@ fn drop_helpers(quants: &mut Vec<Quant>) -> bool {
     const HELPERS: &[&str] = &["lora", "adapter", "draft", "mtp", "ple", "dflash", "dflash2", "eagle", "eagle3", "cvector", "direction"];
     let helper_words = |q: &Quant| -> Vec<String> {
         let low = q.files.first().map(|f| f.rsplit('/').next().unwrap_or("").to_ascii_lowercase()).unwrap_or_default();
-        low.split(|c: char| matches!(c, '-' | '_' | '.' | ' ')).filter(|w| HELPERS.contains(w)).map(String::from).collect()
+        low.split(['-', '_', '.', ' ']).filter(|w| HELPERS.contains(w)).map(String::from).collect()
     };
     let before = quants.len();
     if let Some(big) = quants.iter().max_by_key(|q| q.size) {
@@ -620,7 +620,7 @@ pub fn group_files(tree: &[Value]) -> (Vec<Quant>, Option<String>) {
             continue;
         }
         // Qwen4's shared n-gram table: the last part of every version, kept once in its own folder
-        let words: Vec<&str> = lower.split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ' ')).collect();
+        let words: Vec<&str> = lower.split(['/', '-', '_', '.', ' ']).collect();
         if words.contains(&"ngram") {
             ngrams.push((path.to_string(), size));
             continue;
@@ -1363,9 +1363,51 @@ pub async fn llm_file_check(repo: &str, quants: &[Quant], token: &str) -> Result
     }
     Ok(match media_meta::parse_gguf_arch_bytes(&b).as_deref() {
         Some("controlvector" | "clip" | "imatrix" | "adapter") => return Err("Questo repository contiene solo un componente (non un modello con cui chattare).".into()),
-        Some(a) if !LLAMA_ARCHS.contains(&a) => Some(format!("Il tipo di modello «{a}» non è ancora in llama.cpp: potrebbe non partire.")),
-        _ => None,
+        Some(a) => match not_a_chat_model(a) {
+            Some(what) => return Err(format!("Questo è {what}: non può chattare.")),
+            None if !LLAMA_ARCHS.contains(&a) => Some(format!("Il tipo di modello «{a}» non è ancora in llama.cpp: potrebbe non partire.")),
+            None => None,
+        },
+        None => None,
     })
+}
+
+/// Files that llama.cpp or other programs read, but that never write an answer in a chat.
+fn not_a_chat_model(arch: &str) -> Option<&'static str> {
+    let a = arch.to_ascii_lowercase().replace('_', "-");
+    let any = |l: &[&str]| l.iter().any(|x| a == *x || a.starts_with(&format!("{x}-")));
+    if a.contains("bert") || a.contains("embed") || a == "gemma-embedding2" || any(&["clef", "clef2"]) {
+        return Some("un modello per cercare nei testi (embedding)");
+    }
+    if a.contains("tts") || a.contains("asr") || a.contains("voxtral") || a.contains("speech") || a.contains("transcribe")
+        || any(&["whisper", "parakeet", "canary", "silero", "sortformer", "gigaam", "ecapa", "kokoro", "wavtokenizer", "omnivoice", "audiocpp", "moshi",
+                 "tiny-voca", "zonos2", "zonos3", "mert2", "acestep", "yue2", "mm3", "funasr", "cohere-v2", "higgs", "drama3"])
+    {
+        return Some("un modello per la voce o l'audio");
+    }
+    if any(&["flux", "wan", "sdxl", "sd1", "sd3", "lumina2", "ltxv", "hyvid", "krea2", "ideogram", "cosmos", "seedvr", "pig", "qwen-image", "qwen-image21", "moss-image",
+             "minimax-h3", "dinov3", "trellis2"]) {
+        return Some("un modello per immagini o video (si aggiunge dalla sezione Immagini e video)");
+    }
+    if any(&["t5encoder", "umt5", "dflash", "gemma4-assistant"]) {
+        return Some("solo una parte di un altro modello");
+    }
+    None
+}
+
+#[cfg(test)]
+mod chat_model_tests {
+    use super::*;
+
+    #[test]
+    fn only_chat_models_are_accepted() {
+        for a in ["nomic-bert", "gemma-embedding", "qwen3tts", "qwen3_asr", "voxtral_realtime", "whisper", "wan", "qwen_image", "minimax_h3", "dinov3-vitl16", "t5encoder", "cohere_asr_v2"] {
+            assert!(not_a_chat_model(a).is_some(), "{a}");
+        }
+        for a in ["llama", "qwen35moe", "gemma4", "t5", "minimax-m3", "cohere2", "flint", "raon1", "hunyuan_vl", "command-r", "sensenova_u1", "glm5-next"] {
+            assert!(not_a_chat_model(a).is_none(), "{a}");
+        }
+    }
 }
 
 /// JSON returned by the inspection when the file is a LoRA / MLX file instead of a full model.
@@ -2105,19 +2147,6 @@ pub async fn media_model_profile(model_id: String) -> Result<Value, String> {
     }))
 }
 
-/// Legacy single-file image inspection kept for compatibility (delegates to `hub_inspect_media`).
-#[tauri::command]
-pub async fn hub_inspect_image(repo: String, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
-    hub_inspect_media(repo, Some("image".into()), None, ctrl).await
-}
-
-#[tauri::command]
-pub async fn hub_add_image(repo: String, file: String, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
-    let mut inspected = hub_inspect_media(repo, Some("image".into()), None, ctrl.clone()).await?;
-    inspected["file"] = json!(file);
-    hub_add_media(inspected, ctrl).await
-}
-
 /// Reads the repo on Hugging Face and stores it in "I miei modelli" (also used by the live test tool).
 pub async fn add_repo(repo: &str, token: &str) -> Result<CustomModel, String> {
     add_repo_with_mmproj(repo, token, None).await
@@ -2667,6 +2696,29 @@ mod tests {
     use super::*;
 
     /// Network: the real MiniMax H3 bundle from Hugging Face is no longer filed as "Diffusers".
+    /// What the app would set up for many picture and video models (MEDIA_LIST = file with one repo per line,
+    /// MEDIA_SHARD = "0/4", MEDIA_OUT = JSON lines).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_media_many() {
+        let list = std::fs::read_to_string(std::env::var("MEDIA_LIST").expect("MEDIA_LIST")).unwrap();
+        let shard = std::env::var("MEDIA_SHARD").unwrap_or("0/1".into());
+        let (n, of) = shard.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+        let mut out = std::fs::File::create(std::env::var("MEDIA_OUT").expect("MEDIA_OUT")).unwrap();
+        for (i, repo) in list.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+            if i % of != n {
+                continue;
+            }
+            let v = match tokio::time::timeout(std::time::Duration::from_secs(60), inspect_hf_media(repo, None, "")).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => json!({ "error": e }),
+                Err(_) => json!({ "error": "oltre 60 secondi" }),
+            };
+            use std::io::Write;
+            writeln!(out, "{}", json!({ "repo": repo, "r": v })).unwrap();
+        }
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_minimax_bundle_inspection() {

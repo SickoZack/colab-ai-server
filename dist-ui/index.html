@@ -581,6 +581,7 @@
         <svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
         <span class="bp-url" id="bpUrl">Browser</span>
         <button class="btn-chip" id="bpDetach" title="Apri il browser in una finestra separata">Scollega</button>
+        <button class="icon-btn bp-close" id="bpHide" title="Nascondi il browser: l'agente continua a usarlo" aria-label="Nascondi il browser: l'agente continua a usarlo"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
         <button class="icon-btn bp-close" id="bpClose" title="Chiudi il browser" aria-label="Chiudi il browser">×</button>
       </div>
       <div class="bp-slot" id="bpSlot"><div class="bp-hint">Caricamento della pagina…</div></div>
@@ -603,7 +604,7 @@
       <p class="modal-desc">1. Apri la pagina Google, accedi e copia il codice di autorizzazione.</p>
       <button class="btn-primary full-w" id="btnOpenOauthUrl">Apri Pagina Login Google</button>
       <div class="field" style="margin-top:10px">
-        <label>Link diretto (se non si apre automaticamente)</label>
+        <label for="oauthUrlReadonly">Link diretto (se non si apre automaticamente)</label>
         <input type="text" id="oauthUrlReadonly" readonly />
       </div>
       <div class="field" style="margin-top:10px">
@@ -711,7 +712,7 @@
         </div>
       </div>
       <div class="field">
-        <label for="memoryInput">Memoria persistente dell'agente <small style="color:var(--muted)">(sincronizzata su Drive tra PC e Android)</small></label>
+        <label for="memoryInput">Memoria persistente dell'agente <small style="color:var(--muted);font-size:12px">(sincronizzata su Drive tra PC e Android)</small></label>
         <div style="display:flex;gap:6px">
           <input type="text" id="memoryInput" placeholder="Es. Preferisco codice Rust idiomatico e risposte concise…" />
           <button class="btn-mini" id="btnAddMemory">Aggiungi</button>
@@ -804,7 +805,7 @@
             <div class="mset-sec">
               <div class="mset-lab"><b>Contesto</b><button class="mset-q" data-help="ctx" aria-label="Spiegazione">?</button><span class="mset-val" id="msCtxVal"></span></div>
               <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta nella parte verde entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div>
-              <div class="mset-slide"><button class="seg-pill" id="msCtxAuto">Auto</button><input type="range" id="msCtx" min="0" max="1000" step="1" value="0"><label class="mset-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric">k</label></div>
+              <div class="mset-slide"><button class="seg-pill" id="msCtxAuto">Auto</button><input type="range" id="msCtx" aria-label="Contesto" min="0" max="1000" step="1" value="0"><label class="mset-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric">k</label></div>
               <div class="mset-scale"><span>4k</span><span id="msCtxFit"></span><span id="msCtxMax"></span></div>
             </div>
 
