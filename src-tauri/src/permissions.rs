@@ -533,7 +533,7 @@ pub fn interactive() -> bool {
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
-        ("permissions::shell", |s| { let w = Path::new("/home/x/lavoro"); #[cfg(not(windows))] bash_risk(s, w); base(s); expand(s, w); win_outside(s, r"C:\lavoro"); secret_place(s); vital(s); clip(s, 20); }),
+        ("permissions::shell", |s| { let w = Path::new("/home/x/lavoro"); shell_risk(s, w); powershell_risk(s, r"C:\lavoro"); outside_workspace(s, w); let v = serde_json::json!({ "command": s, "path": s }); never("run_shell", &v, w); needs_question(Mode::Ask, "run_shell", &v, w); needs_question(Mode::Auto, "write_file", &v, w); expand(s, w); win_outside(s, r"C:\lavoro"); secret_place(s); vital(s); clip(s, 20); }),
     ]
 }
 
