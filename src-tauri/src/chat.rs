@@ -509,7 +509,8 @@ pub fn pick_fallback_reasoning_effort(requested: &str, err_body: &str) -> Option
 fn strip_html_tags(s: &str) -> String {
     // Strip <script> and <style> blocks first
     let mut cleaned = String::with_capacity(s.len());
-    let lower = s.to_lowercase();
+    // ASCII only: same length as `s`, so a position in one is valid in the other ("İ".to_lowercase() is longer)
+    let lower = s.to_ascii_lowercase();
     let mut i = 0usize;
     let bytes = s.as_bytes();
     while i < bytes.len() {
@@ -5540,5 +5541,18 @@ mod cache_tests {
         assert_eq!(cached_from_usage(&json!({"cache_read_input_tokens": 12})), Some(12));
         assert_eq!(cached_from_usage(&json!({"prompt_tokens_details": {"cached_tokens": 0}})), Some(0));
         assert_eq!(cached_from_usage(&json!({"prompt_tokens": 100, "prompt_tokens_details": null})), None);
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_html_tags;
+
+    #[test]
+    fn letters_that_change_length_in_lowercase() {
+        // "İ" takes 2 bytes, its lowercase 3: positions in the two texts no longer match
+        assert_eq!(strip_html_tags("<b>İstanbul</b> è"), "İstanbul è");
+        assert_eq!(strip_html_tags("İİİ <SCRIPT>x('İ')</Script>ok <Style>İ{}</STYLE>fine 🎄"), "İİİ ok fine 🎄");
+        assert_eq!(strip_html_tags("K Å ẞ <br>Ⱥ"), "K Å ẞ Ⱥ");
     }
 }
