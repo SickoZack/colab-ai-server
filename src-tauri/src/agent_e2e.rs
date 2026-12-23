@@ -185,14 +185,23 @@ async fn stop_ends_a_running_command_and_the_next_message_knows() {
     let cmd = if cfg!(windows) { "'parto'; Start-Sleep 61" } else { "echo parto; sleep 61" };
     let r = rig(vec![Turn::Call("run_shell", json!({ "command": cmd }).to_string()), Turn::Say("dopo")], true).await;
     let c = r.client.clone();
-    let wait = if cfg!(windows) { 4000 } else { 1500 };
-    tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(wait)).await; c.cancel().await; });
-    let t = Instant::now();
+    // stopped as soon as its output is seen: how long the shell takes to start depends on the computer
+    let events = r.events.clone();
+    let shown = move || events.lock().unwrap().iter().filter_map(|e| e.tool_step.as_ref()).any(|s| !s.done && s.detail.as_deref().unwrap_or_default().contains("\nparto"));
+    let seen = shown.clone();
+    let stopped = tokio::spawn(async move {
+        for _ in 0..300 {
+            if seen() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        c.cancel().await;
+        Instant::now()
+    });
     r.send(vec![m("user", "avvia", "u1")], "e2e-e1").await;
-    assert!(t.elapsed() < Duration::from_millis(wait + 5000), "{:?}", t.elapsed());
+    let t = stopped.await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert!(!crate::shell::running().iter().any(|j| j.command == cmd));
-    let live = r.events.lock().unwrap().iter().filter_map(|e| e.tool_step.clone()).any(|s| !s.done && s.detail.unwrap_or_default().contains("\nparto"));
-    assert!(live, "the output is shown while it runs");
+    assert!(shown(), "the output is shown while it runs");
     r.send(vec![m("user", "avvia", "u1"), m("assistant", "", "e2e-e1"), m("user", "allora?", "u2")], "e2e-e2").await;
     let b = r.body(1);
     assert!(b["messages"].to_string().contains("fermato dopo"), "{b}");

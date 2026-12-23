@@ -71,6 +71,28 @@ pub async fn reachable(url: &str, is_llm: bool) -> bool {
     matches!(client.get(&probe).send().await, Ok(r) if r.status().as_u16() < 500)
 }
 
+/// Right after the start: the first contact between two devices takes seconds (it begins through a relay, on the
+/// other side of the world for some GPUs), so one missed answer is not a "no".
+pub async fn reachable_at_start(url: &str, is_llm: bool) -> bool {
+    if !enabled() || url.is_empty() {
+        return false;
+    }
+    answers_within(url, is_llm, Duration::from_secs(15)).await
+}
+
+async fn answers_within(url: &str, is_llm: bool, limit: Duration) -> bool {
+    let t0 = std::time::Instant::now();
+    loop {
+        if reachable(url, is_llm).await {
+            return true;
+        }
+        if t0.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Picks the address this device should use: Tailscale when switched on and reachable from
 /// here, otherwise the Cloudflare one (which may be empty).
 pub async fn pick(cf_url: &str, ts_url: &str, is_llm: bool) -> String {
@@ -281,6 +303,24 @@ mod tests {
         assert!(!is_ts("https://abc.trycloudflare.com"));
         assert!(!is_ts("http://192.168.1.2:11435"));
         assert!(!is_ts(""));
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_contact_is_waited_for() {
+        // the port answers only after a while, like a GPU that has just joined the network
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        assert!(!answers_within(&url, true, Duration::ZERO).await);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            while let Ok((mut s, _)) = l.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            }
+        });
+        assert!(answers_within(&url, true, Duration::from_secs(10)).await);
     }
 
     #[test]

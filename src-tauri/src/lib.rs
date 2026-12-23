@@ -2242,14 +2242,13 @@ async fn start_or_switch_server(
 
             let (mut final_url, mut final_ctx, ready_ts) = ready.lock().unwrap().clone();
             if !ready_ts.is_empty() {
-                let picked = tailscale::pick(&final_url, &ready_ts, model.is_llm()).await;
-                if picked != final_url {
-                    ctrl.append_log(&app, format!("Collegamento via Tailscale: {picked}")).await;
-                    final_url = picked;
+                if tailscale::reachable_at_start(&ready_ts, model.is_llm()).await {
+                    ctrl.append_log(&app, format!("Collegamento via Tailscale: {ready_ts}")).await;
+                    final_url = ready_ts.clone();
                 } else if final_url.is_empty() {
                     return Err("La GPU è raggiungibile solo via Tailscale (Cloudflare non disponibile), ma da questo dispositivo Tailscale non risponde: accendi l'app Tailscale e riprova. Il modello resta caricato.".into());
                 } else {
-                    ctrl.append_log(&app, "Tailscale non raggiungibile da questo dispositivo: uso Cloudflare.").await;
+                    ctrl.append_log(&app, "Tailscale non risponde ancora da questo dispositivo: provo anche Cloudflare.").await;
                 }
             }
 
@@ -2343,6 +2342,13 @@ async fn start_or_switch_server(
                         }
                         if ctrl.api.probe_llm_models(&final_url).await {
                             dns_ok = true;
+                            break;
+                        }
+                        // Tailscale may answer later than the first try: it is better than any tunnel
+                        if !tailscale::is_ts(&final_url) && !tailscale::pick("", &ready_ts, true).await.is_empty() {
+                            ctrl.append_log(&app, format!("Collegamento via Tailscale: {ready_ts}")).await;
+                            final_url = ready_ts.clone();
+                            dns_ok = ctrl.api.probe_llm_models(&final_url).await;
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
