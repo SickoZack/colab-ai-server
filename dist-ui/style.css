@@ -1356,7 +1356,16 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
    (later rules override the legacy ones above at the same specificity)
    ===================================================================== */
 html, body { font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px; }
-html.theme-anim, html.theme-anim * { transition: background-color .35s ease, border-color .35s ease, color .35s ease, fill .35s ease, stroke .35s ease !important; }
+/* phones paint a blue veil on whatever is touched: the app has its own answer to a touch (below) */
+html { -webkit-tap-highlight-color: transparent; }
+button, summary, [role="button"], .nav-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+@media (hover: none) { button:active:not(:disabled), summary:active, [role="button"]:active { opacity: .7; } }
+/* Light ↔ dark: one cross-fade of the whole page (switchTheme in app.js), so no part changes before another. Same
+   length and curve as the Android bars (THEME_MS in app.js, setThemeColor in MainActivity.kt). While the colours are swapped
+   the single elements don't fade on their own. */
+html.theme-now, html.theme-now *, html.theme-now *::before, html.theme-now *::after { transition: none !important; }
+::view-transition { pointer-events: none; } /* a tap during the fade still counts */
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: .3s; animation-timing-function: ease; }
 .ic { flex: 0 0 auto; display: block; }
 button { border-radius: 12px; font-family: inherit; transition: background-color .18s ease, border-color .18s ease, color .18s ease, transform .08s ease, opacity .15s ease; }
 button:focus-visible, a:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

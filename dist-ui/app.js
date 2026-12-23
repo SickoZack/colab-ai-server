@@ -51,24 +51,47 @@ const $ = (id) => document.getElementById(id);
 // --- Theme Engine: warm dark | cream light (old oled/classic choices map to dark) ---
 function applyTheme(theme) {
   const valid = theme === "light" ? "light" : "dark";
+  const root = document.documentElement;
   appTheme = valid;
-  document.documentElement.dataset.theme = valid;
+  root.classList.add("theme-now"); // every colour at once: no element fades by itself
+  root.dataset.theme = valid;
+  void root.offsetWidth;
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-now")));
   try { localStorage.setItem("appTheme", valid); } catch (_) {}
   const b = $("btnThemeToggle");
   if (b) b.setAttribute("aria-label", valid === "dark" ? "Passa al tema chiaro" : "Passa al tema scuro");
-  // Android paints the camera cut-out and the gesture bar: same colour as the page, so no frame shows
+}
+/** Android paints the camera cut-out and the gesture bar: same colour as the page, so no frame shows.
+ *  `ms` = how long they take to get there, together with the page. */
+function paintSystemBars(ms = 0) {
+  const valid = appTheme;
   try {
     const pb = window.AndroidPowerBridge;
     if (pb?.setThemeColor) {
-      // the theme's own colour, not the page's: the page fades to it, so right now it is still the old one
       const v = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
       const m = v.startsWith("#") ? null : v.match(/\d+/g);
       const hex = v.startsWith("#") ? (v.length === 4 ? "#" + [...v.slice(1)].map((c) => c + c).join("") : v.slice(0, 7))
         : m && m.length >= 3 ? "#" + m.slice(0, 3).map((n) => (+n).toString(16).padStart(2, "0")).join("") : "";
-      pb.setThemeColor(valid, hex);
+      pb.setThemeColor(valid, hex, ms);
     } else pb?.setTheme?.(valid);
   } catch (_) {}
 }
+const THEME_MS = 300;
+let themeWanted = appTheme, themeTurn = 0;
+/** Light ↔ dark with one cross-fade of page and system bars. Resolves when the page has the new theme. */
+function switchTheme(theme) {
+  const turn = ++themeTurn;
+  themeWanted = theme; // known at once: the page changes a moment later, and a quick second tap must go back
+  const still = document.hidden || !document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (still) { applyTheme(theme); paintSystemBars(); return Promise.resolve(); }
+  const t = document.startViewTransition(() => applyTheme(theme));
+  const changed = t.updateCallbackDone.catch(() => {});
+  const bars = (ms) => { if (turn === themeTurn) paintSystemBars(ms); }; // only the last tap moves the bars
+  // the page starts to fade now: the bars start with it. No fade (app in the background): they change with the page
+  t.ready.then(() => bars(THEME_MS), () => changed.then(() => bars(0)));
+  return changed;
+}
+window.switchTheme = switchTheme;
 
 // --- Animated dropdowns: one open at a time, closed by outside tap / Escape / choosing ---
 // Mouse wheel on an open list: it scrolls the list only. At its top or bottom the page behind stays still
@@ -3488,11 +3511,10 @@ async function init() {
 
   // Theme, sound and dropdown menus
   applyTheme(appTheme);
+  paintSystemBars();
   updateSoundButton();
   $("btnThemeToggle")?.addEventListener("click", () => {
-    document.documentElement.classList.add("theme-anim");
-    applyTheme(appTheme === "dark" ? "light" : "dark");
-    setTimeout(() => document.documentElement.classList.remove("theme-anim"), 450);
+    switchTheme(themeWanted === "dark" ? "light" : "dark");
     SoundFX.click();
   });
   setupDropdown("btnMoreMenu", "moreMenu");
@@ -4021,6 +4043,7 @@ setInterval(() => {
 }, 4000);
 
 applyTheme(appTheme);
+paintSystemBars();
 window.addEventListener("DOMContentLoaded", init);
 
 async function showFilePreview(f) {

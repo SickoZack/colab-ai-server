@@ -166,11 +166,11 @@
 
   function wire() {
     const body = el("setBody");
-    body.querySelectorAll("[data-theme-pick]").forEach((b) => b.addEventListener("click", () => {
+    body.querySelectorAll("[data-theme-pick]").forEach((b) => b.addEventListener("click", async () => {
       const want = b.dataset.themePick;
       const now = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-      if (want !== now) el("btnThemeToggle")?.click();
-      setTimeout(render, 30);
+      if (want !== now) { SoundFX.click(); await switchTheme(want); }
+      render();
     }));
     body.querySelectorAll("[data-refresh]").forEach((b) => b.addEventListener("click", () => {
       localStorage.setItem("refreshMode", b.dataset.refresh);

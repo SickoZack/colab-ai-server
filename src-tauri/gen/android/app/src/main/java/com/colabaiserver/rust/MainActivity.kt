@@ -1,6 +1,7 @@
 package com.colabaiserver.rust
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.pm.PackageManager
 import androidx.core.app.ActivityCompat
@@ -28,6 +29,7 @@ import java.io.File
 import android.annotation.SuppressLint
 import android.view.Gravity
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -216,7 +218,7 @@ class PowerBridge(private val activity: Activity) {
   }
 
   @JavascriptInterface
-  fun setTheme(theme: String): String = setThemeColor(theme, "")
+  fun setTheme(theme: String): String = setThemeColor(theme, "", 0)
 
   /** The agent waits for a yes / no and the app is not in front. */
   @JavascriptInterface
@@ -241,25 +243,56 @@ class PowerBridge(private val activity: Activity) {
     }
   }
 
-  /** Bars and the camera cut-out get the page's own background colour (no frame around the app). */
+  private var barsColor = Color.parseColor("#1d1a19") // the colour of onCreate
+  private var barsFade: ValueAnimator? = null
+
+  /** Bars and the camera cut-out get the page's own background colour (no frame around the app), in `ms`
+   *  milliseconds: same length and curve (CSS "ease") as the page's own cross-fade. */
   @JavascriptInterface
-  fun setThemeColor(theme: String, color: String): String {
+  fun setThemeColor(theme: String, color: String, ms: Int): String {
     val light = theme == "light"
-    val bg = try { Color.parseColor(color) } catch (_: Exception) { Color.parseColor(if (light) "#e9e9e9" else "#1d1a19") }
+    val to = try { Color.parseColor(color) } catch (_: Exception) { Color.parseColor(if (light) "#e9e9e9" else "#1d1a19") }
     activity.runOnUiThread {
-      val root: View = activity.findViewById(android.R.id.content)
-      root.setBackgroundColor(bg)
-      @Suppress("DEPRECATION")
-      run {
-        activity.window.statusBarColor = bg
-        activity.window.navigationBarColor = bg
+      barsFade?.cancel()
+      val from = barsColor
+      if (ms <= 0 || from == to) {
+        paintBars(to)
+        barIcons(light)
+        return@runOnUiThread
       }
-      WindowInsetsControllerCompat(activity.window, root).apply {
-        isAppearanceLightStatusBars = light
-        isAppearanceLightNavigationBars = light
+      var icons = false
+      barsFade = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = ms.toLong()
+        interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+        addUpdateListener {
+          val f = it.animatedValue as Float
+          // plain mix of the values, as the page does (ArgbEvaluator would give other colours half-way)
+          fun mix(a: Int, b: Int) = Math.round(a + (b - a) * f)
+          paintBars(Color.rgb(mix(Color.red(from), Color.red(to)), mix(Color.green(from), Color.green(to)), mix(Color.blue(from), Color.blue(to))))
+          if (!icons && f >= 0.5f) { icons = true; barIcons(light) }
+        }
+        start()
       }
     }
     return "ok"
+  }
+
+  private fun paintBars(c: Int) {
+    barsColor = c
+    activity.findViewById<View>(android.R.id.content).setBackgroundColor(c)
+    @Suppress("DEPRECATION")
+    run {
+      activity.window.statusBarColor = c
+      activity.window.navigationBarColor = c
+    }
+  }
+
+  /** Clock, battery and gesture line: dark on a light bar, light on a dark one. */
+  private fun barIcons(light: Boolean) {
+    WindowInsetsControllerCompat(activity.window, activity.findViewById(android.R.id.content)).apply {
+      isAppearanceLightStatusBars = light
+      isAppearanceLightNavigationBars = light
+    }
   }
 }
 
