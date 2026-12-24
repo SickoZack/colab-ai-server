@@ -36,7 +36,8 @@ async fn main() {
     };
     let _ = std::fs::create_dir_all(&hub_dir);
     colab_ai_server_lib::hub::init(std::path::Path::new(&hub_dir));
-    let api = ColabApiClient::new(Arc::clone(&auth));
+    let api_arc = Arc::new(ColabApiClient::new(Arc::clone(&auth)));
+    let api = &*api_arc;
     // PROBE_GPU=A100 limits launch/exec/unassign to that accelerator (other GPUs of the user stay untouched)
     let only_gpu = std::env::var("PROBE_GPU").unwrap_or_default();
     let wanted = |accel: &str| only_gpu.is_empty() || accel.eq_ignore_ascii_case(&only_gpu);
@@ -233,6 +234,23 @@ async fn main() {
                 Err(e) => println!("ASSIGN FAIL [{}]: {e}", e.code),
             }
         }
+        // together G4,A100,L4: "Auto parallelo" for real; what Colab gives is released at once
+        "together" => {
+            if !api.list_assignments().await.unwrap_or_default().is_empty() {
+                println!("a GPU is already on: not asking for others");
+                return;
+            }
+            let gpus: Vec<String> = args.get(1).expect("gpus").split(',').map(String::from).collect();
+            let t0 = std::time::Instant::now();
+            let (_tx, stop) = tokio::sync::watch::channel(false);
+            let got = colab_ai_server_lib::gpu_pick::ask_together(&gpus, &Account { api: Arc::clone(&api_arc), t0 }, &stop).await;
+            println!("KEPT {:?} after {:.1}s", got.best.as_ref().map(|b| &b.accelerator), t0.elapsed().as_secs_f64());
+            if let Some(b) = got.best {
+                println!("released {} {:?}", b.accelerator, api.unassign(&b.endpoint).await.is_ok());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(40)).await; // what comes late is released too
+            println!("STILL ON: {}", api.list_assignments().await.map(|l| l.len().to_string()).unwrap_or_else(|e| e.to_string()));
+        }
         "unassign" => {
             let all = api.list_assignments().await.unwrap_or_default();
             if all.len() > 1 && only_gpu.is_empty() {
@@ -398,5 +416,25 @@ async fn main() {
             }
         }
         other => println!("unknown command {other}"),
+    }
+}
+
+/// The real account, telling what it is asked and what it answers.
+#[derive(Clone)]
+struct Account {
+    api: Arc<ColabApiClient>,
+    t0: std::time::Instant,
+}
+
+impl colab_ai_server_lib::gpu_pick::Colab for Account {
+    async fn ask(&self, gpu: String, high_mem: bool) -> Result<colab_ai_server_lib::catalog::ColabAssignment, colab_ai_server_lib::colab_api::ColabError> {
+        let from = self.t0.elapsed().as_secs_f64();
+        let r = self.api.assign_gpu(&gpu, high_mem).await;
+        let said = r.as_ref().map(|x| format!("GIVEN {} {}", x.accelerator, x.endpoint)).unwrap_or_else(|e| e.to_string());
+        println!("[{from:>4.1}s → {:>5.1}s] {gpu}{}: {said}", self.t0.elapsed().as_secs_f64(), if high_mem { " (high-RAM)" } else { "" });
+        r
+    }
+    async fn release(&self, gpu: colab_ai_server_lib::catalog::ColabAssignment) {
+        println!("released {} {:?}", gpu.accelerator, self.api.unassign(&gpu.endpoint).await.is_ok());
     }
 }

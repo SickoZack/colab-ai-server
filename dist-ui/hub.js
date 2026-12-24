@@ -316,13 +316,9 @@ const Hub = (() => {
       const idx = parseInt(el("selectGpu")?.value || "0", 10) || 0;
       const gOpt = catalog?.gpus?.[idx];
       if (!gOpt) return [];
-      const elig = Array.isArray(snap?.eligibleGpus) && snap.eligibleGpus.length
-        ? new Set(snap.eligibleGpus.map((x) => String(x).toUpperCase()))
-        : null;
       const out = [];
-      for (const g of gOpt.gpus || []) {
+      for (const g of acceptedGpus(gOpt)) {
         const up = String(g).toUpperCase();
-        if (elig && !elig.has(up)) continue;
         if (up === "A100") {
           if (gOpt.highMem === true) out.push("A100 80");
           else if (gOpt.highMem === false) out.push("A100");

@@ -11,6 +11,7 @@ to run AI models in the cloud, or talks to API providers when you have no GPU ru
 - **API models** from OpenRouter, Google AI Studio (Gemini), DeepSeek, Groq, Mistral, OpenAI or any OpenAI-compatible server; the reasoning level you pick is sent in the format each provider expects;
 - **Agent, web search and Deep Research** in the chat: search one or several sources at once (academic, coding, social, news), with permissions from read-only to full;
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX and more);
+- **GPU choice**: the strongest free GPU among the ones you accept, or a live search in which you decide about each GPU as it arrives;
 - **LoRAs** detected automatically and offered only with compatible models;
 - connection to the GPU through **Cloudflare** (default) or **Tailscale** (private network, optional);
 - chats, preferences, models and LoRAs **synced** across your devices through your Google Drive;
@@ -49,7 +50,8 @@ The Windows installer is also built and tested on a real Windows machine by the 
 ("More info" → "Run anyway"). On Windows the agent runs PowerShell commands, and DeepSeek Harness is not available.
 
 `build-all.sh` does Linux and Android, bumps the version and copies the packages to `~/Documents/Colab AI Server`
-(or to the folder set in `OUT_DIR`).
+(or to the folder set in `OUT_DIR`). After the push, `windows-exe.sh` waits for the Windows build and puts its
+installer there too.
 
 The app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
 updating from an older version keeps your chats and settings.

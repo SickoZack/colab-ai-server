@@ -510,6 +510,7 @@ async function loadTsPref() {
     const all = (await invoke("prefs_get")) || [];
     const p = all.find((x) => x.id === "tailscale");
     if (p) tsPref = tsFrom(p);
+    window.gpusOffFromPrefs(all.find((x) => x.id === "gpus_off")?.gpus);
     const idle = all.find((x) => x.id === "idle_shutdown");
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
@@ -660,7 +661,7 @@ function applyGpuEligibility(eligibleList) {
     opt.disabled = !available;
     opt.dataset.planBadge = available ? "" : "Non nel piano";
     if (idx === 0 && elig && availGpus.length > 0) {
-      opt.textContent = `Auto (${availGpus.join(" → ")})`;
+      opt.textContent = `Auto (${acceptedGpus(g).join(" → ")})`;
     } else {
       opt.textContent = g.label;
     }
@@ -694,6 +695,7 @@ function syncCustomSelects() {
   if (sg && sg.selectedIndex >= 0) {
     if ($("ddGpuTxt")) $("ddGpuTxt").textContent = sg.options[sg.selectedIndex].textContent;
     document.querySelectorAll("#ddGpuMenu .dd-item").forEach((it) => it.classList.toggle("selected", it.dataset.value === sg.value));
+    renderGpuChoice();
   }
 }
 
@@ -1164,7 +1166,8 @@ function updateKeepAlive(s) {
   if (!br || typeof br.setBusy !== "function") return;
   const gen = !!s.metrics?.genActive;
   let label = "";
-  if (s.isStarting) label = "Avvio del modello sulla GPU in corso";
+  if (s.isStarting && s.gpuSearch) label = s.gpuSearch.arrived ? `È arrivata una ${s.gpuSearch.arrived}: scegli entro 2 minuti` : "Cerco una GPU libera";
+  else if (s.isStarting) label = "Avvio del modello sulla GPU in corso";
   else if (s.isChatStreaming) label = "Risposta della chat in corso";
   else if (compacting) label = "Compatto la conversazione";
   else if (gen) label = `Generazione in corso · ${s.metrics.genPct || 0}%`;
@@ -1172,7 +1175,7 @@ function updateKeepAlive(s) {
   if (key === keepAliveState) return;
   keepAliveState = key;
   try {
-    br.setBusy(!!label, label || "");
+    br.setBusy(!!label, I18N.t(label) || "");
   } catch (_) {}
 }
 
@@ -1259,6 +1262,7 @@ function renderSnapshot(s) {
     applyGpuEligibility([]);
   }
   if (!openDropdown) syncCustomSelects();
+  renderGpuSearch();
   const uiModelId = $("selectModel").value || s.selectedModelId;
 
   // Buttons
@@ -1266,7 +1270,7 @@ function renderSnapshot(s) {
   const btnStop = $("btnStop");
   btnStart.disabled = !s.isSignedIn || s.isStarting || s.isStopping;
   if (s.isStarting) {
-    btnStart.textContent = "Avvio in corso…";
+    btnStart.textContent = s.gpuSearch ? "Cerco una GPU…" : "Avvio in corso…";
   } else if (s.isRunning && uiModelId !== s.activeModelId) {
     btnStart.textContent = "Cambia modello";
     btnStart.title = "Cambia modello (stessa GPU)";
@@ -3576,7 +3580,7 @@ async function init() {
     const m = modelById(modelId);
     appendLogLine(`▶ Avvio richiesto: ${m ? m.label : modelId}`);
     try {
-      await invoke("start_or_switch_server", { modelId, gpuIndex });
+      await invoke("start_or_switch_server", { modelId, gpuIndex, gpus: acceptedGpus(gpuOption()) });
     } catch (e) {
       notify(`Avvio non riuscito: ${errText(e)}`);
     }

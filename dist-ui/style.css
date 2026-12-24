@@ -2345,7 +2345,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .hub-fchips { display: flex; gap: 8px; flex-wrap: wrap; }
 .hub-fchips button { height: 36px; padding: 0 14px; border-radius: 18px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 13px; cursor: pointer; }
 .hub-fchips button.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.hub-fchips button.gpu-unavail { opacity: .45; }
+.hub-fchips button.gpu-unavail { opacity: .65; }
 .hub-ftoggle { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 52px; cursor: pointer; }
 .hub-ftoggle[hidden] { display: none; }
 .hub-ftxt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -2507,3 +2507,38 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .tool-row, .tool-group { display: block; color: var(--muted); }
 .tools-row > small { text-align: left !important; margin: 0 !important; justify-self: start; }
 .tools-row > span:first-child { justify-self: start; }
+
+/* the GPUs an "Auto" may take: on = dark tile */
+.gpu-accept { display: flex; flex-direction: column; gap: 6px; }
+.gpu-accept[hidden] { display: none; }
+.gpu-accept-row { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
+.gpu-accept-row button { min-height: 40px; border-radius: 12px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer; transition: background .16s ease, color .16s ease; }
+.gpu-accept-row button[aria-pressed="true"] { background: var(--selected); color: var(--on-selected); border-color: transparent; }
+.gpu-accept small { font-size: 12.5px; line-height: 1.4; color: var(--muted); padding-left: 2px; }
+
+/* "Scelgo io": the search for a GPU, one tile each; the one that has arrived is dark, with the orange button */
+.gpu-search { display: flex; flex-direction: column; gap: 8px; }
+.gpu-search[hidden] { display: none; }
+.gpu-search-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 4px 2px 0; }
+.gpu-search-head b { font-size: 15px; }
+.gpu-search-head span { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.gpu-tile { display: flex; align-items: center; gap: 12px; min-height: 58px; box-sizing: border-box; padding: 10px 10px 10px 14px; border-radius: 14px; background: var(--surface-2); transition: background .2s ease; }
+.gpu-tile i { flex: none; width: 8px; height: 8px; background: var(--muted); opacity: .5; }
+.gpu-tile.free i { background: var(--text); opacity: 1; }
+.gpu-tile.asking i { background: var(--accent); opacity: 1; animation: gpu-ask 1.2s ease-in-out infinite; }
+@keyframes gpu-ask { 50% { opacity: .25; } }
+.gpu-tile > b { flex: none; width: 46px; font-size: 16px; }
+.gpu-say { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; line-height: 1.35; }
+.gpu-say small { font-size: 12px; color: var(--muted); }
+.gpu-tile button, .gpu-arrived button { flex: none; min-height: 40px; padding: 0 14px; border: none; border-radius: 11px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 700; cursor: pointer; }
+.gpu-tile.here { background: var(--selected); color: var(--on-selected); }
+.gpu-tile.here small { color: inherit; opacity: .8; }
+.gpu-tile.here i { background: var(--accent); opacity: 1; }
+.gpu-tile.here button, .gpu-arrived .use { background: var(--accent); color: var(--on-accent); }
+.gpu-search-end { min-height: 46px; border: none; border-radius: 14px; background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 700; cursor: pointer; }
+.gpu-search button:disabled, .gpu-arrived button:disabled { opacity: .5; cursor: default; }
+/* the same news in the other tabs */
+.gpu-arrived { position: fixed; z-index: 9000; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 64px); width: min(400px, calc(100vw - 24px)); box-sizing: border-box; display: flex; align-items: center; gap: 8px; padding: 12px 12px 12px 16px; border-radius: 18px; background: var(--selected); color: var(--on-selected); box-shadow: 0 10px 30px rgba(0, 0, 0, .2); }
+.gpu-arrived b { font-size: 14.5px; }
+.gpu-arrived small { color: inherit; opacity: .8; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .gpu-tile.asking i { animation: none; } }

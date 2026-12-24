@@ -29,6 +29,7 @@ pub mod providers;
 pub mod adblock;
 pub mod compact;
 pub mod recall;
+pub mod gpu_pick;
 pub mod image_api;
 
 use crate::auth::ColabAuth;
@@ -245,6 +246,8 @@ struct RuntimeInternals {
     cancel_bg_tx: Option<watch::Sender<bool>>,
     /// The number of the last start
     start_seq: u64,
+    /// "Scelgo io" is searching: what the user says goes here
+    gpu_picks: Option<tokio::sync::mpsc::UnboundedSender<gpu_pick::Pick>>,
 }
 
 impl RuntimeInternals {
@@ -256,7 +259,9 @@ impl RuntimeInternals {
             return false;
         }
         self.cancel_start_tx = None;
+        self.gpu_picks = None;
         let s = &mut self.snapshot;
+        s.gpu_search = None;
         s.is_starting = false;
         if !s.is_running && self.active_assignment.is_some() {
             s.badge_text = format!("● GPU ATTIVA: {} · ERRORE AVVIO", s.active_hardware);
@@ -273,6 +278,61 @@ impl RuntimeInternals {
 /// Windows: programs started by the app don't flash a console window.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Requests for a GPU that Colab has not answered yet, and GPUs being switched off: the app does not close under them.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct InFlight;
+impl InFlight {
+    fn new() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The user's own Colab, for gpu_pick.rs.
+#[derive(Clone)]
+struct AccountColab {
+    ctrl: Arc<AppController>,
+    app: AppHandle,
+}
+
+impl gpu_pick::Colab for AccountColab {
+    async fn ask(&self, gpu: String, high_mem: bool) -> Result<ColabAssignment, colab_api::ColabError> {
+        let _flying = InFlight::new();
+        let r = self.ctrl.api.assign_gpu(&gpu, high_mem).await;
+        match &r {
+            Ok(_) => gpu_pick::note_answer(&self.ctrl.data_dir, &gpu, true),
+            Err(e) if e.code == 503 => gpu_pick::note_answer(&self.ctrl.data_dir, &gpu, false),
+            Err(_) => {}
+        }
+        r
+    }
+
+    async fn release(&self, gpu: ColabAssignment) {
+        let _flying = InFlight::new();
+        let (ctrl, app) = (&self.ctrl, &self.app);
+        ctrl.append_log(app, format!("Rilascio GPU {} ({})...", gpu.accelerator, gpu.endpoint)).await;
+        for attempt in 1..=4 {
+            match ctrl.api.unassign(&gpu.endpoint).await {
+                Ok(()) => break,
+                Err(e) if attempt == 4 => ctrl.append_log(app, format!("⚠ Non riesco a spegnere la {}: {e}. Controlla che non resti accesa.", gpu.accelerator)).await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+            }
+        }
+        // the status check may have taken it for the one in use
+        let mut st = ctrl.inner.lock().await;
+        if st.active_assignment.as_ref().is_some_and(|a| a.endpoint == gpu.endpoint) {
+            st.active_assignment = None;
+            st.snapshot.active_endpoint.clear();
+            st.snapshot.active_hardware.clear();
+        }
+    }
+}
 
 pub struct AppController {
     data_dir: std::path::PathBuf,
@@ -405,6 +465,62 @@ impl AppController {
 
     /// Colab runtimes that belong to THIS slot: the main session never sees (or stops) the media
     /// session's runtime and vice versa.
+    /// "Scelgo io": the search goes on, and shows itself, until the user takes a GPU.
+    async fn let_the_user_choose(self: &Arc<Self>, app: &AppHandle, gpus: &[String], colab: &AccountColab, stop: &watch::Receiver<bool>, seq: u64) -> gpu_pick::Chosen {
+        let (tx, picks) = tokio::sync::mpsc::unbounded_channel();
+        let (out, mut seen) = tokio::sync::mpsc::unbounded_channel::<catalog::GpuSearch>();
+        self.inner.lock().await.gpu_picks = Some(tx);
+        self.append_log(app, format!("Cerco una GPU tra {}: ti avviso appena ne arriva una.", gpus.join(", "))).await;
+        let (me, app2) = (Arc::clone(self), app.clone());
+        let show = tokio::spawn(async move {
+            let (mut told, mut round) = (String::new(), 0);
+            while let Some(mut s) = seen.recv().await {
+                while let Ok(newer) = seen.try_recv() {
+                    s = newer;
+                }
+                for t in &mut s.tiles {
+                    let (given, asked, lo, hi) = gpu_pick::known(&me.data_dir, &t.gpu);
+                    (t.given, t.asked, t.rate) = (given, asked, (lo, hi));
+                }
+                if s.arrived != told && !s.arrived.is_empty() {
+                    me.append_log(&app2, format!("È arrivata una {}: resta accesa 2 minuti mentre scegli.", s.arrived)).await;
+                    storage::notify_desktop(&format!("È arrivata una {}", s.arrived), "Scegli entro 2 minuti se usarla: poi parte da sola.");
+                }
+                told = s.arrived.clone();
+                if s.again > 0 && s.round != round {
+                    round = s.round;
+                    let of = |state: &str| s.tiles.iter().filter(|t| t.state == state).map(|t| t.gpu.as_str()).collect::<Vec<_>>().join(", ");
+                    if let Some(t) = s.tiles.iter().find(|t| t.state == "error") {
+                        me.append_log(&app2, format!("{} non disponibile ({}).", t.gpu, t.note)).await;
+                    } else {
+                        me.append_log(&app2, format!("Giro {round}: occupate {}.", of("busy"))).await;
+                    }
+                }
+                {
+                    let mut st = me.inner.lock().await;
+                    if st.start_seq != seq || !st.snapshot.is_starting {
+                        break;
+                    }
+                    st.snapshot.badge_text = match s.arrived.is_empty() {
+                        true => format!("● CERCO UNA GPU (GIRO {})...", s.round.max(1)),
+                        false => format!("● È ARRIVATA UNA {}: SCEGLI", s.arrived),
+                    };
+                    st.snapshot.gpu_search = Some(s);
+                }
+                me.emit_snapshot(&app2).await;
+            }
+        });
+        let chosen = gpu_pick::choose(gpus, colab, picks, stop, out).await;
+        show.abort(); // what still comes from Colab is not to be shown
+        let _ = show.await;
+        let mut st = self.inner.lock().await;
+        if st.start_seq == seq {
+            st.gpu_picks = None;
+            st.snapshot.gpu_search = None;
+        }
+        chosen
+    }
+
     async fn my_list(&self) -> Result<Vec<ColabAssignment>, String> {
         let list = self.api.list_assignments().await.map_err(|e| e.to_string())?;
         let media_ep = self.media_endpoint();
@@ -681,6 +797,10 @@ impl AppController {
             st.snapshot.usage_summary = usage.summary_text();
             st.snapshot.eligible_gpus = usage.eligible_gpus.clone();
             st.snapshot.ineligible_gpus = usage.ineligible_gpus.clone();
+            // only one on: the rate is its own
+            if let (Some(1), Some(rate), Some(a)) = (usage.active_assignments, usage.rate, &st.active_assignment) {
+                gpu_pick::note_rate(&self.data_dir, &a.accelerator, &a.shape, rate);
+            }
             if st.session_start_balance.is_none() && st.snapshot.is_running {
                 st.session_start_balance = usage.balance;
             }
@@ -1610,6 +1730,7 @@ pub fn parse_discover(j: &Value) -> (bool, bool, String, String, i64) {
 async fn start_or_switch_server(
     model_id: Option<String>,
     gpu_index: Option<usize>,
+    gpus: Option<Vec<String>>, // with "Auto": only these (the buttons under the selector)
     slot: Option<String>,
     app: AppHandle,
     ctrl_main: State<'_, Arc<AppController>>,
@@ -1766,10 +1887,17 @@ async fn start_or_switch_server(
                     let gpus_list = all_gpus();
                     let gpu_opt = gpus_list.get(selected_gpu_idx).cloned().unwrap_or_else(|| gpus_list[0].clone());
                     let mut candidates: Vec<String> = gpu_opt.gpus;
+                    let wanted = gpus.filter(|g| candidates.len() > 1 && !g.is_empty());
+                    if let Some(w) = &wanted {
+                        candidates.retain(|g| w.iter().any(|x| x.eq_ignore_ascii_case(g)));
+                    }
                     if model.no_t4 || !model.excluded_gpus.is_empty() {
                         candidates.retain(|g| !model.gpu_incompatible(g));
                         if candidates.is_empty() {
-                            return Err("Questo modello non entra nella GPU scelta. Seleziona Auto o una GPU più grande.".into());
+                            return Err(match wanted {
+                                Some(w) => format!("Questo modello non entra nelle GPU che accetti ({}): accendine altre sotto «Auto».", w.join(", ")),
+                                None => "Questo modello non entra nella GPU scelta. Seleziona Auto o una GPU più grande.".into(),
+                            });
                         }
                     }
 
@@ -1812,8 +1940,15 @@ async fn start_or_switch_server(
                         .map(|a| a.endpoint)
                         .collect();
                     let mut attempt: u32 = 0;
+                    let colab = AccountColab { ctrl: Arc::clone(&ctrl), app: app.clone() };
 
-                    let (assignment, used_parallel) = loop {
+                    let (assignment, used_parallel) = if gpu_opt.choose && !ctrl.is_media {
+                        match ctrl.let_the_user_choose(&app, &candidates, &colab, &cancel_rx, seq).await {
+                            gpu_pick::Chosen::Gpu(g) => (g, false),
+                            gpu_pick::Chosen::Cancelled => return Err(START_CANCELLED.into()),
+                            gpu_pick::Chosen::Full => return Err(GPU_LIMIT_MSG.into()),
+                        }
+                    } else { loop {
                         if *cancel_rx.borrow() {
                             return Err(START_CANCELLED.into());
                         }
@@ -1856,85 +1991,24 @@ async fn start_or_switch_server(
                         if is_parallel {
                             ctrl.append_log(
                                 &app,
-                                format!(
-                                    "Richiesta parallela ({}) [tentativo #{attempt}]...",
-                                    candidates.join(", ")
-                                ),
+                                match candidates.iter().map(|g| g.as_str()).partition::<Vec<&str>, _>(|g| *g != "T4") {
+                                    (strong, last) if !strong.is_empty() && !last.is_empty() => {
+                                        format!("Chiedo insieme {}; la T4 solo se sono occupate (tentativo #{attempt})...", strong.join(", "))
+                                    }
+                                    _ => format!("Chiedo insieme {} (tentativo #{attempt})...", candidates.join(", ")),
+                                },
                             )
                             .await;
-                            let mut join_set = tokio::task::JoinSet::new();
-                            for (idx, gpu) in candidates.clone().into_iter().enumerate() {
-                                let api_c = Arc::clone(&ctrl.api);
-                                join_set.spawn(async move {
-                                    // Tiny 250ms stagger avoids Colab per-user mutex collision while still running in parallel
-                                    if idx > 0 {
-                                        tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 250)).await;
-                                    }
-                                    match api_c.assign_gpu(&gpu, true).await {
-                                        Ok(asg) => Ok(asg),
-                                        Err(e) => {
-                                            if colab_api::should_send_high_mem_param(&gpu, true) && e.code != 412 {
-                                                api_c.assign_gpu(&gpu, false).await.map_err(|e2| (gpu, e2.to_string()))
-                                            } else {
-                                                Err((gpu, e.to_string()))
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-
-                            let mut winners: Vec<ColabAssignment> = Vec::new();
-                            let mut errs: Vec<String> = Vec::new();
-                            let mut grace_deadline: Option<tokio::time::Instant> = None;
-
-                            loop {
-                                if let Some(dl) = grace_deadline {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep_until(dl) => {
-                                            // Already have a working GPU; stop waiting for slow 503s (e.g. G4)
-                                            join_set.abort_all();
-                                            break;
-                                        }
-                                        maybe = join_set.join_next() => {
-                                            match maybe {
-                                                None => break,
-                                                Some(Ok(Ok(asg))) => {
-                                                    winners.push(asg);
-                                                    // If we already got the top-ranked GPU, no need to wait
-                                                    if winners.iter().any(|w| gpu_rank(&w.accelerator) == 0) {
-                                                        join_set.abort_all();
-                                                        break;
-                                                    }
-                                                }
-                                                Some(Ok(Err((g, e)))) => errs.push(format!("{g}: {e}")),
-                                                Some(Err(_)) => {}
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    match join_set.join_next().await {
-                                        None => break,
-                                        Some(Ok(Ok(asg))) => {
-                                            let is_top = gpu_rank(&asg.accelerator) == 0;
-                                            winners.push(asg);
-                                            if is_top {
-                                                join_set.abort_all();
-                                                break;
-                                            }
-                                            // Wait up to 3s for any stronger GPU to also finish, then go!
-                                            grace_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
-                                        }
-                                        Some(Ok(Err((g, e)))) => errs.push(format!("{g}: {e}")),
-                                        Some(Err(_)) => {}
-                                    }
-                                }
-                            }
-                            if winners.is_empty() && *cancel_rx.borrow() {
+                            let asked = gpu_pick::ask_together(&candidates, &colab, &cancel_rx).await;
+                            acquired = asked.best;
+                            if acquired.is_none() && *cancel_rx.borrow() {
                                 return Err(START_CANCELLED.into());
                             }
-                            if winners.is_empty() {
-                                // Check if one actually succeeded right as 412 triggered
-                                let recovered = if ctrl.is_media {
+                            any_fail |= !asked.refused.is_empty();
+                            only_412 &= asked.refused.iter().all(|(_, e)| e.code == 412);
+                            if acquired.is_none() {
+                                // one given while the connection broke, or that needed longer than the answer
+                                let mut on = if ctrl.is_media {
                                     let peer_ep = ctrl.peer_active_endpoint().await;
                                     ctrl.api
                                         .list_assignments()
@@ -1946,37 +2020,13 @@ async fn start_or_switch_server(
                                 } else {
                                     ctrl.my_list().await.unwrap_or_default()
                                 };
-                                for a in recovered {
-                                    if !model.gpu_incompatible(&a.accelerator) {
-                                        winners.push(a);
-                                    }
-                                }
+                                on.retain(|a| !model.gpu_incompatible(&a.accelerator));
+                                acquired = on.into_iter().min_by_key(|a| gpu_rank(&a.accelerator));
                             }
-                            any_fail |= !errs.is_empty();
-                            if errs.iter().any(|e| !e.contains("HTTP 412")) {
-                                only_412 = false;
-                            }
-                            if winners.is_empty() && !errs.is_empty() {
-                                ctrl.append_log(&app, format!("Tentativo #{attempt}: {}", errs.join(" | "))).await;
-                            }
-
-                            if !winners.is_empty() {
-                                winners.sort_by_key(|a| gpu_rank(&a.accelerator));
-                                let best = winners.remove(0);
-                                if !winners.is_empty() {
-                                    for extra in winners {
-                                        ctrl.append_log(
-                                            &app,
-                                            format!(
-                                                "Rilascio immediato GPU extra {} ({}) — tengo solo {}.",
-                                                extra.accelerator, extra.endpoint, best.accelerator
-                                            ),
-                                        )
-                                        .await;
-                                        let _ = ctrl.api.unassign(&extra.endpoint).await;
-                                    }
-                                }
-                                acquired = Some(best);
+                            if acquired.is_none() && any_fail {
+                                let mut why: Vec<String> = asked.refused.iter().map(|(g, e)| format!("{g}: {e}")).collect();
+                                why.dedup();
+                                ctrl.append_log(&app, format!("Tentativo #{attempt}: {}", why.join(" | "))).await;
                             }
                         } else {
                             for gpu in &candidates {
@@ -1991,7 +2041,7 @@ async fn start_or_switch_server(
                                     None => "",
                                 };
                                 ctrl.append_log(&app, format!("Richiesta GPU {gpu}{shape_hint}...")).await;
-                                match ctrl.api.assign_gpu(gpu, req_hm).await {
+                                match gpu_pick::Colab::ask(&colab, gpu.clone(), req_hm).await {
                                     Ok(asg) => {
                                         acquired = Some(asg);
                                         break;
@@ -2027,7 +2077,7 @@ async fn start_or_switch_server(
                                         }
                                         // Fallback to Standard RAM only when high_mem was not explicitly forced
                                         if allow_std_fallback && colab_api::should_send_high_mem_param(gpu, true) && e.code != 412 {
-                                            match ctrl.api.assign_gpu(gpu, false).await {
+                                            match gpu_pick::Colab::ask(&colab, gpu.clone(), false).await {
                                                 Ok(asg) => {
                                                     acquired = Some(asg);
                                                     break;
@@ -2083,7 +2133,7 @@ async fn start_or_switch_server(
                             }
                             _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
                         }
-                    };
+                    } };
                     // Parallel requests that were aborted client-side may still complete on Colab's side a few
                     // seconds later: sweep and release any extra GPU so only one keeps consuming credits.
                     if used_parallel {
@@ -2797,6 +2847,18 @@ fn read_idle_shutdown_minutes(data_dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// What to do with the search of "Scelgo io": "use" the GPU that has arrived, "skip" it, or a GPU's name: that one now.
+#[tauri::command]
+async fn pick_gpu(what: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let pick = match what.as_str() {
+        "use" => gpu_pick::Pick::Use,
+        "skip" => gpu_pick::Pick::Skip,
+        gpu => gpu_pick::Pick::Ask(gpu.to_uppercase()),
+    };
+    let st = ctrl.inner.lock().await;
+    st.gpu_picks.as_ref().and_then(|tx| tx.send(pick).ok()).ok_or_else(|| "La ricerca della GPU è già finita.".into())
+}
+
 #[tauri::command]
 async fn force_close_app(
     stop_gpu: bool,
@@ -2806,6 +2868,19 @@ async fn force_close_app(
     if stop_gpu {
         let _ = stop_server(Some("media".into()), app.clone(), ctrl.clone()).await;
         let _ = stop_server(None, app.clone(), ctrl.clone()).await;
+        // a request may still be on its way, and Colab would switch the GPU on after the app has gone: out of sight,
+        // the app waits for the answer (half a minute at most) and gives it back
+        if IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+            #[cfg(desktop)]
+            for w in app.webview_windows().values() {
+                let _ = w.hide();
+            }
+            let (mut quiet, t0) = (0, std::time::Instant::now());
+            while quiet < 3 && t0.elapsed().as_secs() < 45 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                quiet = if IN_FLIGHT.load(Ordering::SeqCst) == 0 { quiet + 1 } else { 0 };
+            }
+        }
     }
     ctrl.allow_close_flag.store(true, Ordering::SeqCst);
     app.exit(0);
@@ -3287,6 +3362,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_catalog,
+            pick_gpu,
             get_initial_state,
             set_selected_model,
             set_selected_gpu,
@@ -3432,8 +3508,13 @@ mod tests {
         let models = crate::catalog::builtin_models();
         assert_eq!(models.len(), 1);
         let gpus = all_gpus();
-        assert_eq!(gpus.len(), 11);
-        assert!(gpus.iter().any(|g| g.parallel));
+        // the page remembers a choice by its name (chat-extra.js): the names are all there, each one once
+        let ids: Vec<&str> = gpus.iter().map(|g| g.id.as_str()).collect();
+        for id in ["auto", "together", "choose", "fast", "B200", "G4", "H100", "A100-80", "A100-40", "L4", "V100", "T4"] {
+            assert_eq!(ids.iter().filter(|x| **x == id).count(), 1, "{id}");
+        }
+        assert_eq!(gpus[0].id, "auto", "the first one is the choice when nothing else fits");
+        assert!(gpus.iter().filter(|g| g.gpus.len() == 1).all(|g| !g.parallel && !g.choose));
         assert!(gpu_rank("B200") < gpu_rank("G4"));
         assert!(gpu_rank("G4") < gpu_rank("H100"));
         assert!(gpu_rank("H100") < gpu_rank("A100"));

@@ -553,9 +553,9 @@
     if (st.useRam && !st.engine) st.engine = "ram"; // settings saved by older versions
     delete st.useRam;
     for (const k of ["id", "updatedAt", "deleted", "quantFiles"]) delete st[k];
-    const gpuOpt = catalog?.gpus?.[Number(el("selectGpu")?.value)];
+    const wanted = acceptedGpus(gpuOption());
     const hw = (snap?.activeHardware || "").toUpperCase();
-    plan = (gpuOpt?.gpus?.length === 1 && GPUS.find(([n]) => n === gpuOpt.gpus[0].toUpperCase())?.[0])
+    plan = (wanted.length === 1 && GPUS.find(([n]) => n === wanted[0].toUpperCase())?.[0])
       || GPUS.find(([n]) => hw.includes(n))?.[0]
       || "L4";
     el("msetGpu").innerHTML = GPUS.map(([n, v]) => `<button data-v="${n}">${n}<small> ${Math.round(v)} GB</small></button>`).join("");

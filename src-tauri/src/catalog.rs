@@ -104,9 +104,14 @@ impl AiModelOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuOption {
+    /// Its name for the page, which remembers the choice: the place in the list changes
+    pub id: String,
     pub label: String,
     pub gpus: Vec<String>,
     pub parallel: bool,
+    /// "Scelgo io": the user decides about each GPU that arrives
+    #[serde(default)]
+    pub choose: bool,
     /// `Some(true)` = force High-RAM (`shape=hm`), `Some(false)` = force Standard RAM, `None` = try High-RAM then fallback.
     #[serde(default)]
     pub high_mem: Option<bool>,
@@ -148,69 +153,99 @@ pub fn builtin_models() -> Vec<AiModelOption> {
 pub fn all_gpus() -> Vec<GpuOption> {
     vec![
         GpuOption {
+            id: "auto".into(),
             label: "Auto (migliore disponibile)".into(),
             gpus: vec!["B200".into(), "G4".into(), "H100".into(), "A100".into(), "L4".into(), "V100".into(), "T4".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
-            label: "Auto parallelo (tutte insieme · tiene la migliore)".into(),
+            id: "together".into(),
+            label: "Auto parallelo (tutte insieme)".into(),
             gpus: vec!["B200".into(), "G4".into(), "H100".into(), "A100".into(), "L4".into(), "V100".into(), "T4".into()],
             parallel: true,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "choose".into(),
+            label: "Scelgo io · mostra cosa si libera".into(),
+            gpus: vec!["B200".into(), "G4".into(), "H100".into(), "A100".into(), "L4".into(), "V100".into(), "T4".into()],
+            parallel: true,
+            choose: true,
+            high_mem: None,
+        },
+        GpuOption {
+            id: "fast".into(),
             label: "Auto veloce (L4 → T4)".into(),
             gpus: vec!["L4".into(), "T4".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "B200".into(),
             label: "B200 (180 GB VRAM)".into(),
             gpus: vec!["B200".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "G4".into(),
             label: "G4 (96 GB VRAM · RTX PRO 6000)".into(),
             gpus: vec!["G4".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "H100".into(),
             label: "H100 (80 GB VRAM)".into(),
             gpus: vec!["H100".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "A100-80".into(),
             label: "A100 80 GB (High-RAM)".into(),
             gpus: vec!["A100".into()],
             parallel: false,
+            choose: false,
             high_mem: Some(true),
         },
         GpuOption {
+            id: "A100-40".into(),
             label: "A100 40 GB (Standard)".into(),
             gpus: vec!["A100".into()],
             parallel: false,
+            choose: false,
             high_mem: Some(false),
         },
         GpuOption {
+            id: "L4".into(),
             label: "L4 (24 GB VRAM)".into(),
             gpus: vec!["L4".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "V100".into(),
             label: "V100 (16 GB VRAM)".into(),
             gpus: vec!["V100".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
         GpuOption {
+            id: "T4".into(),
             label: "T4 (16 GB VRAM · ottimizzata)".into(),
             gpus: vec!["T4".into()],
             parallel: false,
+            choose: false,
             high_mem: None,
         },
     ]
@@ -366,6 +401,37 @@ pub enum BadgeStyle {
     Running,
 }
 
+/// "Scelgo io": the search for a GPU as the page shows it (gpu_pick.rs). Times in milliseconds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSearch {
+    pub round: u32,
+    pub since: i64,
+    /// When it asks again (0: it is asking now)
+    pub again: i64,
+    pub tiles: Vec<GpuTile>,
+    /// The one that has arrived: it is on, and waits for an answer until `until`
+    pub arrived: String,
+    pub size: String,
+    pub until: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuTile {
+    pub gpu: String,
+    /// "" not asked yet · "busy" · "error" (see `note`) · "free" nearly always free (T4) · "left" let go by the user
+    pub state: String,
+    pub note: String,
+    pub at: i64,
+    /// Requests on their way
+    pub asking: i32,
+    /// Given / asked in the last days, and units per hour from / to (0 = not known)
+    pub given: u32,
+    pub asked: u32,
+    pub rate: (f64, f64),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSnapshot {
@@ -396,6 +462,8 @@ pub struct ServerSnapshot {
     pub eligible_gpus: Vec<String>,
     #[serde(default)]
     pub ineligible_gpus: Vec<String>,
+    #[serde(default)]
+    pub gpu_search: Option<GpuSearch>,
 }
 
 impl Default for ServerSnapshot {
@@ -436,6 +504,7 @@ impl Default for ServerSnapshot {
             has_dsh: false,
             eligible_gpus: Vec::new(),
             ineligible_gpus: Vec::new(),
+            gpu_search: None,
         }
     }
 }

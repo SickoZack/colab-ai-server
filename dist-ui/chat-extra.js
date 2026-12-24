@@ -483,13 +483,22 @@ function fillMediaSelectors() {
   const saved = localStorage.getItem("msModel");
   const firstMedia = catalog.models.find((m) => m.category !== "llm");
   sm.value = hasOpt(cur) ? cur : (hasOpt(saved) ? saved : (firstMedia?.id || sm.options[0]?.value || ""));
-  if (!sg.options.length) sg.innerHTML = catalog.gpus.map((g, i) => `<option value="${i}">${escapeHtml(g.label)}</option>`).join("");
-  sg.value = localStorage.getItem("msGpu") || "0";
+  // "Scelgo io" is only for the first session: its panel is there
+  if (!sg.options.length) sg.innerHTML = catalog.gpus.map((g, i) => `<option value="${i}"${g.choose ? " hidden disabled" : ""}>${escapeHtml(g.label)}</option>`).join("");
+  sg.value = savedMediaGpu();
   if (snap?.isSignedIn && Array.isArray(snap.eligibleGpus) && snap.eligibleGpus.length) {
     updateMediaGpuEligibility(new Set(snap.eligibleGpus.map((x) => String(x).toUpperCase())));
   }
   updateMediaGpuFit();
 }
+// Kept by name: the place in the list changes (older versions saved the place)
+const GPU_PLACES = ["auto", "together", "fast", "B200", "G4", "H100", "A100-80", "A100-40", "L4", "V100", "T4"];
+function savedMediaGpu() {
+  const v = localStorage.getItem("msGpu") || "auto";
+  const id = /^\d+$/.test(v) ? GPU_PLACES[+v] : v;
+  return String(Math.max(0, catalog.gpus.findIndex((g) => g.id === id && !g.choose)));
+}
+const saveMediaGpu = () => localStorage.setItem("msGpu", catalog.gpus[Number($("msGpu").value)]?.id || "auto");
 function updateMediaGpuEligibility(elig) {
   const sg = $("msGpu");
   if (!sg || !catalog?.gpus?.length) return;
@@ -499,10 +508,10 @@ function updateMediaGpuEligibility(elig) {
     const gpus = Array.isArray(g.gpus) ? g.gpus : [];
     const availGpus = elig ? gpus.filter((x) => elig.has(String(x).toUpperCase())) : gpus;
     const available = !elig || availGpus.length > 0;
-    opt.disabled = !available;
+    opt.disabled = !available || !!g.choose;
     opt.dataset.small = ""; // the label is written again below: the size check adds its note after
     if (idx === 0 && elig && availGpus.length > 0) {
-      opt.textContent = `Auto (${availGpus.join(" → ")})`;
+      opt.textContent = `Auto (${acceptedGpus(g).join(" → ")})`;
     } else {
       opt.textContent = available ? g.label : `${g.label} · non nel piano`;
     }
@@ -510,7 +519,7 @@ function updateMediaGpuEligibility(elig) {
   const curOpt = sg.options[Number(sg.value)];
   if (curOpt && curOpt.disabled) {
     sg.value = "0";
-    localStorage.setItem("msGpu", "0");
+    saveMediaGpu();
   }
   updateMediaGpuFit();
 }
@@ -523,25 +532,25 @@ function updateMediaGpuFit() {
   const bad = (g) => !!m && ((m.noT4 && String(g).toUpperCase() === "T4") || (m.excludedGpus || []).some((x) => String(x).toUpperCase() === String(g).toUpperCase()));
   catalog.gpus.forEach((g, idx) => {
     const opt = sg.options[idx];
-    if (!opt || idx === 0) return;
+    if (!opt || idx === 0 || g.choose) return;
     const fits = (g.gpus || []).some((x) => !bad(x));
     if (opt.dataset.small === "1" && fits) { opt.dataset.small = ""; opt.disabled = /non nel piano/.test(opt.textContent); opt.textContent = opt.textContent.replace(/ · troppo piccola per questo modello$/, ""); }
     if (!fits && opt.dataset.small !== "1") { opt.dataset.small = "1"; opt.disabled = true; opt.textContent += " · troppo piccola per questo modello"; }
   });
   const cur = sg.options[Number(sg.value)];
-  if (cur && cur.disabled) { sg.value = "0"; localStorage.setItem("msGpu", "0"); }
+  if (cur && cur.disabled) { sg.value = "0"; saveMediaGpu(); }
 }
 function wireMediaSession() {
   fillMediaSelectors();
   $("msModel")?.addEventListener("change", () => { localStorage.setItem("msModel", $("msModel").value); updateMediaGpuFit(); });
   window.mediaStartFailed = () => { mediaPending = 0; renderMediaSession(mediaSnap); };
-  $("msGpu")?.addEventListener("change", () => localStorage.setItem("msGpu", $("msGpu").value));
+  $("msGpu")?.addEventListener("change", saveMediaGpu);
   $("msStart")?.addEventListener("click", async () => {
     mediaPending = Date.now();
     renderMediaSession(mediaSnap);
     SoundFX.click();
     try {
-      await invoke("start_or_switch_server", { modelId: $("msModel").value, gpuIndex: parseInt($("msGpu").value, 10) || 0, slot: "media" });
+      await invoke("start_or_switch_server", { modelId: $("msModel").value, gpuIndex: parseInt($("msGpu").value, 10) || 0, gpus: acceptedGpus(gpuOption("msGpu")), slot: "media" });
     } catch (e) { mediaPending = 0; renderMediaSession(mediaSnap); notify(errText(e)); }
     // no answer at all: show the real state again
     setTimeout(() => { if (mediaPending) invoke("get_media_state").then((st) => { mediaPending = 0; renderMediaSession(st); }).catch(() => {}); }, 20000);

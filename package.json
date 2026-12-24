@@ -1,6 +1,6 @@
 {
   "name": "colab-ai-server-rust",
-  "version": "1.0.95",
+  "version": "1.0.96",
   "private": true,
   "scripts": {
     "tauri": "tauri"
