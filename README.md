@@ -9,6 +9,23 @@ pictures are the same on all your devices: start on the computer, go on from the
 **[Download the latest version](https://github.com/SickoZack/colab-ai-server/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and program for Linux.
 
+<p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>
+
+<table>
+<tr>
+<td width="33%" valign="top"><img src="design/screens/agent.webp" alt="The steps of the agent in the chat"><br><b>An agent that works</b><br>It reads files, runs commands, writes the result. Every step is there to open.</td>
+<td width="33%" valign="top"><img src="design/screens/question.webp" alt="A question of the agent with answers to tap"><br><b>It asks when it matters</b><br>Tap an answer, write your own, or let it decide. On Android from the notification too.</td>
+<td width="33%" valign="top"><img src="design/screens/gpu.webp" alt="The live search of a Colab GPU"><br><b>Your GPU from Colab</b><br>See what is free, how often, and what it costs. You decide as each one arrives.</td>
+</tr>
+<tr>
+<td valign="top"><img src="design/screens/memory.webp" alt="The settings of a model with the memory bar"><br><b>Memory under control</b><br>The bar fills while you change context, version and engine, so you know what fits.</td>
+<td valign="top"><img src="design/screens/images.webp" alt="The form to create pictures"><br><b>Pictures and videos</b><br>Create them from a text or from an image, with the settings each model really has.</td>
+<td valign="top"><img src="design/screens/models.webp" alt="The search of models on Hugging Face"><br><b>Models from Hugging Face</b><br>Search, add, and see at once on which GPUs each one runs.</td>
+</tr>
+</table>
+
+<sub>The screens show the app with example data.</sub>
+
 ## The agent, on the computer and on the phone
 
 Say what you want done. The agent looks at what is there, works step by step with its tools, checks the result and tells
@@ -50,6 +67,8 @@ thoughts from one step to the next. An answer cut by the length limit goes on by
 steps, and the `AGENTS.md` of a project is followed.
 
 ## The chat
+
+<p align="center"><img src="design/screens/answer.webp" width="820" alt="An answer with a table, a formula and coloured code, in the dark theme"></p>
 
 - **Several chats at once**, as many as the loaded model can serve (2 on a T4, 3 on an L4, 4 on the bigger GPUs and with API models). The others wait in line; each has its own Stop, permissions, commands and undo.
 - **Answers easy to read**: formulas, tables, code with its colours, live previews of web pages, interactive explanations.
@@ -122,6 +141,6 @@ updating from an older version keeps your chats and settings.
 | `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models, API providers) |
 | `src-tauri/scripts` | Python scripts run on the Colab GPU (llama.cpp, ComfyUI, tunnel) |
 | `dist-ui` | user interface (HTML/JS/CSS, theme, fonts) |
-| `design` | app icon sources |
+| `design` | app icon sources, screens of this page |
 | `src-tauri/examples/live_probe.rs` | command-line test tool |
 | `tests` | the scripts tried without a GPU, the whole app tried on a virtual screen (`tests/app`), the exam of the agent with a real model (`tests/exam`) |
