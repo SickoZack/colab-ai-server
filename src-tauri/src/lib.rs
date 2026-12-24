@@ -233,6 +233,7 @@ pub struct InitialStateResponse {
     pub logs: Vec<String>,
 }
 
+#[derive(Default)]
 struct RuntimeInternals {
     snapshot: ServerSnapshot,
     logs: Vec<String>,
@@ -242,6 +243,31 @@ struct RuntimeInternals {
     last_usage: UsageInfo,
     cancel_start_tx: Option<watch::Sender<bool>>,
     cancel_bg_tx: Option<watch::Sender<bool>>,
+    /// The number of the last start
+    start_seq: u64,
+}
+
+impl RuntimeInternals {
+    /// Start number `seq` failed or was cancelled: the server is off again, or the GPU is on without a model. Not if
+    /// another start began after it: a cancelled one ends only when its last request to Colab comes back, and it must
+    /// not touch the state (nor the "ANNULLA" button) of the new one.
+    fn start_ended(&mut self, seq: u64) -> bool {
+        if self.start_seq != seq {
+            return false;
+        }
+        self.cancel_start_tx = None;
+        let s = &mut self.snapshot;
+        s.is_starting = false;
+        if !s.is_running && self.active_assignment.is_some() {
+            s.badge_text = format!("● GPU ATTIVA: {} · ERRORE AVVIO", s.active_hardware);
+            s.badge_style = BadgeStyle::Warn;
+        } else if !s.is_running {
+            s.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+            s.badge_style = BadgeStyle::Idle;
+        }
+        s.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
+        true
+    }
 }
 
 /// Windows: programs started by the app don't flash a console window.
@@ -328,16 +354,7 @@ impl AppController {
             api,
             jupyter,
             chat,
-            inner: Arc::new(Mutex::new(RuntimeInternals {
-                snapshot: ServerSnapshot::default(),
-                logs: Vec::new(),
-                active_assignment: None,
-                session_start_ms: None,
-                session_start_balance: None,
-                last_usage: UsageInfo::default(),
-                cancel_start_tx: None,
-                cancel_bg_tx: None,
-            })),
+            inner: Default::default(),
             gpu_active_flag: Arc::new(AtomicBool::new(false)),
             allow_close_flag: Arc::new(AtomicBool::new(false)),
             chat_state: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -1473,6 +1490,8 @@ async fn sign_out(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result
 
 /// Release channel shown in the app and in the file names ("alpha 1.0.0"); the number is the Cargo version.
 pub const RELEASE_CHANNEL: &str = "alpha";
+/// Not an error: the start ends because the user asked so.
+const START_CANCELLED: &str = "Avvio annullato dall'utente.";
 /// Colab answers HTTP 412 to /assign when the account already has as many GPUs on as it may.
 const GPU_LIMIT_MSG: &str = "Il tuo account Colab tiene accesa una sola GPU alla volta e ne hai già una accesa. Spegni l'altra sessione, oppure genera le immagini via API (Impostazioni → Immagini via API).";
 
@@ -1667,8 +1686,9 @@ async fn start_or_switch_server(
 
     let ctrl = Arc::clone(&ctrl_state);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    {
+    let seq = {
         let mut st = ctrl.inner.lock().await;
+        st.start_seq += 1;
         st.cancel_start_tx = Some(cancel_tx);
         st.snapshot.is_starting = true;
         st.snapshot.is_running = false;
@@ -1681,7 +1701,8 @@ async fn start_or_switch_server(
         };
         st.snapshot.badge_style = BadgeStyle::Warn;
         st.snapshot.stop_btn_label = "ANNULLA AVVIO".into();
-    }
+        st.start_seq
+    };
     ctrl.emit_snapshot(&app).await;
 
     tokio::spawn(async move {
@@ -1794,7 +1815,7 @@ async fn start_or_switch_server(
 
                     let (assignment, used_parallel) = loop {
                         if *cancel_rx.borrow() {
-                            return Err("Avvio annullato dall'utente.".into());
+                            return Err(START_CANCELLED.into());
                         }
                         attempt += 1;
 
@@ -1908,6 +1929,9 @@ async fn start_or_switch_server(
                                     }
                                 }
                             }
+                            if winners.is_empty() && *cancel_rx.borrow() {
+                                return Err(START_CANCELLED.into());
+                            }
                             if winners.is_empty() {
                                 // Check if one actually succeeded right as 412 triggered
                                 let recovered = if ctrl.is_media {
@@ -1957,7 +1981,7 @@ async fn start_or_switch_server(
                         } else {
                             for gpu in &candidates {
                                 if *cancel_rx.borrow() {
-                                    return Err("Avvio annullato dall'utente.".into());
+                                    return Err(START_CANCELLED.into());
                                 }
                                 let req_hm = gpu_opt.high_mem.unwrap_or(true);
                                 let allow_std_fallback = gpu_opt.high_mem.is_none();
@@ -1972,6 +1996,9 @@ async fn start_or_switch_server(
                                         acquired = Some(asg);
                                         break;
                                     }
+                                    // cancelled while Colab was answering: the GPU that is on now belongs to a newer
+                                    // start, it must not be taken for ours below and released
+                                    Err(_) if *cancel_rx.borrow() => return Err(START_CANCELLED.into()),
                                     Err(e) => {
                                         any_fail = true;
                                         if e.code != 412 {
@@ -2019,6 +2046,9 @@ async fn start_or_switch_server(
 
                         if let Some(asg) = acquired {
                             break (asg, is_parallel);
+                        }
+                        if *cancel_rx.borrow() {
+                            return Err(START_CANCELLED.into());
                         }
 
                         // Waiting is pointless while another GPU of the account is on: say so at once
@@ -2099,7 +2129,7 @@ async fn start_or_switch_server(
                     ctrl.append_log(&app, format!("Avvio annullato: rilascio GPU {} appena assegnata...", assignment.accelerator)).await;
                     let _ = ctrl.api.unassign(&assignment.endpoint).await;
                 }
-                return Err("Avvio annullato dall'utente.".into());
+                return Err(START_CANCELLED.into());
             }
 
             let hw_label = format!("{} ({})", assignment.accelerator, assignment.shape);
@@ -2463,23 +2493,9 @@ async fn start_or_switch_server(
             // stopped by the user: not an error
             let line = if err.contains("annullat") { err } else { format!("Errore avvio: {err}") };
             ctrl.append_log(&app, line).await;
-            {
-                let mut st = ctrl.inner.lock().await;
-                st.snapshot.is_starting = false;
-                st.cancel_start_tx = None;
-                if st.snapshot.is_running {
-                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
-                } else if st.active_assignment.is_some() {
-                    st.snapshot.badge_text = format!("● GPU ATTIVA: {} · ERRORE AVVIO", st.snapshot.active_hardware);
-                    st.snapshot.badge_style = BadgeStyle::Warn;
-                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
-                } else {
-                    st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
-                    st.snapshot.badge_style = BadgeStyle::Idle;
-                    st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
-                }
+            if ctrl.inner.lock().await.start_ended(seq) {
+                ctrl.emit_snapshot(&app).await;
             }
-            ctrl.emit_snapshot(&app).await;
         }
     });
 
@@ -4078,6 +4094,27 @@ mod tests {
         assert_eq!(s("{{- '[MODEL_SETTINGS]' -}}"), lv(&["low", "high", "max"]));
         assert_eq!(s("Reasoning effort is set to {{ e }}. enable_thinking"), lv(&["low", "high", "xhigh"]));
         assert_eq!(s("{% if enable_thinking %}"), Reasoning::OnOff);
+    }
+
+    /// The queue for a GPU was cancelled and another start began: when the old one ends (its last request to Colab
+    /// takes half a minute) the new one goes on, and can still be cancelled.
+    #[test]
+    fn a_cancelled_start_leaves_the_new_one_alone() {
+        let begin = |st: &mut RuntimeInternals| {
+            st.start_seq += 1;
+            st.cancel_start_tx = Some(watch::channel(false).0);
+            st.snapshot.is_starting = true;
+            st.snapshot.badge_text = "● AVVIO SU T4...".into();
+            st.start_seq
+        };
+        let mut st = RuntimeInternals::default();
+        let (old, new) = (begin(&mut st), begin(&mut st));
+        assert!(!st.start_ended(old));
+        assert!(st.snapshot.is_starting && st.cancel_start_tx.is_some());
+        assert_eq!(st.snapshot.badge_text, "● AVVIO SU T4...");
+        assert!(st.start_ended(new));
+        assert!(!st.snapshot.is_starting && st.cancel_start_tx.is_none());
+        assert!(st.snapshot.badge_text.contains("SERVER SPENTO"));
     }
 
     #[test]
