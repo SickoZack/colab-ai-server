@@ -13,7 +13,7 @@ APK for Android, `.deb` and program for Linux.
 
 <table>
 <tr>
-<td width="33%" valign="top"><img src="design/screens/agent.webp" alt="The steps of the agent in the chat"><br><b>An agent that works</b><br>It reads files, runs commands, writes the result. Every step is there to open.</td>
+<td width="33%" valign="top"><img src="design/screens/agent.webp" alt="The steps of the agent in the chat"><br><b>An agent that works</b><br>It reads your files, writes the result, runs commands on the computer. Every step is there to open.</td>
 <td width="33%" valign="top"><img src="design/screens/question.webp" alt="A question of the agent with answers to tap"><br><b>It asks when it matters</b><br>Tap an answer, write your own, or let it decide. On Android from the notification too.</td>
 <td width="33%" valign="top"><img src="design/screens/gpu.webp" alt="The live search of a Colab GPU"><br><b>Your GPU from Colab</b><br>See what is free, how often, and what it costs. You decide as each one arrives.</td>
 </tr>
