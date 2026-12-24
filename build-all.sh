@@ -8,7 +8,7 @@ G=src-tauri/gen/android/gradle.properties
 cleanup_gradle(){ sed -i '/^systemProp\./d' "$G"; }
 trap cleanup_gradle EXIT
 sed -i '/^systemProp\./d' "$G"
-if [ -n "${https_proxy:-}" ] && [ -f /tmp/proxy-cacerts.jks ]; then
+if [ -n "${https_proxy:-}" ] && [ -f "${PROXY_CACERTS:-}" ]; then
   H=$(echo "$https_proxy" | sed 's#http://##;s#:.*##')
   P=$(echo "$https_proxy" | sed 's#.*:##')
   cat >> "$G" <<EOT
@@ -16,7 +16,7 @@ systemProp.http.proxyHost=$H
 systemProp.http.proxyPort=$P
 systemProp.https.proxyHost=$H
 systemProp.https.proxyPort=$P
-systemProp.javax.net.ssl.trustStore=/tmp/proxy-cacerts.jks
+systemProp.javax.net.ssl.trustStore=$PROXY_CACERTS
 systemProp.javax.net.ssl.trustStorePassword=changeit
 EOT
 fi
@@ -26,19 +26,20 @@ UNS=$(find src-tauri/gen/android -name "*unsigned.apk" -path "*release*" | head 
 echo "unsigned: $UNS"
 BT=$(ls -d $HOME/Android/Sdk/build-tools/* | tail -1)
 mkdir -p dist
-$BT/zipalign -f -p 4 "$UNS" /tmp/aligned.apk
-$BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out /tmp/signed.apk /tmp/aligned.apk
-rm -f /tmp/signed.apk.idsig dist/*.idsig
+# in a folder of its own: in /tmp another user could put a file with the same name in the way
+P="$(mktemp -d)"
+$BT/zipalign -f -p 4 "$UNS" "$P/aligned.apk"
+$BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
+rm -f dist/*.idsig
 V="alpha-$(node -p "require('./package.json').version")"
 rm -f dist/colab-ai-server-*
 cp src-tauri/target/release/colab-ai-server "dist/colab-ai-server-$V-linux"
 cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/colab-ai-server-$V-linux.deb"
-cp /tmp/signed.apk "dist/colab-ai-server-$V-android.apk"
+mv "$P/signed.apk" "dist/colab-ai-server-$V-android.apk"
 # anyone can download the packages: no folder of this computer and no name of who builds may be in them
-P="$(mktemp -d)"
 unzip -q "dist/colab-ai-server-$V-android.apk" -d "$P/apk"
 mkdir "$P/deb" && (cd "$P/deb" && ar x "$OLDPWD/dist/colab-ai-server-$V-linux.deb" && for a in *.tar.*; do tar xf "$a"; done)
-if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/colab-ai-server-$V-linux" "$P"; then
+if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/colab-ai-server-$V-linux" "$P/apk" "$P/deb"; then
   echo "STOP: these files hold the folders or the name of who builds"; exit 1
 fi
 rm -r "$P"

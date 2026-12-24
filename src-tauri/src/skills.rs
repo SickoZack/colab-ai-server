@@ -220,17 +220,17 @@ async fn from_github(url: &str) -> Result<Skill, String> {
 pub fn tool_defs() -> Vec<Value> {
     let mut v = vec![json!({ "type": "function", "function": {
         "name": "skill_save",
-        "description": "Crea una skill (istruzioni riutilizzabili per un tipo di compito) o ne aggiorna una con lo stesso nome. Usalo solo quando l'utente chiede di creare o cambiare una skill. L'utente vede il testo e conferma.",
+        "description": "Create a skill (instructions to use again for a kind of task), or change the one with that name. Only when the user asks for it.",
         "parameters": { "type": "object", "properties": {
-            "name": { "type": "string", "description": "Nome breve in minuscolo con trattini, es. report-vendite" },
-            "description": { "type": "string", "description": "Cosa fa e QUANDO va usata, in una o due frasi: serve a riconoscere il momento giusto" },
-            "instructions": { "type": "string", "description": "Istruzioni complete in Markdown: passi, regole, formato del risultato, esempi, errori da evitare. Senza dati personali non necessari" }
+            "name": { "type": "string", "description": "Short, small letters and hyphens" },
+            "description": { "type": "string", "description": "What it does and WHEN to use it, one or two sentences" },
+            "instructions": { "type": "string", "description": "Complete, in Markdown: steps, rules, form of the result, examples, mistakes to avoid. No personal data that is not needed" }
         }, "required": ["name", "description", "instructions"] }
     }})];
     if !active().is_empty() {
         v.push(json!({ "type": "function", "function": {
             "name": "skill_read",
-            "description": "Legge le istruzioni complete di una skill dell'elenco (o un suo file con `file`). Chiamalo PRIMA di iniziare un compito che corrisponde alla sua descrizione.",
+            "description": "Read a skill of the list, or one of its files.",
             "parameters": { "type": "object", "properties": { "name": { "type": "string" }, "file": { "type": "string" } }, "required": ["name"] }
         }}));
     }
@@ -244,7 +244,7 @@ pub fn prompt_line() -> String {
         return String::new();
     }
     let lines: Vec<String> = l.iter().take(MAX_LISTED).map(|s| format!("  - `{}`: {}", s.name, s.description.chars().take(250).collect::<String>())).collect();
-    format!("- Skill dell'utente: quando un compito corrisponde a una di queste, leggila con `skill_read` prima di iniziare e seguila.\n{}", lines.join("\n"))
+    format!("- Skills of the user. When a task fits one of these read it with `skill_read` before starting, and follow it:\n{}", lines.join("\n"))
 }
 
 pub fn tool_read(name: &str, file: &str) -> Result<String, String> {

@@ -205,7 +205,7 @@
         if (nowOn) window.Haptic?.fire("done"); // feel it right away
         return render();
       }
-      case "smooth": localStorage.setItem("smoothText", localStorage.getItem("smoothText") === "0" ? "1" : "0"); return render();
+      case "smooth": setChoice("smoothText", localStorage.getItem("smoothText") === "0" ? "1" : "0"); return render();
       case "google": return click("btnAuth");
       case "addons": close(); return setTimeout(() => window.Addons?.open(), 60);
       case "providers": close(); return setTimeout(() => window.Providers?.openSheet(), 60);

@@ -61,6 +61,27 @@ jobs:
           Get-Content out/report.txt -Encoding utf8
           $r = Get-Content out/report.txt -Raw -Encoding utf8
           foreach ($k in 'click:true', 'enter:ciao mondo:true', 'sel:10', 'range:', 'Scaricato: ') { if (-not $r.Contains($k)) { throw "missing in the report: $k" } }
+      - name: The app's own page, and several chats at once
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "$env:LOCALAPPDATA/Daemon/*.exe" | Where-Object Name -ne 'uninstall.exe' | Select-Object -First 1
+          $server = Start-Process python -ArgumentList 'tests/app/server.py', '18391', '2' -PassThru -WindowStyle Hidden
+          $env:COLAB_AB_LLM_URL = 'http://127.0.0.1:18391'
+          $env:COLAB_AB_WAIT = '170'
+          $bad = @()
+          foreach ($t in 'page', 'chats') {
+            Remove-Item "$env:TEMP/colab-ai-selftest*" -Recurse -Force -ErrorAction SilentlyContinue
+            $env:COLAB_AB_PAGE = "$PWD/tests/app/$t.js"
+            $env:COLAB_AB_SELFTEST = "$PWD/out/$t.txt"
+            $p = Start-Process $exe -PassThru
+            if (-not $p.WaitForExit(200000)) { Stop-Process $p; "TIMEOUT" }
+            "----- $t"
+            $r = Get-Content "out/$t.txt" -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+            $r
+            if ($r -notmatch '(?m)^ok' -or $r -match '(?m)^NO') { $bad += $t }
+          }
+          Stop-Process $server
+          if ($bad) { throw "not ok: $bad" }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: windows, path: out }

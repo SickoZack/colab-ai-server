@@ -2,6 +2,7 @@
 //! window, Android: a native WebView over the app), a preview of web apps it builds, and image/video
 //! generation on the GPU session that runs a media model.
 
+use crate::chat::prompt::tool;
 use crate::catalog::{model_by_id, ModelCategory};
 use crate::chat::{HostFuture, ToolHost};
 use crate::AppController;
@@ -477,12 +478,7 @@ mod desktop {
 
     #[cfg(target_os = "linux")]
     pub async fn eval(app: &AppHandle, js: &str) -> Result<String, String> {
-        eval_in(app, LABEL, js).await
-    }
-
-    #[cfg(target_os = "linux")]
-    pub async fn eval_in(app: &AppHandle, label: &str, js: &str) -> Result<String, String> {
-        let w = app.get_webview(label).ok_or("Il browser non è aperto: usa prima browser_open.")?;
+        let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
         let (tx, rx) = oneshot::channel::<Result<String, String>>();
         let js = js.to_string();
         w.with_webview(move |pv| {
@@ -1395,43 +1391,34 @@ pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, chat: &str, 
     Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), chat: chat.to_string(), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
 }
 
-fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
-    json!({ "type": "function", "function": { "name": name, "description": desc,
-        "parameters": { "type": "object", "properties": props, "required": required } } })
-}
-
 impl ToolHost for AppToolHost {
     fn tools(&self) -> Vec<Value> {
         let mut v = vec![];
         if self.browser {
-            v.push(tool("browser_open", "Apre un URL nel browser integrato (pagine dinamiche, siti che il semplice fetch non legge, moduli, login fatti dall'utente). Restituisce testo, elementi numerati e una foto della pagina.", json!({ "url": { "type": "string" } }), &["url"]));
-            v.push(tool("browser_read", "Rilegge la pagina attuale del browser (testo, elementi numerati e foto).", json!({}), &[]));
-            v.push(tool("browser_click", "Clicca con il mouse vero: l'elemento numerato (`element`) oppure un punto della foto (`x`,`y` in pixel della foto). `double`=doppio clic, `right`=tasto destro.", json!({
-                "element": { "type": "integer" }, "x": { "type": "number" }, "y": { "type": "number" },
-                "double": { "type": "boolean" }, "right": { "type": "boolean" } }), &[]));
-            v.push(tool("browser_type", "Scrive come una tastiera: clicca il campo (`element`, oppure `x`,`y`) e digita il testo. `clear`=true (default) cancella prima il contenuto; `submit`=true preme Invio.", json!({
-                "element": { "type": "integer" }, "x": { "type": "number" }, "y": { "type": "number" },
-                "text": { "type": "string" }, "clear": { "type": "boolean" }, "submit": { "type": "boolean" } }), &["text"]));
-            v.push(tool("browser_key", "Preme un tasto o una combinazione: Enter, Tab, Escape, Backspace, Delete, ArrowDown, PageDown, Home, End, Space, ctrl+a, ctrl+f, shift+Tab…", json!({ "key": { "type": "string" } }), &["key"]));
-            v.push(tool("browser_scroll", "Scorre con la rotellina del mouse, su o giù. `amount` = schermate (default 0.8); `x`,`y` = punto della foto dove scorrere (per riquadri con scorrimento proprio).", json!({
-                "direction": { "type": "string", "enum": ["down", "up"] }, "amount": { "type": "number" }, "x": { "type": "number" }, "y": { "type": "number" } }), &["direction"]));
-            v.push(tool("browser_drag", "Trascina con il mouse (cursori, mappe, elementi da spostare): da `from_element` o (`from_x`,`from_y`) a (`to_x`,`to_y`), in pixel della foto.", json!({
-                "from_element": { "type": "integer" }, "from_x": { "type": "number" }, "from_y": { "type": "number" }, "to_x": { "type": "number" }, "to_y": { "type": "number" } }), &["to_x", "to_y"]));
-            v.push(tool("browser_back", "Torna alla pagina precedente.", json!({}), &[]));
-            v.push(tool("browser_save_images", "Salva le immagini della pagina in una cartella (prende le versioni grandi quando la miniatura è un link). `element` = un elemento numerato dentro il messaggio/post da cui prendere solo le sue immagini. `folder` = cartella (relativa alla cartella di lavoro o assoluta; di base: Download/<titolo pagina>). `min_size` = lato minimo in px (default 150). Scorri prima la pagina se le immagini si caricano scorrendo.", json!({
-                "element": { "type": "integer" }, "folder": { "type": "string" }, "min_size": { "type": "integer" } }), &[]));
-            v.push(tool("browser_downloads", "Elenca i file scaricati dal browser (dopo un clic su un link di download) con il loro percorso.", json!({}), &[]));
-            v.push(tool("preview_app", "Apre nel browser integrato un file HTML locale (es. il sito che hai creato) per provarlo; restituisce la pagina e gli errori JavaScript.", json!({ "path": { "type": "string", "description": "Percorso del file .html" } }), &["path"]));
+            let (int, num, yes) = (|| json!({ "type": "integer" }), || json!({ "type": "number" }), || json!({ "type": "boolean" }));
+            v.push(tool("browser_open", "Open an address in the browser. Returns the text of the page, its elements with a number, and a picture.", json!({ "url": { "type": "string" } }), &["url"]));
+            v.push(tool("browser_read", "Look again at the page: text, elements, picture.", json!({}), &[]));
+            v.push(tool("browser_click", "Click an element by its number, or a point of the picture.", json!({ "element": int(), "x": num(), "y": num(), "double": yes(), "right": yes() }), &[]));
+            v.push(tool("browser_type", "Click a field and type in it.", json!({
+                "element": int(), "x": num(), "y": num(), "text": { "type": "string" },
+                "clear": { "type": "boolean", "description": "Empty it first, default true" }, "submit": { "type": "boolean", "description": "Press Enter after" } }), &["text"]));
+            v.push(tool("browser_key", "Press a key: Enter, Tab, Escape, ArrowDown, PageDown, ctrl+a, shift+Tab…", json!({ "key": { "type": "string" } }), &["key"]));
+            v.push(tool("browser_scroll", "Turn the mouse wheel.", json!({
+                "direction": { "type": "string", "enum": ["down", "up"] }, "amount": { "type": "number", "description": "Screens, default 0.8" }, "x": num(), "y": num() }), &["direction"]));
+            v.push(tool("browser_drag", "Drag with the mouse, from an element or a point to a point of the picture.", json!({ "from_element": int(), "from_x": num(), "from_y": num(), "to_x": num(), "to_y": num() }), &["to_x", "to_y"]));
+            v.push(tool("browser_back", "Go back to the page before.", json!({}), &[]));
+            v.push(tool("browser_save_images", "Save the pictures of the page in a folder, the big ones where there is a link. Scroll first if they load while scrolling.", json!({
+                "element": { "type": "integer", "description": "Only the ones of the post or message with this element" }, "folder": { "type": "string", "description": "Default Downloads/<title>" }, "min_size": { "type": "integer", "description": "Shortest side in pixels, default 150" } }), &[]));
+            v.push(tool("browser_downloads", "The files downloaded by the browser, with their path.", json!({}), &[]));
+            v.push(tool("preview_app", "Try a local HTML page in the browser: returns the page and its JavaScript errors.", json!({ "path": { "type": "string" } }), &["path"]));
         }
         for (cat, _) in &self.media {
             match cat {
-            ModelCategory::Image => v.push(tool("generate_image", "Genera un'immagine con il modello immagini scelto (GPU o API). La salva nella galleria e nella cartella di lavoro (generati/).", json!({
-                "prompt": { "type": "string", "description": "Descrizione dettagliata in inglese" },
-                "width": { "type": "integer" }, "height": { "type": "integer" } }), &["prompt"])),
-            ModelCategory::Video => v.push(tool("generate_video", "Genera un video con il modello video attivo sulla GPU (alcuni minuti). Lo salva nella galleria e in generati/.", json!({
-                "prompt": { "type": "string", "description": "Descrizione dettagliata in inglese" },
-                "seconds": { "type": "integer" } }), &["prompt"])),
-            _ => {}
+                ModelCategory::Image => v.push(tool("generate_image", "Make a picture. It goes in the gallery and in `generati/` of the work folder.", json!({
+                    "prompt": { "type": "string", "description": "Detailed, in English" }, "width": { "type": "integer" }, "height": { "type": "integer" } }), &["prompt"])),
+                ModelCategory::Video => v.push(tool("generate_video", "Make a video, it takes some minutes. It goes in the gallery and in `generati/` of the work folder.", json!({
+                    "prompt": { "type": "string", "description": "Detailed, in English" }, "seconds": { "type": "integer" } }), &["prompt"])),
+                _ => {}
             }
         }
         if self.agent {
@@ -1444,14 +1431,11 @@ impl ToolHost for AppToolHost {
     fn prompt_lines(&self) -> Vec<String> {
         let mut l = vec![];
         if self.browser {
-            l.push("- Browser integrato con mouse e tastiera veri: `browser_open` per pagine dinamiche o che `fetch_url` non legge. Ricevi il testo, gli elementi numerati e (se vedi le immagini) una foto con i numeri disegnati. Usa `browser_click`/`browser_type` con il numero, oppure con x,y della foto per ciò che non ha numero; `browser_key`, `browser_scroll`, `browser_drag` come una persona. I file scaricati con un clic finiscono nei Download (`browser_downloads`); per le immagini di una pagina o di un post usa `browser_save_images`, poi spostale con gli strumenti dei file se servono altrove. Password, codici e captcha: chiedi all'utente di farli nella finestra del browser, poi continua. Per provare un sito che hai creato usa `preview_app`.".to_string());
+            l.push("- Browser with real mouse and keyboard, for pages `fetch_url` cannot read, forms, sites where the user is signed in. Use the numbers of the elements; x,y of the picture only for what has no number. Passwords, codes and captchas: ask the user to do them in the browser window, then go on. To try a site you made use `preview_app`.".to_string());
         }
         for (cat, name) in &self.media {
-            l.push(format!(
-                "- È disponibile {name}: puoi creare {} con `{}` quando l'utente lo chiede o quando servono (es. immagini per un sito). Mostra il percorso del file creato.",
-                if *cat == ModelCategory::Video { "video" } else { "immagini" },
-                if *cat == ModelCategory::Video { "generate_video" } else { "generate_image" }
-            ));
+            let video = *cat == ModelCategory::Video;
+            l.push(format!("- {name} makes {} with `{}`: when the user asks, or when the work needs them. Give the path of the file.", if video { "videos" } else { "pictures" }, if video { "generate_video" } else { "generate_image" }));
         }
         if self.agent {
             l.push(crate::skills::prompt_line());
@@ -1481,6 +1465,7 @@ impl ToolHost for AppToolHost {
             "generate_image" => ("image".into(), format!("Genero immagine: {}", s("prompt"))),
             "generate_video" => ("video".into(), format!("Genero video: {}", s("prompt"))),
             "skill_read" => ("skill".into(), format!("Leggo la skill {}", s("name"))),
+            crate::mcp::FIND => ("plugin".into(), format!("Cerco nei plugin: {}", s("query"))),
             "skill_save" => ("skill".into(), format!("Salvo la skill {}", s("name"))),
             other => match crate::mcp::info(other) {
                 Some(i) => ("plugin".into(), format!("{}: {}", i.plugin, i.tool)),
@@ -1511,6 +1496,7 @@ impl ToolHost for AppToolHost {
                 desktop::wake(&app).await;
             }
             match name.as_str() {
+                crate::mcp::FIND => Ok(crate::mcp::find(&plugins, args["query"].as_str().unwrap_or(""))),
                 "skill_read" => crate::skills::tool_read(args["name"].as_str().unwrap_or(""), args["file"].as_str().unwrap_or("")),
                 "skill_save" => {
                     let r = crate::skills::tool_save(&args)?;
@@ -1731,13 +1717,26 @@ async fn ads_seen(app: &AppHandle) -> String {
     b_eval(app, "JSON.stringify(window.__ads)").await.unwrap_or_else(|e| e)
 }
 
+/// Where the report of a page under test goes; empty outside of a self-test.
+static PAGE_REPORT: Mutex<Option<oneshot::Sender<String>>> = Mutex::new(None);
+#[tauri::command]
+pub fn selftest_report(text: String) {
+    if let Some(tx) = PAGE_REPORT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = tx.send(text);
+    }
+}
+
 pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
         // COLAB_AB_PAGE=/path/script.js: runs a script in the app's own page, with an LLM at COLAB_AB_LLM_URL taken for
-        // the one on the GPU, and writes the report the script leaves in `window.__report` (COLAB_AB_WAIT: seconds)
-        #[cfg(target_os = "linux")]
+        // the one on the GPU, and writes the report the script leaves in `window.__report` (COLAB_AB_WAIT: seconds).
+        // The agent works in a folder of the test, never in the user's
+        #[cfg(any(target_os = "linux", windows))]
         if let Ok(js) = std::env::var("COLAB_AB_PAGE").map(|p| std::fs::read_to_string(p).unwrap_or_default()) {
+            let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
+            let _ = std::fs::create_dir_all(&ws);
+            *ctrl.workspace_dir.lock().await = ws;
             if let Ok(u) = std::env::var("COLAB_AB_LLM_URL") {
                 {
                     let mut st = ctrl.inner.lock().await;
@@ -1746,12 +1745,20 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
                 ctrl.chat.reasoning(&u, &model_by_id("qwen4").alias).await;
                 ctrl.emit_snapshot(&app).await;
             }
-            let mut rep = desktop::eval_in(&app, "main", &js).await.err().unwrap_or_default();
+            let send = "(async () => { while (!window.__report) await new Promise((r) => setTimeout(r, 100)); window.__TAURI__.core.invoke('selftest_report', { text: String(window.__report) }); })()";
+            let (tx, mut rx) = oneshot::channel();
+            *PAGE_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
             let secs = std::env::var("COLAB_AB_WAIT").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(60);
-            for _ in 0..secs * 10 {
-                if !rep.is_empty() { break; }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                rep = desktop::eval_in(&app, "main", "window.__report || ''").await.unwrap_or_default();
+            let mut rep = "NO report from the page".to_string();
+            // again and again until it starts: on a slow computer the page is not there yet, and a script given too early is lost
+            for _ in 0..secs.div_ceil(2) {
+                if let Some(w) = tauri::Manager::get_webview(&app, "main") {
+                    let _ = w.eval(format!("if (!window.__testing && typeof snap !== 'undefined' && snap) {{ window.__testing = true; {js}\n;{send}; }}"));
+                }
+                if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(2), &mut rx).await {
+                    rep = r;
+                    break;
+                }
             }
             let _ = std::fs::write(&out, rep);
             app.exit(0);

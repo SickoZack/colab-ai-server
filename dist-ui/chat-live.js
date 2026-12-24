@@ -21,8 +21,8 @@ function liveState(id) {
   const run = snap?.chatRuns?.find((r) => r.chat === id);
   if (run && !run.message) return ["work", "compatta la memoria"];
   if (!unfinished(id)) return null;
-  const asks = messagesOf(id).some((m) => m.isStreaming && (m.toolSteps || []).some((s) => s.kind === "approval" && !s.done));
-  return asks ? ["ask", "chiede permesso"] : run?.waiting ? ["wait", "in coda"] : ["work", "al lavoro"];
+  const asks = messagesOf(id).some((m) => m.isStreaming && (m.toolSteps || []).some(waitsForUser));
+  return asks ? ["ask", openQuestion(id) ? "ha una domanda" : "chiede permesso"] : run?.waiting ? ["wait", "in coda"] : ["work", "al lavoro"];
 }
 
 /** The chat a message belongs to, among the open one and those aside. */
@@ -38,6 +38,7 @@ function homeOf(messageId) {
 /** Before another chat takes the screen: this one, if it is at work, goes on aside. */
 function leaveChat() {
   cancelPendingStreamFrame();
+  keepDraft();
   if (currentChatId && (chatBusy() || unfinished())) {
     for (const m of chatHistory) m._shown = null; // no letter by letter while nobody looks
     aside.set(currentChatId, { messages: chatHistory, rewound, steer: steerQueue });
@@ -52,6 +53,7 @@ function showChat(chat) {
   const left = chat && aside.get(chat.id);
   aside.delete(chat?.id);
   currentChatId = chat?.id || null;
+  restoreDraft();
   chatHistory = left?.messages || (chat?.messages || []).map((m) => ({ ...m, isStreaming: false }));
   steerQueue = left?.steer || [];
   if (chat) recountContext(); else lastRealContextTokens = 0;
@@ -112,7 +114,7 @@ function chatDelta(d) {
       msg.toolSteps.push(d.toolStep);
       if (open) SoundFX.search();
     }
-    if (d.toolStep.kind === "approval") permissionWaiting(d.toolStep, home);
+    if (["approval", "question"].includes(d.toolStep.kind)) permissionWaiting(d.toolStep, home);
   }
   if (d.sources && d.sources.length > 0) msg.sources = d.sources;
   if (d.createdFiles && d.createdFiles.length > 0) msg.createdFiles = d.createdFiles;
@@ -148,10 +150,11 @@ function chatDelta(d) {
 
 function answerOver({ id, msg, open }, error) {
   if (open) cancelPendingStreamFrame();
+  if (msg.stopping || error) msg.halted = true; // there is more to say: "Continua"
   msg.isStreaming = msg.stopping = false;
   msg._shown = null; // the whole answer at once
   // nothing keeps spinning once the answer is over (stopped, failed or finished)
-  for (const st of msg.toolSteps || []) if (!st.done && st.kind !== "approval") st.done = true;
+  for (const st of msg.toolSteps || []) if (!st.done && !waitsForUser(st)) st.done = true;
   if (!error && !(msg.content || "").trim() && !(msg.timeline || []).some((x) => x.t === "note")) msg.statusNote = "Fermata prima della risposta: premi Rigenera per riprovare.";
   if (Array.isArray(msg.versions)) {
     const vi = typeof msg.versionIdx === "number" ? msg.versionIdx : msg.versions.length;
@@ -183,7 +186,6 @@ async function sendUnread(id) {
   messagesOf(id).push({ id: `u-${Date.now()}`, role: "user", content: text, images: [], files: [], reasoning: "", isStreaming: false, awaits: true });
   if (open) {
     renderSteerQueue();
-    if (window.apiTarget?.isImage) return imageTurn(text);
     await maybeAutoCompact();
   }
   await triggerAssistantTurn(id);
@@ -277,17 +279,15 @@ function catchUp(cs) {
   if (cs.promptTokens != null) msg.promptTokens = cs.promptTokens;
   msg.isStreaming = !cs.done;
   msg.heardAt = Date.now();
-  if (cs.done) { msg._shown = null; msg.stopping = false; persistChats(id); }
-  if (!open) { if (cs.done) endedAside(id, cs.error); else renderLiveStrip(); return; }
-  if (cs.promptTokens != null) {
+  if (open && cs.promptTokens != null) {
     lastRealContextTokens = cs.promptTokens + (cs.totalTokens || 0);
     liveContextMeter();
   }
-  if (cs.done) renderChat(true);
-  else { // still answering: only its own message is updated
-    if (msg._shown != null) msg._shown = Math.min(msg._shown, msg.content.length);
-    patchStreamingMessage(msg.id);
-  }
+  // it ended while nobody listened: closed like any other (its version, the messages not read yet, "Annulla"…)
+  if (cs.done) { answerOver(home, cs.error); return; }
+  if (!open) { renderLiveStrip(); return; }
+  if (msg._shown != null) msg._shown = Math.min(msg._shown, msg.content.length); // only its own message is updated
+  patchStreamingMessage(msg.id);
   updateSendButton();
 }
 

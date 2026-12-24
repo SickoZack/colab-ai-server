@@ -46,16 +46,18 @@ function chatRequest(messages = chatHistory, id = currentChatId) {
 function draftTokens() {
   return Math.ceil(($("chatInput")?.value || "").length / 3.8) + pendingAttachments.reduce((t, a) => t + attachmentTokens(a), 0);
 }
-/** From the length of the texts, when the server has not counted yet. The reasoning is not sent back: it does not count. */
+/** Instructions and tools (chat/prompt.rs), measured with Qwen4: a chat, with the web and the browser, with the agent. */
+const instructionTokens = () => Math.ceil((customSystemPrompt || "").length / 3.8) + (agentModeEnabled ? 3100 : webSearchEnabled || deepResearchEnabled ? 1300 : 300);
+/** From the length of the texts, when the server has not counted yet. A model on the GPU has its thoughts in front too. */
 function estimateHistoryTokens() {
-  let chars = (customSystemPrompt || "").length + 400;
+  let chars = 0;
   let imgs = 0;
   for (const m of sentPart()) {
-    chars += (m.content || "").length;
+    chars += (m.content || "").length + (window.apiTarget ? 0 : (m.reasoning || "").length);
     for (const f of m.files || []) chars += (f.textContent || "").length;
     imgs += (m.images || []).length;
   }
-  return Math.ceil(chars / 3.8) + imgs * 1024 + draftTokens();
+  return instructionTokens() + Math.ceil(chars / 3.8) + imgs * 1024 + draftTokens();
 }
 /** What the server counted at the last answer still in the chat, or what the compaction after it left. */
 function recountContext() {

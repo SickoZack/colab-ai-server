@@ -56,7 +56,7 @@
   }
 
   const LEAD = /^([\s←-⯿✀-➿️\u{1F000}-\u{1FAFF}·•✓✗⚠ℹ⏱…\-–—:]+)(.*)$/su;
-  const STAMP = /^(\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)(.*)$/s;
+  const STAMP = /^(↳ \[[^\]]+\]\s*|\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)(.*)$/s;
 
   function translateLine(s, depth = 0) {
     if (lang === "it" || !s || depth > 2) return s;

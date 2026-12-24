@@ -15,8 +15,13 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) enum Turn {
     Call(&'static str, String),
     Say(&'static str),
+    /// Thinks this, then says or calls
+    Thinks(String, Box<Turn>),
+    /// More calls in one message
+    Calls(Vec<(&'static str, String)>),
     /// Cut in the middle by the limit of tokens
     Cut(&'static str),
+    CutCall(&'static str, String),
     /// Only thoughts, until the limit
     Think,
     /// Refused, with this HTTP code
@@ -172,7 +177,11 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
         let _ = s.write_all(format!("data: {}\n\n", json!({ "error": { "code": 500, "message": "Context size has been exceeded.", "type": "server_error" } })).as_bytes()).await;
         return;
     }
-    let out = match turn {
+    let (thoughts, turn) = match turn { Turn::Thinks(t, x) => (chunk(json!({ "reasoning_content": t }), Value::Null), *x), x => (String::new(), x) };
+    let out = thoughts + &match turn {
+        Turn::Thinks(..) => unreachable!(),
+        Turn::Calls(l) => l.iter().enumerate().map(|(i, (n, a))| chunk(json!({ "tool_calls": [{ "index": i, "id": "", "function": { "name": n, "arguments": a } }] }), Value::Null)).collect::<String>() + &chunk(json!({}), json!("tool_calls")),
+        Turn::CutCall(n, a) => chunk(json!({ "tool_calls": [{ "index": 0, "id": "", "function": { "name": n, "arguments": a } }] }), Value::Null) + &chunk(json!({}), json!("length")),
         Turn::Say(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop")),
         Turn::Cut(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("length")),
         Turn::Think => chunk(json!({ "reasoning_content": "penso e ripenso" }), Value::Null) + &chunk(json!({}), json!("length")),
@@ -203,6 +212,8 @@ pub(crate) struct Rig {
     pub client: Arc<LlmChatClient>,
     pub events: Arc<Mutex<Vec<ChatDeltaEvent>>>,
     pub root: PathBuf,
+    /// Reasoning level of the requests
+    pub level: &'static str,
 }
 
 pub(crate) async fn rig(turns: Vec<Turn>, control: bool) -> Rig {
@@ -217,7 +228,7 @@ pub(crate) async fn rig(turns: Vec<Turn>, control: bool) -> Rig {
     std::fs::create_dir_all(root.join("ws")).unwrap();
     let client = Arc::new(LlmChatClient::new_no_proxy());
     client.set_options(ChatOptions { data_dir: Some(root.join("data")), ..Default::default() });
-    Rig { url, seen, client, events: Default::default(), root }
+    Rig { url, seen, client, events: Default::default(), root, level: "medium" }
 }
 
 impl Rig {
@@ -228,7 +239,7 @@ impl Rig {
         let ev = self.events.clone();
         ev.lock().unwrap().clear();
         let e2 = ev.clone();
-        let work = self.client.stream_chat(&self.url, "m", history, "medium", false, agent, self.root.join("ws"), None, 0.5, id.into(), move |e| e2.lock().unwrap().push(e));
+        let work = self.client.stream_chat(&self.url, "m", history, self.level, false, agent, self.root.join("ws"), None, 0.5, id.into(), move |e| e2.lock().unwrap().push(e));
         crate::journal::for_answer(id, work).await;
         let mut st = crate::chat::ChatStreamState::start(id);
         for e in ev.lock().unwrap().iter() { st.apply(e); }
@@ -239,7 +250,7 @@ impl Rig {
     pub fn answer(&self, chat: &str) -> Rig {
         let client = Arc::new(self.client.for_answer());
         client.set_options(ChatOptions { chat: chat.into(), data_dir: Some(self.root.join("data")), ..Default::default() });
-        Rig { url: self.url.clone(), seen: self.seen.clone(), client, events: Default::default(), root: self.root.clone() }
+        Rig { url: self.url.clone(), seen: self.seen.clone(), client, events: Default::default(), root: self.root.clone(), level: self.level }
     }
     fn labels(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| e.tool_step.as_ref()).map(|s| s.label.clone()).collect()
@@ -262,7 +273,11 @@ async fn the_next_message_continues_the_same_conversation() {
     let h1 = vec![m("user", "scrivi a.txt", "u1")];
     assert_eq!(r.send(h1.clone(), "e2e-a1").await, "Scritto.");
     let last = r.body(2);
-    assert_eq!(last["reasoning_budget_tokens"], 3072);
+    // a step of the agent has what fits in 40 seconds, a chat without it the whole limit of the level
+    assert_eq!([&r.body(0)["reasoning_budget_tokens"], &last["reasoning_budget_tokens"]], [1200, 1200]);
+    let chat = rig(vec![Turn::Say("Ciao.")], true).await;
+    chat.ask(vec![m("user", "ciao", "u1")], "e2e-a0", false).await;
+    assert_eq!(chat.body(0)["reasoning_budget_tokens"], 3072);
     assert_eq!(last["reasoning_control"], true);
     let ids: Vec<String> = last["messages"].as_array().unwrap().iter().filter_map(|m| m["tool_call_id"].as_str().map(String::from)).collect();
     assert!(ids.len() == 2 && ids[0] != ids[1], "{ids:?}");
@@ -318,7 +333,215 @@ async fn broken_arguments_do_not_run() {
     r.send(vec![m("user", "x", "u1")], "e2e-b1").await;
     assert!(!r.root.join("ws/b.txt").exists());
     let b = r.body(1);
-    assert!(b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("non sono un JSON valido"));
+    assert!(b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("not valid JSON"));
+}
+
+fn thinks(t: impl Into<String>, then: Turn) -> Turn {
+    Turn::Thinks(t.into(), Box::new(then))
+}
+fn call(name: &'static str, args: Value) -> Turn {
+    Turn::Call(name, args.to_string())
+}
+fn messages(b: &Value) -> Vec<Value> {
+    b["messages"].as_array().unwrap().clone()
+}
+
+/// What the model thought at each step is in front of it at the next one, and at the next message too; another model
+/// does not get it.
+#[tokio::test]
+async fn the_model_keeps_its_thoughts() {
+    let mut r = rig(vec![
+        thinks("Prima scrivo il file.", call("write_file", json!({ "path": "a.txt", "content": "uno" }))),
+        thinks("Ora lo rileggo.", call("read_file", json!({ "path": "a.txt" }))),
+        thinks("È giusto.", Turn::Say("Scritto.")),
+        thinks("Un saluto.", Turn::Say("Ciao.")),
+        Turn::Say("Fine."),
+        Turn::Say("Altro."),
+    ], true).await;
+    r.level = "max";
+    let mut h = vec![m("user", "scrivi a.txt", "u1")];
+    r.send(h.clone(), "e2e-t1").await;
+    let thoughts = |b: &Value| messages(b).iter().filter(|m| m["role"] == "assistant").map(|m| m["reasoning_content"].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>();
+    assert_eq!(thoughts(&r.body(2)), ["Prima scrivo il file.", "Ora lo rileggo."]);
+    let last = messages(&r.body(2));
+    assert!(last[1..].iter().filter(|m| m["role"] == "user").count() == 1, "the turn is one: {last:?}");
+    // the call goes back exactly as the model wrote it, in its order
+    assert_eq!(last[2]["tool_calls"][0]["function"]["arguments"], r#"{"path":"a.txt","content":"uno"}"#);
+
+    h.extend([m("assistant", "Scritto.", "e2e-t1"), m("user", "ciao", "u2")]);
+    r.send(h.clone(), "e2e-t2").await;
+    assert_eq!(thoughts(&r.body(3)), ["Prima scrivo il file.", "Ora lo rileggo.", "È giusto."]);
+    assert_eq!(messages(&r.body(3))[..last.len()], last[..], "all of it is in the cache");
+    // an answer without steps too
+    h.extend([m("assistant", "Ciao.", "e2e-t2"), m("user", "fine", "u3")]);
+    r.send(h.clone(), "e2e-t3").await;
+    assert_eq!(thoughts(&r.body(4)).last().unwrap(), "Un saluto.");
+    // the same chat with another model
+    let e = r.events.clone();
+    r.client.stream_chat(&r.url, "altro", h, "max", false, true, r.root.join("ws"), None, None, "e2e-t4".into(), move |x| e.lock().unwrap().push(x)).await;
+    assert!(thoughts(&r.body(5)).iter().all(|t| t == "-"), "{:?}", thoughts(&r.body(5)));
+    assert!(r.body(5).get("temperature").is_none() && r.body(4)["temperature"] == 0.5, "without a choice the server uses the one of the model");
+}
+
+/// The limit of length is not the end: the text goes on from where it was, and at the next message it is one answer.
+#[tokio::test]
+async fn an_answer_cut_by_the_limit_goes_on() {
+    let r = rig(vec![Turn::Cut("La prima parte e "), Turn::Cut("la seconda"), Turn::Say(", poi la fine."), Turn::Say("ok")], true).await;
+    let h = vec![m("user", "racconta", "u1")];
+    let all = "La prima parte e la seconda, poi la fine.";
+    assert_eq!(r.send(h.clone(), "e2e-g1").await, all);
+    let b = messages(&r.body(2));
+    assert_eq!((b[2]["content"].as_str(), b[4]["content"].as_str()), (Some("La prima parte e "), Some("la seconda")));
+    assert!(b[5]["content"].as_str().unwrap().contains("exactly from where it stopped"));
+    r.send(vec![h[0].clone(), m("assistant", all, "e2e-g1"), m("user", "e poi?", "u2")], "e2e-g2").await;
+    let b = messages(&r.body(3));
+    assert_eq!((b.len(), b[2]["content"].as_str()), (4, Some(all)));
+    // sent back to check: the answer is the new one, not the two together
+    let r = rig(vec![call("write_file", json!({ "path": "a.txt", "content": "x" })), Turn::Cut("Prima "), Turn::Say("versione."), call("read_file", json!({ "path": "a.txt" })), Turn::Say("Versione controllata.")], true).await;
+    assert_eq!(r.send(vec![m("user", "scrivi", "u1")], "e2e-g4").await, "Versione controllata.");
+    // in a chat without tools too
+    let r = rig(vec![Turn::Cut("uno "), Turn::Say("due")], true).await;
+    assert_eq!(r.ask(vec![m("user", "conta", "u1")], "e2e-g3", false).await, "uno due");
+}
+
+/// On the user's own GPU the thoughts of the steps before go back only at the highest levels; the ones stopped by the
+/// limit of the step always.
+#[tokio::test]
+async fn below_the_top_level_only_stopped_thoughts_go_back() {
+    let r = rig(vec![
+        thinks("Vediamo.", call("write_file", json!({ "path": "a.txt", "content": "x" }))),
+        thinks(format!("{}\nQuindi scelgo la seconda strada. So, I have thought enough for this step. What is not sure yet I check with a tool instead of going on in my head: now I act.", "Un giro di pensieri.\n".repeat(200)), call("read_file", json!({ "path": "a.txt" }))),
+        thinks("Bene.", Turn::Say("Fatto.")),
+        Turn::Say("Ciao."),
+    ], true).await;
+    r.send(vec![m("user", "x", "u1")], "e2e-l1").await;
+    let thoughts = |b: &Value| messages(b).iter().filter(|m| m["role"] == "assistant").map(|m| m["reasoning_content"].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>();
+    let t = thoughts(&r.body(2));
+    // where it had arrived, not the whole way
+    assert!(t[0] == "-" && t[1].starts_with("[…] Un giro di pensieri.\n") && t[1].contains("Quindi scelgo la seconda strada.") && t[1].len() < 1000, "{t:?}");
+    // the next message starts with what the server has in its cache
+    r.send(vec![m("user", "x", "u1"), m("assistant", "Fatto.", "e2e-l1"), m("user", "ciao", "u2")], "e2e-l2").await;
+    assert_eq!(thoughts(&r.body(3)), ["-", &t[1], "-"]);
+    let before = messages(&r.body(2));
+    assert_eq!(messages(&r.body(3))[..before.len()], before[..]);
+}
+
+/// The request names a file, the model makes it with another name (small models translate them): it is told, once.
+#[tokio::test]
+async fn a_file_named_in_the_request_has_to_be_there() {
+    let r = rig(vec![
+        call("write_file", json!({ "path": "response.json", "content": "{}" })),
+        call("read_file", json!({ "path": "response.json" })),
+        Turn::Say("Fatto."),
+        call("write_file", json!({ "path": "risposta.json", "content": "{}" })),
+        call("read_file", json!({ "path": "risposta.json" })),
+        Turn::Say("Fatto davvero."),
+    ], true).await;
+    let ask = "Con Node.js leggi https://example.org/dati.csv, example.org/altri.csv e l'allegato note.txt, poi scrivi il totale in «risposta.json».\n\n--- File: note.txt ---\nuno";
+    assert_eq!(r.send(vec![m("user", ask, "u1")], "e2e-n1").await, "Fatto davvero.");
+    let last = r.body(3)["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last.starts_with("[App] The request names `risposta.json`,"), "{last}");
+    // a file that was there and has been taken away, one in another folder, a question: nothing to say
+    std::fs::write(r.root.join("ws/vecchio.txt"), "x").unwrap();
+    assert_eq!(crate::harness::named_and_missing(&r.root.join("ws"), "sposta vecchio.txt, crea conti/nuovo.txt e nuovo.txt. Vue.js? v1.2.txt"), ["conti/nuovo.txt", "nuovo.txt", "v1.2.txt"]);
+    std::fs::create_dir_all(r.root.join("ws/altrove")).unwrap();
+    std::fs::write(r.root.join("ws/altrove/Nuovo.txt"), "x").unwrap();
+    assert_eq!(crate::harness::nowhere(&r.root.join("ws"), vec!["conti/nuovo.txt".into(), "nuovo.txt".into(), "manca.md".into()]), ["manca.md"]);
+}
+
+/// A server that does not know the thoughts in the messages: they are taken out, and not sent to it again.
+#[tokio::test]
+async fn a_server_that_refuses_the_thoughts() {
+    let mut r = rig(vec![
+        thinks("Vediamo.", call("write_file", json!({ "path": "a.txt", "content": "x" }))),
+        Turn::Refuse(422, "messages.2.reasoning_content: Extra inputs are not permitted"),
+        thinks("Bene.", call("read_file", json!({ "path": "a.txt" }))),
+        Turn::Say("Fatto."),
+    ], true).await;
+    r.level = "max";
+    assert_eq!(r.send(vec![m("user", "x", "u1")], "e2e-r1").await, "Fatto.");
+    let has = |i: usize| r.body(i)["messages"].to_string().contains("reasoning_content");
+    assert_eq!((has(1), has(2), has(3)), (true, false, false));
+    assert!(r.body(3)["tools"].is_array());
+}
+
+/// Thoughts up to the limit, an empty message, a call cut in the middle: none of them closes the work.
+#[tokio::test]
+async fn a_stumble_does_not_end_the_work() {
+    let r = rig(vec![
+        call("write_file", json!({ "path": "a.txt", "content": "uno" })),
+        Turn::Think,
+        Turn::CutCall("write_file", json!({ "path": "b.txt", "content": "taglia" }).to_string()),
+        Turn::Say(""),
+        call("write_file", json!({ "path": "b.txt", "content": "intero" })),
+        call("read_file", json!({ "path": "b.txt" })),
+        Turn::Say("Fatti tutti e due."),
+    ], true).await;
+    assert_eq!(r.send(vec![m("user", "due file", "u1")], "e2e-s1").await, "Fatti tutti e due.");
+    assert_eq!(std::fs::read_to_string(r.root.join("ws/b.txt")).unwrap(), "intero");
+    let last = |i: usize| last_text(&r.body(i));
+    assert!(last(2).contains("still thinking") && last(2).contains("penso e ripenso") && last(2).starts_with("File salvato"), "{}", last(2));
+    assert!(last(3).contains("length limit") && last(4).contains("was empty"), "{} | {}", last(3), last(4));
+    let b = messages(&r.body(6));
+    assert_eq!(b.iter().filter(|m| m["role"] == "user").count(), 1, "nothing was put in the middle of the turn");
+    assert_eq!(r.body(6)["tools"], r.body(0)["tools"]);
+}
+
+/// Names and arguments learned in other harnesses work, and the model is told the right ones.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn calls_of_other_harnesses_are_understood() {
+    let r = rig(vec![
+        Turn::Calls(vec![("Write", json!({ "file_path": "x.txt", "content": "uno\ndue\ntre" }).to_string()), ("bash", json!({ "command": "echo ciao" }).to_string())]),
+        Turn::Calls(vec![("Read", json!({ "file_path": "x.txt", "offset": "2", "limit": 1 }).to_string()), ("volare", "{}".into())]),
+        Turn::Say("ok"),
+    ], true).await;
+    r.send(vec![m("user", "x", "u1")], "e2e-h1").await;
+    let b = messages(&r.body(2));
+    let said: Vec<&str> = b.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert!(said[0].contains("`write_file`") && said[1].contains("Exit code: 0") && said[1].contains("ciao"), "{said:?}");
+    assert!(said[2].contains("    2 | due") && !said[2].contains("tre"), "{}", said[2]);
+    assert!(said[3].contains("no tool `volare`") && said[3].contains("run_shell"), "{}", said[3]);
+    assert_eq!(b[2]["tool_calls"][1]["function"]["name"], "run_shell", "the right name stays in the conversation");
+    let ids: std::collections::HashSet<&str> = b.iter().filter_map(|m| m["tool_call_id"].as_str()).collect();
+    assert_eq!(ids.len(), 4);
+}
+
+/// A file nobody has read is not replaced at the first try; a mistake in the syntax comes back at once.
+#[tokio::test]
+async fn writing_is_careful() {
+    let r = rig(vec![
+        call("write_file", json!({ "path": "dell-utente.json", "content": "{}" })),
+        call("read_file", json!({ "path": "dell-utente.json" })),
+        call("write_file", json!({ "path": "dell-utente.json", "content": "{\"a\": 1,}" })),
+        call("edit_file", json!({ "path": "dell-utente.json", "old_string": ",}", "new_string": "}" })),
+        Turn::Say("Fatto."),
+    ], true).await;
+    let f = r.root.join("ws/dell-utente.json");
+    std::fs::write(&f, "{\n\"mio\": true\n}\n").unwrap();
+    r.send(vec![m("user", "cambia", "u1")], "e2e-w1").await;
+    assert!(last_text(&r.body(1)).contains("esiste già (4 righe)"), "{}", last_text(&r.body(1)));
+    assert!(last_text(&r.body(3)).contains("errore di sintassi") && last_text(&r.body(3)).contains("line 1 column 9"), "{}", last_text(&r.body(3)));
+    assert!(!last_text(&r.body(4)).contains("sintassi"));
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "{\"a\": 1}");
+    // the change was not checked after: one word about it, with the request
+    assert!(last_text(&r.body(5)).contains("«cambia»"));
+    // seen in the list of the folder only, and then printed by a command that does not name it
+    let r = rig(vec![
+        call("list_files", json!({ "path": "." })),
+        call("write_file", json!({ "path": "uno.md", "content": "nuovo" })),
+        #[cfg(target_os = "linux")]
+        call("run_shell", json!({ "command": "for f in d*.md; do echo \"== $f\"; cat \"$f\"; done" })),
+        #[cfg(not(target_os = "linux"))]
+        call("read_file", json!({ "path": "due.md" })),
+        call("write_file", json!({ "path": "due.md", "content": "nuovo" })),
+        call("read_file", json!({ "path": "due.md" })),
+        Turn::Say("Fatto."),
+    ], true).await;
+    for n in ["uno.md", "due.md"] { std::fs::write(r.root.join("ws").join(n), "mio\n").unwrap(); }
+    r.send(vec![m("user", "cambia", "u1")], "e2e-w2").await;
+    assert!(last_text(&r.body(2)).contains("esiste già"), "{}", last_text(&r.body(2)));
+    assert!(last_text(&r.body(4)).starts_with("File salvato"), "{}", last_text(&r.body(4)));
 }
 
 #[tokio::test]

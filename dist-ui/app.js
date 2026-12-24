@@ -33,7 +33,9 @@ const PROFILE_PRESETS = {
 
 let chatProfile = localStorage.getItem("chatProfile") || "assistant";
 let customSystemPrompt = localStorage.getItem("customSystemPrompt") || PROFILE_PRESETS.assistant;
-let chatTemperature = parseFloat(localStorage.getItem("chatTemperature") || "0.7");
+/** null = automatic, the one the model is made for. "0.7" was the old fixed one, never a choice. */
+const temperatureFrom = (v) => (parseFloat(v) > 0 && v !== "0.7" ? parseFloat(v) : null);
+let chatTemperature = temperatureFrom(localStorage.getItem("chatTemperature"));
 let appTheme = localStorage.getItem("appTheme") || "dark";
 let soundEnabled = localStorage.getItem("soundEnabled") !== "false";
 let lastRealContextTokens = 0;
@@ -399,6 +401,7 @@ async function applySyncedPrefs() {
     if (prefs?.length) localStorage.setItem("hiddenModels", JSON.stringify([...h]));
     const perm = (prefs || []).find((p) => p.id === "permission");
     if (perm && PERM_LABELS[perm.mode] && perm.mode !== currentPerm()) { localStorage.setItem("agentPermission", perm.mode); syncPermUi(); }
+    applyChoices(prefs);
     const ts = (prefs || []).find((p) => p.id === "tailscale");
     if (ts) { tsPref = tsFrom(ts); renderTsUi(); }
     const lp = (prefs || []).find((p) => p.id === "lang");
@@ -908,7 +911,7 @@ function fmtTok(n) {
 
 // How the window is used (Claude style): instructions + tools, conversation, attachments, free
 function contextBreakdown() {
-  const sys = Math.ceil(((customSystemPrompt || "").length + 1600) / 3.8) + (agentModeEnabled ? 2600 : 900);
+  const sys = instructionTokens();
   let att = 0, conv = 0, imgs = 0;
   for (const m of sentPart()) {
     conv += (m.content || "").length;
@@ -978,7 +981,7 @@ function updateContextMeter(hintText = null) {
       `<b class="seg-mark" style="left:${AUTO_COMPACT_PCT}%" title="Compattazione automatica"></b>`;
     bd.innerHTML = rows.map(([k, name, v]) => `<div class="ctx-row"><i class="dot seg-${k}"></i><span>${name}</span><span class="ctx-num">${fmtTok(Math.round(v))} · ${((v / maxCtx) * 100).toFixed(1)}%</span></div>`).join("") +
       `<label class="ctx-auto"><input type="checkbox" id="ctxAutoChk" ${autoCompactOn ? "checked" : ""}/> Compatta da sola al ${AUTO_COMPACT_PCT}%</label>`;
-    $("ctxAutoChk")?.addEventListener("change", (e) => { autoCompactOn = e.target.checked; localStorage.setItem("autoCompact", String(autoCompactOn)); });
+    $("ctxAutoChk")?.addEventListener("change", (e) => { autoCompactOn = e.target.checked; setChoice("autoCompact", autoCompactOn); });
   }
   const ring = $("ctxRingFg");
   if (ring) {
@@ -1345,7 +1348,7 @@ function updateSendButton(llmReadyArg) {
   const typed = !!($("chatInput")?.value || "").trim();
   const ci = $("chatInput");
   const atWork = answering();
-  if (ci) ci.placeholder = atWork ? "Aggiungi istruzioni mentre lavora… (invio vuoto = ferma)" : "Scrivi un messaggio…";
+  if (ci) ci.placeholder = !atWork ? "Scrivi un messaggio…" : openQuestion() ? "Rispondi alla domanda…" : "Aggiungi istruzioni mentre lavora… (invio vuoto = ferma)";
   const wantStop = atWork && !typed;
   if (sendBtn.dataset.mode !== (wantStop ? "stop" : "send")) {
     sendBtn.dataset.mode = wantStop ? "stop" : "send";
@@ -1919,193 +1922,6 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function formatInlineMarkdown(text) {
-  let s = escapeHtml(text);
-  // Inline code
-  s = s.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
-  // Markdown links [label](https://...)
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, url) => {
-    return `<a href="#" data-ext-url="${url}">${lbl}</a>`;
-  });
-  // Bold & italic
-  s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  return s;
-}
-
-function renderMarkdownInto(container, rawText) {
-  container.innerHTML = "";
-  const text = rawText || "";
-  // Split fenced code blocks first
-  const parts = text.split(/(```[\s\S]*?```)/g);
-  for (const part of parts) {
-    if (!part) continue;
-    if (part.startsWith("```")) {
-      const inner = part.slice(3, part.endsWith("```") ? -3 : undefined);
-      const nl = inner.indexOf("\n");
-      const lang = nl >= 0 ? inner.slice(0, nl).trim() : "";
-      const code = nl >= 0 ? inner.slice(nl + 1) : inner;
-
-      if (lang === "visual" && typeof renderVisualBlock === "function" && part.endsWith("```")) {
-        container.appendChild(renderVisualBlock(code));
-        continue;
-      }
-      const wrap = document.createElement("div");
-      wrap.className = "code-block";
-      const head = document.createElement("div");
-      head.className = "code-head";
-      const langEl = document.createElement("span");
-      langEl.textContent = lang || "codice";
-      const actionsBox = document.createElement("div");
-      actionsBox.className = "code-head-actions";
-      const lowLang = lang.toLowerCase();
-      const canPreview = part.endsWith("```") && (lowLang === "html" || lowLang === "svg" || (lowLang === "xml" && code.trim().startsWith("<svg")));
-      let previewFrame = null;
-      if (canPreview) {
-        const pvBtn = document.createElement("button");
-        pvBtn.className = "btn-mini";
-        pvBtn.textContent = "▶ Anteprima";
-        pvBtn.addEventListener("click", () => {
-          if (previewFrame) {
-            const show = previewFrame.hidden;
-            previewFrame.hidden = !show;
-            pre.hidden = show;
-            pvBtn.textContent = show ? "Codice" : "▶ Anteprima";
-            return;
-          }
-          previewFrame = document.createElement("iframe");
-          previewFrame.className = "code-preview-frame";
-          previewFrame.setAttribute("sandbox", "allow-scripts");
-          previewFrame.setAttribute("referrerpolicy", "no-referrer");
-          const isDoc = /<!doctype|<html/i.test(code);
-          const sizer = `<script>(function(){function s(){var b=document.body;if(b)parent.postMessage({__visualH:Math.ceil(b.getBoundingClientRect().height)+20},"*")}new ResizeObserver(s).observe(document.documentElement);addEventListener("load",s);setTimeout(s,250)})();<\/script>`;
-          previewFrame.srcdoc = isDoc
-            ? code.replace(/<\/body>/i, sizer + "</body>")
-            : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:10px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}svg{max-width:100%;height:auto}</style></head><body>${code}${sizer}</body></html>`;
-          wrap.appendChild(previewFrame);
-          pre.hidden = true;
-          pvBtn.textContent = "Codice";
-        });
-        actionsBox.appendChild(pvBtn);
-      }
-      const copyBtn = document.createElement("button");
-      copyBtn.className = "btn-mini";
-      copyBtn.textContent = "Copia";
-      copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(code);
-        copyBtn.textContent = "Copiato";
-        setTimeout(() => { copyBtn.textContent = "Copia"; }, 1400);
-      });
-      actionsBox.appendChild(copyBtn);
-      head.appendChild(langEl);
-      head.appendChild(actionsBox);
-      const pre = document.createElement("pre");
-      if (lowLang === "diff") {
-        pre.className = "diff-pre";
-        pre.innerHTML = renderDiffLinesHtml(code);
-      } else {
-        pre.textContent = code;
-      }
-      wrap.appendChild(head);
-      wrap.appendChild(pre);
-      container.appendChild(wrap);
-      continue;
-    }
-
-    // Parse block-level markdown (headings, lists, blockquotes, tables, paragraphs)
-    const lines = part.split("\n");
-    let html = "";
-    let inUl = false;
-    let inOl = false;
-    let tableRows = [];
-
-    const flushLists = () => {
-      if (inUl) { html += "</ul>"; inUl = false; }
-      if (inOl) { html += "</ol>"; inOl = false; }
-    };
-    const flushTable = () => {
-      if (tableRows.length === 0) return;
-      html += "<table>";
-      tableRows.forEach((row, rIdx) => {
-        const cells = row.split("|").map((c) => c.trim()).filter((_, idx, arr) => !(idx === 0 && arr[0] === "") && !(idx === arr.length - 1 && arr[arr.length - 1] === ""));
-        if (rIdx === 1 && cells.every((c) => /^[-:]+$/.test(c))) return;
-        const tag = rIdx === 0 ? "th" : "td";
-        html += "<tr>" + cells.map((c) => `<${tag}>${formatInlineMarkdown(c)}</${tag}>`).join("") + "</tr>";
-      });
-      html += "</table>";
-      tableRows = [];
-    };
-
-    for (const rawLine of lines) {
-      const line = rawLine.trimEnd();
-      const trimmed = line.trim();
-
-      if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-        flushLists();
-        tableRows.push(trimmed);
-        continue;
-      } else {
-        flushTable();
-      }
-
-      if (!trimmed) {
-        flushLists();
-        continue;
-      }
-      if (/^---+$/.test(trimmed)) {
-        flushLists();
-        html += "<hr />";
-        continue;
-      }
-      const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
-      if (hMatch) {
-        flushLists();
-        const lvl = hMatch[1].length;
-        html += `<h${lvl}>${formatInlineMarkdown(hMatch[2])}</h${lvl}>`;
-        continue;
-      }
-      if (trimmed.startsWith("> ")) {
-        flushLists();
-        html += `<blockquote>${formatInlineMarkdown(trimmed.slice(2))}</blockquote>`;
-        continue;
-      }
-      const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
-      if (ulMatch) {
-        if (inOl) { html += "</ol>"; inOl = false; }
-        if (!inUl) { html += "<ul>"; inUl = true; }
-        html += `<li>${formatInlineMarkdown(ulMatch[1])}</li>`;
-        continue;
-      }
-      const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
-      if (olMatch) {
-        if (inUl) { html += "</ul>"; inUl = false; }
-        if (!inOl) { html += "<ol>"; inOl = true; }
-        html += `<li>${formatInlineMarkdown(olMatch[1])}</li>`;
-        continue;
-      }
-
-      flushLists();
-      html += `<p>${formatInlineMarkdown(trimmed)}</p>`;
-    }
-    flushLists();
-    flushTable();
-
-    if (html) {
-      const frag = document.createElement("div");
-      frag.innerHTML = html;
-      frag.querySelectorAll("a[data-ext-url]").forEach((a) => {
-        a.addEventListener("click", (e) => {
-          e.preventDefault();
-          openExternal(a.dataset.extUrl);
-        });
-      });
-      container.appendChild(frag);
-    }
-  }
-}
-
 function isNearBottom(scroller, px = 120) {
   if (!scroller) return true;
   return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < px;
@@ -2220,6 +2036,7 @@ const TOOL_ICONS = {
   zip: '<path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4"/>',
   shell: '<path d="M4 17l6-6-6-6M12 19h8"/>',
   net: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
+  question: '<path d="M20.5 11.5a8 8 0 0 1-11.7 7.1L4 20l1.4-4.6A8 8 0 1 1 20.5 11.5z"/><path d="M10.2 9.6a2.3 2.3 0 1 1 3.3 2.3c-.7.4-1 .8-1 1.5"/><path d="M12.5 15.6h.01"/>',
   approval: '<path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
   skill: '<path d="M5 4h10l4 4v12H5zM15 4v4h4M9 13h6M9 16.5h4"/>',
   plugin: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
@@ -2361,9 +2178,11 @@ function renderSteerQueue() {
 function morphChildren(oldEl, newEl) {
   const o = [...oldEl.childNodes];
   const n = [...newEl.childNodes];
+  if (n[0]?.nodeName === "MD-SAME") n.splice(0, 1, ...o.slice(0, +n[0].dataset.n)); // the first ones did not change (markdown.js)
   for (let i = 0; i < n.length; i++) {
     const a = o[i];
     const b = n[i];
+    if (a === b) continue;
     if (!a) { oldEl.appendChild(b); continue; }
     if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) { oldEl.replaceChild(b, a); continue; }
     if (a.nodeType !== 1) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; continue; }
@@ -2379,6 +2198,7 @@ function morphChildren(oldEl, newEl) {
   while (oldEl.childNodes.length > n.length) oldEl.removeChild(oldEl.lastChild);
 }
 
+const liveText = new Map(); // answers being written → what of their text is drawn for good
 function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
@@ -2424,7 +2244,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     if (working) {
       const lastThink = shown.map((x) => x.item.t).lastIndexOf("think");
       shown = shown.filter((x, k) => x.item.t !== "think" || k === lastThink);
-      const stepIdx = shown.map((x, k) => (x.item.t === "step" && stepOf(x.item).kind !== "approval" ? k : -1)).filter((k) => k >= 0);
+      const stepIdx = shown.map((x, k) => (x.item.t === "step" && !["approval", "question"].includes(stepOf(x.item).kind) ? k : -1)).filter((k) => k >= 0);
       const hidden = stepIdx.slice(0, Math.max(0, stepIdx.length - 4)).length;
       const hide = new Set(msg.showAllSteps ? [] : stepIdx.slice(0, Math.max(0, stepIdx.length - 4)));
       if (hidden) {
@@ -2488,6 +2308,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
           wrap.appendChild(card);
           return;
         }
+        if (st.kind === "question") {
+          wrap.appendChild(st.done ? askRow(st) : askCard(st));
+          return;
+        }
         if (st.kind === "approval" && !st.done) {
           // the agent waits for a yes / no
           const [askId, ...rest] = String(st.detail || "").split("\u0001");
@@ -2545,9 +2369,9 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   if (working && !msg.content) {
     const last = tl[tl.length - 1];
     // a running step is already on screen as its own live row: no second line saying the same
-    const runningShown = steps.some((st) => !st.done && st.kind !== "approval" && !isPrefillStep(st));
-    if ((!last || last.t !== "think") && !runningShown) {
-      const running = [...steps].reverse().find((st) => !st.done && st.kind !== "approval");
+    const runningShown = steps.some((st) => !st.done && !waitsForUser(st) && !isPrefillStep(st));
+    if ((!last || last.t !== "think") && !runningShown && !steps.some(waitsForUser)) {
+      const running = [...steps].reverse().find((st) => !st.done && !waitsForUser(st));
       const todo = steps.find((st) => st.kind === "todo");
       const items = todo ? parseTodo(todo) : [];
       const prog = items.length ? ` · ${items.filter((x) => x.status === "completed").length}/${items.length}` : "";
@@ -2562,7 +2386,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   const mdDiv = document.createElement("div");
   mdDiv.className = "md-body";
   if (msg.content) {
-    renderMarkdownInto(mdDiv, shownContent(msg));
+    // only while it is compared with what is on the screen, and the sources are the same
+    const memo = msg.isStreaming && host !== el ? (liveText.get(msg.id)?.sources === (msg.sources || []).length ? liveText.get(msg.id) : { sources: (msg.sources || []).length }) : null;
+    if (memo) liveText.set(msg.id, memo); else liveText.delete(msg.id);
+    renderMarkdownInto(mdDiv, shownContent(msg), memo && { memo, old: host.querySelector(":scope > .md-body > div") });
     linkCitations(mdDiv, msg.sources || []);
   }
   if (msg.isStreaming && msg.content) {
@@ -2702,6 +2529,13 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       nextB.addEventListener("click", () => pickVer(curV + 1));
       nav.append(prevB, lbl, nextB);
       actions.appendChild(nav);
+    }
+    if (!msg.isStreaming && msg.halted && idx === chatHistory.length - 1) {
+      const more = document.createElement("button");
+      more.className = "msg-action-btn go-on";
+      more.textContent = "▶ Continua";
+      more.addEventListener("click", continueAnswer);
+      actions.appendChild(more);
     }
     if (!msg.isStreaming && idx === chatHistory.length - 1) {
       const regenBtn = document.createElement("button");
@@ -3044,11 +2878,7 @@ async function regenerateLast() {
     pendingPrevVersions = existing.slice(-8);
   }
   // picture model in chat: a new picture from the same request (the old one stays in the gallery)
-  if (window.apiTarget?.isImage) {
-    pendingPrevVersions = null;
-    const lastUser = [...chatHistory].reverse().find((m) => m.role === "user");
-    if (lastUser) { await imageTurn(lastUser.content || ""); return; }
-  }
+  if (window.apiTarget?.isImage) pendingPrevVersions = null;
   await triggerAssistantTurn();
 }
 
@@ -3087,10 +2917,10 @@ async function runEmbeddedDsh(forceRestart) {
     dshLoaded = true;
     dshSyncedUrl = snap?.activeUrl || "";
     dshProxyUrl = url;
-    $("dshStatus").textContent = `DeepSeek Harness · ${url}`;
+    $("dshStatus").textContent = `DeepSeek Harness · ${new URL(url).origin}`;
     $("dshLoading").style.display = "none";
     $("dshFrame").style.display = "block";
-    $("dshFrame").src = `${url}?t=${Date.now()}`;
+    $("dshFrame").src = `${url}&t=${Date.now()}`;
   } catch (e) {
     $("dshStatus").textContent = `Errore DeepSeek Harness: ${e}`;
     notify(`DeepSeek Harness: ${errText(e)}`);
@@ -3148,8 +2978,6 @@ function closeChatDrawer() {
 function renderChatDrawer() { window.ChatFolders?.render(); }
 
 function startNewChat() {
-  pendingAttachments = [];
-  renderAttachments();
   showChat(null);
 }
 
@@ -3158,6 +2986,8 @@ async function triggerAssistantTurn(id = currentChatId) {
   const messages = messagesOf(id);
   if (!messages.length) return; // the chat was deleted in the meantime
   for (const m of messages) m.awaits = false;
+  // an API picture model is the chat model: the message is the prompt, the answer is the picture
+  if (window.apiTarget?.isImage) return imageTurn(id);
   const request = chatRequest(messages, id);
   const assistantId = `a-${Date.now()}`;
   const inheritedVersions = pendingPrevVersions ? [...pendingPrevVersions] : null;
@@ -3206,8 +3036,14 @@ async function sendChat() {
       await stopChat();
       return;
     }
-    // writing while it works adds to the queue instead of stopping it
+    // writing while it works adds to the queue instead of stopping it; a question on screen is answered
     $("chatInput").value = "";
+    const q = openQuestion();
+    if (q) {
+      answerQuestion(askOf(q).id, t);
+      updateSendButton();
+      return;
+    }
     steerQueue.push({ text: t });
     renderSteerQueue();
     SoundFX.send();
@@ -3269,23 +3105,22 @@ async function sendChat() {
     isStreaming: false,
   }));
 
-  // an API picture model is the chat model: the message is the prompt, the answer is the picture
-  if (window.apiTarget?.isImage) { await imageTurn(text); return; }
   await triggerAssistantTurn();
 }
 
 // One picture made by the API picture model chosen as chat model (image_api.rs), shown like the GPU ones
 // and saved in the gallery (so it reaches the other devices too).
-async function imageTurn(prompt) {
-  const at = window.apiTarget;
+async function imageTurn(id) {
+  const at = window.apiTarget, messages = messagesOf(id);
+  const prompt = messages.findLast((m) => m.role === "user")?.content || "";
   const msg = {
     id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true, picture: true, model: chatModelName(),
     startedAt: Date.now(), timelineCollapsed: false,
     toolSteps: [{ id: "img1", kind: "image", label: `Genero l'immagine con ${at.model}…`, done: false }],
   };
-  chatHistory.push(msg);
-  renderChat(true);
-  persistChats();
+  messages.push(msg);
+  persistChats(id);
+  if (id === currentChatId || !id) renderChat(true);
   let failed = null;
   try {
     const r = await invoke("api_image_generate", { prompt, width: null, height: null });
@@ -3406,7 +3241,7 @@ async function init() {
   buildSelectMenu("selectProfile", "ddProfileMenu", false);
   $("btnSoundToggle")?.addEventListener("click", () => {
     soundEnabled = !soundEnabled;
-    localStorage.setItem("soundEnabled", String(soundEnabled));
+    setChoice("soundEnabled", soundEnabled);
     updateSoundButton();
     if (soundEnabled) SoundFX.click();
   });
@@ -3731,8 +3566,8 @@ async function init() {
     $("selectProfile").value = chatProfile;
     syncCustomSelects();
     $("systemPromptInput").value = customSystemPrompt;
-    $("tempRange").value = String(chatTemperature);
-    $("tempValue").textContent = chatTemperature.toFixed(1);
+    $("tempRange").value = String(chatTemperature || 0);
+    showTemperature();
     try {
       activeWorkspaceDir = await invoke("get_workspace_dir");
       if ($("workspaceDirInput")) $("workspaceDirInput").value = activeWorkspaceDir;
@@ -3764,16 +3599,15 @@ async function init() {
       $("systemPromptInput").value = PROFILE_PRESETS[chatProfile];
     }
   });
-  $("tempRange").addEventListener("input", () => {
-    $("tempValue").textContent = parseFloat($("tempRange").value).toFixed(1);
-  });
+  const showTemperature = () => { const t = parseFloat($("tempRange").value); $("tempValue").textContent = t > 0 ? t.toFixed(1) : "automatica"; };
+  $("tempRange").addEventListener("input", showTemperature);
   $("btnSaveChatSettings").addEventListener("click", async () => {
     chatProfile = $("selectProfile").value;
     customSystemPrompt = $("systemPromptInput").value.trim();
-    chatTemperature = parseFloat($("tempRange").value) || 0.7;
-    localStorage.setItem("chatProfile", chatProfile);
-    localStorage.setItem("customSystemPrompt", customSystemPrompt);
-    localStorage.setItem("chatTemperature", String(chatTemperature));
+    chatTemperature = parseFloat($("tempRange").value) || null;
+    setChoice("chatProfile", chatProfile);
+    setChoice("customSystemPrompt", customSystemPrompt);
+    setChoice("chatTemperature", chatTemperature ? chatTemperature.toFixed(2) : "auto");
     const wsVal = $("workspaceDirInput")?.value.trim();
     if (wsVal) {
       try {

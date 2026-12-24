@@ -206,6 +206,49 @@ pub fn extract_dsh_token_url(log_text: &str) -> Option<String> {
     None
 }
 
+/// May this request go through the door to DeepSeek Harness? The door signs in by itself, and who enters can run
+/// commands: a page of any site open in a browser of this computer can knock too. The browser says where a request comes
+/// from, and a page cannot lie about it: only the pages served from here pass. The first one, opened by the app (or by
+/// its "Apri nel browser"), has the key of this run in the address.
+pub fn dsh_request_allowed(head: &str, port: u16, key: &str) -> bool {
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let headers: Vec<(String, &str)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).collect();
+    let all = |name: &str| headers.iter().filter(|(k, _)| k == name).map(|(_, v)| *v).collect::<Vec<_>>();
+    let here = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let ours = |v: &str| v.strip_prefix("http://").is_some_and(|r| here.iter().any(|h| r == h || r.starts_with(&format!("{h}/"))));
+    // a site whose name leads to this computer (DNS rebinding) passes for the same site: its name gives it away
+    if !matches!(all("host")[..], [h] if here.iter().any(|x| x == h)) || !all("origin").iter().all(|o| ours(o)) {
+        return false;
+    }
+    let query = target.split_once('?').map(|x| x.1).unwrap_or("");
+    let has_key = !key.is_empty() && method == "GET" && query.split('&').any(|p| p.strip_prefix("daemon=") == Some(key));
+    match all("sec-fetch-site")[..] {
+        ["same-origin"] => true,
+        // typed by the user in the address bar
+        ["none"] => method == "GET" && all("sec-fetch-mode") == ["navigate"],
+        [] => has_key || !all("origin").is_empty() || all("referer").iter().any(|r| ours(r)), // an older browser
+        _ => has_key,
+    }
+}
+
+/// Which user of the computer owns the local connection from port `from` to port `to`, in the tables of /proc/net.
+pub fn owner_of_connection(tables: &str, from: u16, to: u16) -> Option<u32> {
+    let port = |a: &str| a.rsplit(':').next().and_then(|p| u16::from_str_radix(p, 16).ok());
+    tables.lines().find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() > 7 && port(f[1]) == Some(from) && port(f[2]) == Some(to)).then(|| f[7].parse().ok()).flatten()
+    })
+}
+
+/// Other users of the computer reach the door too, and can write any header.
+#[cfg(target_os = "linux")]
+fn comes_from_this_user(from: u16, to: u16) -> bool {
+    let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    tables.is_empty() || owner_of_connection(&tables.concat(), from, to) == Some(unsafe { libc::getuid() })
+}
+
 pub fn rewrite_dsh_proxy_headers(
     raw_head: &str,
     proxy_port: u16,
@@ -287,6 +330,13 @@ pub fn rewrite_dsh_proxy_headers(
     (out, is_ws)
 }
 
+/// The key of this run (see `dsh_request_allowed`).
+#[cfg(target_os = "linux")]
+fn dsh_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
 #[cfg(target_os = "linux")]
 async fn ensure_dsh_proxy(target_port: u16) -> Result<u16, String> {
     if let Some(&port) = DSH_PROXY_PORT.get() {
@@ -306,56 +356,61 @@ async fn ensure_dsh_proxy(target_port: u16) -> Result<u16, String> {
         .get_or_init(|| Arc::new(RwLock::new(String::new())))
         .clone();
 
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = listener.accept().await else {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
-            };
-            let cookie_store = cookie_store.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(4096);
-                let mut tmp = [0u8; 4096];
-                let header_end = loop {
-                    if buf.len() > 65_536 {
-                        return;
-                    }
-                    match client.read(&mut tmp).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break pos;
-                            }
-                        }
-                    }
-                };
-
-                let head_str = String::from_utf8_lossy(&buf[..header_end]);
-                let trailing = &buf[header_end + 4..];
-                let cookie = cookie_store.read().await.clone();
-                let (rewritten, _is_ws) =
-                    rewrite_dsh_proxy_headers(&head_str, proxy_port, target_port, &cookie);
-
-                let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)).await else {
-                    let _ = client
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nDSH offline")
-                        .await;
-                    return;
-                };
-                if upstream.write_all(rewritten.as_bytes()).await.is_err() {
-                    return;
-                }
-                if !trailing.is_empty() && upstream.write_all(trailing).await.is_err() {
-                    return;
-                }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
+    tokio::spawn(dsh_door(listener, proxy_port, target_port, dsh_key().to_string(), cookie_store));
 
     let _ = DSH_PROXY_PORT.set(proxy_port);
     Ok(proxy_port)
+}
+
+/// Passes to DeepSeek Harness, signed in, the requests that may enter.
+#[cfg(target_os = "linux")]
+async fn dsh_door(listener: TcpListener, port: u16, target_port: u16, key: String, cookie: Arc<RwLock<String>>) {
+    loop {
+        let Ok((mut client, peer)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        let (cookie, key) = (cookie.clone(), key.clone());
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                if buf.len() > 65_536 {
+                    return;
+                }
+                match client.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    }
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            if !dsh_request_allowed(&head, port, &key) || !comes_from_this_user(peer.port(), port) {
+                const NO: &str = "<!doctype html><meta charset=utf-8><p>DeepSeek Harness si apre da Daemon: usa la sua scheda, o il pulsante per aprirlo nel browser.</p>";
+                let _ = client.write_all(format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{NO}", NO.len()).as_bytes()).await;
+                return;
+            }
+            let trailing = &buf[header_end + 4..];
+            let cookie = cookie.read().await.clone();
+            // the key was for the door
+            let (rewritten, _is_ws) = rewrite_dsh_proxy_headers(&head.replace(&format!("daemon={key}"), "daemon=1"), port, target_port, &cookie);
+            let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)).await else {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nDSH offline").await;
+                return;
+            };
+            if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+                return;
+            }
+            if !trailing.is_empty() && upstream.write_all(trailing).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+    }
 }
 
 pub async fn launch_dsh_web() -> Result<String, String> {
@@ -372,9 +427,11 @@ pub async fn launch_dsh_web() -> Result<String, String> {
             .status();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        let log_path = "/tmp/dsh-web-colab.log";
-        let log_file = std::fs::File::create(log_path)
-            .map_err(|e| format!("Impossibile creare {log_path}: {e}"))?;
+        // it holds the address with the sign-in: only for this user (older versions wrote it in /tmp, for everybody)
+        let _ = std::fs::remove_file("/tmp/dsh-web-colab.log");
+        let log_path = crate::storage::log_beside("dsh-web.log");
+        let log_file = crate::storage::create_private(&log_path)
+            .map_err(|e| format!("Impossibile creare {}: {e}", log_path.display()))?;
         let log_err = log_file
             .try_clone()
             .map_err(|e| format!("Errore clone log file: {e}"))?;
@@ -400,7 +457,7 @@ pub async fn launch_dsh_web() -> Result<String, String> {
         let mut token_url = None;
         // up to ~20 s: a cold Node start on a busy PC can take longer than a few seconds
         for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(log_path) {
+            if let Ok(text) = std::fs::read_to_string(&log_path) {
                 if let Some(u) = extract_dsh_token_url(&text) {
                     if TcpStream::connect("127.0.0.1:3080").await.is_ok() {
                         token_url = Some(u);
@@ -412,7 +469,7 @@ pub async fn launch_dsh_web() -> Result<String, String> {
         }
 
         let token_url = token_url.ok_or_else(|| {
-            let log_tail = std::fs::read_to_string(log_path).unwrap_or_default();
+            let log_tail = std::fs::read_to_string(&log_path).unwrap_or_default();
             format!(
                 "DeepSeek Harness non ha risposto su 127.0.0.1:3080. Log: {}",
                 log_tail.chars().take(240).collect::<String>()
@@ -451,7 +508,7 @@ pub async fn launch_dsh_web() -> Result<String, String> {
         *cookie_store.write().await = auth_cookie;
 
         let proxy_port = ensure_dsh_proxy(3080).await?;
-        Ok(format!("http://127.0.0.1:{proxy_port}/"))
+        Ok(format!("http://127.0.0.1:{proxy_port}/?daemon={}", dsh_key()))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -501,6 +558,7 @@ pub fn sync_local_desktop_harness(
             }
             text.push_str(&composed_llm_row(&dsh_bin).unwrap_or_else(|| "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n".into()));
             let _ = std::fs::write(home_patch, text);
+            crate::storage::make_private(home_patch);
             log("DeepSeek Harness trovato: aggiunto il provider Google Colab con la chiave.".into());
         }
         for pf in &layer_files {
@@ -509,6 +567,7 @@ pub fn sync_local_desktop_harness(
                 if fixed != content {
                     let _ = std::fs::write(pf, fixed);
                 }
+                crate::storage::make_private(pf); // the key of the server is in there
             }
         }
         let _ = std::fs::write(dsh_dir.join("colab-url.txt"), format!("{base_v1}\n"));
@@ -918,7 +977,7 @@ pub async fn install_deepseek_harness(current_url: Option<String>) -> Result<Str
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
-        ("desktop_hooks::dsh", |s| { extract_dsh_token_url(s); extract_dsh_token_url(&format!("http://127.0.0.1:3080/?token={s}")); rewrite_dsh_proxy_headers(s, 1, 2, ""); rewrite_dsh_proxy_headers(s, 1, 2, "a=b"); }),
+        ("desktop_hooks::dsh", |s| { extract_dsh_token_url(s); extract_dsh_token_url(&format!("http://127.0.0.1:3080/?token={s}")); dsh_request_allowed(s, 3081, "k"); dsh_request_allowed(&format!("GET /?daemon=k HTTP/1.1\r\nHost: 127.0.0.1:3081\r\n{s}"), 3081, "k"); owner_of_connection(s, 1, 2); rewrite_dsh_proxy_headers(s, 1, 2, ""); rewrite_dsh_proxy_headers(s, 1, 2, "a=b"); }),
         ("desktop_hooks::harness file", |s| {
             let r = Reasoning::Levels(vec!["low".into(), s.to_string()]);
             for text in [s.to_string(), format!("- id: llm-pi-ai\n  config:\n    providers:\n      colab-llama:\n        models:\n          - id: a\n{s}")] {
@@ -964,6 +1023,105 @@ mod colab_provider_tests {
 }
 
 /// The real DeepSeek Harness of this PC, with its own folder and a small server here: which level does it send?
+#[cfg(test)]
+mod door_tests {
+    use super::*;
+    const KEY: &str = "chiave";
+
+    #[test]
+    fn only_its_own_pages_pass_the_door_of_the_harness() {
+        let ask = |first: &str, headers: &str| dsh_request_allowed(&format!("{first} HTTP/1.1\r\nHost: 127.0.0.1:3081\r\n{}", headers.replace('|', "\r\n")), 3081, KEY);
+        let frame = "Sec-Fetch-Site: cross-site|Sec-Fetch-Mode: navigate|Sec-Fetch-Dest: iframe";
+        // what the app's own view sends (seen with WebKitGTK 2.54), a browser opened by the user, an older engine
+        for (first, headers) in [
+            ("GET /?daemon=chiave&t=1", frame),
+            ("GET /a.js", "Referer: http://127.0.0.1:3081/?daemon=chiave&t=1|Sec-Fetch-Site: same-origin|Sec-Fetch-Mode: no-cors"),
+            ("POST /api", "Origin: http://127.0.0.1:3081|Referer: http://127.0.0.1:3081/chat/1|Sec-Fetch-Site: same-origin|Sec-Fetch-Mode: cors"),
+            ("GET /ws", "Upgrade: websocket|Origin: http://127.0.0.1:3081|Sec-Fetch-Site: same-origin|Sec-Fetch-Mode: websocket"),
+            ("GET /", "Sec-Fetch-Site: none|Sec-Fetch-Mode: navigate|Sec-Fetch-User: ?1"),
+            ("GET /?daemon=chiave", ""),
+            ("GET /a.js", "Referer: http://127.0.0.1:3081/chat/1"),
+            ("GET /ws", "Upgrade: websocket|Origin: http://127.0.0.1:3081"),
+        ] {
+            assert!(ask(first, headers), "{first} {headers}");
+        }
+        // pages of other sites, or of another program on this computer
+        for (first, headers) in [
+            ("GET /", frame),
+            ("GET /?daemon=", frame),
+            ("GET /?daemon=chiave2", frame),
+            ("GET /?x=daemon=chiave", frame),
+            ("POST /?daemon=chiave", "Origin: https://sito.it|Sec-Fetch-Site: cross-site|Sec-Fetch-Mode: cors"),
+            ("GET /ws", "Upgrade: websocket|Origin: https://sito.it|Sec-Fetch-Site: cross-site|Sec-Fetch-Mode: websocket"),
+            ("GET /ws", "Upgrade: websocket|Origin: https://sito.it"),
+            ("GET /ws", "Upgrade: websocket|Origin: http://127.0.0.1:3081.sito.it"),
+            ("GET /api", "Origin: null|Sec-Fetch-Site: cross-site"),
+            ("GET /api", "Origin: http://127.0.0.1:3081|Origin: https://sito.it|Sec-Fetch-Site: same-origin"),
+            ("GET /api", "Sec-Fetch-Site: same-site|Sec-Fetch-Mode: no-cors"),
+            ("GET /api", "Origin: http://127.0.0.1:8000|Sec-Fetch-Site: same-site"),
+            ("GET /api", "Sec-Fetch-Site: cross-site|Sec-Fetch-Site: same-origin"),
+            ("GET /api", "Sec-Fetch-Site: none|Sec-Fetch-Mode: cors"),
+            ("GET /api", "Referer: http://127.0.0.1:30810/"),
+            ("GET /api", "Referer: https://sito.it/?http://127.0.0.1:3081/"),
+            ("GET /api", ""),
+        ] {
+            assert!(!ask(first, headers), "{first} {headers}");
+        }
+        // a site whose name leads to this computer
+        let named = |host: &str| dsh_request_allowed(&format!("GET /?daemon=chiave HTTP/1.1\r\n{host}Sec-Fetch-Site: same-origin"), 3081, KEY);
+        assert!(named("Host: localhost:3081\r\n"));
+        for host in ["Host: sito.it:3081\r\n", "Host: 127.0.0.1:3080\r\n", "Host: 127.0.0.1\r\n", "Host: 127.0.0.1:3081\r\nHost: sito.it\r\n", ""] {
+            assert!(!named(host), "{host}");
+        }
+        assert!(!dsh_request_allowed("GET /?daemon= HTTP/1.1\r\nHost: 127.0.0.1:3081", 3081, ""), "without a key there is no key to guess");
+    }
+
+    #[test]
+    fn the_owner_of_a_connection_is_read_from_the_system() {
+        let t = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0C09 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n   1: 0100007F:C350 0100007F:0C09 01 00000000:00000000 00:00000000 00000000  1001        0 2 1\n   2: 0000000000000000FFFF00000100007F:C351 0000000000000000FFFF00000100007F:0C09 01 00000000:00000000 00:00000000 00000000  1002        0 3 1\n";
+        assert_eq!(owner_of_connection(t, 50000, 3081), Some(1001));
+        assert_eq!(owner_of_connection(t, 50001, 3081), Some(1002));
+        assert_eq!(owner_of_connection(t, 50002, 3081), None);
+        assert_eq!(owner_of_connection(t, 3081, 50000), None, "the other way round is not that one");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_door_signs_in_only_who_may_enter() {
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = up.accept().await {
+                let mut b = vec![0u8; 8192];
+                let n = c.read(&mut b).await.unwrap_or(0);
+                s2.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).to_string());
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nsegno").await;
+            }
+        });
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = door.local_addr().unwrap().port();
+        tokio::spawn(dsh_door(door, port, up_port, KEY.into(), Arc::new(RwLock::new("dsh-auth-x=tok".into()))));
+        let ask = |request: String| async move {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(request.as_bytes()).await.unwrap();
+            let mut t = String::new();
+            c.read_to_string(&mut t).await.unwrap();
+            t
+        };
+        let r = ask(format!("GET /?daemon={KEY}&t=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("segno"), "{r}");
+        {
+            let l = seen.lock().unwrap();
+            assert!(l[0].contains("Cookie: dsh-auth-x=tok\r\n") && !l[0].contains(KEY), "signed in, and the key stays at the door: {}", l[0]);
+        }
+        let r = ask(format!("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://sito.it\r\nSec-Fetch-Site: cross-site\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 403") && !r.contains("segno"), "{r}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the harness never hears of it");
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod live_harness {
     use super::*;

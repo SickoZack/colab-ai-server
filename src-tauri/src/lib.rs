@@ -6,6 +6,7 @@ pub mod colab_api;
 pub mod desktop_hooks;
 pub mod harness;
 pub mod journal;
+pub mod lint;
 pub mod mcp;
 pub mod shell;
 pub mod skills;
@@ -26,6 +27,8 @@ pub mod permissions;
 pub mod web_guidance;
 pub mod tailscale;
 pub mod storage;
+#[cfg(desktop)]
+pub mod visuals;
 pub mod providers;
 pub mod adblock;
 pub mod compact;
@@ -382,6 +385,7 @@ pub fn compute_session_spent(
 impl AppController {
     pub fn new(data_dir: std::path::PathBuf) -> Self {
         storage::init_logging(&data_dir);
+        storage::make_folder_private(&data_dir);
         web_guidance::set_dir(&data_dir);
         tailscale::set_dir(&data_dir);
         catalog::init_api_key(&data_dir);
@@ -2698,6 +2702,7 @@ struct ChatRequest {
     web_search: Option<bool>,
     agent_mode: Option<bool>,
     system_prompt: Option<String>,
+    /// None = the one the model is made for
     temperature: Option<f64>,
     goal: Option<String>,
     subagents: Option<bool>,
@@ -2712,11 +2717,8 @@ impl ChatRequest {
     fn agent(&self) -> bool {
         self.agent_mode.unwrap_or(true)
     }
-    fn temperature(&self) -> f64 {
-        self.temperature.unwrap_or(0.7)
-    }
     /// Gives the client of this answer the tools and the options of the request. Returns the work folder.
-    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>, run: &chat_runs::Run) -> std::path::PathBuf {
+    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>, run: &chat_runs::Run, alias: &str) -> std::path::PathBuf {
         let ws_dir = ctrl.workspace_dir.lock().await.clone();
         run.client.set_search_key(&ctrl.auth.get_search_api_key().await);
         let host = agent_tools::build_host(app, ctrl, &run.chat, ws_dir.clone(), self.agent(), self.web()).await;
@@ -2728,6 +2730,7 @@ impl ChatRequest {
             search_focus: self.search_focus.clone().unwrap_or_else(|| "all".into()),
             data_dir: Some(ctrl.data_dir.clone()),
             host,
+            model_name: catalog::model_name(alias),
         });
         ws_dir
     }
@@ -2804,8 +2807,8 @@ async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_
     };
     run.set_url(&url);
     let work = async {
-        let ws_dir = request.ready(app, ctrl, run).await;
-        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
+        let ws_dir = request.ready(app, ctrl, run, &alias).await;
+        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature);
         run.client
             .stream_chat(&url, &alias, request.history, effort, web, agent, ws_dir, request.system_prompt, temperature, run.message.clone(), send.clone())
             .await;
@@ -2860,8 +2863,8 @@ async fn compact_chat_context(request: ChatRequest, chat_id: String, used: Optio
         }
         let ChatModel { url, alias, .. } = model.now(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
         run.set_url(&url);
-        let ws_dir = request.ready(&app, &ctrl, &run).await;
-        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
+        let ws_dir = request.ready(&app, &ctrl, &run, &alias).await;
+        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature);
         run.client.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on).await
     };
     let r = guarded(work).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()));
@@ -3027,35 +3030,60 @@ fn list_folders(path: String) -> Result<Value, String> {
     Ok(serde_json::json!({ "path": dir.to_string_lossy(), "parent": parent, "dirs": names.into_iter().take(500).map(|(n, p)| entry(n, &p)).collect::<Vec<_>>() }))
 }
 
+/// Would opening this file start it? The agent downloads and writes files: a click on one of them must not run it.
+#[cfg(any(target_os = "linux", windows))]
+fn would_run(p: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    const PROGRAMS: &[&str] = &[
+        "exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "cpl", "hta", "lnk", "url", "reg", "jar",
+        "py", "pyw", "appref-ms", "application", "chm", "inf", "msc", "scf",
+    ];
+    // here the text of a script opens in the editor: what runs is what has a program that starts it (launchers, packages,
+    // Java, Windows programs through Wine)…
+    #[cfg(target_os = "linux")]
+    const PROGRAMS: &[&str] = &[
+        "desktop", "appimage", "run", "bin", "out", "deb", "rpm", "flatpak", "flatpakref", "flatpakrepo", "snap", "jar", "exe", "com", "scr", "msi", "bat", "cmd", "lnk",
+    ];
+    let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if PROGRAMS.contains(&ext.as_str()) {
+        return true;
+    }
+    // …and, whatever its name is, a program or a script that has the permission to run
+    #[cfg(target_os = "linux")]
+    if p.is_file() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let mut start = [0u8; 4];
+        let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut start)).unwrap_or(0);
+        let may_run = p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false);
+        return start[..n].starts_with(b"\x7fELF") || may_run && start[..n].starts_with(b"#!");
+    }
+    false
+}
+
 #[tauri::command]
 async fn open_local_file(path: String, app: AppHandle) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
     if !p.exists() {
         return Err(format!("File non trovato: {path}"));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        let _ = app;
-        std::process::Command::new("xdg-open")
+        use tauri_plugin_opener::OpenerExt;
+        // programs and scripts are never run from here: only shown in their folder
+        if would_run(&p) {
+            return app.opener().reveal_item_in_dir(&p).map_err(|e| format!("Impossibile mostrare {path}: {e}"));
+        }
+        #[cfg(target_os = "linux")]
+        let r = std::process::Command::new("xdg-open")
             .arg(&p)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| format!("Impossibile aprire {path}: {e}"))?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use tauri_plugin_opener::OpenerExt;
-        // programs and scripts are never run from here: only shown in their folder
-        const RUNNABLE: &[&str] = &["exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "cpl", "hta", "lnk", "url", "reg", "jar", "py", "pyw", "appref-ms", "application", "chm", "inf", "msc", "scf"];
-        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        let r = if RUNNABLE.contains(&ext.as_str()) {
-            app.opener().reveal_item_in_dir(&p)
-        } else {
-            app.opener().open_path(p.to_string_lossy(), None::<&str>)
-        };
+            .map(|_| ());
+        #[cfg(windows)]
+        let r = app.opener().open_path(p.to_string_lossy(), None::<&str>);
         r.map_err(|e| format!("Impossibile aprire {path}: {e}"))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -3224,7 +3252,8 @@ async fn open_deepseek_harness(
     let _one_at_a_time = DSH_LAUNCH.lock().await;
     ctrl.append_log(&app, "Avvio DeepSeek Harness integrato (--no-open + proxy locale)...").await;
     let url = desktop_hooks::launch_dsh_web().await?;
-    ctrl.append_log(&app, format!("DeepSeek Harness integrato pronto su {url}")).await;
+    // without the key in the address: the log gets copied and shared
+    ctrl.append_log(&app, format!("DeepSeek Harness integrato pronto su {}", url.split('?').next().unwrap_or_default())).await;
     Ok(url)
 }
 
@@ -3255,6 +3284,12 @@ fn permission_set(mode: String) {
 #[tauri::command]
 fn tool_approval_answer(id: String, allow: bool) {
     permissions::answer(&id, allow);
+}
+
+/// The answer to a question of the agent (`ask_user`); empty = the agent decides.
+#[tauri::command]
+fn agent_question_answer(id: String, text: String) {
+    permissions::reply(&id, text.trim());
 }
 
 /// "Rispondi subito" while the model is thinking.
@@ -3350,8 +3385,10 @@ pub fn run() {
             std::env::set_var("HOME", h);
         }
     }
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.register_uri_scheme_protocol("visual", |_, req| visuals::serve(&req));
+    builder
         .setup(|app| {
             let selftest = std::env::var("COLAB_AB_SELFTEST").ok().map(std::path::PathBuf::from);
             let data_dir = if selftest.is_some() {
@@ -3425,6 +3462,9 @@ pub fn run() {
             set_reasoning_effort,
             model_reasoning_levels,
             chat::answer_model,
+            #[cfg(desktop)]
+            visuals::visual_page,
+            agent_tools::selftest_report,
             set_civitai_token,
             set_search_api_key,
             has_search_api_key,
@@ -3463,6 +3503,7 @@ pub fn run() {
             sync::model_settings_put,
             permission_set,
             tool_approval_answer,
+            agent_question_answer,
             hub::hub_inspect_media,
             hub::hub_add_media,
             hub::media_model_profile,
@@ -3907,13 +3948,13 @@ mod tests {
                     0 => format!(
                         "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"fetch_url\",\"arguments\":\"{{\\\"url\\\":\\\"http://127.0.0.1:{port}/page\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
                     ),
-                    // Turns 1..7 (with tools): the model keeps looping until the safety cap (8 rounds with web search)
-                    1..=7 => format!(
+                    // Turns 1..11 (with tools): the model keeps looping until the safety cap (12 rounds with web search)
+                    1..=11 => format!(
                         "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c2\",\"function\":{{\"name\":\"fetch_url\",\"arguments\":\"{{\\\"url\\\":\\\"http://127.0.0.1:{port}/page\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
                     ),
-                    // Turn 8 (final answer in the same conversation, so the server's cache is still valid): same tools,
+                    // Turn 12 (final answer in the same conversation, so the server's cache is still valid): same tools,
                     // none may be called, the work done is there. It burns ONLY reasoning_content, 0 visible content!
-                    8 => {
+                    12 => {
                         assert!(body_str.contains("\"tool_choice\":\"none\"") && body_str.contains("\"tools\":["), "same tools, not callable");
                         assert!(body_str.contains("[Fine dei passi]") && body_str.contains("\"role\":\"tool\""));
                         concat!(
@@ -3921,7 +3962,7 @@ mod tests {
                             "data: [DONE]\n\n"
                         ).to_string()
                     }
-                    // Turn 9 (clean request without tools, thinking OFF): emits real visible Markdown!
+                    // Turn 13 (clean request without tools, thinking OFF): emits real visible Markdown!
                     _ => {
                         assert!(!body_str.contains("\"tool_choice\"") && !body_str.contains("[Fine dei passi]"), "clean request");
                         assert!(body_str.contains("\"enable_thinking\":false"), "Fallback recovery must turn thinking off");
@@ -3935,7 +3976,7 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
-                if n >= 9 {
+                if n >= 13 {
                     break;
                 }
             }
@@ -3973,7 +4014,7 @@ mod tests {
             final_text.contains("risposta finale"),
             "Expected non-empty recovered Markdown answer, got: {final_text:?}"
         );
-        assert_eq!(req_count.load(AtOrd::SeqCst), 10); // 8 tool rounds + synthesis + recovery
+        assert_eq!(req_count.load(AtOrd::SeqCst), 14); // 12 tool rounds + synthesis + recovery
     }
 
     /// Phone screen off / network switch: (1) the first request dies before any answer and must be
@@ -4330,6 +4371,31 @@ mod guard_tests {
         }).await;
         assert_eq!(r, None);
         assert_eq!(*shared.lock().unwrap_or_else(|e| e.into_inner()), 2); // still usable afterwards
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod open_tests {
+    #[test]
+    fn a_click_on_a_file_never_runs_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("daemon-apri-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = |name: &str, text: &[u8], mode: u32| {
+            let p = d.join(name);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        for (name, text, mode) in [("Gioco.AppImage", &b"x"[..], 0o644), ("app.desktop", b"[Desktop Entry]", 0o644), ("setup.EXE", b"MZ", 0o644), ("x.deb", b"!<arch>", 0o644),
+            ("foto.jpg", b"\x7fELF\x02", 0o644), ("programma", b"\x7fELF\x02", 0o755), ("avvia.sh", b"#!/bin/sh\n", 0o755), ("avvia", b"#!/usr/bin/env python3\n", 0o755)] {
+            assert!(super::would_run(&file(name, text, mode)), "{name}");
+        }
+        for (name, text, mode) in [("main.py", &b"#!/usr/bin/env python3\n"[..], 0o644), ("app.js", b"let a", 0o644), ("nota.txt", b"ciao", 0o777), ("documento.pdf", b"%PDF", 0o644), ("LEGGIMI", b"", 0o644)] {
+            assert!(!super::would_run(&file(name, text, mode)), "{name}");
+        }
+        assert!(!super::would_run(&d), "a folder opens");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

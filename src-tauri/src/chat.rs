@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 
+mod calls;
 mod memory;
+pub(crate) mod prompt;
 mod room;
 pub use memory::Compacted;
 
@@ -87,7 +89,11 @@ pub struct ChatDeltaEvent {
 }
 
 /// `reasoning_budget_tokens` is the name llama-server reads (`reasoning_budget` was ignored: no limit at all).
+/// `reasoning_budget_message`: when the limit is reached the thoughts end with this, not in the middle of a sentence. It
+/// starts with a space and a word on purpose: a new line would melt with the last sign written into another token, and the
+/// server would read all the thoughts again at the next step.
 pub fn apply_reasoning_params(body: &mut Value, reasoning_effort: &str) {
+    body["reasoning_budget_message"] = json!(" So, I have thought enough about it: now I act on the best option I have found.\n");
     match reasoning_effort {
         "off" | "none" => {
             body["reasoning_effort"] = Value::String("none".into());
@@ -248,8 +254,52 @@ pub fn split_tool_image(out: &str) -> (String, Option<String>) {
         None => (out.to_string(), None),
     }
 }
-/// Key of the arguments that were not valid JSON.
-const BAD_ARGS: &str = "_non_valido";
+/// The most steps of one answer: a safety net, not a limit to the work. Every `CHECK_IN` steps the model is told how many.
+const MAX_STEPS: usize = 300;
+const CHECK_IN: usize = 60;
+
+/// Work on the disk, away from the threads that serve the others: a big folder takes seconds.
+async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err("Errore interno: riprova in un altro modo.".into()))
+}
+
+/// Whose thoughts they are: a model gets back only its own. "api:" = the model of a provider.
+fn thinker(base_url: &str, alias: &str) -> String {
+    if crate::providers::is_external(base_url) { format!("api:{}|{alias}", domain_of(base_url)) } else { alias.to_string() }
+}
+
+/// A word of the app for the model while it works. It goes at the end of the last result: a new message from the user
+/// would close the turn, and many models then forget the thoughts of the steps before it.
+fn remind(messages: &mut Vec<Value>, text: &str) {
+    match messages.last_mut() {
+        Some(m) if m["content"].is_string() && (m["role"] == "tool" || m["role"] == "user") => m["content"] = json!(format!("{}\n\n[App] {text}", m["content"].as_str().unwrap_or(""))),
+        _ => messages.push(json!({ "role": "user", "content": format!("[App] {text}") })),
+    }
+}
+
+/// Has the model had this file in front? A call names it, or a command printed it (`for f in *.py; do cat "$f"; done`):
+/// a list of the folder is not enough.
+fn looked_at(messages: &[Value], path: &str, but: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    messages.iter().any(|m| {
+        let named = |c: &Value| c["id"] != json!(but) && c.pointer("/function/arguments").and_then(|a| a.as_str()).is_some_and(|a| a.contains(path));
+        let text = m["content"].as_str().unwrap_or("");
+        let printed = ["run_shell", "shell_job", "grep_search"].iter().any(|t| m["name"] == *t || text.starts_with(&format!("Risultato dello strumento `{t}`")));
+        m["tool_calls"].as_array().is_some_and(|c| c.iter().any(named)) || printed && text.contains(name)
+    })
+}
+
+/// The request being answered, to put it in front of the model again.
+fn asked(history: &[WireMessage]) -> String {
+    let t = history.iter().rev().find(|m| m.role == "user").map(|m| crate::steplog::text_of(&m.content)).unwrap_or_default();
+    let t = t.split("\n\n--- File: ").next().unwrap_or("").trim();
+    if t.is_empty() { String::new() } else { format!(" («{}»)", crate::compact::middle_out(t, 1500)) }
+}
+/// The documents attached to that message: their names are not files to make.
+fn attached(history: &[WireMessage]) -> String {
+    let t = history.iter().rev().find(|m| m.role == "user").map(|m| crate::steplog::text_of(&m.content)).unwrap_or_default();
+    t.split_once("\n\n--- File: ").map(|(_, files)| files.to_string()).unwrap_or_default()
+}
 const SHOT_TAG: &str = "[Foto della pagina del browser]";
 
 /// Only the newest browser screenshot stays in the conversation (each one costs ~1000+ tokens).
@@ -404,14 +454,16 @@ pub fn is_context_overflow(err: &str) -> bool {
 ///
 /// `_no_reasoning` (set after a 400 about reasoning) drops the level altogether.
 pub fn body_for(url: &str, body: &Value) -> Value {
+    let mut b = body.clone();
+    if NO_THOUGHTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&format!("{url}|{}", body["model"])) {
+        b.get_mut("messages").and_then(|m| m.as_array_mut()).into_iter().flatten().for_each(|m| { drop_thoughts(m); });
+    }
     if !crate::providers::is_external(url) {
-        let mut b = body.clone();
         if let Some(o) = b.as_object_mut() {
             o.remove("_no_reasoning");
         }
         return b;
     }
-    let mut b = body.clone();
     if crate::providers::thinking_for(url, body["model"].as_str().unwrap_or("")).no {
         b["_no_reasoning"] = json!(true);
     }
@@ -420,8 +472,14 @@ pub fn body_for(url: &str, body: &Value) -> Value {
 
 fn body_for_api(url: &str, body: &Value) -> Value {
     let mut b = body.clone();
+    for m in b.get_mut("messages").and_then(|m| m.as_array_mut()).into_iter().flatten().filter(|m| m["role"] == "assistant") {
+        if url.contains("deepseek.com") && m["tool_calls"].is_array() && m[THOUGHTS[0]].is_null() {
+            m[THOUGHTS[0]] = json!(""); // DeepSeek refuses a call without its thoughts, also when there were none
+        }
+    }
     if let Some(o) = b.as_object_mut() {
         o.remove("reasoning_budget_tokens");
+        o.remove("reasoning_budget_message");
         o.remove("reasoning_control");
         o.remove("chat_template_kwargs");
         let eff = o.remove("reasoning_effort").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
@@ -553,6 +611,26 @@ pub fn apply_reasoning_for_model(body: &mut Value, reasoning_effort: &str, level
         if let Some(obj) = body.as_object_mut() {
             obj.remove("reasoning_effort");
         }
+    } else if sent != "none" && sent != "off" {
+        // the level itself says how much to think: a small limit would only cut the thoughts in the middle
+        body["reasoning_budget_tokens"] = json!(match sent.as_str() { "minimal" | "low" => 8192, "xhigh" | "max" => -1, _ => 32_768 });
+    }
+}
+
+/// Tokens per second of the last answer of each server.
+static SPEED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, f64>>> = std::sync::LazyLock::new(Default::default);
+
+/// At "Alto" the agent thinks for one minute at most before each step, at the speed of the server. How long a model thinks
+/// changes a lot by itself, also for the same request (measured: from 25 to 9000 characters): on a slow GPU it would now and
+/// then write the whole work in its head for ten minutes before touching a file. A chat without the agent has the whole
+/// limit of its level, and the highest levels have none: they are chosen for that.
+fn limit_step(body: &mut Value, effort: &str, tps: Option<f64>) {
+    let level = body["reasoning_effort"].as_str().unwrap_or(effort).to_string();
+    let (secs, least) = match level.as_str() { "xhigh" | "max" => return, "minimal" | "low" => (25.0, 512), "medium" => (40.0, 1024), _ => (60.0, 1536) };
+    let most = ((tps.unwrap_or(30.0) * secs) as i64).max(least);
+    if body["reasoning_budget_tokens"].as_i64().is_some_and(|n| n < 0 || n > most) {
+        body["reasoning_budget_tokens"] = json!(most);
+        body["reasoning_budget_message"] = json!(format!(" So, I have thought enough for this step. What is not sure yet I check with a tool {STEP_END}\n"));
     }
 }
 
@@ -1335,11 +1413,46 @@ pub fn rerank_sources(query: &str, sources: Vec<WebSource>, limit: usize) -> Vec
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ParsedToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// The arguments as the model wrote them, to give them back the same (empty = they were put right)
+    written: String,
+    /// What was put right, and why it does not run (chat/calls.rs)
+    note: Option<String>,
+    pub(crate) problem: Option<String>,
+    /// Data of the provider that must come back with the call (Gemini's signature)
+    extra: Option<Value>,
+}
+
+impl ParsedToolCall {
+    /// `args`: the text the model wrote. `cut`: its message ended at the limit of length.
+    pub(crate) fn new(defs: &[Value], id: String, name: &str, args: &str, cut: bool) -> Self {
+        let c = calls::understand(defs, name, args, cut);
+        let same = c.name == name && serde_json::from_str::<Value>(args).is_ok_and(|v| v == c.args);
+        Self { id, name: c.name, written: if same { args.to_string() } else { String::new() }, arguments: c.args, note: c.note, problem: c.problem, extra: None }
+    }
+    /// `plugin_call` is the call of the tool inside it: the permissions and the steps on screen are the ones of that tool.
+    pub(crate) fn inside(self) -> Self {
+        if self.name != crate::mcp::USE || self.problem.is_some() { return self; }
+        let name = self.arguments["tool"].as_str().unwrap_or("").to_string();
+        let Some(def) = crate::mcp::wanted(&name) else {
+            return Self { problem: Some(format!("Error: there is no plugin tool `{name}`. Look for it with `{}`.", crate::mcp::FIND)), ..self };
+        };
+        let full = def["function"]["name"].as_str().unwrap_or("").to_string();
+        let args = self.arguments.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let c = calls::understand(&[def], &full, &args.to_string(), false);
+        Self { name: c.name, arguments: c.args, problem: c.problem, ..self }
+    }
+    /// As the next request says it.
+    pub(crate) fn wire(&self) -> Value {
+        let args = if self.written.is_empty() { self.arguments.to_string() } else { self.written.clone() };
+        let mut w = json!({ "id": self.id, "type": "function", "function": { "name": self.name, "arguments": args } });
+        if let Some(e) = &self.extra { w["extra_content"] = e.clone(); }
+        w
+    }
 }
 
 /// Detects inline `<tool_use>{...}</tool_use>` or `<tool_call>{...}</tool_call>` blocks
@@ -1364,6 +1477,7 @@ pub fn extract_xml_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
                         id: format!("xml_{}", calls.len() + 1),
                         name: name.to_string(),
                         arguments: args,
+                        ..Default::default()
                     });
                 }
             }
@@ -1571,13 +1685,13 @@ pub fn extract_text_tool_calls(text: &str, known: &[&str]) -> (String, Vec<Parse
                     if let Some(name) = j.get("name").and_then(|v| v.as_str()).filter(|n| known.contains(n)) {
                         let args = j.get("arguments").or_else(|| j.get("parameters")).cloned().unwrap_or_else(|| json!({}));
                         let args = match args { Value::String(s) => serde_json::from_str(&s).unwrap_or(json!({})), a => a };
-                        calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name: name.to_string(), arguments: args });
+                        calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name: name.to_string(), arguments: args, ..Default::default() });
                         found = true;
                     }
                 } else {
                     for line in chunk.lines() {
                         if let Some((name, args)) = parse_py_call(line, known).or_else(|| parse_command_call(line, known)) {
-                            calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name, arguments: args });
+                            calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name, arguments: args, ..Default::default() });
                             found = true;
                         }
                     }
@@ -1597,7 +1711,7 @@ pub fn extract_text_tool_calls(text: &str, known: &[&str]) -> (String, Vec<Parse
         if t.lines().count() <= 4 {
             for line in t.lines() {
                 if let Some((name, args)) = parse_py_call(line, known) {
-                    calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name, arguments: args });
+                    calls.push(ParsedToolCall { id: format!("txt_{}", calls.len() + 1), name, arguments: args, ..Default::default() });
                 }
             }
             if !calls.is_empty() {
@@ -1617,298 +1731,6 @@ pub fn strip_tool_xml_for_display(text: &str) -> String {
         }
     }
     cleaned.trim().to_string()
-}
-
-fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
-    let mut defs: Vec<Value> = Vec::new();
-    if web_search {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "web_search",
-                "description": "Cerca sul web in tempo reale (Brave, DuckDuckGo, Google News, Hacker News, Wikipedia, arXiv/OpenAlex, GitHub) e LEGGE automaticamente le pagine migliori. Passa 2-4 query diverse in `queries` e opzionalmente `focus` ('all', 'academic', 'coding', 'social', 'news'). Restituisce fonti numerate [n] con estratti da citare.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "queries": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Da 1 a 4 query brevi e diverse tra loro che coprono l'argomento"
-                        },
-                        "query": {
-                            "type": "string",
-                            "description": "Una singola query (alternativa a `queries`)"
-                        },
-                        "focus": {
-                            "type": "string",
-                            "enum": ["all", "academic", "coding", "social", "news"],
-                            "description": "Focus di ricerca: all (generale), academic (arXiv/OpenAlex/paper), coding (GitHub/docs/HN), social (Reddit/HN/discussioni), news (notizie)"
-                        }
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "fetch_url",
-                "description": "Apre e legge per intero il testo di una pagina web (modalità lettura: senza menu e pubblicità). Usalo per approfondire una fonte o leggere un link dato dall'utente.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "URL completo http:// o https:// della pagina da leggere"
-                        }
-                    },
-                    "required": ["url"]
-                }
-            }
-        }));
-    }
-    if agent_mode {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "web_guidance",
-                "description": "Modern Web Guidance di Google Chrome: buone pratiche aggiornate per HTML, CSS e JavaScript lato client (dialog, tabelle, form, dark mode, accessibilità, prestazioni, sicurezza...). Con `query` (2-5 parole in inglese, es. \"light dismiss dialog\") cerca le guide; con `id` (anche più id separati da virgola) legge la guida intera.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Ricerca breve in inglese sul componente o la funzione web" },
-                        "id": { "type": "string", "description": "Id della guida da leggere, preso dai risultati della ricerca" }
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "list_files",
-                "description": "Elenca file e cartelle nella workspace attiva o in un percorso locale.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Percorso relativo alla workspace (es. '.' o 'progetto') oppure percorso assoluto"
-                        }
-                    },
-                    "required": ["path"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Apre e legge QUALSIASI file o documento: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), LibreOffice (.odt/.ods/.odp), PDF (.pdf), archivi ZIP (.zip), RTF e qualsiasi file di testo o codice. Per file lunghi di codice usa `start_line` e `end_line` (1-based) per leggere solo le righe necessarie con numerazione.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Percorso del file da aprire e leggere"
-                        },
-                        "start_line": {
-                            "type": "integer",
-                            "description": "Opzionale: prima riga (1-based) da leggere per file di testo/codice"
-                        },
-                        "end_line": {
-                            "type": "integer",
-                            "description": "Opzionale: ultima riga (1-based, inclusiva) da leggere"
-                        }
-                    },
-                    "required": ["path"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "grep_search",
-                "description": "Cerca una parola o regex in tutti i file del progetto/cartella (salta automaticamente .git, node_modules, target, binari) restituendo `file:riga: testo`. Usalo prima di read_file per trovare subito funzioni, simboli o stringhe.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "Testo o espressione regolare da cercare" },
-                        "path": { "type": "string", "description": "Cartella o file in cui cercare (default '.')" },
-                        "include": { "type": "string", "description": "Glob opzionale per filtrare i file (es. '*.rs' o '*.{ts,js}')" },
-                        "case_insensitive": { "type": "boolean", "description": "Ignora maiuscole/minuscole (default true)" }
-                    },
-                    "required": ["pattern"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "glob_files",
-                "description": "Trova rapidamente file per pattern glob (es. '**/*.rs', 'src/**/*.js', '*.docx') saltando cartelle di build/dipendenze.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "Pattern glob (es. '**/*.py', '*.md')" },
-                        "path": { "type": "string", "description": "Cartella di partenza (default '.')" }
-                    },
-                    "required": ["pattern"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "memory_save",
-                "description": "Salva un fatto o preferenza duratura dell'utente nella memoria persistente sincronizzata tra PC e Android (es. stack preferito, regole di progetto, preferenze). Usalo quando l'utente dice 'ricordati che...' o condivide una preferenza stabile.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "text": { "type": "string", "description": "Nota concisa e chiara da ricordare" },
-                        "category": { "type": "string", "description": "Categoria breve opzionale (es. preferenze, progetto, stile)" }
-                    },
-                    "required": ["text"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "memory_delete",
-                "description": "Rimuove una nota dalla memoria persistente dell'utente quando chiede di dimenticarla o non è più valida.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "ID o testo contenuto nella memoria da eliminare" }
-                    },
-                    "required": ["query"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Crea o sovrascrive un file nella workspace. Se il nome finisce in `.docx`, genera un vero documento Microsoft Word (.docx) formattato (supporta titoli #, ##, ###, elenchi - e **grassetto**)! Supporta anche .txt, .md, .py, .rs, .js, .html, .json, .csv, ecc.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Percorso del file da creare o salvare (es. 'relazione.docx' o 'script.py')"
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "Contenuto completo del file (o testo/Markdown per generare un .docx Word)"
-                        }
-                    },
-                    "required": ["path", "content"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "description": "Modifica chirurgicamente un file di testo/codice OPPURE un documento Microsoft Word (.docx) esistente sostituendo `find` con `replace`. `find` deve comparire una volta sola: se compare più volte non cambia nulla e te lo dice. Per più modifiche allo stesso file usa `edits` in una sola chiamata (o tutte o nessuna).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Percorso del file o documento .docx da modificare"
-                        },
-                        "find": {
-                            "type": "string",
-                            "description": "Testo esatto esistente da sostituire"
-                        },
-                        "replace": {
-                            "type": "string",
-                            "description": "Nuovo testo sostitutivo"
-                        },
-                        "replace_all": {
-                            "type": "boolean",
-                            "description": "true = sostituisce tutte le occorrenze di `find`"
-                        },
-                        "edits": {
-                            "type": "array",
-                            "description": "Più modifiche allo stesso file, applicate in ordine (al posto di find/replace)",
-                            "items": { "type": "object", "properties": { "find": { "type": "string" }, "replace": { "type": "string" } }, "required": ["find", "replace"] }
-                        }
-                    },
-                    "required": ["path"]
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "extract_zip",
-                "description": "Estrae tutti i file di un archivio .zip in una cartella della workspace per poterli aprire e modificare.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "zip_path": {
-                            "type": "string",
-                            "description": "Percorso del file .zip"
-                        },
-                        "dest_dir": {
-                            "type": "string",
-                            "description": "Cartella di destinazione (opzionale, default '<nome>_estratto')"
-                        }
-                    },
-                    "required": ["zip_path"]
-                }
-            }
-        }));
-        #[cfg(any(target_os = "linux", windows))]
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "run_shell",
-                "description": if cfg!(windows) {
-                    "Esegue un comando PowerShell nella cartella workspace su Windows (es. python, git, npm, Get-ChildItem, Select-String). Sintassi PowerShell 5.1, NON bash: usa `;` e non `&&`. Vedi l'inizio e la fine dell'output. Se dura più di `timeout` secondi continua in background e lo segui con shell_job."
-                } else {
-                    "Esegue un comando bash nella cartella workspace su Linux (es. python3, git, libreoffice, ls, grep, test). Vedi l'inizio e la fine dell'output. Se dura più di `timeout` secondi continua in background e lo segui con shell_job. Nessuno può rispondere a domande o password: usa le opzioni non interattive."
-                },
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": if cfg!(windows) { "Comando PowerShell da eseguire" } else { "Comando bash da eseguire" }
-                        },
-                        "timeout": {
-                            "type": "integer",
-                            "description": "Secondi di attesa prima di passare in background (default 120, massimo 600)"
-                        },
-                        "background": {
-                            "type": "boolean",
-                            "description": "true per i programmi che restano accesi (es. un server di sviluppo): non aspetta la fine"
-                        }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }));
-        #[cfg(any(target_os = "linux", windows))]
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "shell_job",
-                "description": "Segue i comandi rimasti in background: `wait` aspetta che finisca, `status` legge l'output fin qui, `stop` lo ferma con tutto ciò che ha avviato, `list` li elenca.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["wait", "status", "stop", "list"] },
-                        "id": { "type": "integer", "description": "Numero del comando" },
-                        "seconds": { "type": "integer", "description": "Per `wait`: quanto aspettare al massimo (default 120, massimo 600)" }
-                    },
-                    "required": ["action"]
-                }
-            }
-        }));
-    }
-    Value::Array(defs)
 }
 
 /// The answer waits for a part of the memory of the model (chat/room.rs); `why` = who has it.
@@ -2086,7 +1908,7 @@ impl ChatDeltaEvent {
 #[derive(Default)]
 struct TurnResult {
     turn_content: String,
-    raw_tool_calls: HashMap<usize, (String, String, String)>,
+    raw_tool_calls: Vec<RawCall>,
     tps: Option<f64>,
     total_tokens: Option<u64>,
     prompt_tokens: Option<u64>,
@@ -2099,14 +1921,112 @@ struct TurnResult {
     /// "Rispondi subito" on a server that cannot end the thinking by itself: ask again without it
     answer_now: bool,
     reasoning: String,
+    /// The field the thoughts came in (`reasoning_content`, `reasoning`), and OpenRouter's structured ones
+    thoughts_in: &'static str,
+    details: Vec<Value>,
     /// Why the model stopped writing: "stop", "tool_calls", "length" (cut by the limit)…
     finish: String,
+}
+
+/// A tool call while it arrives, a piece at a time.
+#[derive(Default, Debug)]
+struct RawCall {
+    index: u64,
+    id: String,
+    name: String,
+    args: String,
+    extra: Option<Value>,
+}
+
+/// Adds a piece. Some servers repeat the whole name, some give every call the same index and only another id.
+fn add_call(calls: &mut Vec<RawCall>, tc: &Value) {
+    let index = tc["index"].as_u64().unwrap_or(0);
+    let id = tc["id"].as_str().unwrap_or("");
+    let at = calls.iter().rposition(|c| c.index == index && (id.is_empty() || c.id.is_empty() || c.id == id));
+    let c = match at {
+        Some(i) => &mut calls[i],
+        None => {
+            calls.push(RawCall { index, ..Default::default() });
+            calls.last_mut().unwrap()
+        }
+    };
+    if c.id.is_empty() { c.id = id.to_string(); }
+    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+    if c.name != name { c.name.push_str(name); }
+    match tc.pointer("/function/arguments") {
+        Some(Value::String(a)) => c.args.push_str(a),
+        Some(o @ Value::Object(_)) => c.args = o.to_string(), // not as text
+        _ => {}
+    }
+    if let Some(e) = tc.get("extra_content").filter(|e| !e.is_null()) { c.extra = Some(e.clone()); }
+}
+
+/// OpenRouter's thoughts in blocks: the pieces of the same block become one, as they must come back.
+fn add_details(all: &mut Vec<Value>, new: &[Value]) {
+    for d in new {
+        match all.last_mut().filter(|l| l["type"] == d["type"] && l["index"] == d["index"]) {
+            Some(l) => for (k, v) in d.as_object().into_iter().flatten() {
+                match (l[k.as_str()].as_str(), v.as_str()) {
+                    (Some(a), Some(b)) if matches!(k.as_str(), "text" | "summary" | "data") => l[k.as_str()] = json!(format!("{a}{b}")),
+                    _ if !v.is_null() => l[k.as_str()] = v.clone(),
+                    _ => {}
+                }
+            },
+            None => all.push(d.clone()),
+        }
+    }
 }
 
 impl TurnResult {
     fn failed(tps: Option<f64>, error: impl Into<String>) -> Self {
         Self { tps, fatal_error: Some(error.into()), ..Default::default() }
     }
+    /// The thoughts, when they go back to the model: `all` of them (see `thoughts_go_back`), or where those stopped by the
+    /// limit of the step had arrived. Not more: with a long reasoning in front the model goes on at the same length.
+    fn thoughts(&self, all: bool) -> String {
+        let t = self.reasoning.trim_end();
+        if all || !t.ends_with(STEP_END) {
+            return if all { self.reasoning.clone() } else { String::new() };
+        }
+        let end: String = t.chars().skip(t.chars().count().saturating_sub(900)).collect();
+        if end.len() == t.len() { return end; }
+        let end = end.split_once('\n').map(|(_, l)| l).filter(|l| l.len() > 400).unwrap_or(&end); // from a whole line
+        format!("[…] {}", end.trim_start())
+    }
+    /// `m` with the thoughts it came from, under the name the server knows.
+    fn with_thoughts(&self, all: bool, mut m: Value) -> Value {
+        let thoughts = self.thoughts(all);
+        if thoughts.trim().is_empty() && !(all && !self.details.is_empty()) {
+            return m;
+        }
+        if !self.details.is_empty() {
+            m["reasoning_details"] = json!(self.details);
+        } else {
+            m[if self.thoughts_in.is_empty() { THOUGHTS[0] } else { self.thoughts_in }] = json!(thoughts);
+        }
+        m
+    }
+}
+
+/// The last words of the thoughts stopped by `limit_step`.
+const STEP_END: &str = "instead of going on in my head: now I act.";
+
+/// Does the model have in front the thoughts of the steps before? API models always: they are made for that, and are fast.
+/// On the user's GPU only at the highest levels: a model that sees itself think at length does it again at every step.
+/// Measured with Qwen4 on a T4: twice the words and the time for the same results.
+fn thoughts_go_back(base_url: &str, level: &str) -> bool {
+    crate::providers::is_external(base_url) || matches!(level, "xhigh" | "max")
+}
+
+/// "address|model" of the servers that refuse the thoughts in the messages.
+static NO_THOUGHTS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The names servers use for the thoughts.
+pub(crate) const THOUGHTS: [&str; 4] = ["reasoning_content", "reasoning", "reasoning_text", "reasoning_details"];
+
+/// Takes the thoughts out of a message; true = it had some.
+pub(crate) fn drop_thoughts(m: &mut Value) -> bool {
+    m.as_object_mut().is_some_and(|o| THOUGHTS.iter().filter(|k| o.remove(**k).is_some()).count() > 0)
 }
 
 /// The completion being received, for "Rispondi subito".
@@ -2150,6 +2070,8 @@ pub struct ChatOptions {
     /// App data dir for persistent synced memory (`agent_memory.json`)
     pub data_dir: Option<std::path::PathBuf>,
     pub host: Option<std::sync::Arc<dyn ToolHost>>,
+    /// The name people know the model by
+    pub model_name: String,
 }
 
 impl ChatOptions {
@@ -2318,40 +2240,9 @@ impl LlmChatClient {
 
     /// `recall`: a part of the conversation is no longer in front of the model (recall.rs).
     fn all_tool_defs(&self, web_search: bool, agent_mode: bool, recall: bool) -> Value {
-        let mut defs = match tool_definitions(web_search, agent_mode) {
-            Value::Array(a) => a,
-            _ => vec![],
-        };
-        if agent_mode {
-            defs.push(json!({ "type": "function", "function": {
-                "name": "todo_write",
-                "description": "Crea o aggiorna la lista dei passi (to-do) per un compito lungo. Passa SEMPRE la lista completa. Un solo passo alla volta in_progress.",
-                "parameters": { "type": "object", "properties": { "items": { "type": "array", "items": { "type": "object", "properties": {
-                    "content": { "type": "string", "description": "Passo breve, all'imperativo" },
-                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
-                }, "required": ["content", "status"] } } }, "required": ["items"] }
-            }}));
-            let o = self.options();
-            if o.subagents && !self.in_sub.load(std::sync::atomic::Ordering::SeqCst) {
-                defs.push(json!({ "type": "function", "function": {
-                    "name": "run_subagent",
-                    "description": "Affida un sotto-compito indipendente (ricerca, analisi di file, controllo) a un sotto-agente con gli stessi strumenti e un contesto pulito. Restituisce il suo resoconto finale. Utile per non riempire il tuo contesto.",
-                    "parameters": { "type": "object", "properties": {
-                        "task": { "type": "string", "description": "Istruzioni complete e autosufficienti: il sotto-agente non vede questa conversazione" }
-                    }, "required": ["task"] }
-                }}));
-                defs.push(json!({ "type": "function", "function": {
-                    "name": "run_subagents",
-                    "description": "Swarm: avvia 2-3 sotto-agenti IN PARALLELO, ognuno con un ruolo e un compito indipendente (es. ricercatore, programmatore, revisore; oppure una sotto-domanda di una ricerca ciascuno). Lavorano insieme sulla stessa GPU; ricevi tutti i loro resoconti e li unisci tu.",
-                    "parameters": { "type": "object", "properties": {
-                        "tasks": { "type": "array", "maxItems": 3, "items": { "type": "object", "properties": {
-                            "role": { "type": "string", "description": "Ruolo breve, es. «ricercatore»" },
-                            "task": { "type": "string", "description": "Istruzioni complete e autosufficienti: l'agente non vede questa conversazione né gli altri agenti" }
-                        }, "required": ["task"] } }
-                    }, "required": ["tasks"] }
-                }}));
-            }
-        }
+        let o = self.options();
+        let sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
+        let mut defs = prompt::tools(web_search, agent_mode, !sub && crate::permissions::interactive(), o.subagents && !sub);
         // the host exists only for agent mode, web search or a picture / video maker (see build_host)
         if let Some(h) = self.options().host {
             defs.extend(h.tools());
@@ -2374,7 +2265,7 @@ impl LlmChatClient {
         reasoning_effort: &str,
         web: bool,
         workspace_dir: &std::path::Path,
-        temperature: f64,
+        temperature: Option<f64>,
         message_id: &str,
         step_id: &str,
         rx: &mut watch::Receiver<bool>,
@@ -2386,7 +2277,7 @@ impl LlmChatClient {
         F: FnMut(ChatDeltaEvent) + Send,
     {
         let n = tasks.len();
-        on_event(step_event(message_id, step_id, "agent", format!("Swarm: {n} agenti al lavoro insieme"), Some(tasks.iter().map(|(r, t)| format!("• {}: {}", if r.is_empty() { "agente" } else { r }, t.chars().take(160).collect::<String>())).collect::<Vec<_>>().join("\n")), false, None));
+        on_event(step_event(message_id, step_id, "agent", if n > 1 { format!("Swarm: {n} agenti al lavoro insieme") } else { "Un aiutante al lavoro".into() }, Some(tasks.iter().map(|(r, t)| format!("• {}: {}", if r.is_empty() { "agente" } else { r }, t.chars().take(160).collect::<String>())).collect::<Vec<_>>().join("\n")), false, None));
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<(usize, ChatDeltaEvent)>();
         let children: Vec<Arc<LlmChatClient>> = (0..n).map(|_| {
             let c = self.child();
@@ -2404,7 +2295,7 @@ impl LlmChatClient {
             let rep = reports[k].clone();
             let etx = etx.clone();
             let role_s = if role.is_empty() { "agente".to_string() } else { role.clone() };
-            let prompt = format!("Sei il sotto-agente «{role_s}» di uno swarm: altri agenti lavorano in parallelo su altre parti. Svolgi SOLO il tuo compito con gli strumenti, poi scrivi un resoconto conciso e completo (percorsi, dati, fonti con link).");
+            let prompt = format!("You are the helper «{role_s}»{} Do ONLY your job, with the tools, then write a short and complete report: what you found or did, paths, data, sources with links.", if n > 1 { "; others work at the same time on other parts." } else { "." });
             let (task, msg, ws) = (task.clone(), message_id.to_string(), workspace_dir.to_path_buf());
             async move {
                 let cb: Box<dyn FnMut(ChatDeltaEvent) + Send> = Box::new(move |ev: ChatDeltaEvent| {
@@ -2456,7 +2347,7 @@ impl LlmChatClient {
             let text = r.lock().map(|c| c.trim().to_string()).unwrap_or_default();
             out.push_str(&format!("## Resoconto di «{}»\n{}\n\n", roles[k], if text.is_empty() { "(nessun resoconto)" } else { &text }));
         }
-        on_event(step_event(message_id, step_id, "agent", format!("Swarm finito: {n} resoconti"), Some(out.chars().take(3000).collect()), true, None));
+        on_event(step_event(message_id, step_id, "agent", if n > 1 { format!("Swarm finito: {n} resoconti") } else { "Aiutante: resoconto pronto".into() }, Some(out.chars().take(3000).collect()), true, None));
         out
     }
 
@@ -2512,7 +2403,7 @@ impl LlmChatClient {
         }
     }
 
-    /// Ends when Stop is pressed. Looks at the flag too: a sub-agent replaces the channel (see `run_subagent`).
+    /// Ends when Stop is pressed.
     async fn until_stopped(&self, rx: &watch::Receiver<bool>) {
         while !self.stop_asked(rx) {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -3286,14 +3177,22 @@ impl LlmChatClient {
         };
 
         // Transparent auto-fallback on HTTP 400 (unsupported reasoning_effort and/or tools)
-        for _retry in 0..2 {
-            if resp.status().as_u16() != 400 {
+        for _retry in 0..3 {
+            if ![400, 422].contains(&resp.status().as_u16()) {
                 break;
             }
+            let code = resp.status().as_u16();
             let err_txt = resp.text().await.unwrap_or_default();
             let mut retried = false;
             let low_err = err_txt.to_lowercase();
-            if crate::providers::is_external(endpoint)
+            if !(err_txt.contains("reasoning_effort") && err_txt.contains("not supported"))
+                && (low_err.contains("reasoning") || low_err.contains("thinking") || low_err.contains("unsupported") || low_err.contains("extra") || low_err.contains("additional propert"))
+                && body["messages"].as_array_mut().is_some_and(|m| m.iter_mut().fold(false, |h, m| drop_thoughts(m) | h))
+            {
+                // it does not want the thoughts back: not even next time
+                NO_THOUGHTS.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{endpoint}|{}", body["model"]));
+                retried = true;
+            } else if crate::providers::is_external(endpoint)
                 && body.get("_no_reasoning").is_none()
                 && (low_err.contains("reasoning") || low_err.contains("effort") || low_err.contains("thinking"))
             {
@@ -3323,7 +3222,7 @@ impl LlmChatClient {
             }
             if !retried {
                 let preview: String = err_txt.chars().take(240).collect();
-                return TurnResult::failed(last_tps, format!("HTTP 400: {preview}"));
+                return TurnResult::failed(last_tps, format!("HTTP {code}: {preview}"));
             }
             match tokio::time::timeout(
                 Duration::from_secs(90),
@@ -3379,7 +3278,8 @@ impl LlmChatClient {
         let mut final_total_tokens: Option<u64> = None;
         let mut final_prompt_tokens: Option<u64> = None;
         let mut final_cache_tokens: Option<u64> = None;
-        let mut raw_tool_calls: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut raw_tool_calls: Vec<RawCall> = Vec::new();
+        let (mut thoughts_in, mut details) = ("", Vec::new());
         let mut cancelled = false;
         let mut fatal_error: Option<String> = None;
         let mut interrupted = false;
@@ -3543,39 +3443,28 @@ impl LlmChatClient {
                                 .and_then(|a| a.first())
                                 .and_then(|c| c.get("delta"))
                             {
-                                if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                                    for tc in tc_arr {
-                                        let t_idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                        let entry = raw_tool_calls.entry(t_idx).or_insert_with(|| {
-                                            (format!("call_{t_idx}"), String::new(), String::new())
-                                        });
-                                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                            if !id.is_empty() {
-                                                entry.0 = id.to_string();
-                                            }
-                                        }
-                                        if let Some(f) = tc.get("function") {
-                                            if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
-                                                entry.1.push_str(name);
-                                            }
-                                            if let Some(args) = f.get("arguments").and_then(|v| v.as_str()) {
-                                                entry.2.push_str(args);
-                                            }
-                                        }
-                                    }
+                                for tc in delta.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten() {
+                                    add_call(&mut raw_tool_calls, tc);
                                 }
-
-                                let content_delta = delta
-                                    .get("content")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let reasoning_delta = delta
-                                    .get("reasoning_content")
-                                    .or_else(|| delta.get("reasoning"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
+                                if let Some(d) = delta.get("reasoning_details").and_then(|v| v.as_array()) {
+                                    add_details(&mut details, d);
+                                }
+                                let mut content_delta = String::new();
+                                let mut reasoning_delta = String::new();
+                                match delta.get("content") {
+                                    Some(Value::String(t)) => content_delta.push_str(t),
+                                    // Mistral: a list of texts and thoughts
+                                    Some(Value::Array(parts)) => for p in parts {
+                                        content_delta.push_str(p["text"].as_str().unwrap_or(""));
+                                        for t in p["thinking"].as_array().into_iter().flatten() { reasoning_delta.push_str(t["text"].as_str().unwrap_or("")); }
+                                    },
+                                    _ => {}
+                                }
+                                // some send the same thoughts under two names
+                                if let Some((k, t)) = THOUGHTS[..3].iter().find_map(|k| delta.get(*k).and_then(|v| v.as_str()).filter(|t| !t.is_empty()).map(|t| (*k, t))) {
+                                    thoughts_in = k;
+                                    reasoning_delta.push_str(t);
+                                }
 
                                 if !reasoning_delta.is_empty() {
                                     reasoning.push_str(&reasoning_delta);
@@ -3692,6 +3581,8 @@ impl LlmChatClient {
             interrupted,
             answer_now,
             reasoning,
+            thoughts_in,
+            details,
             finish,
         }
     }
@@ -3708,7 +3599,7 @@ impl LlmChatClient {
         agent_mode: bool,
         workspace_dir: std::path::PathBuf,
         custom_system_prompt: Option<String>,
-        temperature: f64,
+        temperature: Option<f64>,
         message_id: String,
         on_event: Box<dyn FnMut(ChatDeltaEvent) + Send + 'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
@@ -3717,96 +3608,50 @@ impl LlmChatClient {
 
     /// The instructions, the tools and the conversation so far: what the next request starts with.
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(&self, base_url: &str, model_alias: &str, history: &[WireMessage], reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: &std::path::Path, custom_system_prompt: Option<String>, temperature: f64) -> memory::Setup {
+    async fn prepare(&self, base_url: &str, model_alias: &str, history: &[WireMessage], reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: &std::path::Path, custom_system_prompt: Option<String>, temperature: Option<f64>) -> memory::Setup {
         let levels = fetch_reasoning_levels(&self.http, base_url, model_alias).await;
-        let base_persona = custom_system_prompt
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                "Sei un assistente AI esperto, chiaro e preciso (stile ChatGPT/Claude).".into()
-            });
-        // Short, pi-style instructions: how to work, not a list of features.
-        let mut how = vec![
-            "Come lavori:".to_string(),
-            "- Domande semplici o saluti: rispondi subito, senza strumenti.".to_string(),
-            "- Compiti complessi: procedi a passi. Usa uno strumento, guarda il risultato, decidi il passo successivo, continua finché il compito è davvero finito. Poi rispondi.".to_string(),
-            "- Non inventare fatti verificabili (dati, date, prezzi, notizie, versioni): se non sei sicuro e hai gli strumenti, controlla.".to_string(),
-            "- Quando chiami uno strumento scrivi SOLO la chiamata, senza anticipare la risposta: rispondi dopo aver visto i risultati.".to_string(),
-            "- Data e ora: in fondo a ogni messaggio dell'utente c'è [Inviato: data ora], aggiunto dall'app. Quello dell'ultimo messaggio è il momento attuale. Non ripeterlo nelle risposte.".to_string(),
-        ];
         let opts = self.options();
+        let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
         let effective_web = web_search || opts.deep_research;
-        let default_focus = opts.default_focus();
-        if effective_web {
-            how.push(format!(
-                "- Ricerca web (focus predefinito: `{default_focus}`): chiama `web_search` con 2-4 query diverse in `queries` (italiano e inglese, riformulando sempre i follow-up in query autonome e complete) e scegli `focus` (`all`, `academic`, `coding`, `social`, `news`) quando utile. Legge già le pagine migliori; se serve un dettaglio apri la fonte con `fetch_url`."
-            ));
-            if opts.deep_research {
-                how.push(
-                    "- MODALITÀ DEEP RESEARCH ATTIVA: conduci una ricerca iterativa multi-step approfondita (stile Local Deep Research): (1) scomponi la domanda in 3-5 sotto-domande/angolazioni distinte, (2) fai più round di `web_search` e `fetch_url` incrociando fonti primarie, (3) individua eventuali lacune o contraddizioni e fai un secondo giro mirato per verificarle, (4) concludi con un report completo, ben strutturato (sintesi esecutiva, analisi dettagliata, eventuale tabella comparativa) e citazioni puntuali [n].".to_string(),
-                );
-            }
-            how.push(
-                "- Citazioni: ogni fonte ha un numero [n]. Cita subito dopo la frase che supporta, es. \"... è uscito a marzo [2].\" Usa solo numeri ricevuti dagli strumenti e NON aggiungere un elenco di fonti in fondo: l'app lo mostra già.".to_string(),
-            );
-        }
-        if agent_mode {
-            how.push(format!(
-                "- File, coding e comandi: lavori nella cartella `{}` con `glob_files` (trova file per pattern), `grep_search` (ricerca regex veloce nei file), `list_files`, `read_file` (usa `start_line`/`end_line` sui file lunghi; legge anche immagini, Word, Excel, PowerPoint, PDF, ZIP), `write_file` (anche veri .docx Word), `edit_file`, `extract_zip`{}. Prima orientati con `glob_files`/`grep_search`, leggi le righe che ti servono, poi modifica e verifica.",
-                workspace_dir.display(),
-                if cfg!(windows) { ", `run_shell` (PowerShell: il PC è Windows) e `shell_job` per i comandi in background" } else if cfg!(target_os = "linux") { ", `run_shell` e `shell_job` per i comandi in background" } else { "" }
-            ));
-            if crate::permissions::mode() == crate::permissions::Mode::Plan {
-                how.push(
-                    "- MODALITÀ PLAN (SOLA LETTURA): puoi esplorare, leggere file, cercare sul web e creare to-do, ma NON modificare file né eseguire comandi di scrittura. Produci un piano d'azione chiaro, concreto e verificato che l'utente potrà approvare passando a modalità Auto/Build.".to_string(),
-                );
-            }
-            how.push("- Codice web (HTML, CSS, JavaScript lato client, anche dentro framework): PRIMA di scrivere chiama `web_guidance` con una query breve in inglese sul componente (es. \"light dismiss dialog\", \"responsive data table\"), poi leggi la guida giusta con `web_guidance` e `id`, e segui quelle pratiche moderne di Chrome invece di soluzioni vecchie o librerie inutili. Non serve per backend, script o configurazioni.".to_string());
-            how.push("- Memoria persistente: hai `memory_save` e `memory_delete` per salvare preferenze, stack o decisioni durature dell'utente tra le chat (sincronizzate tra PC e Android).".to_string());
-            how.push("- Se l'utente allega un documento e chiede di aprirlo, correggerlo o crearne una versione nuova, opera davvero sui file con gli strumenti.".to_string());
-        }
-        if agent_mode {
-            how.push("- Compiti con più di 3 passi: crea subito la lista con `todo_write` e aggiornala man mano (un passo in_progress alla volta). Mentre lavori scrivi brevi frasi su cosa hai scoperto e cosa fai dopo: l'utente le vede.".to_string());
-            if opts.subagents && !self.in_sub.load(std::sync::atomic::Ordering::SeqCst) {
-                how.push("- Puoi delegare sotto-compiti indipendenti a `run_subagent` (istruzioni complete: non vede la chat). Se il lavoro si divide in 2-3 parti indipendenti, usa `run_subagents` per farle IN PARALLELO, poi unisci e controlla i resoconti.".to_string());
-            }
-        }
-        if let Some(h) = &opts.host {
-            how.extend(h.prompt_lines());
-        }
-        how.push("- Spiegazioni visive: quando un concetto si capisce meglio con un grafico, un diagramma o una piccola simulazione interattiva, aggiungi un blocco ```visual con una pagina HTML autonoma (HTML+CSS+JS inline, niente librerie esterne, sfondo trasparente, colori neutri). L'app la mostra interattiva dentro la risposta. Usalo solo quando aiuta davvero.".to_string());
-        how.push("- Rispondi nella lingua dell'utente, in Markdown pulito: prima la risposta, poi i dettagli. Niente preamboli.".to_string());
-        if !opts.goal.trim().is_empty() && !self.in_sub.load(std::sync::atomic::Ordering::SeqCst) {
-            how.push(format!("- OBIETTIVO DELLA SESSIONE (impostato dall'utente con /goal): {}. Continua a lavorare finché non è raggiunto e verificato; alla fine dì chiaramente se è raggiunto.", opts.goal.trim()));
-        }
+        let persona = custom_system_prompt.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "You are an expert assistant: clear, precise, to the point.".into());
         let memory_section = opts
             .data_dir
             .as_deref()
             .map(crate::sync::memory_prompt_block_dir)
             .unwrap_or_default();
-        // nothing here changes from one message to the next (the time is in the messages): the server keeps the
-        // whole beginning of the conversation in its KV cache
-        let system = if memory_section.is_empty() {
-            format!("{base_persona}\n\n{}", how.join("\n"))
-        } else {
-            format!("{base_persona}\n\n{memory_section}\n\n{}", how.join("\n"))
-        };
+        let system = prompt::Prompt {
+            persona: &persona,
+            memory: &memory_section,
+            model: if opts.model_name.is_empty() { model_alias } else { &opts.model_name },
+            web: effective_web,
+            deep: opts.deep_research,
+            focus: &opts.default_focus(),
+            agent: agent_mode,
+            plan: crate::permissions::mode() == crate::permissions::Mode::Plan,
+            asks: !is_sub && crate::permissions::interactive(),
+            subagents: opts.subagents && !is_sub,
+            goal: if is_sub { "" } else { opts.goal.trim() },
+            workspace: workspace_dir,
+            more: opts.host.as_ref().map(|h| h.prompt_lines()).unwrap_or_default(),
+        }.system();
 
         let any_tools = effective_web || agent_mode || opts.host.is_some();
-        let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
         let ctx = fetch_ctx_size(&self.http, base_url, model_alias).await as usize;
+        let effort = resolve_reasoning_effort(reasoning_effort, &levels);
+        let thoughts = thoughts_go_back(base_url, &effort);
         memory::Setup {
             endpoint: crate::providers::api_url(base_url, "chat/completions"),
             model: model_alias.to_string(),
             temperature,
-            effort: resolve_reasoning_effort(reasoning_effort, &levels),
+            effort,
+            thoughts,
             levels,
             ctx,
             web: effective_web,
             agent: agent_mode,
             any_tools,
             system,
-            wire: crate::steplog::expand(history, opts.data_dir.as_deref().filter(|_| !is_sub), ctx, any_tools),
+            wire: crate::steplog::expand(history, opts.data_dir.as_deref().filter(|_| !is_sub), ctx, any_tools, &thinker(base_url, model_alias)),
         }
     }
 
@@ -3821,12 +3666,13 @@ impl LlmChatClient {
         agent_mode: bool,
         workspace_dir: std::path::PathBuf,
         custom_system_prompt: Option<String>,
-        temperature: f64,
+        temperature: impl Into<Option<f64>> + Send,
         message_id: String,
         mut on_event: F,
     ) where
         F: FnMut(ChatDeltaEvent) + Send,
     {
+        let temperature = temperature.into();
         let (tx, mut rx) = watch::channel(false);
         {
             let mut guard = self.cancel_tx.lock().await;
@@ -3857,12 +3703,13 @@ impl LlmChatClient {
             }
             on_event(ev);
         };
-        let save_steps = |messages: &[Value], req: usize, compacted: bool, gone: &[Value], message_id: &str| {
+        let by = thinker(base_url, model_alias);
+        let save_steps = |messages: &[Value], req: usize, compacted: bool, gone: &[Value], message_id: &str, thought: &str| {
             let Some(d) = step_dir else { return };
             let answer = shown.lock().map(|t| t.clone()).unwrap_or_default();
             // after a compaction the whole conversation as it is now: it replaces what was before
             let from = if compacted { 1 } else { req + 1 };
-            let log = crate::steplog::Log { answer, summary: compacted.then(String::new), messages: messages[from.min(messages.len())..].to_vec(), own: req + 1 - from, archive: gone.to_vec(), short: false };
+            let log = crate::steplog::Log { answer, summary: compacted.then(String::new), messages: messages[from.min(messages.len())..].to_vec(), own: req + 1 - from, archive: gone.to_vec(), short: false, thought: thought.to_string(), by: by.clone() };
             crate::steplog::save(d, message_id, log);
         };
         let mut all_sources: Vec<WebSource> = Vec::new();
@@ -3874,16 +3721,12 @@ impl LlmChatClient {
 
         // Like pi / Codex: the model keeps working until it is done; the cap is only a safety net.
         let allow_steer = (agent_mode || effective_web) && !is_sub;
-        let max_tool_rounds = if agent_mode && opts.deep_research {
-            36
-        } else if agent_mode {
-            30
-        } else if opts.deep_research {
-            18
-        } else if effective_web {
-            8
-        } else {
-            0
+        let max_tool_rounds = match (agent_mode, opts.deep_research, effective_web) {
+            (true, ..) if is_sub => CHECK_IN,
+            (true, ..) => MAX_STEPS,
+            (_, true, _) => 24,
+            (.., true) => 12,
+            _ => 0,
         };
         let mut last_tps: Option<f64> = None;
         let mut last_tokens: Option<u64> = None;
@@ -3905,6 +3748,14 @@ impl LlmChatClient {
         let mut last_modify_seq = 0usize;
         let mut last_check_seq = 0usize;
         let mut verify_nudged = false;
+        // the files the request names that are not there yet: at the end somebody looks if they are
+        let mut to_make = if agent_mode { crate::harness::named_and_missing(&workspace_dir, &asked(&history)) } else { vec![] };
+        to_make.retain(|n| !attached(&history).contains(n.as_str()));
+        let mut known_files: HashSet<std::path::PathBuf> = HashSet::new(); // read or written in this answer
+        let mut stalls = 0usize; // messages cut by the limit of length, or empty: the work goes on
+        let mut lost = 0usize; // the ones with nothing but thoughts
+        let mut written = String::new(); // the pieces of a final answer that was cut
+        let mut thought = String::new(); // what the model thought before the final answer
         // the agent's to-do list: checked before the final answer, reminded when forgotten, kept through compactions
         let mut todo_state: Vec<Value> = Vec::new();
         let mut last_todo_seq = 0usize;
@@ -3971,7 +3822,7 @@ impl LlmChatClient {
             }
             // about 80% of the context used, or the last request was too long: room is made first (chat/memory.rs)
             let used = last_prompt_tokens.map(|n| n as usize + crate::compact::approx_tokens(&messages[sent.min(messages.len())..])).unwrap_or(0);
-            if compactions < 6 && (full || ctx_size > 0 && used > ctx_size * 8 / 10) {
+            if compactions < MAX_STEPS && (full || ctx_size > 0 && used > ctx_size * 8 / 10) {
                 step_counter += 1;
                 let sid = format!("compact_{step_counter}");
                 on_event(step_event(&message_id, &sid, "compact", if full { "Il contesto è pieno: faccio spazio e riprovo" } else { "Contesto quasi pieno: faccio spazio" }.into(), None, false, None));
@@ -3980,7 +3831,7 @@ impl LlmChatClient {
                 let run = memory::Running { messages: &mut messages, req: &mut req, gone: &mut gone, used, full, todo: &todo_state, recall: archive.is_some() };
                 let done = self.compact_running(&su, run, &workspace_dir, &mut rx, &mut |l| on_event(step_event(&message_id, &sid, "compact", l, None, false, None))).await;
                 compacted |= done.is_some();
-                compactions = if done.is_some() { compactions + 1 } else { 6 }; // nothing more to take out: not again
+                compactions = if done.is_some() { compactions + 1 } else { MAX_STEPS }; // nothing more to take out: not again
                 if crate::compact::is_checkpoint(&messages[1]) {
                     // what was taken out can be looked up from now on
                     let a = archive.get_or_insert_with(|| crate::steplog::archive(&history, step_dir));
@@ -3999,7 +3850,8 @@ impl LlmChatClient {
             }
 
             let allow_tools = any_tools && turn < max_tool_rounds;
-            let body = self.chat_body(&su, &messages, allow_tools, archive.is_some());
+            let mut body = self.chat_body(&su, &messages, allow_tools, archive.is_some());
+            if agent_mode && allow_tools { limit_step(&mut body, &su.effort, last_tps.or_else(|| SPEED.lock().unwrap_or_else(|e| e.into_inner()).get(&endpoint).copied())); }
             sent = messages.len();
 
             let res = self
@@ -4017,6 +3869,7 @@ impl LlmChatClient {
                 .await;
 
             last_tps = res.tps.or(last_tps);
+            if let Some(t) = res.tps { SPEED.lock().unwrap_or_else(|e| e.into_inner()).insert(endpoint.clone(), t); }
             last_tokens = res.total_tokens.or(last_tokens);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
@@ -4027,11 +3880,11 @@ impl LlmChatClient {
                 break;
             }
             if let Some(err) = res.fatal_error {
-                if is_context_overflow(&err) && compactions < 6 {
+                if is_context_overflow(&err) && compactions < MAX_STEPS {
                     full = true;
                     continue; // the same turn again, with some room
                 }
-                save_steps(&messages, req, compacted, &gone, &message_id);
+                save_steps(&messages, req, compacted, &gone, &message_id, "");
                 on_event(ChatDeltaEvent {
                     message_id,
                     content_delta: String::new(),
@@ -4054,36 +3907,24 @@ impl LlmChatClient {
             }
 
             // Collect tool calls (native OpenAI OR XML fallback) ONLY when allow_tools is true
+            let was_cut = res.finish == "length";
             let mut pending_calls: Vec<ParsedToolCall> = Vec::new();
             let mut used_native_tools = false;
             if allow_tools {
-                if !res.raw_tool_calls.is_empty() {
+                let defs = match self.all_tool_defs(effective_web, agent_mode, archive.is_some()) { Value::Array(a) => a, _ => vec![] };
+                if res.raw_tool_calls.iter().any(|c| !c.name.is_empty()) {
                     used_native_tools = true;
-                    let mut indices: Vec<usize> = res.raw_tool_calls.keys().copied().collect();
-                    indices.sort_unstable();
-                    for idx in indices {
-                        if let Some((id, name, args_str)) = res.raw_tool_calls.get(&idx) {
-                            if !name.is_empty() {
-                                // cut or broken arguments: the tool does not run with half of them, the model is told
-                                let args = match serde_json::from_str::<Value>(args_str) {
-                                    Ok(v) if v.is_object() => v,
-                                    _ if args_str.trim().is_empty() || args_str.trim() == "null" => json!({}),
-                                    _ => json!({ BAD_ARGS: args_str.chars().take(200).collect::<String>() }),
-                                };
-                                // some servers number the calls from zero at every turn: unique in the conversation
-                                let id = if id.starts_with("call_") && id.len() < 9 { format!("{id}_{step_counter}_{}", message_id.chars().rev().take(6).collect::<String>()) } else { id.clone() };
-                                pending_calls.push(ParsedToolCall { id, name: name.clone(), arguments: args });
-                            }
-                        }
+                    for (k, c) in res.raw_tool_calls.iter().filter(|c| !c.name.is_empty()).enumerate() {
+                        // some servers number the calls from zero at every turn: unique in the conversation
+                        let id = if c.id.is_empty() || c.id.starts_with("call_") && c.id.len() < 9 { format!("call_{k}_{step_counter}_{}", message_id.chars().rev().take(6).collect::<String>()) } else { c.id.clone() };
+                        pending_calls.push(ParsedToolCall { extra: c.extra.clone(), ..ParsedToolCall::new(&defs, id, &c.name, &c.args, was_cut) });
                     }
                 } else {
-                    let defs = self.all_tool_defs(effective_web, agent_mode, archive.is_some());
-                    let names: Vec<String> = defs
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|d| d.pointer("/function/name").and_then(|n| n.as_str()).map(String::from)).collect())
-                        .unwrap_or_default();
-                    let known: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                    let (_cleaned_txt, xml_calls) = extract_text_tool_calls(&res.turn_content, &known);
+                    let known: Vec<&str> = defs.iter().filter_map(|d| d.pointer("/function/name").and_then(|n| n.as_str())).collect();
+                    // a call that ended up among the thoughts (it happens with llama.cpp and Qwen)
+                    let text = if res.turn_content.trim().is_empty() && res.reasoning.trim_end().ends_with("</tool_call>") { &res.reasoning } else { &res.turn_content };
+                    let (_cleaned_txt, xml_calls) = extract_text_tool_calls(text, &known);
+                    let xml_calls: Vec<ParsedToolCall> = xml_calls.into_iter().map(|c| ParsedToolCall::new(&defs, c.id, &c.name, &c.arguments.to_string(), false)).collect();
                     if !xml_calls.is_empty() {
                         pending_calls = xml_calls;
                         // text written before the call is a guess made without the data: never show it
@@ -4107,102 +3948,99 @@ impl LlmChatClient {
                 }
             }
 
-            if pending_calls.is_empty() && agent_mode && !verify_nudged && last_modify_seq > last_check_seq && turn + 2 < max_tool_rounds {
-                // files were changed and nothing was checked after: one look before saying it is done
-                verify_nudged = true;
-                messages.push(json!({ "role": "assistant", "content": res.turn_content.clone() }));
-                messages.push(json!({ "role": "user", "content": "[Controllo automatico] Prima di concludere verifica davvero il risultato: rileggi i file che hai modificato (read_file) oppure rilancia il comando o il test (run_shell). Se trovi un errore correggilo. Poi scrivi la risposta finale." }));
-                step_counter += 1;
-                on_event(step_event(&message_id, &format!("verify_{step_counter}"), "verify", "Verifico il risultato prima di concludere".into(), None, true, None));
-                on_event(ChatDeltaEvent {
-                    message_id: message_id.clone(),
-                    content_delta: String::new(),
-                    keep_as_note: false,
-                    replace_content: Some(String::new()),
-                    reasoning_delta: String::new(),
-                    tokens_per_sec: last_tps,
-                    total_tokens: last_tokens,
-                    cache_use,
-                    prompt_tokens: last_prompt_tokens,
-                    tool_step: None,
-                    sources: None,
-                    created_files: None,
-                    done: false,
-                    error: None,
-                });
-                turn += 1;
+            let visible = strip_tool_xml_for_display(&res.turn_content);
+            lost += usize::from(was_cut && visible.is_empty());
+            if pending_calls.is_empty() && stalls < 5 && lost < 3 && (was_cut || visible.is_empty() && allow_tools) {
+                stalls += 1;
+                // the place is over, not the words the model may write: room first
+                full = was_cut && ctx_size > 0 && last_prompt_tokens.zip(last_tokens).is_some_and(|(p, n)| (p + n) as usize + 64 >= ctx_size);
+                if !visible.is_empty() {
+                    written.push_str(&res.turn_content);
+                    messages.push(res.with_thoughts(su.thoughts, json!({ "role": "assistant", "content": res.turn_content })));
+                    messages.push(json!({ "role": "user", "content": "[App] Your message was cut by the length limit. Go on exactly from where it stopped, without repeating anything and without comments." }));
+                } else if was_cut {
+                    let n = res.reasoning.chars().count();
+                    let tail: String = res.reasoning.chars().skip(n.saturating_sub(6000)).collect();
+                    remind(&mut messages, &format!("You reached the length limit while you were still thinking. Your last thoughts:\n{tail}\n\nThink no more about it: {}", if allow_tools { "call the next tool, or write the answer." } else { "write the answer." }));
+                } else {
+                    remind(&mut messages, "Your last message was empty. Go on with the work: call the next tool or, if everything is done, write the answer for the user.");
+                }
                 continue;
             }
-            let unfinished = todo_state.iter().filter(|i| i["status"] != "completed").count();
-            if pending_calls.is_empty() && agent_mode && unfinished > 0 && !todo_nudged && turn + 2 < max_tool_rounds {
-                // the plan still has steps to do: finish them, or say in the list that they are done / not needed
-                todo_nudged = true;
-                messages.push(json!({ "role": "assistant", "content": res.turn_content.clone() }));
-                messages.push(json!({ "role": "user", "content": format!("[Controllo automatico della lista] La tua lista ha ancora {unfinished} passi non completati ({}). Se li hai già fatti, aggiorna la lista con todo_write segnandoli completed; se mancano, falli ora; se non servono più, toglili dalla lista. Poi scrivi la risposta finale.", todo_text(&todo_state)) }));
-                step_counter += 1;
-                on_event(step_event(&message_id, &format!("todochk_{step_counter}"), "verify", format!("Controllo la lista: {unfinished} passi non completati"), None, true, None));
-                on_event(ChatDeltaEvent {
-                    message_id: message_id.clone(),
-                    content_delta: String::new(),
-                    keep_as_note: false,
-                    replace_content: Some(String::new()),
-                    reasoning_delta: String::new(),
-                    tokens_per_sec: last_tps,
-                    total_tokens: last_tokens,
-                    cache_use,
-                    prompt_tokens: last_prompt_tokens,
-                    tool_step: None,
-                    sources: None,
-                    created_files: None,
-                    done: false,
-                    error: None,
-                });
-                turn += 1;
-                continue;
+            // before saying that it is done: sent back to work, once for each reason
+            if pending_calls.is_empty() && agent_mode && turn + 2 < max_tool_rounds {
+                let unfinished = todo_state.iter().filter(|i| i["status"] != "completed").count();
+                let missing = if last_modify_seq > 0 && !to_make.is_empty() {
+                    let (w, names) = (workspace_dir.clone(), std::mem::take(&mut to_make));
+                    off_thread(move || Ok(crate::harness::nowhere(&w, names))).await.unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let back = if !missing.is_empty() {
+                    let l = missing.join("`, `");
+                    Some((format!("The request names `{l}`, but there is no file with that name. If it should be there, make it now with exactly that name (rename the one you made if it is the same thing). Then write the final answer."), format!("Manca un file nominato nella richiesta: {}", missing.join(", "))))
+                } else if !verify_nudged && last_modify_seq > last_check_seq {
+                    // files were changed and nothing was checked after
+                    verify_nudged = true;
+                    Some((format!("Before you finish: nothing was checked after your last change. Take the request again{} and check each thing it asks for with evidence: run it or its tests, read the changed files. If something is wrong repair it. Then write the final answer.", asked(&history)), "Verifico il risultato prima di concludere".into()))
+                } else if !todo_nudged && unfinished > 0 {
+                    // the plan still has steps to do: finish them, or say in the list that they are done / not needed
+                    todo_nudged = true;
+                    Some((format!("Your list still has {unfinished} steps to do ({}). Do them now; if they are done already mark them completed with `todo_write`, if they are not needed take them out. Then write the final answer.", todo_text(&todo_state)), format!("Controllo la lista: {unfinished} passi non completati")))
+                } else {
+                    None
+                };
+                if let Some((text, label)) = back {
+                    written.clear(); // the answer will be written again
+                    messages.push(res.with_thoughts(su.thoughts, json!({ "role": "assistant", "content": res.turn_content })));
+                    messages.push(json!({ "role": "user", "content": format!("[App] {text}") }));
+                    step_counter += 1;
+                    on_event(step_event(&message_id, &format!("verify_{step_counter}"), "verify", label, None, true, None));
+                    on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
+                    turn += 1;
+                    continue;
+                }
             }
             if pending_calls.is_empty() {
-                final_visible_text = strip_tool_xml_for_display(&res.turn_content);
+                // the space between two pieces counts
+                final_visible_text = if written.is_empty() || res.turn_content.contains("<tool_") { format!("{written}{visible}") } else { format!("{written}{}", res.turn_content).trim().to_string() };
                 if final_visible_text.is_empty() {
                     // Model produced ONLY reasoning or empty output -> force clean synthesis!
                     need_clean_synthesis = true;
+                } else if written.is_empty() {
+                    thought = res.thoughts(su.thoughts);
                 }
                 break;
             }
 
             // Record assistant tool_calls message
-            if used_native_tools {
-                let tc_wire: Vec<Value> = pending_calls
-                    .iter()
-                    .map(|c| {
-                        json!({
-                            "id": c.id,
-                            "type": "function",
-                            "function": {
-                                "name": c.name,
-                                "arguments": c.arguments.to_string()
-                            }
-                        })
-                    })
-                    .collect();
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": if res.turn_content.is_empty() { Value::Null } else { Value::String(res.turn_content.clone()) },
-                    "tool_calls": tc_wire,
-                }));
+            written.clear();
+            stalls = 0;
+            let content = if used_native_tools {
+                if res.turn_content.is_empty() { Value::Null } else { json!(res.turn_content) }
             } else {
-                let calls_txt = pending_calls
-                    .iter()
-                    .map(|c| format!("```tool_code\n{}({})\n```", c.name, c.arguments))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                messages.push(json!({ "role": "assistant", "content": calls_txt }));
-            }
+                json!(pending_calls.iter().map(|c| format!("```tool_code\n{}({})\n```", c.name, c.arguments)).collect::<Vec<_>>().join("\n"))
+            };
+            let mut said = res.with_thoughts(su.thoughts, json!({ "role": "assistant", "content": content }));
+            if used_native_tools { said["tool_calls"] = pending_calls.iter().map(ParsedToolCall::wire).collect(); }
+            messages.push(said);
 
             // Execute each tool call and emit live step + clickable source cards
             let is_last_tool_round = turn + 1 >= max_tool_rounds;
+            let mut pages: HashMap<String, Result<(String, WebSource), String>> = HashMap::new();
+            let asked_pages: Vec<(String, String)> = pending_calls.iter().filter(|c| c.name == "fetch_url" && c.problem.is_none()).map(|c| (c.id.clone(), c.arguments["url"].as_str().unwrap_or("").to_string())).collect();
+            if asked_pages.len() > 1 {
+                on_event(step_event(&message_id, &format!("pages_{step_counter}"), "fetch", format!("Leggo {} pagine insieme", asked_pages.len()), None, true, None));
+                let all = futures_util::future::join_all(asked_pages.iter().map(|(_, u)| self.exec_fetch_url(u)));
+                tokio::select! {
+                    r = all => pages.extend(asked_pages.iter().map(|p| p.0.clone()).zip(r)),
+                    _ = self.until_stopped(&rx) => {}
+                }
+            }
             let mut round_shot: Option<Value> = None; // goes after all the tool results of this round
             let mut round_pics: Vec<Value> = Vec::new();
             for call in pending_calls {
+                let call = call.inside();
                 step_counter += 1;
                 let step_id = format!("step_{step_counter}");
                 // the same call with the same arguments a third time: it will not give anything new
@@ -4221,15 +4059,14 @@ impl LlmChatClient {
                 let cur_mode = crate::permissions::mode();
                 let refused: Option<String> = if self.stop_asked(&rx) {
                     Some("Interrotto dall'utente: non eseguito.".into())
-                } else if let Some(raw) = call.arguments.get(BAD_ARGS).and_then(|v| v.as_str()) {
-                    let msg = format!("Errore: gli argomenti di `{}` non sono un JSON valido o sono stati tagliati (iniziano con: {raw}). Non ho eseguito nulla: ripeti la chiamata con argomenti completi. Se il contenuto è molto lungo, dividilo in più chiamate.", call.name);
-                    on_event(step_event(&message_id, &format!("{step_id}_arg"), "verify", format!("Chiamata incompleta: {}", call.name), None, true, None));
-                    Some(msg)
+                } else if let Some(why) = &call.problem {
+                    on_event(step_event(&message_id, &format!("{step_id}_arg"), "verify", format!("Chiamata da rifare: {}", call.name), Some("Il modello ha scritto una chiamata sbagliata o incompleta: gli ho spiegato cosa manca e la ripete.".into()), true, None));
+                    Some(why.clone())
                 } else if let Some(why) = crate::permissions::never(&call.name, &call.arguments, &workspace_dir) {
                     on_event(step_event(&message_id, &format!("{step_id}_no"), "approval", format!("Bloccato: {why}"), None, true, None));
-                    Some(format!("Errore: bloccato per sicurezza ({why}). Vale con qualsiasi permesso: non riprovare in altri modi. Se serve davvero, spiega all'utente come farlo da solo."))
+                    Some(format!("Error: blocked for safety ({why}), with any permission. Do not try in other ways. If it is really needed, tell the user how to do it."))
                 } else if repeated {
-                    Some(format!("Hai già chiamato `{}` {} volte con gli stessi argomenti: il risultato non cambierà. Cambia strategia (altri argomenti, un altro strumento) oppure, se hai già quello che ti serve, scrivi la risposta.", call.name, times - 1))
+                    Some(format!("Error: not executed. You called `{}` with these same arguments {} times already, and the result does not change. Try another way (other arguments, another tool); if you have what you need, write the answer.", call.name, times - 1))
                 } else if crate::permissions::is_plan_blocked(cur_mode, &call.name) {
                     on_event(step_event(
                         &message_id,
@@ -4240,10 +4077,7 @@ impl LlmChatClient {
                         true,
                         None,
                     ));
-                    Some(
-                        "Modalità PLAN (sola lettura) attiva: non modificare file o eseguire comandi mutanti. Completa la tua analisi di sola lettura e presenta all'utente un piano dettagliato che potrà poi eseguire passando a modalità Auto/Build."
-                            .to_string(),
-                    )
+                    Some("Error: PLAN MODE is on, read only. Finish looking and present the plan: the user will approve it by changing mode.".to_string())
                 } else if crate::permissions::interactive() {
                     match crate::permissions::needs_question(cur_mode, &call.name, &call.arguments, &workspace_dir) {
                         Some(q) => {
@@ -4256,7 +4090,7 @@ impl LlmChatClient {
                             };
                             let verdict = if allowed { format!("Consentito: {}", q.label.trim_end_matches('?')) } else { format!("Rifiutato: {}", q.label.trim_end_matches('?')) };
                             on_event(step_event(&message_id, &sid, "approval", verdict, Some(q.detail.clone()), true, None));
-                            if allowed { None } else { Some("L'utente NON ha dato il permesso per questa azione. Non ripeterla e non aggirarla con altri strumenti: spiega cosa volevi fare e chiedi come procedere.".to_string()) }
+                            if allowed { None } else { Some("Error: the user did NOT allow this. Do not repeat it and do not get around it with other tools: say what you wanted to do and ask how to go on.".to_string()) }
                         }
                         None => None,
                     }
@@ -4264,6 +4098,7 @@ impl LlmChatClient {
                     None
                 };
                 let mut pending_image: Option<String> = None;
+                let arg = |k: &str| call.arguments.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let tool_output = if let Some(msg) = refused { msg } else { match call.name.as_str() {
                     "web_search" => {
                         let mut wanted: Vec<String> = Vec::new();
@@ -4361,454 +4196,197 @@ impl LlmChatClient {
                         }
                     }
                     "fetch_url" => {
-                        let url_arg = call
-                            .arguments
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                        let url_arg = arg("url");
                         let dom = domain_of(&url_arg);
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-            cache_use: None,
-            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "fetch".into(),
-                                label: format!("Lettura pagina: {dom}"),
-                                detail: None,
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        match self.exec_fetch_url(&url_arg).await {
+                        on_event(step_event(&message_id, &step_id, "fetch", format!("Lettura pagina: {dom}"), None, false, None));
+                        // more pages asked together are read together
+                        let page = match pages.remove(&call.id) { Some(p) => p, None => self.exec_fetch_url(&url_arg).await };
+                        match page {
                             Ok((txt, src)) => {
                                 read_urls.insert(src.url.clone());
-                                let header = format!("{}\nURL: {}", src.title, src.url);
-                                if !all_sources.iter().any(|x| x.url == src.url) {
-                                    all_sources.push(src.clone());
-                                }
+                                add_sources(&mut all_sources, std::slice::from_ref(&src));
                                 let n = all_sources.iter().position(|x| x.url == src.url).map(|i| i + 1).unwrap_or(0);
-                                on_event(ChatDeltaEvent {
-                                    message_id: message_id.clone(),
-                                    content_delta: String::new(),
-                                    keep_as_note: false,
-                                    replace_content: None,
-                                    reasoning_delta: String::new(),
-                                    tokens_per_sec: None,
-                                    total_tokens: None,
-            cache_use: None,
-            prompt_tokens: None,
-                                    tool_step: Some(ToolStep {
-                                        id: step_id,
-                                        kind: "fetch".into(),
-                                        label: format!("Letta pagina: {dom}"),
-                                        detail: Some(txt.chars().take(1200).collect()),
-                                        done: true,
-                                    }),
-                                    sources: Some(all_sources.clone()),
-                                    created_files: None,
-                                    done: false,
-                                    error: None,
-                                });
+                                on_event(step_event(&message_id, &step_id, "fetch", format!("Letta pagina: {dom}"), Some(txt.chars().take(1200).collect()), true, Some(all_sources.clone())));
                                 collected_tool_notes.push(format!("### [{n}] Pagina letta ({dom})\n{}", txt.chars().take(4000).collect::<String>()));
-                                format!("[{n}] {header}\n\n{txt}\n\nCita questa fonte come [{n}].")
+                                format!("[{n}] {}\nURL: {}\n\n{txt}\n\nCita questa fonte come [{n}].", src.title, src.url)
                             }
-                            Err(err_m) => {
-                                on_event(ChatDeltaEvent {
-                                    message_id: message_id.clone(),
-                                    content_delta: String::new(),
-                                    keep_as_note: false,
-                                    replace_content: None,
-                                    reasoning_delta: String::new(),
-                                    tokens_per_sec: None,
-                                    total_tokens: None,
-            cache_use: None,
-            prompt_tokens: None,
-                                    tool_step: Some(ToolStep {
-                                        id: step_id,
-                                        kind: "fetch".into(),
-                                        label: format!("Impossibile leggere {dom}"),
-                                        detail: Some(err_m.clone()),
-                                        done: true,
-                                    }),
-                                    sources: None,
-                                    created_files: None,
-                                    done: false,
-                                    error: None,
-                                });
-                                if err_m.contains("404") {
-                                    // usually an address the model made up: send it back to real links
-                                    format!("{err_m}\nLa pagina non esiste: non inventare indirizzi. Apri solo link presi dai risultati di web_search o dalle pagine già lette.")
-                                } else {
-                                    err_m
-                                }
+                            Err(e) => {
+                                on_event(step_event(&message_id, &step_id, "fetch", format!("Impossibile leggere {dom}"), Some(e.clone()), true, None));
+                                // usually an address the model made up: send it back to real links
+                                if e.contains("404") { format!("{e}\nLa pagina non esiste: non inventare indirizzi. Apri solo link presi dai risultati di web_search o dalle pagine già lette.") } else { e }
                             }
                         }
                     }
+                    "ask_user" => {
+                        let q = arg("question");
+                        let options: Vec<String> = call.arguments["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().or(o["label"].as_str())).map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).take(6).collect()).unwrap_or_default();
+                        let show = |id: &str| on_event(step_event(&message_id, &step_id, "question", q.clone(), Some(format!("{id}\u{1}{}", json!(options))), false, None));
+                        let step = format!("{message_id}:{step_id}");
+                        let reply = tokio::select! {
+                            r = crate::permissions::ask_text(&step, show) => r,
+                            _ = self.until_stopped(&rx) => None,
+                        };
+                        let said = reply.as_deref().map(str::trim);
+                        on_event(step_event(&message_id, &step_id, "question", q.clone(), Some(match said { Some("") => "Decidi tu".into(), Some(t) => t.to_string(), None => "Nessuna risposta".into() }), true, None));
+                        collected_tool_notes.push(format!("### Domanda all'utente: {q}\n{}", said.unwrap_or("(nessuna risposta)")));
+                        match said {
+                            Some("") => "The user leaves it to you: take the option you think is best, and say which.".into(),
+                            Some(t) => format!("The user answered: {t}"),
+                            None => "The user did not answer. Take the sensible option if there is one; if not, stop here and say what you need to know.".into(),
+                        }
+                    }
                     "list_files" => {
-                        let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "fs".into(),
-                                label: format!("Esploro cartella: {p}"),
-                                detail: None,
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        let res = crate::harness::tool_list_files(&workspace_dir, &p);
-                        let (lbl, out_str) = match res {
-                            Ok(s) => (format!("Esplorata cartella: {p}"), s),
+                        let p = Some(arg("path")).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| ".".into());
+                        let (w, q) = (workspace_dir.clone(), p.clone());
+                        let (lbl, out) = match off_thread(move || crate::harness::tool_list_files(&w, &q)).await {
+                            Ok(t) => (format!("Esplorata cartella: {p}"), t),
                             Err(e) => (format!("Errore cartella: {p}"), e),
                         };
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "fs".into(),
-                                label: lbl,
-                                detail: Some(out_str.chars().take(2500).collect()),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        collected_tool_notes.push(format!("### Cartella `{p}`\n{out_str}"));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, "fs", lbl, Some(out.chars().take(2500).collect()), true, None));
+                        collected_tool_notes.push(format!("### Cartella `{p}`\n{}", out.chars().take(2000).collect::<String>()));
+                        out
                     }
                     "web_guidance" => {
-                        let what = call.arguments.get("id").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| format!("Guida web: {x}"))
-                            .unwrap_or_else(|| format!("Cerco nelle guide web: {}", call.arguments.get("query").and_then(|v| v.as_str()).unwrap_or("")));
-                        let out_str = crate::web_guidance::tool(&call.arguments).await;
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "search".into(),
-                                label: what,
-                                detail: Some(out_str.chars().take(2500).collect()),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        out_str
+                        let what = Some(arg("id")).filter(|x| !x.trim().is_empty()).map(|x| format!("Guida web: {x}")).unwrap_or_else(|| format!("Cerco nelle guide web: {}", arg("query")));
+                        let out = crate::web_guidance::tool(&call.arguments).await;
+                        on_event(step_event(&message_id, &step_id, "search", what, Some(out.chars().take(2500).collect()), true, None));
+                        out
                     }
                     "read_file" => {
-                        let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let s_line = call.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                        let e_line = call.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                        let range_lbl = match (s_line, e_line) {
+                        let p = arg("path");
+                        let line = |k: &str| call.arguments.get(k).and_then(|v| v.as_u64()).map(|n| n as usize);
+                        let (from, to) = (line("start_line"), line("end_line"));
+                        let range = match (from, to) {
                             (Some(a), Some(b)) => format!(" ({a}-{b})"),
                             (Some(a), None) => format!(" (da riga {a})"),
                             _ => String::new(),
                         };
-                        on_event(step_event(&message_id, &step_id, "read", format!("Apro file: {p}{range_lbl}"), None, false, None));
-                        let res = match crate::harness::read_picture(&workspace_dir, &p) {
+                        on_event(step_event(&message_id, &step_id, "read", format!("Apro file: {p}{range}"), None, false, None));
+                        let (w, q) = (workspace_dir.clone(), p.clone());
+                        let res = match off_thread(move || Ok(crate::harness::read_picture(&w, &q))).await {
                             // the picture itself goes to models that see; the others are told
-                            Some(Ok((note, url))) if sees_pictures(base_url, model_alias) => { pending_image = Some(url); Ok(format!("{note} L'immagine è nel messaggio che segue.")) }
-                            Some(Ok((note, _))) => Err(format!("Errore: {note} Con il modello in uso le immagini dei file non si possono guardare: dillo all'utente, oppure usa un comando per ricavarne i dati.")),
-                            Some(Err(e)) => Err(e),
-                            None => crate::harness::tool_read_file_range(&workspace_dir, &p, s_line, e_line),
+                            Ok(Some(Ok((note, url)))) if sees_pictures(base_url, model_alias) => { pending_image = Some(url); Ok(format!("{note} L'immagine è nel messaggio che segue.")) }
+                            Ok(Some(Ok((note, _)))) => Err(format!("Errore: {note} Con il modello in uso le immagini dei file non si possono guardare: dillo all'utente, oppure usa un comando per ricavarne i dati.")),
+                            Ok(Some(Err(e))) | Err(e) => Err(e),
+                            Ok(None) => {
+                                let (w, q, max) = (workspace_dir.clone(), p.clone(), if ctx_size == 0 { crate::harness::MAX_READ } else { (ctx_size * 6 / 10).clamp(3000, crate::harness::MAX_READ) });
+                                off_thread(move || crate::harness::tool_read_file_range(&w, &q, from, to, max)).await
+                            }
                         };
-                        let (lbl, out_str) = match res {
-                            Ok(s) => (format!("Letto file: {p}{range_lbl}"), s),
+                        let (lbl, out) = match res {
+                            Ok(t) => { known_files.insert(crate::harness::resolve_path(&workspace_dir, &p)); (format!("Letto file: {p}{range}"), t) }
                             Err(e) => (format!("Errore lettura: {p}"), e),
                         };
-                        on_event(step_event(&message_id, &step_id, "read", lbl, Some(out_str.chars().take(3000).collect()), true, None));
-                        collected_tool_notes.push(format!("### File letto `{p}`\n{}", out_str.chars().take(4000).collect::<String>()));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, "read", lbl, Some(out.chars().take(3000).collect()), true, None));
+                        collected_tool_notes.push(format!("### File letto `{p}`\n{}", out.chars().take(4000).collect::<String>()));
+                        out
                     }
-                    "grep_search" => {
-                        let pat = call.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let rel = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let inc = call.arguments.get("include").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let ci = call.arguments.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(true);
-                        on_event(step_event(&message_id, &step_id, "search", format!("Grep `{pat}`"), None, false, None));
-                        let (lbl, out_str) = match crate::harness::tool_grep_search(&workspace_dir, &pat, &rel, &inc, ci) {
-                            Ok(s) => (format!("Grep `{pat}` completato"), s),
-                            Err(e) => (format!("Errore grep `{pat}`"), e),
+                    "grep_search" | "glob_files" => {
+                        let grep = call.name == "grep_search";
+                        let (pat, rel, inc) = (arg("pattern"), arg("path"), arg("include"));
+                        let any_case = call.arguments.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let context = call.arguments.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        on_event(step_event(&message_id, &step_id, if grep { "search" } else { "fs" }, if grep { format!("Grep `{pat}`") } else { format!("Cerco file `{pat}`") }, None, false, None));
+                        let (w, p) = (workspace_dir.clone(), pat.clone());
+                        let r = off_thread(move || if grep { crate::harness::tool_grep_search(&w, &p, &rel, &inc, any_case, context) } else { crate::harness::tool_glob_files(&w, &p, &rel) }).await;
+                        let (lbl, out) = match (r, grep) {
+                            (Ok(t), true) => (format!("Grep `{pat}` completato"), t),
+                            (Ok(t), false) => (format!("File trovati per `{pat}`"), t),
+                            (Err(e), true) => (format!("Errore grep `{pat}`"), e),
+                            (Err(e), false) => (format!("Errore ricerca file `{pat}`"), e),
                         };
-                        on_event(step_event(&message_id, &step_id, "search", lbl, Some(out_str.chars().take(2500).collect()), true, None));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, if grep { "search" } else { "fs" }, lbl, Some(out.chars().take(2500).collect()), true, None));
+                        out
                     }
-                    "glob_files" => {
-                        let pat = call.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*").to_string();
-                        let rel = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        on_event(step_event(&message_id, &step_id, "fs", format!("Cerco file `{pat}`"), None, false, None));
-                        let (lbl, out_str) = match crate::harness::tool_glob_files(&workspace_dir, &pat, &rel) {
-                            Ok(s) => (format!("File trovati per `{pat}`"), s),
-                            Err(e) => (format!("Errore ricerca file `{pat}`"), e),
+                    "memory_save" | "memory_delete" => {
+                        let save = call.name == "memory_save";
+                        let text = arg(if save { "text" } else { "query" });
+                        let cat = Some(arg("category")).filter(|c| !c.is_empty()).unwrap_or_else(|| "generale".into());
+                        let out = match opts.data_dir.as_deref() {
+                            None => "Memoria persistente non disponibile in questo contesto.".into(),
+                            Some(d) if save => crate::sync::memory_save_dir(d, &text, &cat).map(|_| format!("Memoria salvata [{cat}]: {text}")).unwrap_or_else(|e| format!("Errore salvataggio memoria: {e}")),
+                            Some(d) => crate::sync::memory_delete_dir(d, &text).map(|n| format!("Rimosse {n} note dalla memoria persistente.")).unwrap_or_else(|e| format!("Errore rimozione memoria: {e}")),
                         };
-                        on_event(step_event(&message_id, &step_id, "fs", lbl, Some(out_str.chars().take(2500).collect()), true, None));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, "memory", if save { format!("Ricordato: {}", text.chars().take(60).collect::<String>()) } else { "Memoria aggiornata".into() }, Some(out.clone()), true, None));
+                        out
                     }
-                    "memory_save" => {
-                        let text = call.arguments.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let cat = call.arguments.get("category").and_then(|v| v.as_str()).unwrap_or("generale").to_string();
-                        let out_str = if let Some(dd) = opts.data_dir.as_deref() {
-                            match crate::sync::memory_save_dir(dd, &text, &cat) {
-                                Ok(_) => format!("Memoria salvata [{cat}]: {text}"),
-                                Err(e) => format!("Errore salvataggio memoria: {e}"),
+                    "write_file" | "edit_file" => {
+                        let new = call.name == "write_file";
+                        let p = arg("path");
+                        let full = crate::harness::resolve_path(&workspace_dir, &p);
+                        let content = arg("content");
+                        let mut edits: Vec<(String, String)> = Vec::new();
+                        if !new {
+                            let g = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+                            let pair = |v: &Value| (g(v, "old_string").or(g(v, "find")).or(g(v, "oldText")).unwrap_or_default(), g(v, "new_string").or(g(v, "replace")).or(g(v, "newText")).unwrap_or_default());
+                            // more changes in one call: not offered, but some models do it
+                            let list = match call.arguments.get("edits") {
+                                Some(Value::String(t)) => serde_json::from_str::<Value>(t).ok().and_then(|v| v.as_array().cloned()),
+                                Some(Value::Array(a)) => Some(a.clone()),
+                                _ => None,
+                            }.unwrap_or_default();
+                            edits.extend(list.iter().map(pair));
+                            if edits.is_empty() || !pair(&call.arguments).0.is_empty() {
+                                edits.insert(0, pair(&call.arguments));
                             }
-                        } else {
-                            "Memoria persistente non disponibile in questo contesto.".into()
-                        };
-                        on_event(step_event(&message_id, &step_id, "memory", format!("Ricordato: {}", text.chars().take(60).collect::<String>()), Some(out_str.clone()), true, None));
-                        out_str
-                    }
-                    "memory_delete" => {
-                        let q = call.arguments.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let out_str = if let Some(dd) = opts.data_dir.as_deref() {
-                            match crate::sync::memory_delete_dir(dd, &q) {
-                                Ok(n) => format!("Rimosse {n} note dalla memoria persistente."),
-                                Err(e) => format!("Errore rimozione memoria: {e}"),
-                            }
-                        } else {
-                            "Memoria persistente non disponibile in questo contesto.".into()
-                        };
-                        on_event(step_event(&message_id, &step_id, "memory", "Memoria aggiornata".into(), Some(out_str.clone()), true, None));
-                        out_str
-                    }
-                    "write_file" => {
-                        let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let content = call.arguments.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let write_preview: String = content.chars().take(4500).collect();
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "write".into(),
-                                label: format!("Scrivo file: {p}"),
-                                detail: Some(write_preview.clone()),
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        let (lbl, out_str) = match crate::harness::tool_write_file(&workspace_dir, &p, &content) {
-                            Ok(saved) => {
-                                let name = saved.file_name().and_then(|n| n.to_str()).unwrap_or(&p).to_string();
-                                let full_path = saved.to_string_lossy().to_string();
-                                if !all_created_files.iter().any(|f| f.path == full_path) {
-                                    all_created_files.push(CreatedFile { name: name.clone(), path: full_path.clone() });
-                                }
-                                (format!("Salvato file: {name}"), format!("File salvato con successo in: {full_path}"))
-                            }
-                            Err(e) => (format!("Errore scrittura: {p}"), e),
-                        };
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "write".into(),
-                                label: lbl,
-                                detail: Some(if content.chars().count() > 4500 {
-                                    format!("{write_preview}\n...[+{} caratteri]", content.chars().count() - 4500)
-                                } else {
-                                    write_preview
-                                }),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: if all_created_files.is_empty() { None } else { Some(all_created_files.clone()) },
-                            done: false,
-                            error: None,
-                        });
-                        collected_tool_notes.push(format!("### File scritto `{p}`\n{out_str}"));
-                        out_str
-                    }
-                    "edit_file" => {
-                        let p = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let g = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        // some models send the list as a JSON string
-                        let list = match call.arguments.get("edits") {
-                            Some(Value::String(t)) => serde_json::from_str::<Value>(t).ok().and_then(|v| v.as_array().cloned()),
-                            Some(Value::Array(a)) => Some(a.clone()),
-                            _ => None,
-                        }.unwrap_or_default();
-                        let mut edits: Vec<(String, String)> = list.iter().map(|e| (g(e, "find"), g(e, "replace"))).collect();
-                        if edits.is_empty() || !g(&call.arguments, "find").is_empty() {
-                            edits.insert(0, (g(&call.arguments, "find"), g(&call.arguments, "replace")));
                         }
                         let all = call.arguments.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let diff_preview = edits.iter().map(|(f, r)| format!("- {}\n+ {}", f.chars().take(1200).collect::<String>(), r.chars().take(1200).collect::<String>())).collect::<Vec<_>>().join("\n");
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "edit".into(),
-                                label: format!("Modifico documento: {p}"),
-                                detail: Some(diff_preview.clone()),
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        let (lbl, out_str, final_diff) = match crate::harness::tool_edit_file_multi(&workspace_dir, &p, &edits, all) {
-                            Ok((saved, count, diff)) => {
-                                let name = saved.file_name().and_then(|n| n.to_str()).unwrap_or(&p).to_string();
-                                let full_path = saved.to_string_lossy().to_string();
-                                if !all_created_files.iter().any(|f| f.path == full_path) {
-                                    all_created_files.push(CreatedFile { name: name.clone(), path: full_path.clone() });
-                                }
-                                (
-                                    format!("Modificato {name} ({count} sostituzioni)"),
-                                    format!("Documento modificato con successo ({count} sostituzioni) in: {full_path}"),
-                                    diff,
-                                )
-                            }
-                            Err(e) => (format!("Errore modifica: {p}"), e, diff_preview.clone()),
+                        let kind = if new { "write" } else { "edit" };
+                        let preview = if new {
+                            let n = content.chars().count();
+                            format!("{}{}", content.chars().take(4500).collect::<String>(), if n > 4500 { format!("\n...[+{} caratteri]", n - 4500) } else { String::new() })
+                        } else {
+                            edits.iter().map(|(f, r)| format!("- {}\n+ {}", f.chars().take(1200).collect::<String>(), r.chars().take(1200).collect::<String>())).collect::<Vec<_>>().join("\n")
                         };
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "edit".into(),
-                                label: lbl,
-                                detail: Some(final_diff),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: if all_created_files.is_empty() { None } else { Some(all_created_files.clone()) },
-                            done: false,
-                            error: None,
-                        });
-                        collected_tool_notes.push(format!("### Documento modificato `{p}`\n{out_str}"));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, kind, if new { format!("Scrivo file: {p}") } else { format!("Modifico documento: {p}") }, Some(preview.clone()), false, None));
+                        // the whole of a file nobody here has looked at: it may be the user's work
+                        let lines = if new && !known_files.contains(&full) && !looked_at(&messages, &p, &call.id) {
+                            std::fs::read(&full).ok().filter(|b| !b.is_empty()).map(|b| b.iter().filter(|c| **c == b'\n').count() + 1)
+                        } else {
+                            None
+                        };
+                        let done = if let Some(n) = lines {
+                            known_files.insert(full.clone());
+                            Err(format!("Errore: {} esiste già ({n} righe) e in questa chat non è stato letto: può essere lavoro dell'utente. Non ho scritto nulla. Leggilo prima con read_file; se va proprio sostituito tutto, ripeti la chiamata.", full.display()))
+                        } else if new {
+                            crate::harness::tool_write_file(&workspace_dir, &p, &content).map(|f| (f, 0, String::new()))
+                        } else {
+                            crate::harness::tool_edit_file_multi(&workspace_dir, &p, &edits, all)
+                        };
+                        let (lbl, out, shown) = match done {
+                            Ok((saved, count, diff)) => {
+                                known_files.insert(saved.clone());
+                                let name = saved.file_name().and_then(|n| n.to_str()).unwrap_or(&p).to_string();
+                                let path = saved.to_string_lossy().to_string();
+                                if !all_created_files.iter().any(|f| f.path == path) {
+                                    all_created_files.push(CreatedFile { name: name.clone(), path: path.clone() });
+                                }
+                                let (mut lbl, mut out) = if new { (format!("Salvato file: {name}"), format!("File salvato: {path}")) } else { (format!("Modificato {name} ({count} sostituzioni)"), format!("Modificato {path} ({count} sostituzioni)")) };
+                                let mut shown = if new { preview } else { diff };
+                                if let Some(e) = crate::lint::check(&saved).await {
+                                    lbl.push_str(" · c'è un errore di sintassi");
+                                    shown = format!("⚠ {e}\n\n{shown}");
+                                    out.push_str(&format!("\nAttenzione, così com'è il file ha un errore di sintassi, correggilo:\n{e}"));
+                                }
+                                (lbl, out, shown)
+                            }
+                            Err(e) if new => (format!("Errore scrittura: {p}"), e, preview),
+                            Err(e) => (format!("Errore modifica: {p}"), e, preview),
+                        };
+                        on_event(ChatDeltaEvent { created_files: (!all_created_files.is_empty()).then(|| all_created_files.clone()), ..step_event(&message_id, &step_id, kind, lbl, Some(shown), true, None) });
+                        collected_tool_notes.push(format!("### {} `{p}`\n{out}", if new { "File scritto" } else { "Documento modificato" }));
+                        out
                     }
                     "extract_zip" => {
-                        let zp = call.arguments.get("zip_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let dest = call.arguments.get("dest_dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id.clone(),
-                                kind: "zip".into(),
-                                label: format!("Estraggo archivio: {zp}"),
-                                detail: None,
-                                done: false,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        let (lbl, out_str) = match crate::harness::tool_extract_zip(&workspace_dir, &zp, &dest) {
-                            Ok(msg) => (format!("Estratto archivio: {zp}"), msg),
+                        let (zp, dest) = (arg("zip_path"), arg("dest_dir"));
+                        on_event(step_event(&message_id, &step_id, "zip", format!("Estraggo archivio: {zp}"), None, false, None));
+                        let (lbl, out) = match crate::harness::tool_extract_zip(&workspace_dir, &zp, &dest) {
+                            Ok(t) => (format!("Estratto archivio: {zp}"), t),
                             Err(e) => (format!("Errore estrazione: {zp}"), e),
                         };
-                        on_event(ChatDeltaEvent {
-                            message_id: message_id.clone(),
-                            content_delta: String::new(),
-                            keep_as_note: false,
-                            replace_content: None,
-                            reasoning_delta: String::new(),
-                            tokens_per_sec: None,
-                            total_tokens: None,
-                            cache_use: None,
-                            prompt_tokens: None,
-                            tool_step: Some(ToolStep {
-                                id: step_id,
-                                kind: "zip".into(),
-                                label: lbl,
-                                detail: Some(out_str.clone()),
-                                done: true,
-                            }),
-                            sources: None,
-                            created_files: None,
-                            done: false,
-                            error: None,
-                        });
-                        collected_tool_notes.push(format!("### Estrazione ZIP `{zp}`\n{out_str}"));
-                        out_str
+                        on_event(step_event(&message_id, &step_id, "zip", lbl, Some(out.clone()), true, None));
+                        collected_tool_notes.push(format!("### Estrazione ZIP `{zp}`\n{out}"));
+                        out
                     }
                     #[cfg(any(target_os = "linux", windows))]
                     "run_shell" | "shell_job" => {
@@ -4906,44 +4484,6 @@ impl LlmChatClient {
                             }
                         }
                     }
-                    "run_subagent" => {
-                        let task = call.arguments.get("task").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                        let short: String = task.chars().take(70).collect();
-                        on_event(step_event(&message_id, &step_id, "agent", format!("Sotto-agente: {short}…"), Some(task.clone()), false, None));
-                        let collected = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-                        let col2 = collected.clone();
-                        let sub_prefix = step_id.clone();
-                        {
-                            let fwd = &mut on_event;
-                            let cb: Box<dyn FnMut(ChatDeltaEvent) + Send + '_> = Box::new(move |ev: ChatDeltaEvent| {
-                                if let Ok(mut c) = col2.lock() {
-                                    if let Some(r) = &ev.replace_content { *c = r.clone(); }
-                                    c.push_str(&ev.content_delta);
-                                }
-                                if let Some(mut st) = ev.tool_step.clone() {
-                                    if st.kind != "user" && st.kind != "todo" {
-                                        st.id = format!("{sub_prefix}-{}", st.id);
-                                        st.label = format!("↳ {}", st.label);
-                                        fwd(step_event(&ev.message_id, &st.id, &st.kind, st.label, st.detail, st.done, ev.sources.clone()));
-                                    }
-                                }
-                            });
-                            self.in_sub.store(true, std::sync::atomic::Ordering::SeqCst);
-                            let fut = self.stream_chat_boxed(
-                                base_url, model_alias,
-                                vec![WireMessage::user(task.clone())],
-                                reasoning_effort, effective_web, true, workspace_dir.clone(),
-                                Some("Sei un sotto-agente: svolgi SOLO il compito ricevuto con gli strumenti, poi scrivi un resoconto conciso e completo dei risultati (percorsi, dati, fonti).".into()),
-                                temperature, message_id.clone(), cb,
-                            );
-                            fut.await;
-                            self.in_sub.store(false, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        // the sub-run replaced our cancel channel: keep honouring Stop through the flag
-                        let report = collected.lock().map(|c| c.clone()).unwrap_or_default();
-                        on_event(step_event(&message_id, &step_id, "agent", format!("Sotto-agente finito: {short}"), Some(report.chars().take(3000).collect()), true, None));
-                        if report.trim().is_empty() { "Il sotto-agente non ha prodotto un resoconto.".into() } else { report }
-                    }
                     "run_subagents" => {
                         let tasks: Vec<(String, String)> = call.arguments.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter()
                             .filter_map(|t| {
@@ -4954,13 +4494,13 @@ impl LlmChatClient {
                             .take(3)
                             .collect();
                         if tasks.is_empty() {
-                            "Nessun compito ricevuto: passa `tasks` con 2-3 compiti {role, task}.".to_string()
+                            "Error: no job in `tasks`. Give 1-3 of them as {role, task}.".to_string()
                         } else {
                             self.run_swarm(&tasks, base_url, model_alias, reasoning_effort, effective_web, &workspace_dir, temperature, &message_id, &step_id, &mut rx, &mut on_event, true, &mut all_sources).await
                         }
                     }
                     other => {
-                        if let Some(h) = self.options().host.filter(|h| h.tools().iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(other))) {
+                        if let Some(h) = self.options().host.filter(|h| crate::mcp::info(other).is_some() || h.tools().iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(other))) {
                             let (kind, label) = h.step_label(other, &call.arguments);
                             let since = std::time::Instant::now();
                             let mut told = false;
@@ -4997,6 +4537,8 @@ impl LlmChatClient {
                     _ => {}
                 }
                 err_streak = if !repeated && looks_like_tool_error(&tool_output) { err_streak + 1 } else { 0 };
+                let tool_output = crate::compact::fit(tool_output, ctx_size, &workspace_dir);
+                let tool_output = match &call.note { Some(n) => format!("{n}\n{tool_output}"), None => tool_output };
                 // the browser screenshot reaches models that read images, right after the tool result
                 let vision = sees_pictures(base_url, model_alias);
                 let from_file = call.name == "read_file";
@@ -5032,17 +4574,20 @@ impl LlmChatClient {
             messages.append(&mut round_pics);
 
 
-            if !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 6 {
-                // six tool calls without touching the plan: it is probably out of date
+            if !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 10 {
+                // many calls without touching the plan: it is probably out of date
                 last_todo_seq = call_seq;
-                messages.push(json!({ "role": "user", "content": format!("[Promemoria] La lista dei passi non è aggiornata da un po' ({}). Aggiornala con todo_write: segna completed i passi finiti e metti in corso quello che stai facendo.", todo_text(&todo_state)) }));
+                remind(&mut messages, &format!("The list of steps has not changed for a while ({}). Bring it up to date with `todo_write`.", todo_text(&todo_state)));
             }
             if err_streak >= 3 {
                 // three failures in a row: stop and rethink instead of burning the remaining rounds
                 err_streak = 0;
-                messages.push(json!({ "role": "user", "content": "[Controllo automatico] Gli ultimi 3 strumenti hanno dato errore. Fermati un momento: rileggi i messaggi d'errore, controlla percorsi e nomi (list_files, glob_files) e cambia approccio invece di riprovare allo stesso modo." }));
+                remind(&mut messages, "The last 3 calls failed. Stop for a moment: read the errors again, check paths and names, and take another way instead of trying the same thing.");
                 step_counter += 1;
                 on_event(step_event(&message_id, &format!("errs_{step_counter}"), "verify", "Tre errori di fila: chiedo di cambiare approccio".into(), None, true, None));
+            }
+            if agent_mode && !is_sub && turn > 0 && turn.is_multiple_of(CHECK_IN) {
+                remind(&mut messages, &format!("{turn} steps so far. If the work is getting nearer to the end go on; if you are going around in circles, stop and tell the user what is done and what is missing."));
             }
 
             // Clear any pre-tool preamble before the next turn
@@ -5079,6 +4624,13 @@ impl LlmChatClient {
             on_event(step_event(&message_id, "todo", "todo", format!("To-do · {0}/{0} completati", todo_state.len()), Some(Value::Array(todo_state.clone()).to_string()), true, None));
         }
 
+        // an answer written in pieces is one answer: the pieces are not steps
+        while !written.is_empty() && messages.len() > req + 1 && messages.last().is_some_and(|m| {
+            let t = m["content"].as_str().unwrap_or("");
+            m["role"] == "assistant" && m["tool_calls"].is_null() && written.contains(t) || m["role"] == "user" && t.starts_with("[App] Your message was cut")
+        }) {
+            messages.pop();
+        }
         // the steps of this answer, for the next message (the final text is in the chat itself)
         let steps_done = messages.len() > req + 1 || compacted;
 
@@ -5087,7 +4639,7 @@ impl LlmChatClient {
         // work in front of it. A short clean request (below) re-reads everything: only if this one gives nothing.
         let mut synth_effort_off = false;
         if !cancelled && any_tools && messages.len() > req + 1 && (need_clean_synthesis || final_visible_text.is_empty()) {
-            messages.push(json!({ "role": "user", "content": "[Fine dei passi] Non chiamare più strumenti. Scrivi ora la risposta finale all'utente, chiara e completa, in Markdown, basata sul lavoro fatto: cita le fonti web come [n] e indica i percorsi dei file creati o modificati. Se qualcosa è rimasto da fare, dillo." }));
+            messages.push(json!({ "role": "user", "content": "[Fine dei passi] Call no more tools. Write now the final answer for the user, in their language, clear and complete, from the work done: cite web sources as [n], give the paths of the files made or changed. If something is still to do, say it." }));
             let mut body = self.chat_body(&su, &messages, true, archive.is_some());
             body["tool_choice"] = json!("none");
             on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
@@ -5099,6 +4651,7 @@ impl LlmChatClient {
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
             final_visible_text = strip_tool_xml_for_display(&res.turn_content);
+            thought = res.thoughts(su.thoughts);
             cancelled = res.cancelled;
             need_clean_synthesis = final_visible_text.is_empty();
             if need_clean_synthesis {
@@ -5213,7 +4766,7 @@ impl LlmChatClient {
             cancelled |= synth_res.cancelled;
 
             if let Some(err) = synth_res.fatal_error {
-                save_steps(&messages, req, compacted, &gone, &message_id);
+                save_steps(&messages, req, compacted, &gone, &message_id, "");
                 on_event(ChatDeltaEvent {
                     message_id,
                     content_delta: String::new(),
@@ -5279,8 +4832,9 @@ impl LlmChatClient {
             created_files: if all_created_files.is_empty() { None } else { Some(all_created_files) },
             done: true,
         });
-        if steps_done {
-            save_steps(&messages, req, compacted, &gone, &saved_id);
+        // the thoughts of an answer without steps too: at the next message a model on the GPU has them in front
+        if steps_done || !thought.trim().is_empty() && !by.starts_with("api:") {
+            save_steps(&messages, req, compacted, &gone, &saved_id, &thought);
         }
         let mut guard = self.cancel_tx.lock().await;
         *guard = None;
@@ -5323,7 +4877,8 @@ fn live_rate(win: &mut std::collections::VecDeque<(std::time::Instant, u64)>, no
 /// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
-    vec![
+    let mut all: Vec<crate::fuzz::Target> = vec![
+        ("chat::add_call", |s| { let mut c = vec![]; for _ in 0..2 { add_call(&mut c, &json!({ "id": s, "function": { "name": s, "arguments": s } })); add_call(&mut c, &serde_json::from_str(s).unwrap_or(json!(s))); } let mut d = vec![]; add_details(&mut d, &[json!({ "text": s }), json!({ "text": s, "index": s }), json!(s)]); }),
         ("chat::strip_html_tags", |s| { strip_html_tags(s); }),
         ("chat::decode_entities", |s| { decode_entities(s); }),
         ("chat::html_to_text", |s| { html_to_text(s); }),
@@ -5346,7 +4901,9 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
         ("chat::effort", |s| { pick_fallback_reasoning_effort("high", s); resolve_reasoning_effort(s, &[s.to_string()]); is_network_error(s); is_context_overflow(s); }),
         ("chat::props", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); parse_ctx_size(&v); parse_reasoning_levels(&v); parse_slots(&v); cached_from_usage(&v); }),
         ("chat::without_thinking", |s| { without_thinking(json!({ "messages": [{ "role": "user", "content": s }] }), s); }),
-    ]
+    ];
+    all.extend(calls::fuzz_targets());
+    all
 }
 
 #[cfg(test)]
@@ -5599,7 +5156,7 @@ mod reliability_tests {
     fn closest_lines_help_fix_an_edit() {
         let txt = "fn main() {\n    let total = conta(&voci);\n    println!(\"{total}\");\n}";
         let hint = crate::harness::closest_lines(txt, "let totale = conta(&voci);");
-        assert!(hint.contains("riga 2"), "{hint}");
+        assert!(hint.contains("    2 |     let total"), "{hint}");
     }
 
     #[test]
@@ -5615,6 +5172,22 @@ mod reliability_tests {
     fn colab_requests_keep_llama_fields() {
         let b = json!({"model": "m", "reasoning_control": true, "reasoning_budget_tokens": 1024, "chat_template_kwargs": {"enable_thinking": true}});
         assert_eq!(body_for("http://127.0.0.1:1/v1/chat/completions", &b), b);
+    }
+
+    #[test]
+    fn a_step_is_thought_over_for_a_minute_not_ten() {
+        let levels: Vec<String> = ["low", "medium", "high", "xhigh"].iter().map(|l| l.to_string()).collect();
+        let of = |level: &str, levels: &[String], tps| {
+            let mut b = json!({});
+            apply_reasoning_for_model(&mut b, level, levels);
+            limit_step(&mut b, level, tps);
+            b["reasoning_budget_tokens"].as_i64().unwrap()
+        };
+        // a slow GPU, a middle one, a fast one that has the whole limit of its level
+        assert_eq!([Some(20.0), Some(60.0), Some(900.0), None].map(|t| of("high", &levels, t)), [1536, 3600, 32_768, 1800]);
+        assert_eq!([of("low", &levels, Some(20.0)), of("medium", &levels, Some(40.0)), of("xhigh", &levels, Some(20.0)), of("off", &levels, Some(20.0))], [512, 1600, -1, 0]);
+        // models without levels of their own keep a limit that is already smaller
+        assert_eq!([of("low", &[], Some(900.0)), of("max", &[], Some(20.0))], [1024, -1]);
     }
 
     #[test]

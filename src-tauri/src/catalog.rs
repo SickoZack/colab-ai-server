@@ -286,6 +286,13 @@ pub fn all_models() -> Vec<AiModelOption> {
     v
 }
 
+/// The name of a language model alone, as its makers write it: "LLM · Qwen4-35B-A3B MoE (Contesto…)" → "Qwen4-35B-A3B".
+/// `alias`: how the server or the provider calls it.
+pub fn model_name(alias: &str) -> String {
+    let label = all_models().into_iter().find(|m| m.is_llm() && m.alias == alias).map(|m| m.label).unwrap_or_else(|| alias.to_string());
+    label.trim_start_matches("LLM · ").split(" (").next().unwrap_or("").trim_end_matches(" MoE").trim().to_string()
+}
+
 pub fn model_by_id(id: &str) -> AiModelOption {
     if let Some(m) = all_models().into_iter().find(|m| m.id == id) {
         return m;

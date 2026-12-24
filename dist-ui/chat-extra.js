@@ -44,7 +44,7 @@ const SLASH = [
   { cmd: "/nuova", desc: "Nuova conversazione", run: () => $("btnClearChat")?.click() },
   { cmd: "/agente", desc: "Accende/spegne la modalità agente", run: () => $("btnAgentMode")?.click() },
   { cmd: "/web", desc: "Accende/spegne la ricerca web", run: () => $("btnWebSearch")?.click() },
-  { cmd: "/sottoagenti", desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; localStorage.setItem("subagentsEnabled", String(subagentsEnabled)); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
+  { cmd: "/sottoagenti", desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; setChoice("subagentsEnabled", subagentsEnabled); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
   { cmd: "/esporta", desc: "Esporta la chat in Markdown", run: () => $("btnExportChat")?.click() },
   { cmd: "/skill", desc: "Crea, modifica o importa le skill", run: () => window.Addons?.open("skill") },
   { cmd: "/plugin", desc: "Collega o gestisci i plugin", run: () => window.Addons?.open("plugin") },
@@ -165,17 +165,31 @@ function renderPinnedTodo() {
 // ---------------------------------------------------------------- interactive visuals
 // ```visual blocks: a self-contained HTML page shown in a sandboxed frame (scripts allowed, no access
 // to the app, no network to the app). Height follows the content.
+const pageAddresses = new Map(); // page → its address
+let pagesSize = 0;
+/** Shows a page written by the model, apart from everything of the app. On the PC it has an address of its own
+ *  (visuals.rs): the app's page refuses the scripts of others, and a frame filled from here would inherit that. */
+function fillFrame(frame, html) {
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  const address = window.AndroidPowerBridge ? null : window.__TAURI__.core.convertFileSrc;
+  if (!address) frame.srcdoc = html;
+  else if (pageAddresses.has(html)) frame.src = pageAddresses.get(html);
+  else invoke("visual_page", { html }).then((id) => {
+    if ((pagesSize += html.length) > 12e6) { pageAddresses.clear(); pagesSize = html.length; } // the app keeps the last 40 MB
+    pageAddresses.set(html, address(id, "visual"));
+    frame.src = pageAddresses.get(html);
+  }).catch(() => {});
+}
 function renderVisualBlock(code) {
   const wrap = document.createElement("div");
   wrap.className = "visual-block";
   const frame = document.createElement("iframe");
-  frame.setAttribute("sandbox", "allow-scripts");
-  frame.setAttribute("referrerpolicy", "no-referrer");
   frame.loading = "lazy";
   const dark = document.documentElement.dataset.theme !== "light";
   const css = `<style>:root{color-scheme:${dark ? "dark" : "light"};--text:${dark ? "#f5f4ee" : "#1f1e1c"};--muted:${dark ? "#a8a59b" : "#6f6c63"};--accent:${dark ? "#d97757" : "#c96442"};--surface:${dark ? "#3a3a37" : "#f2f0e8"}}html,body{margin:0;background:transparent;}body{padding:8px 4px;color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}</style>`;
   const sizer = `<script>(function(){function s(){var b=document.body;parent.postMessage({__visualH:Math.ceil(b.getBoundingClientRect().height)+16},"*")}new ResizeObserver(s).observe(document.body);addEventListener("load",s);setTimeout(s,300)})();<\/script>`;
-  frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">${css}</head><body>${code}${sizer}</body></html>`;
+  fillFrame(frame, `<!doctype html><html><head><meta charset="utf-8">${css}</head><body>${code}${sizer}</body></html>`);
   frame.style.height = "320px";
   wrap.appendChild(frame);
   const bar = document.createElement("div");
@@ -673,7 +687,7 @@ function wireChatExtras() {
   const chk = $("chkSubagents");
   if (chk) {
     chk.checked = subagentsEnabled;
-    chk.addEventListener("change", () => { subagentsEnabled = chk.checked; localStorage.setItem("subagentsEnabled", String(subagentsEnabled)); });
+    chk.addEventListener("change", () => { subagentsEnabled = chk.checked; setChoice("subagentsEnabled", subagentsEnabled); });
   }
   wireAdblock();
   wireAgentBrowser();

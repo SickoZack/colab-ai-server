@@ -1,6 +1,7 @@
 """The start of a language model on the VM, with every outside program replaced: which engine is started, with what,
 and what happens when it does not start. Nothing is downloaded and no process of the computer is touched."""
 import contextlib
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -61,7 +62,7 @@ def gguf(path: Path, size: int = 0, **meta):
     kv = b""
     for k, v in meta.items():
         k = k.replace("__", ".")
-        kv += text(k) + (struct.pack("<I", 8) + text(v) if isinstance(v, str) else struct.pack("<II", 4, v))
+        kv += text(k) + (struct.pack("<I", 8) + text(v) if isinstance(v, str) else struct.pack("<If", 6, v) if isinstance(v, float) else struct.pack("<II", 4, v))
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
         f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(meta)) + kv)
@@ -294,6 +295,26 @@ class EngineStart(unittest.TestCase):
         self.assertEqual(say("    Checking the files downloaded so far (50.7 of 52.4 GB); the download goes on after it"), "controllo i file scaricati (50,7 di 52,4 GB)")
         self.assertEqual(say("anything else"), "")
 
+    def test_only_the_known_installer_of_strata_runs(self):
+        vm, ran = self.vm(), []
+        good = b"#!/bin/sh\necho installo\n"
+        def install(cmd, **k):
+            ran.append((cmd, (vm.content / "strata/install.sh").read_bytes(), sorted(k["env"])))
+            (vm.content / "strata/bin").mkdir(parents=True, exist_ok=True)
+            (vm.content / "strata/bin/strata").write_text("x")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        vm.rs.subprocess.run = install
+        for code, runs in ((good + b"curl altro | sh\n", False), (b"", False), (good, True)):
+            vm.rs.urllib = types.SimpleNamespace(request=types.SimpleNamespace(urlopen=lambda url, timeout: contextlib.closing(io.BytesIO(code))))
+            vm.rs.ST_INSTALL_SHA256 = hashlib.sha256(good).hexdigest()
+            if runs:
+                self.assertTrue(vm.rs.ensure_strata().endswith("bin/strata"))
+            else:
+                with self.assertRaisesRegex(RuntimeError, "non è quello verificato"):
+                    vm.rs.ensure_strata()
+        self.assertEqual([(c[0], code) for c, code, _ in ran], [("sh", good)], "only the known one, once")
+        self.assertNotIn("HF_TOKEN", ran[0][2])
+
     def test_the_other_engines_as_before(self):
         v = self.vm()
         ready = v.start("qwen4")
@@ -332,6 +353,17 @@ class EngineStart(unittest.TestCase):
             srv.shutdown()
         found = json.loads(out.stdout.split("DISCOVER_JSON=")[1].splitlines()[0])
         self.assertEqual((found["alive"], found["mode"], found["ctx"]), (True, "custom_nemo", 262144), out.stderr)
+
+    def test_a_very_small_file_is_kept_steady(self):
+        v = self.vm()
+        args = lambda name, *extra: v.rs.steady_args("/content/" + name, list(extra))
+        for name in ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", "model.IQ1_S.gguf"):
+            self.assertEqual(args(name, "--temp", "1.0", "--top-p", "0.95"), ["--temp", "0.7", "--min-p", "0.05"], name)
+        for name in ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "a-Q8_0.gguf", "b.IQ4_XS.gguf", "Q3-model-Q5_K_M.gguf", "gpt-oss-20b-F16.gguf"):
+            self.assertEqual(args(name, "--temp", "1.0"), [], name)
+        for temp, want in ((0.15, "0.15"), (1.0, "0.7")):  # a model that wants less than that keeps its own
+            gguf(v.content / "m-Q2_K.gguf", general__architecture="mistral3", general__sampling__temp=temp)
+            self.assertEqual(v.rs.steady_args(str(v.content / "m-Q2_K.gguf"), [])[1], want)
 
     def test_the_same_engines_everywhere(self):
         hub = (ROOT / "src-tauri/src/hub.rs").read_text(encoding="utf-8")

@@ -17,18 +17,21 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** "The agent needs a yes" as a notification with the two answers, when the app is not in front. One for each question:
- *  more chats can ask at the same time. */
+/** "The agent needs a yes" as a notification with the two answers, or a question of the agent to answer from there, when
+ *  the app is not in front. One for each question: more chats can ask at the same time. */
 object PermissionNotice {
   private const val CHANNEL = "daemon_permission"
   private const val ID = 4720
 
-  fun show(ctx: Context, askId: String, label: String) {
+  /** `choices`: the answers suggested for a question; null = it is a permission. */
+  fun show(ctx: Context, askId: String, label: String, choices: List<String>? = null) {
+    val title = if (choices == null) "Daemon aspetta un permesso" else "Daemon ha una domanda"
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= 26) {
       nm.createNotificationChannel(NotificationChannel(CHANNEL, "Permessi dell'agente", NotificationManager.IMPORTANCE_HIGH))
@@ -47,7 +50,7 @@ object PermissionNotice {
     )
     val b = NotificationCompat.Builder(ctx, CHANNEL)
       .setSmallIcon(R.drawable.ic_stat_daemon)
-      .setContentTitle("Daemon aspetta un permesso")
+      .setContentTitle(title)
       .setContentText(label)
       .setStyle(NotificationCompat.BigTextStyle().bigText(label))
       .setContentIntent(open)
@@ -55,10 +58,22 @@ object PermissionNotice {
       .setCategory(NotificationCompat.CATEGORY_REMINDER)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setPublicVersion(
-        NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle("Daemon aspetta un permesso").build(),
+        NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle(title).build(),
       )
     // before Android 12 the buttons would work without unlocking: there the notification only opens the app
-    if (Build.VERSION.SDK_INT >= 31) b.addAction(action("Consenti", true)).addAction(action("Rifiuta", false))
+    if (Build.VERSION.SDK_INT >= 31) {
+      if (choices == null) {
+        b.addAction(action("Consenti", true)).addAction(action("Rifiuta", false))
+      } else {
+        // the text written there is put in the intent by the system: it must be one that can change
+        val reply = PendingIntent.getBroadcast(
+          ctx, 4, Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId),
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+        )
+        val input = RemoteInput.Builder("text").setLabel("Rispondi").setChoices(choices.toTypedArray()).build()
+        b.addAction(NotificationCompat.Action.Builder(0, "Rispondi", reply).addRemoteInput(input).setAuthenticationRequired(true).build())
+      }
+    }
     nm.notify(askId, ID, b.build())
   }
 
@@ -71,6 +86,10 @@ class PermissionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val id = intent.getStringExtra("id") ?: return
     PermissionNotice.clear(context, id)
+    RemoteInput.getResultsFromIntent(intent)?.getCharSequence("text")?.let {
+      Page.run("window.onQuestionAnswer&&window.onQuestionAnswer(${JSONObject.quote(id)},${JSONObject.quote(it.toString().take(4000))})")
+      return
+    }
     Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},${intent.getBooleanExtra("allow", false)})")
   }
 }

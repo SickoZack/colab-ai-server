@@ -69,6 +69,8 @@
   function render() {
     const list = $("chatDrawerList");
     if (!list) return;
+    const query = $("chatFind")?.value.trim();
+    if (query) { const h = findHtml(query); if (drawn !== h) { list.innerHTML = drawn = h; list.scrollTop = 0; } return; }
     if (!savedChats.length && !folders.length) { list.innerHTML = drawn = `<div class="dg-empty">Nessuna chat salvata.</div>`; return; }
     const chats = [...savedChats].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const pinned = chats.filter((c) => placeOf(c.id).pinned);
@@ -229,7 +231,7 @@
       const folder = folders.find((f) => f.id === e.target.closest("[data-folder]")?.dataset.folder);
       const more = e.target.closest("[data-more]");
       if (more) { if (chat) chatMenu(more, chat); else if (folder) folderMenu(more, folder); }
-      else if (chat) openChat(chat);
+      else if (chat) { openChat(chat); const m = e.target.closest("[data-msg]")?.dataset.msg; if (m) showMessage(m); }
       else if (folder && e.target.closest("[data-toggle]")) {
         const s = closed();
         if (!s.delete(folder.id)) s.add(folder.id);
@@ -239,7 +241,7 @@
     });
     list.addEventListener("pointerdown", (e) => {
       const item = e.target.closest("[data-chat]");
-      if (!item || e.button || e.target.closest("[data-more]")) return;
+      if (!item || e.button || e.target.closest("[data-more]") || item.classList.contains("df-hit")) return;
       drag = { item, id: item.dataset.chat, x: e.clientX, y: e.clientY, touch: e.pointerType !== "mouse", on: false };
       if (drag.touch) drag.timer = setTimeout(() => { if (drag) startDrag(); }, 420);
     });

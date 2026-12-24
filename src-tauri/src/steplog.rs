@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const MAX_LOGS: usize = 400;
+const MAX_LOGS: usize = 1000;
 /// Share of the context the old steps may take; above it the oldest ones become short lists, down to `LOW`.
 const HIGH_PCT: usize = 55;
 const LOW_PCT: usize = 35;
@@ -41,6 +41,19 @@ pub struct Log {
     /// Only the short list of these steps is sent from now on
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub short: bool,
+    /// What the model thought before the final text (the thoughts of the steps are in `messages`), and which model it was
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thought: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+}
+
+impl Log {
+    /// The thoughts are for the model that had them. True = there were some.
+    fn forget_thoughts(&mut self) -> bool {
+        let had = !std::mem::take(&mut self.thought).is_empty();
+        self.messages.iter_mut().fold(had, |h, m| crate::chat::drop_thoughts(m) | h)
+    }
 }
 
 fn file(data_dir: &Path, id: &str) -> PathBuf {
@@ -65,7 +78,7 @@ fn write(data_dir: &Path, id: &str, log: &Log) {
 }
 
 pub fn save(data_dir: &Path, id: &str, mut log: Log) {
-    if log.messages.is_empty() || id.is_empty() {
+    if log.messages.is_empty() && log.thought.is_empty() || id.is_empty() {
         return;
     }
     for l in [&mut log.messages, &mut log.archive] {
@@ -191,8 +204,9 @@ pub struct Wire {
     pub archive: Option<Originals>,
 }
 
-/// `tools`: the model has tools in this request (without them only the short lists of steps are used).
-pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tools: bool) -> Wire {
+/// `tools`: the model has tools in this request (without them only the short lists of steps are used). `by`: the model
+/// that answers (`thinker` in chat.rs).
+pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tools: bool, by: &str) -> Wire {
     let ctx = if ctx == 0 { UNKNOWN_CTX } else { ctx };
     let read = |m: &WireMessage| if m.role == "assistant" { data_dir.and_then(|d| load(d, m)) } else { None };
     // the last compaction asked by hand or made between two messages: what is before it is not sent
@@ -200,6 +214,7 @@ pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tool
     let start = marker.unwrap_or(0);
     let brief: &[String] = marker.map(|i| history[i].short.as_slice()).unwrap_or(&[]);
     let mut logs: Vec<Option<Log>> = history.iter().enumerate().map(|(i, m)| if i >= start { read(m) } else { None }).collect();
+    for l in logs.iter_mut().flatten().filter(|l| l.by != by) { l.forget_thoughts(); }
     let mut whole: Vec<bool> = history.iter().zip(&logs).map(|(m, l)| {
         l.as_ref().is_some_and(|l| !l.short && (tools || l.summary.is_some())) && !m.id.as_ref().is_some_and(|id| brief.contains(id))
     }).collect();
@@ -209,6 +224,18 @@ pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tool
 
     let size = |l: &Option<Log>| l.as_ref().map(|l| approx_tokens(&l.messages)).unwrap_or(0);
     let mut total: usize = (from..history.len()).filter(|i| whole[*i]).map(|i| size(&logs[i])).sum();
+    if total > ctx * HIGH_PCT / 100 {
+        // the old thoughts go first: what came out of them is in the steps
+        for i in from..history.len() {
+            if total <= ctx * LOW_PCT / 100 { break; }
+            let was = size(&logs[i]);
+            let Some(l) = logs[i].as_mut().filter(|_| whole[i]) else { continue };
+            if l.forget_thoughts() {
+                if let (Some(d), Some(id)) = (data_dir, history[i].id.as_deref()) { write(d, id, l); }
+                total -= was - size(&logs[i]);
+            }
+        }
+    }
     if total > ctx * HIGH_PCT / 100 {
         for i in from..history.len() {
             if total <= ctx * LOW_PCT / 100 { break; }
@@ -244,8 +271,11 @@ pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tool
                 if content.as_str().map(|t| t.trim().is_empty()).unwrap_or(false) {
                     content = json!("(risposta interrotta)");
                 }
+                let mut thought = String::new();
                 match logs[i].take().filter(|_| whole[i]) {
                     Some(l) => {
+                        // a provider wants back only the ones of the steps
+                        if !by.starts_with("api:") { thought = l.thought; }
                         if let Some(old) = l.summary.as_deref().filter(|s| !s.is_empty()) {
                             out.extend(checkpoint(old.split_once("]\n").map(|x| x.1).unwrap_or(old), "", tools));
                         }
@@ -257,7 +287,9 @@ pub fn expand(history: &[WireMessage], data_dir: Option<&Path>, ctx: usize, tool
                         note = format!("\n\n[Passi già fatti dall'assistente nella risposta precedente]\n{}", s.trim());
                     },
                 }
-                out.push(json!({ "role": "assistant", "content": content }));
+                let mut said = json!({ "role": "assistant", "content": content });
+                if !thought.is_empty() { said[crate::chat::THOUGHTS[0]] = json!(thought); }
+                out.push(said);
             }
             role => {
                 if role == "user" {
@@ -335,7 +367,7 @@ mod tests {
         let mb: u64 = std::fs::read_dir(d.join("agent_steps")).unwrap().map(|f| f.unwrap().metadata().unwrap().len()).sum::<u64>() >> 20;
         for turn in ["prima domanda", "seconda", "terza"] {
             let t = std::time::Instant::now();
-            let w = expand(&h, Some(&d), 100_000, true);
+            let w = expand(&h, Some(&d), 100_000, true, "");
             println!("{turn}: {} ms su {mb} MB di passi, {} messaggi inviati", t.elapsed().as_millis(), w.messages.len());
         }
     }
@@ -344,18 +376,18 @@ mod tests {
     fn the_next_request_starts_like_the_previous_one() {
         let d = dir();
         let h1 = [msg("user", "leggi a.txt", "u1")];
-        let first = expand(&h1, Some(&d), 100_000, true).messages;
+        let first = expand(&h1, Some(&d), 100_000, true, "").messages;
         let sent: Vec<Value> = first.iter().cloned().chain(tool_msgs(50)).collect(); // what the server saw
         save(&d, "a1", log("Fatto", tool_msgs(50)));
         let h2 = [h1[0].clone(), msg("assistant", "Fatto", "a1"), msg("user", "e ora?", "u2")];
-        let second = expand(&h2, Some(&d), 100_000, true);
+        let second = expand(&h2, Some(&d), 100_000, true, "");
         assert_eq!(second.messages[..sent.len()], sent[..]);
         assert_eq!(second.messages.len(), sent.len() + 2);
         assert_eq!(second.counts, [1, 3, 1]);
         assert!(second.archive.is_none(), "all of it is sent: nothing to look up");
         // another version of the answer, no tools, or another device: the short list instead
         for (h, dd, tools) in [([h1[0].clone(), msg("assistant", "Altra", "a1"), h2[2].clone()], Some(d.as_path()), true), (h2.clone(), Some(d.as_path()), false), (h2.clone(), None, true)] {
-            let m = expand(&h, dd, 100_000, tools).messages;
+            let m = expand(&h, dd, 100_000, tools, "").messages;
             assert_eq!(m.len(), 3);
             assert!(text(&m[2]).contains("[Passi già fatti") && text(&m[2]).contains("a.txt"));
         }
@@ -373,10 +405,10 @@ mod tests {
             save(&d, &format!("a{i}"), log("ok", t));
         }
         h.push(msg("user", "fine", "u9"));
-        let a = expand(&h, Some(&d), 16_000, true);
+        let a = expand(&h, Some(&d), 16_000, true, "");
         assert!(approx_tokens(&a.messages) < 16_000 * 45 / 100);
         assert!(a.messages.iter().any(|m| m["role"] == "tool"), "the recent ones are whole");
-        let b = expand(&h, Some(&d), 16_000, true);
+        let b = expand(&h, Some(&d), 16_000, true, "");
         assert_eq!(a.messages, b.messages);
         // not sent any more, but not lost
         assert!(!a.messages.iter().any(|m| m.to_string().contains("segreto0")));
@@ -388,22 +420,22 @@ mod tests {
         let d = dir();
         let [memory, ok] = checkpoint("## Obiettivo\n- x", "", true);
         let after = vec![memory, ok, json!({"role":"user","content":"seconda"}), tool_msgs(9)[0].clone(), tool_msgs(9)[1].clone()];
-        save(&d, "a2", Log { answer: "ok".into(), summary: Some(String::new()), messages: after.clone(), own: 3, archive: vec![json!({"role":"tool","content":"il codice è 4417"})], short: false });
+        save(&d, "a2", Log { answer: "ok".into(), summary: Some(String::new()), messages: after.clone(), own: 3, archive: vec![json!({"role":"tool","content":"il codice è 4417"})], ..Default::default() });
         let h = [msg("user", "prima: il gatto si chiama Briciola", "u1"), msg("assistant", "x", "a1"), msg("user", "seconda", "u2"), msg("assistant", "ok", "a2"), msg("user", "come si chiama il gatto?", "u3")];
-        let w = expand(&h, Some(&d), 100_000, true);
+        let w = expand(&h, Some(&d), 100_000, true, "");
         assert_eq!(w.messages[..5], after[..]);
         assert_eq!(w.messages.len(), 7);
         assert_eq!(w.counts, [0, 0, 0, 6, 1]);
         assert!(text(&w.messages[6]).contains("Briciola"), "the original that concerns the question: {}", w.messages[6]);
         assert!(w.archive.as_ref().unwrap().call(&json!({ "query": "codice" })).contains("4417"));
         // no tools in this request: the memory stays, the calls go
-        let plain = expand(&h, Some(&d), 100_000, false).messages;
+        let plain = expand(&h, Some(&d), 100_000, false, "").messages;
         assert!(crate::compact::is_checkpoint(&plain[0]) && plain.iter().all(|m| m["role"] != "tool" && m["tool_calls"].is_null()));
         assert_eq!(plain.len(), 5);
 
         // as it was saved up to 1.0.93: the summary was in the system prompt
         save(&d, "a2", Log { answer: "ok".into(), summary: Some("\n\n[Riassunto automatico della conversazione]\nVECCHIO".into()), messages: vec![json!({"role":"user","content":"seconda"})], ..Default::default() });
-        let m = expand(&h, Some(&d), 100_000, true).messages;
+        let m = expand(&h, Some(&d), 100_000, true, "").messages;
         assert!(crate::compact::is_checkpoint(&m[0]) && text(&m[0]).ends_with("VECCHIO"));
         assert_eq!(text(&m[2]), "seconda");
     }
@@ -415,7 +447,7 @@ mod tests {
         let mut cmp = msg("compacted", "## Obiettivo\n- casa", "cmp-100");
         cmp.sent = None;
         let h = [msg("user", "il codice del cancello è 7731", "u-1"), msg("assistant", "ok", "a-2"), cmp, msg("user", "apri il codice", "u-19"), msg("assistant", "fatto", "a-20"), msg("user", "qual è il codice del cancello?", "u-200")];
-        let w = expand(&h, Some(&d), 100_000, true);
+        let w = expand(&h, Some(&d), 100_000, true, "");
         assert!(crate::compact::is_checkpoint(&w.messages[0]) && text(&w.messages[0]).contains("- casa"));
         assert_eq!(w.counts, [0, 0, 2, 1, 3, 1]);
         assert!(text(w.messages.last().unwrap()).contains("7731"));
@@ -424,10 +456,10 @@ mod tests {
         // its steps were too many to be kept: the short list
         let mut h2 = h.clone();
         h2[2].short = vec!["a-20".into()];
-        assert_eq!(expand(&h2, Some(&d), 100_000, true).counts, [0, 0, 2, 1, 1, 1]);
+        assert_eq!(expand(&h2, Some(&d), 100_000, true, "").counts, [0, 0, 2, 1, 1, 1]);
         // the marker taken away: everything is back
         let all: Vec<WireMessage> = h.iter().filter(|m| m.role != "compacted").cloned().collect();
-        let w = expand(&all, Some(&d), 100_000, true);
+        let w = expand(&all, Some(&d), 100_000, true, "");
         assert!(w.archive.is_none() && w.counts == [1, 1, 1, 3, 1]);
     }
 
@@ -435,8 +467,8 @@ mod tests {
     fn stopped_and_failed_answers() {
         let d = dir();
         save(&d, "a1", log("", tool_msgs(5)));
-        assert_eq!(expand(&[msg("user", "x", "u"), msg("assistant", "⚠ errore", "a1")], Some(&d), 0, true).messages.len(), 4);
-        let m = expand(&[msg("user", "x", "u"), msg("assistant", "", "zz")], Some(&d), 0, true).messages;
+        assert_eq!(expand(&[msg("user", "x", "u"), msg("assistant", "⚠ errore", "a1")], Some(&d), 0, true, "").messages.len(), 4);
+        let m = expand(&[msg("user", "x", "u"), msg("assistant", "", "zz")], Some(&d), 0, true, "").messages;
         assert_eq!(m[1]["content"], "(risposta interrotta)");
     }
 

@@ -23,9 +23,10 @@ pub enum Mode {
 static MODE: AtomicU8 = AtomicU8::new(1);
 /// Set once the UI has chosen a mode: only then is somebody there to answer questions (the test tool has nobody).
 static INTERACTIVE: AtomicBool = AtomicBool::new(false);
-static PENDING: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> = OnceLock::new();
+/// The questions on screen: a permission is answered with "yes", a question of the agent with the text of the user.
+static PENDING: OnceLock<Mutex<HashMap<String, oneshot::Sender<String>>>> = OnceLock::new();
 
-fn pending() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
+fn pending() -> &'static Mutex<HashMap<String, oneshot::Sender<String>>> {
     PENDING.get_or_init(Default::default)
 }
 
@@ -83,8 +84,12 @@ pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
 
 /// Answer from the UI to a question; unknown ids (already answered / stopped) are ignored.
 pub fn answer(id: &str, allow: bool) {
+    reply(id, if allow { "yes" } else { "" });
+}
+
+pub fn reply(id: &str, text: &str) {
     if let Some(tx) = pending().lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
-        let _ = tx.send(allow);
+        let _ = tx.send(text.to_string());
     }
 }
 
@@ -441,7 +446,7 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
             let p = s("path");
             if ask || outside_workspace(&p, ws) {
                 let why = if !ask { " (fuori dalla cartella di lavoro)" } else { "" };
-                return Some(Question { label: format!("Posso modificare il file {p}?{why}"), detail: format!("Cerca:\n{}\n\nSostituisci con:\n{}", clip(&s("find"), 700), clip(&s("replace"), 700)) });
+                return Some(Question { label: format!("Posso modificare il file {p}?{why}"), detail: format!("Cerca:\n{}\n\nSostituisci con:\n{}", clip(&s("old_string"), 700), clip(&s("new_string"), 700)) });
             }
         }
         "extract_zip" => {
@@ -508,6 +513,11 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
 /// one each time (more chats, or more agents of the same one, can ask together). Waits 10 minutes at most, then it is
 /// a no; dropped before (Stop), nobody waits for it any more.
 pub async fn ask(step: &str, emit: impl FnOnce(&str)) -> bool {
+    ask_text(step, emit).await.as_deref() == Some("yes")
+}
+
+/// The words of the user; empty = they leave the choice to the agent, None = nobody answered.
+pub async fn ask_text(step: &str, emit: impl FnOnce(&str)) -> Option<String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     struct Open(String);
     impl Drop for Open {
@@ -519,7 +529,7 @@ pub async fn ask(step: &str, emit: impl FnOnce(&str)) -> bool {
     let (tx, rx) = oneshot::channel();
     pending().lock().unwrap_or_else(|e| e.into_inner()).insert(open.0.clone(), tx);
     emit(&open.0);
-    matches!(tokio::time::timeout(std::time::Duration::from_secs(600), rx).await, Ok(Ok(true)))
+    tokio::time::timeout(std::time::Duration::from_secs(600), rx).await.ok()?.ok()
 }
 
 pub fn interactive() -> bool {
@@ -583,7 +593,7 @@ mod tests {
         assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "a.txt", "content": "x"}), &w).is_none());
         assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "/etc/passwd", "content": "x"}), &w).is_some());
         assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "../x", "content": "x"}), &w).is_some());
-        assert!(needs_question(Mode::Auto, "edit_file", &json!({"path": "~/x", "find": "a", "replace": "b"}), &w).is_some());
+        assert!(needs_question(Mode::Auto, "edit_file", &json!({"path": "~/x", "old_string": "a", "new_string": "b"}), &w).is_some());
         assert!(needs_question(Mode::Auto, "read_file", &json!({"path": "/etc/passwd"}), &w).is_none());
     }
 

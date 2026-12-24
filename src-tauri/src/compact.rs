@@ -335,6 +335,11 @@ fn code_spans(text: &str) -> Vec<&str> {
     out
 }
 
+/// The files and folders named in a text.
+pub fn paths(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace().map(trim_punct).filter(|w| is_path(w)).map(String::from)
+}
+
 /// Things a summary must not lose, found in the compacted text: URLs, file paths, commands and error lines.
 pub fn anchors(text: &str) -> Vec<String> {
     let spans = code_spans(text);
@@ -428,6 +433,20 @@ fn long_result(m: &Value, min_chars: usize) -> Option<&str> {
 /// The tokens that `clear_old_tool_results` would free (the line left in place of a result is about 100).
 pub fn clearable(messages: &[Value], min_chars: usize) -> usize {
     messages.iter().filter_map(|m| long_result(m, min_chars)).map(|c| (c.chars().count() * 2 / 7).saturating_sub(100)).sum()
+}
+
+/// The most a single result may take of the context: what is longer goes whole to a file, with the beginning and the end here.
+pub fn fit(text: String, ctx: usize, workspace: &Path) -> String {
+    let max = if ctx == 0 { 48_000 } else { ctx.clamp(6_000, 48_000) };
+    if text.chars().count() <= max {
+        return text;
+    }
+    let dir = workspace.join(".daemon").join("contesto");
+    let _ = std::fs::create_dir_all(&dir);
+    prune_old_files(&dir);
+    let path = dir.join(format!("risultato-{}.txt", chrono::Utc::now().format("%Y%m%d-%H%M%S%3f")));
+    let whole = if std::fs::write(&path, &text).is_ok() { format!("{} (leggilo a pezzi con read_file e start_line, o cercaci con grep_search)", path.display()) } else { "non salvato".into() };
+    crate::shell::head_tail(&text, max / 2, max / 3, &whole)
 }
 
 /// Layer 1: the tool results in `messages[from..to]` longer than `min_chars` are saved to files in `dir` and

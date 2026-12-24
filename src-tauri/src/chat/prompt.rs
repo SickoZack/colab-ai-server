@@ -1,0 +1,248 @@
+//! What the model reads before the conversation: the instructions and the tools. Short on purpose: in the comparisons of
+//! 2026 the leanest harness (pi, MIT) does best on average, and every line here is paid for at every request. In
+//! English, the language models learn to use tools in; the answers follow the language of the user.
+//!
+//! Nothing here changes from one message to the next, so the server keeps the beginning of the conversation in its cache.
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub(crate) fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+    json!({ "type": "function", "function": { "name": name, "description": desc,
+        "parameters": { "type": "object", "properties": props, "required": required } } })
+}
+fn text(desc: &str) -> Value {
+    json!({ "type": "string", "description": desc })
+}
+
+pub(super) struct Prompt<'a> {
+    pub persona: &'a str,
+    pub memory: &'a str,
+    pub model: &'a str,
+    pub web: bool,
+    pub deep: bool,
+    pub focus: &'a str,
+    pub agent: bool,
+    pub plan: bool,
+    /// Somebody can answer a question
+    pub asks: bool,
+    pub subagents: bool,
+    pub goal: &'a str,
+    pub workspace: &'a Path,
+    /// Lines of the browser, of the picture makers, of skills and plugins
+    pub more: Vec<String>,
+}
+
+impl Prompt<'_> {
+    pub fn system(&self) -> String {
+        let mut l: Vec<String> = Vec::new();
+        let mut add = |s: &str| l.push(s.to_string());
+        add("How you work:");
+        add("- Simple questions: answer at once, without tools.");
+        if self.agent || self.web {
+            add("- Tasks: do them for real, with the tools, until everything that was asked is done. Start at once with a call that looks (the folder, the files, a guide) and think after you have seen what comes back. Then act, one step at a time, and check the result once with evidence (run it, test it, read it again). When the check passes, finish: do not check the same thing twice.");
+            add("- Think only as much as the next step needs, then do it: what comes back tells you how to go on. Never draft a file or a script in your thoughts: write it at once with the tool, then correct it.");
+        }
+        add("- Do not make up what you can check: data, dates, prices, versions, what is in a file, what a command prints.");
+        if self.agent {
+            add("- Names stay exactly as the user writes them (files, folders, fields, functions, headings): never translate or adjust them.");
+        }
+        if self.agent || self.web {
+            add("- When a tool fails, read the error and change something: the same call gives the same error. When a check fails, repair the work, never the check.");
+            add("- Calls that do not depend on each other go together in the same message. Before calls write at most one short sentence; the answer comes after the results.");
+        }
+        if self.agent {
+            add(if self.asks { "- `ask_user` only for a choice that is really the user's, or something only they can do. For the rest take the sensible option and say which." } else { "- When something is not said take the sensible option and say which." });
+            add("- More than 3 steps to do: keep the list with `todo_write`.");
+        }
+        if self.web {
+            add(&format!("- Web: `web_search` with 2-4 different queries (the user's language and English, each complete by itself; focus `{}` unless another fits better). It already reads the best pages; `fetch_url` opens one in full.", self.focus));
+            add("- Every source has a number [n]: cite it right after the sentence it supports, only numbers you received. No list of sources at the end: the app shows it.");
+        }
+        if self.deep {
+            add("- DEEP RESEARCH is on: split the question in 3-5 parts, search in more rounds, compare primary sources, look for gaps and contradictions and check them with another round, then write a complete report: summary, analysis, a table if it helps, citations [n].");
+        }
+        if self.agent {
+            add(&format!("- Files: you work in `{}` ({}), relative paths start there and commands too. Find with `grep_search` and `glob_files`, read the lines you need, change with `edit_file`; `write_file` is for new files and complete rewrites.{} Keep the style of what is around. A file you did not make may be the user's work: look at it before replacing or deleting it.",
+                self.workspace.display(),
+                if cfg!(windows) { "Windows, PowerShell" } else if cfg!(target_os = "linux") { "Linux, bash" } else { "Android, no commands" },
+                if cfg!(any(target_os = "linux", windows)) { " The same change in many files is one command, not an edit for each." } else { "" }));
+            if self.plan {
+                add("- PLAN MODE, read only: explore, read and search, but change nothing and run no command that writes. End with a clear and concrete plan the user can approve.");
+            }
+            add("- Web pages (HTML, CSS, JavaScript in the browser): `web_guidance` has Chrome's current practices. Look up a component before writing it.");
+            if self.subagents {
+                add("- `run_subagents` gives big independent pieces of a job to helpers that do not see this chat. For everything else work by yourself: it is faster.");
+            }
+        }
+        l.extend(self.more.iter().cloned());
+        let mut add = |s: &str| l.push(s.to_string());
+        add("- When a chart, a diagram or a small simulation explains better than words, add a ```visual block: one self-contained HTML page (CSS and JS inside, no libraries, transparent background, colours from `var(--text)`, `var(--muted)`, `var(--accent)`). The app shows it live in the answer.");
+        add("- `[Inviato: …]` at the end of a message is written by the app: on the last message it is the time now. Do not repeat it.");
+        add("- Answer in the user's language, in clean Markdown: first the answer, then the details that matter. No preamble.");
+        if !self.goal.is_empty() {
+            add(&format!("- GOAL OF THIS SESSION, set by the user: {}. Work until it is reached and checked, and say at the end if it is.", self.goal));
+        }
+        let mut out = vec![self.persona.trim().to_string()];
+        // some models (Qwen4) think far less on agent turns when nobody tells them who they are (seen by pi's authors)
+        if !self.model.is_empty() {
+            out.push(format!("You are powered by the model {}.", self.model));
+        }
+        out.push(self.memory.to_string());
+        out.push(l.join("\n"));
+        if self.agent {
+            out.push(project_instructions(self.workspace));
+        }
+        out.retain(|s| !s.is_empty());
+        out.join("\n\n")
+    }
+}
+
+/// How much of the instructions of a project is given at once.
+const MAX_PROJECT: usize = 12_000;
+
+/// AGENTS.md (or CLAUDE.md) of the work folder and of the ones above it, up to the root of the repository.
+fn project_instructions(workspace: &Path) -> String {
+    let root = workspace.ancestors().take(6).find(|d| d.join(".git").exists());
+    let mut dirs: Vec<&Path> = workspace.ancestors().take_while(|d| root.is_some_and(|r| d.starts_with(r))).collect();
+    if dirs.is_empty() { dirs.push(workspace); }
+    let mut out = Vec::new();
+    let mut left = MAX_PROJECT;
+    for d in dirs.iter().rev() {
+        let Some(p) = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| p.is_file()) else { continue };
+        let t = std::fs::read(&p).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default();
+        if t.is_empty() || left == 0 { continue; }
+        let some: String = t.chars().take(left).collect();
+        let rest = if some.len() < t.len() { "\n[… it goes on: read the file for the rest]" } else { "" };
+        left -= some.chars().count();
+        out.push(format!("<project_instructions path=\"{}\">\n{some}{rest}\n</project_instructions>", p.display()));
+    }
+    if out.is_empty() { String::new() } else { format!("Instructions of this project, to follow:\n{}", out.join("\n")) }
+}
+
+/// The tools of the app. The ones of the browser, of skills and plugins come from the host.
+pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool) -> Vec<Value> {
+    let mut v = Vec::new();
+    if web {
+        v.push(tool("web_search", "Search the web (several engines) and read the best pages. Returns numbered sources [n] with excerpts to cite.", json!({
+            "queries": { "type": "array", "items": { "type": "string" }, "description": "1-4 short queries, different from each other" },
+            "focus": { "type": "string", "enum": ["all", "academic", "coding", "social", "news"] }
+        }), &["queries"]));
+        v.push(tool("fetch_url", "Read a web page in full, as clean text.", json!({ "url": text("http(s) address, from a source or from the user") }), &["url"]));
+    }
+    if !agent {
+        return v;
+    }
+    let path = || text("Relative to the work folder, or absolute");
+    v.push(tool("read_file", "Read a file: text and code, pictures, Word, Excel, PowerPoint, PDF, ZIP. A long file comes in pieces.", json!({
+        "path": path(),
+        "start_line": { "type": "integer", "description": "First line to read, from 1" },
+        "end_line": { "type": "integer" }
+    }), &["path"]));
+    v.push(tool("edit_file", "Replace a text in a file (also .docx).", json!({
+        "path": path(),
+        "old_string": text("Text to replace, copied exactly from the file, without line numbers. It must be there once: add lines around it if it is not"),
+        "new_string": text("Text to put there"),
+        "replace_all": { "type": "boolean", "description": "Replace every occurrence" }
+    }), &["path", "old_string", "new_string"]));
+    v.push(tool("write_file", "Create a file, or replace all its content. A .docx is made from Markdown.", json!({ "path": path(), "content": text("The whole content") }), &["path", "content"]));
+    v.push(tool("grep_search", "Search a text or regular expression inside the files of a folder. Returns `file:line: text`.", json!({
+        "pattern": text("Text or regular expression, any case"),
+        "path": text("Folder or file, default the work folder"),
+        "include": text("Only these files, e.g. `*.{ts,js}`"),
+        "context": { "type": "integer", "description": "Lines to show around each match, default 0" }
+    }), &["pattern"]));
+    v.push(tool("glob_files", "Find files by name, e.g. `**/*.py`. The newest first.", json!({ "pattern": text("Glob"), "path": text("Folder, default the work folder") }), &["pattern"]));
+    v.push(tool("list_files", "List a folder.", json!({ "path": text("Default the work folder") }), &[]));
+    if cfg!(any(target_os = "linux", windows)) {
+        v.push(tool("run_shell", if cfg!(windows) {
+            "Run a PowerShell 5.1 command in the work folder (`;` and not `&&`). Nobody can answer questions: use the options that do not ask. Of a long output you get the beginning and the end."
+        } else {
+            "Run a bash command in the work folder. Nobody can answer questions or type a password: use the options that do not ask. Of a long output you get the beginning and the end."
+        }, json!({
+            "command": { "type": "string" },
+            "timeout": { "type": "integer", "description": "Seconds to wait, default 120, at most 600. After that it goes on in the background" },
+            "background": { "type": "boolean", "description": "true for programs that stay open, like a server" }
+        }), &["command"]));
+        v.push(tool("shell_job", "Follow a command left in the background.", json!({
+            "action": { "type": "string", "enum": ["wait", "status", "stop", "list"] },
+            "id": { "type": "integer" },
+            "seconds": { "type": "integer", "description": "For `wait`, default 120" }
+        }), &["action"]));
+    } else {
+        // where there are commands they do it
+        v.push(tool("extract_zip", "Extract a ZIP into a folder.", json!({ "zip_path": path(), "dest_dir": text("Default `<name>_estratto`") }), &["zip_path"]));
+    }
+    v.push(tool("todo_write", "The list of steps of a long task, shown to the user. Send all of it every time, one step in_progress.", json!({
+        "items": { "type": "array", "items": { "type": "object", "properties": {
+            "content": { "type": "string" }, "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+        }, "required": ["content", "status"] } }
+    }), &["items"]));
+    if asks {
+        v.push(tool("ask_user", "Ask the user one question and wait for the answer.", json!({
+            "question": text("Short and complete, in the user's language"),
+            "options": { "type": "array", "items": { "type": "string" }, "description": "2-4 short answers to choose from, the one you suggest first" }
+        }), &["question"]));
+    }
+    v.push(tool("web_guidance", "Chrome's current practices for HTML, CSS and JavaScript in the browser: `query` lists the guides, `id` reads them.", json!({
+        "query": text("2-5 English words, e.g. `light dismiss dialog`"), "id": text("One or more ids from the list, with commas")
+    }), &[]));
+    v.push(tool("memory_save", "Remember a lasting fact or preference of the user in all future chats: when they ask, or when it is clearly lasting.", json!({ "text": { "type": "string" }, "category": { "type": "string" } }), &["text"]));
+    v.push(tool("memory_delete", "Forget something of the memory.", json!({ "query": text("Its text, or a part") }), &["query"]));
+    if subagents {
+        v.push(tool("run_subagents", "Give 1-3 independent jobs to helpers that work at the same time, with the same tools. You get their reports.", json!({
+            "tasks": { "type": "array", "maxItems": 3, "items": { "type": "object", "properties": {
+                "role": text("e.g. `researcher`"), "task": text("Complete instructions: a helper does not see this chat")
+            }, "required": ["task"] } }
+        }), &["tasks"]));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(ws: &Path) -> Prompt<'_> {
+        Prompt { persona: "Sei un assistente.", memory: "", model: "Qwen4-35B-A3B", web: false, deep: false, focus: "all", agent: true, plan: false, asks: true, subagents: false, goal: "", workspace: ws, more: vec![] }
+    }
+
+    #[test]
+    fn it_stays_short() {
+        let ws = std::env::temp_dir().join("daemon-prompt-none");
+        let words = prompt(&ws).system().len();
+        let defs = json!(tools(false, true, true, false)).to_string().len();
+        // about 4 characters per token: 700 tokens of instructions, 1300 of tools
+        assert!(words < 3400, "{words}");
+        assert!(defs < 5800, "{defs}");
+        let plain = Prompt { agent: false, ..prompt(&ws) }.system();
+        assert!(plain.len() < 1100 && !plain.contains("tools, until"), "{} {plain}", plain.len());
+    }
+
+    #[test]
+    fn the_arguments_come_in_the_order_they_are_decided() {
+        let d = json!(tools(true, true, true, true)).to_string();
+        let at = |s: &str| d.find(s).unwrap_or_else(|| panic!("{s}"));
+        let edit = at("\"edit_file\"");
+        let after = |s: &str| edit + d[edit..].find(s).unwrap();
+        assert!(after("\"path\"") < after("\"old_string\":") && after("\"old_string\":") < after("\"new_string\":"));
+        assert_eq!(d.contains("extract_zip"), cfg!(target_os = "android"));
+    }
+
+    #[test]
+    fn the_instructions_of_the_project() {
+        let root = std::env::temp_dir().join(format!("daemon-prj-{}", uuid::Uuid::new_v4().simple()));
+        let ws = root.join("repo/app");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "di un altro").unwrap();
+        assert!(!prompt(&ws).system().contains("project_instructions"));
+        // without a repository only the one of the folder
+        std::fs::write(ws.join("CLAUDE.md"), "Usa i tab.").unwrap();
+        assert!(prompt(&ws).system().contains("Usa i tab.") && !prompt(&ws).system().contains("di un altro"));
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::write(root.join("repo/AGENTS.md"), "x".repeat(MAX_PROJECT - 5)).unwrap();
+        let s = prompt(&ws).system();
+        assert!(!s.contains("di un altro") && s.contains("Usa i\n[… it goes on") && s.find("xxx").unwrap() < s.find("Usa").unwrap(), "{}", &s[s.len() - 300..]);
+        assert!(!Prompt { agent: false, ..prompt(&ws) }.system().contains("project_instructions"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

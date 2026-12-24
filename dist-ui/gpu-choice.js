@@ -159,10 +159,13 @@ function tickGpuSearch() {
     const [see, use] = bar.querySelectorAll("button");
     see.textContent = "Vedi";
     see.addEventListener("click", () => { SoundFX.click(); document.querySelector('nav [data-tab="server"], [data-tab="server"]')?.click(); tickGpuSearch(); $("gpuSearch")?.scrollIntoView({ block: "center" }); });
-    use.textContent = `Usa la ${s.arrived}`;
     use.addEventListener("click", () => pickGpu("use"));
     document.body.appendChild(bar);
   }
-  bar.querySelector("b").textContent = `È arrivata una ${s.arrived}`;
+  if (bar.dataset.gpu !== s.arrived) { // another one may arrive while it is there
+    bar.dataset.gpu = s.arrived;
+    bar.querySelector("b").textContent = `È arrivata una ${s.arrived}`;
+    bar.querySelector(".use").textContent = `Usa la ${s.arrived}`;
+  }
   bar.querySelector("small").textContent = `scegli entro ${clock(s.until - t)}`;
 }

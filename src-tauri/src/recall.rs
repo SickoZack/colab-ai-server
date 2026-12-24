@@ -373,11 +373,11 @@ impl Originals {
 pub fn tool() -> Value {
     json!({ "type": "function", "function": {
         "name": TOOL,
-        "description": "Rilegge il testo originale di questa conversazione, anche la parte vecchia che ti è stata riassunta: messaggi, risultati degli strumenti, documenti allegati. Usalo quando ti serve un dettaglio esatto di prima (una frase, un numero, un comando, un link) che non vedi più, e prima di dire che di una cosa non si è parlato.",
+        "description": "Read again the original text of this conversation, also the old part you only have as a summary: messages, results, attached documents. For an exact detail you no longer see, and before saying that something was not said.",
         "parameters": { "type": "object", "properties": {
-            "query": { "type": "string", "description": "Parole da cercare: quelle che c'erano nel testo, con sinonimi e nomi concreti (per «database» anche SQLite, PostgreSQL, MySQL)" },
-            "message": { "type": "integer", "description": "Numero di un messaggio da leggere intero (il #n dei risultati)" },
-            "page": { "type": "integer", "description": "Parte del messaggio, se è lungo" }
+            "query": { "type": "string", "description": "Words that were in the text, with synonyms and concrete names (for `database` also SQLite, PostgreSQL)" },
+            "message": { "type": "integer", "description": "Number of a message to read whole (the #n of the results)" },
+            "page": { "type": "integer", "description": "Part of a long message" }
         } }
     }})
 }

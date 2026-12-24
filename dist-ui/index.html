@@ -244,6 +244,7 @@
             </div>
             <div class="drawer-pane" id="drawerPaneChats">
               <button class="drawer-new" id="btnDrawerNewChat"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Nuova chat</button>
+              <label class="df-find"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input type="search" id="chatFind" placeholder="Cerca nelle chat" aria-label="Cerca nelle chat" autocomplete="off" enterkeyhint="search"/></label>
               <div class="drawer-list" id="chatDrawerList"></div>
             </div>
             <div class="drawer-pane drawer-gallery" id="drawerPaneGallery" hidden>
@@ -258,6 +259,7 @@
         </div>
         <button class="chat-jump" id="btnChatJump" title="Vai in fondo" style="display:none">↓</button>
         <div class="composer-wrap">
+          <button type="button" class="quote-chip" id="quoteChip" hidden><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6h6v6c0 3.2-1.8 5.2-5 6l-.7-1.8C6.2 15.4 7 14.4 7 13H4zM13 6h6v6c0 3.2-1.8 5.2-5 6l-.7-1.8c1.9-.8 2.7-1.8 2.7-3.2h-3z"/></svg><span>Chiedi di questo testo</span></button>
           <div class="goal-bar" id="goalBar" hidden><span class="steer-tag">Obiettivo</span><span id="goalText"></span><button class="steer-x" id="goalClear" title="Rimuovi obiettivo">×</button></div>
           <div class="todo-pinned" id="todoPinned" hidden></div>
           <div class="steer-queue" id="steerQueue" style="display:none"></div>
@@ -704,8 +706,9 @@
       <label class="check-row"><input type="checkbox" id="chkAdblock" checked/> <span><b>Blocca pubblicità nel browser dell'agente</b><br><small>Le pagine si aprono più veloci e l'agente legge meno spazzatura. Lista di StevenBlack (MIT), aggiornata ogni settimana. <span id="adblockCount"></span></small></span></label>
       <label class="check-row"><input type="checkbox" id="chkSubagents"/> <span><b>Sotto-agenti</b><br><small>L'agente può affidare sotto-compiti a copie di sé con contesto pulito (più lento, ma non riempie la chat).</small></span></label>
       <div class="field">
-        <label for="tempRange">Temperatura: <strong id="tempValue">0.7</strong></label>
-        <input type="range" id="tempRange" min="0.1" max="1.5" step="0.1" value="0.7" />
+        <label for="tempRange">Temperatura: <strong id="tempValue">automatica</strong></label>
+        <input type="range" id="tempRange" min="0" max="1.5" step="0.1" value="0" />
+        <small class="field-hint">Tutta a sinistra è automatica: quella consigliata da chi ha fatto il modello.</small>
       </div>
       <div class="field">
         <label for="workspaceDirInput">Cartella di lavoro dell'agente (dove crea e modifica i file)</label>
@@ -960,11 +963,15 @@
   <script src="drop.js"></script>
   <script src="pixel.js"></script>
   <script src="access.js"></script>
+  <script src="markdown.js"></script>
   <script src="app.js"></script>
+  <script src="choices.js"></script>
   <script src="gpu-choice.js"></script>
   <script src="chat-live.js"></script>
   <script src="chat-memory.js"></script>
   <script src="chat-branches.js"></script>
+  <script src="chat-ask.js"></script>
+  <script src="chat-comfort.js"></script>
   <script src="chat-extra.js"></script>
   <script src="studio.js"></script>
   <script src="hub.js"></script>

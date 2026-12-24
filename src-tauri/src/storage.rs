@@ -21,8 +21,40 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Only this user of the computer may read a file (or enter a folder) of the app: keys, sign-ins and chats are in
+/// there. On Windows and Android their folder is already private.
+pub fn make_private(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// A new file that is private from the first moment.
+pub fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(path)?;
+    make_private(path); // it may have been there already
+    Ok(f)
+}
+
+/// The app's folder and what older versions left readable in it.
+pub fn make_folder_private(dir: &Path) {
+    make_private(dir);
+    for f in fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+        make_private(&f.path());
+    }
+}
+
 /// Atomically writes `bytes` to `path` (temp file in same directory + `sync_all` + `rename`),
-/// optionally keeping a `.bak` copy of the previous valid file.
+/// optionally keeping a `.bak` copy of the previous valid file. Both are private.
 pub fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -30,6 +62,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> std::io::Re
     if keep_backup && path.is_file() {
         let bak = backup_path(path);
         let _ = fs::copy(path, &bak);
+        make_private(&bak);
     }
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
@@ -39,7 +72,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], keep_backup: bool) -> std::io::Re
     );
     let tmp_path = path.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
     {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut f = create_private(&tmp_path)?;
         f.write_all(bytes)?;
         let _ = f.sync_all();
     }
@@ -117,6 +150,11 @@ pub fn init_logging(data_dir: &Path) {
         }));
         log_event("INFO", "app", &format!("Avvio Daemon v{}", env!("CARGO_PKG_VERSION")));
     }
+}
+
+/// A log of its own for a program the app starts, next to app.log.
+pub fn log_beside(name: &str) -> PathBuf {
+    LOG_DIR.get().cloned().unwrap_or_else(std::env::temp_dir).join(name)
 }
 
 pub fn log_file_path() -> Option<PathBuf> {
@@ -201,6 +239,28 @@ pub fn notify_desktop(title: &str, body: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn keys_and_chats_are_readable_only_by_their_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let d = std::env::temp_dir().join(format!("daemon-privato-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(d.join("logs")).unwrap();
+        let p = d.join("prefs.json");
+        // as an older version left them
+        fs::write(&p, "[1]").unwrap();
+        for x in [&d, &d.join("logs")] { set(x, 0o755); }
+        set(&p, 0o644);
+        make_folder_private(&d);
+        assert_eq!((mode(&d), mode(&p)), (0o700, 0o600));
+        set(&p, 0o644);
+        atomic_write_str(&p, "[2]", true).unwrap();
+        assert_eq!((mode(&p), mode(&backup_path(&p))), (0o600, 0o600));
+        assert_eq!(read_json_with_backup::<Vec<u8>>(&backup_path(&p)), Some(vec![1]));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn atomic_write_and_backup_recovery_work() {

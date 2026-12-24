@@ -11,9 +11,12 @@ const STOPPED: &str = "Compattazione interrotta.";
 pub(super) struct Setup {
     pub endpoint: String,
     pub model: String,
-    pub temperature: f64,
+    /// None = the one the model is made for (the server knows it)
+    pub temperature: Option<f64>,
     /// Reasoning level, among those of the model
     pub effort: String,
+    /// The thoughts of the steps before go back to the model
+    pub thoughts: bool,
     pub levels: Vec<String>,
     /// 0 = unknown
     pub ctx: usize,
@@ -105,9 +108,16 @@ impl LlmChatClient {
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
-            "temperature": su.temperature.clamp(0.0, 2.0),
         });
+        if let Some(t) = su.temperature { body["temperature"] = json!(t.clamp(0.0, 2.0)); }
         apply_reasoning_for_model(&mut body, &su.effort, &su.levels);
+        // without thinking the makers of Qwen want another setting than the one the server starts with
+        if su.temperature.is_none() && body["reasoning_budget_tokens"] == 0 && su.model.to_lowercase().contains("qwen") {
+            body["temperature"] = json!(0.7);
+            body["top_p"] = json!(0.8);
+        }
+        // thoughts longer than the context would leave no room for the answer
+        if let Some(n) = body["reasoning_budget_tokens"].as_i64().filter(|n| su.ctx > 0 && *n > su.ctx as i64 / 3) { body["reasoning_budget_tokens"] = json!(n.min(su.ctx as i64 / 3)); }
         if tools {
             body["tools"] = self.all_tool_defs(su.web, su.agent, recall);
             body["tool_choice"] = json!("auto");
@@ -257,10 +267,10 @@ impl LlmChatClient {
 
     /// The "Compatta" button, and by itself between two messages. `used` = tokens in use as the page knows them.
     #[allow(clippy::too_many_arguments)]
-    pub async fn compact_chat(&self, base_url: &str, model_alias: &str, history: Vec<WireMessage>, reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: std::path::PathBuf, custom_system_prompt: Option<String>, temperature: f64, used: usize, on: &mut (dyn FnMut(String) + Send)) -> Result<Compacted, String> {
+    pub async fn compact_chat(&self, base_url: &str, model_alias: &str, history: Vec<WireMessage>, reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: std::path::PathBuf, custom_system_prompt: Option<String>, temperature: impl Into<Option<f64>> + Send, used: usize, on: &mut (dyn FnMut(String) + Send)) -> Result<Compacted, String> {
         let (tx, mut rx) = watch::channel(false);
         *self.cancel_tx.lock().await = Some(tx);
-        let su = self.prepare(base_url, model_alias, &history, reasoning_effort, web_search, agent_mode, &workspace_dir, custom_system_prompt, temperature).await;
+        let su = self.prepare(base_url, model_alias, &history, reasoning_effort, web_search, agent_mode, &workspace_dir, custom_system_prompt, temperature.into()).await;
         let recall = su.any_tools && su.wire.archive.is_some();
         let messages = su.messages();
         let tools = if su.any_tools { compact::tokens_of(&self.all_tool_defs(su.web, su.agent, recall)) } else { 0 };
@@ -330,11 +340,16 @@ impl LlmChatClient {
         let sizes: Vec<usize> = messages[first..].iter().map(compact::tokens_of).collect();
         let tail = first + compact::keep_from(&starts, &sizes, budget.tail * 2 / 3).unwrap_or(0);
 
-        let could = compact::clearable(&messages[1..tail], 1200);
+        // the old thoughts too: what came out of them is in the steps
+        let thoughts: usize = messages[1..tail].iter().map(|m| { let mut bare = m.clone(); if drop_thoughts(&mut bare) { compact::tokens_of(m) - compact::tokens_of(&bare) } else { 0 } }).sum();
+        let could = compact::clearable(&messages[1..tail], 1200) + thoughts;
         if could > 0 && (full || used.saturating_sub(could) < su.ctx * 55 / 100) {
+            let had = messages[1..tail].iter_mut().fold(false, |h, m| drop_thoughts(m) | h);
             let n = compact::clear_old_tool_results(messages, 1, tail, &dir, 1200);
             if n > 0 {
                 return Some(format!("Risultati vecchi salvati in file ({n} caratteri liberati): continuo"));
+            } else if had {
+                return Some("Ragionamenti vecchi tolti dal contesto: continuo".into());
             }
         }
         // the exchanges before this request, as many as still fit
@@ -370,7 +385,7 @@ impl LlmChatClient {
         let memory = finish(&text, &users, old_refs, &old, budget);
         let mut out = vec![messages[0].clone()];
         out.extend(compact::checkpoint(&memory, &if todo.is_empty() { String::new() } else { todo_text(todo) }, su.any_tools));
-        out.extend(messages[back..first].iter().cloned());
+        out.extend(messages[back..first].iter().cloned().map(|mut m| { drop_thoughts(&mut m); m }));
         out.extend(messages[tail..].iter().cloned());
         gone.extend(messages[first..tail].iter().cloned());
         *req = 3 + (*req - back);
@@ -576,7 +591,7 @@ mod tests {
         let mut h = vec![m("user", "leggi i file uno alla volta", "u-1")];
         // just enough for the tools and half of the steps
         r.seen.ctx.store(1_000_000, std::sync::atomic::Ordering::SeqCst);
-        let su = r.client.prepare(&r.url, "m", &h, "medium", false, true, &r.root.join("ws"), None, 0.5).await;
+        let su = r.client.prepare(&r.url, "m", &h, "medium", false, true, &r.root.join("ws"), None, Some(0.5)).await;
         let base = compact::approx_tokens(&su.messages()) + compact::tokens_of(&r.client.all_tool_defs(false, true, false));
         r.seen.ctx.store((base + 5000) * 10 / 8, std::sync::atomic::Ordering::SeqCst);
         CTX_SIZES.lock().unwrap().retain(|k, _| !k.starts_with(&r.url));

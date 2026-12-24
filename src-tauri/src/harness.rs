@@ -268,7 +268,7 @@ pub fn extract_office_zip_bytes(doc_name: &str, ext: &str, data: &[u8]) -> Resul
     Ok(format!("=== {label}: {doc_name} ===\n\n{}", sections.join("\n\n")))
 }
 
-pub fn extract_pdf_bytes_linux(doc_name: &str, data: &[u8]) -> Result<String, String> {
+pub fn extract_pdf_bytes(doc_name: &str, data: &[u8]) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
         let tmp = std::env::temp_dir().join(format!("colab_pdf_{}.pdf", uuid::Uuid::new_v4()));
@@ -289,7 +289,7 @@ pub fn extract_pdf_bytes_linux(doc_name: &str, data: &[u8]) -> Result<String, St
         }
         Err("Impossibile estrarre testo dal PDF (installa `poppler` per `pdftotext`, oppure il PDF è solo immagini scansionate).".into())
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     {
         let doc = lopdf::Document::load_mem(data).map_err(|_| "Il PDF non si apre: è rovinato o protetto da password.".to_string())?;
         let mut txt = String::new();
@@ -307,11 +307,6 @@ pub fn extract_pdf_bytes_linux(doc_name: &str, data: &[u8]) -> Result<String, St
         }
         let clipped: String = txt.trim().chars().take(55_000).collect();
         Ok(format!("=== Documento PDF: {doc_name} ===\n\n{clipped}"))
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = (doc_name, data);
-        Err("Estrazione testo PDF non disponibile su Android (convertilo in .docx/.txt o fai uno screenshot delle pagine).".into())
     }
 }
 
@@ -504,7 +499,7 @@ pub fn extract_any_bytes(name: &str, data: &[u8]) -> Result<String, String> {
         "exe" | "msi" | "dll" | "so" | "bin" | "iso" | "img" | "dmg" | "deb" | "rpm" | "appimage" => Err(format!(
             "{name}: i programmi e le immagini disco non si possono leggere come testo. Allega il codice sorgente o la documentazione."
         )),
-        "pdf" => extract_pdf_bytes_linux(name, data),
+        "pdf" => extract_pdf_bytes(name, data),
         "rtf" => Ok(strip_rtf_basic(&String::from_utf8_lossy(data))),
         "doc" => Err(
             "Il vecchio formato binario .doc (Word 97-2003) non è apribile direttamente: salvalo come .docx o .pdf (su Linux puoi convertirlo con `libreoffice --headless --convert-to docx`)."
@@ -759,29 +754,40 @@ fn not_found(kind: &str, workspace: &Path, p: &Path) -> String {
     }
 }
 
-/// When `find` is not in the file: the lines that look most like its first line, so the agent copies the
-/// real text (spaces, quotes) instead of trying again with the same wrong one.
+/// When `find` is not in the file: the place that looks most like it, with the line numbers, so the agent copies the real
+/// text instead of trying again with the same wrong one. The lines of `find` vote for where it begins (from opencode, MIT).
 pub fn closest_lines(text: &str, find: &str) -> String {
-    let first = find.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    if first.is_empty() {
-        return String::new();
+    let key = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(alike).collect::<String>();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut places: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (i, l) in lines.iter().enumerate() {
+        let k = key(l);
+        if k.chars().any(char::is_alphanumeric) { places.entry(k).or_default().push(i); }
     }
-    let words: Vec<String> = first.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() >= 3).map(|w| w.to_lowercase()).collect();
+    let want: Vec<String> = find.lines().map(key).collect();
+    let mut votes: std::collections::BTreeMap<i64, usize> = Default::default();
+    for (k, l) in want.iter().enumerate() {
+        for i in places.get(l).into_iter().flatten().take(200) { *votes.entry(*i as i64 - k as i64).or_default() += 1; }
+    }
+    let real = want.iter().filter(|l| l.chars().any(char::is_alphanumeric)).count();
+    let show = |from: usize, to: usize| (from..to.min(lines.len())).map(|i| format!("{:>5} | {}", i + 1, lines[i].chars().take(200).collect::<String>())).collect::<Vec<_>>().join("\n");
+    if let Some((at, n)) = votes.iter().max_by_key(|(at, n)| (**n, -**at)) {
+        if n * 2 >= real {
+            let from = (*at).max(0) as usize;
+            return format!("Il punto più simile nel file è questo: copia il testo da qui, senza i numeri di riga.\n{}", show(from, from + want.len().clamp(1, 25)));
+        }
+    }
+    let first = want.iter().find(|l| !l.is_empty()).cloned().unwrap_or_default();
+    let words: Vec<String> = first.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.chars().count() >= 3).map(|w| w.to_lowercase()).collect();
     if words.is_empty() {
-        return String::new();
+        return "Rileggi il file e copia il testo esatto.".into();
     }
-    let mut scored: Vec<(usize, usize, &str)> = text
-        .lines()
-        .enumerate()
-        .map(|(i, l)| {
-            let low = l.to_lowercase();
-            (words.iter().filter(|w| low.contains(w.as_str())).count(), i + 1, l)
-        })
-        .filter(|(n, _, _)| *n * 2 >= words.len().max(1))
-        .collect();
+    let mut scored: Vec<(usize, usize)> = lines.iter().enumerate().map(|(i, l)| { let low = l.to_lowercase(); (words.iter().filter(|w| low.contains(w.as_str())).count(), i) }).filter(|(n, _)| *n * 2 >= words.len()).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let best: Vec<String> = scored.iter().take(3).map(|(_, n, l)| format!("  riga {n}: {}", l.chars().take(200).collect::<String>())).collect();
-    if best.is_empty() { String::new() } else { format!(" Righe più simili nel file (copia il testo esatto, poi riprova):\n{}", best.join("\n")) }
+    if scored.is_empty() {
+        return "Rileggi il file e copia il testo esatto.".into();
+    }
+    format!("Le righe più simili nel file (copia il testo esatto, senza i numeri di riga):\n{}", scored.iter().take(3).map(|(_, i)| show(*i, i + 1)).collect::<Vec<_>>().join("\n"))
 }
 
 pub fn format_bytes(sz: u64) -> String {
@@ -795,38 +801,41 @@ pub fn format_bytes(sz: u64) -> String {
 }
 
 pub fn tool_list_files(workspace: &Path, rel_path: &str) -> Result<String, String> {
-    let dir = resolve_path(workspace, rel_path);
+    let dir = resolve_path(workspace, if rel_path.trim().is_empty() { "." } else { rel_path });
     if !dir.is_dir() {
-        return Err(format!("Cartella non trovata: {}", dir.display()));
+        return Err(if dir.is_file() { format!("Errore: {} è un file, leggilo con read_file.", dir.display()) } else { not_found("Cartella non trovata", workspace, &dir) });
     }
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
     let rd = std::fs::read_dir(&dir).map_err(|e| format!("Errore lettura cartella: {e}"))?;
-    for entry in rd.flatten().take(200) {
+    let mut hidden = 0;
+    for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
+            hidden += 1;
             continue;
         }
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        entries.push((is_dir, name, sz));
+        let meta = std::fs::metadata(entry.path()).ok();
+        entries.push((meta.as_ref().is_some_and(|m| m.is_dir()), name, meta.map(|m| m.len()).unwrap_or(0)));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
 
-    let mut out = format!("Contenuto di {} ({} elementi):\n", dir.display(), entries.len());
-    for (is_dir, name, sz) in entries {
-        if is_dir {
-            out.push_str(&format!("📁 {name}/\n"));
-        } else {
-            out.push_str(&format!("📄 {name} ({})\n", format_bytes(sz)));
-        }
+    const MAX: usize = 300;
+    let mut out = format!("Contenuto di {} ({} elementi{}):\n", dir.display(), entries.len(), if hidden > 0 { format!(", più {hidden} nascosti") } else { String::new() });
+    for (is_dir, name, sz) in entries.iter().take(MAX) {
+        out.push_str(&if *is_dir { format!("{name}/\n") } else { format!("{name} ({})\n", format_bytes(*sz)) });
+    }
+    if entries.len() > MAX {
+        out.push_str(&format!("[… altri {}: cercali con glob_files]\n", entries.len() - MAX));
     }
     Ok(out)
 }
 
 pub fn tool_read_file(workspace: &Path, raw_path: &str) -> Result<String, String> {
-    tool_read_file_range(workspace, raw_path, None, None)
+    tool_read_file_range(workspace, raw_path, None, None, MAX_READ)
 }
+
+/// Characters of a file given at once, when the context has room.
+pub const MAX_READ: usize = 28_000;
 
 /// A picture for the model: (what it is, data URL). None = not a picture.
 pub fn read_picture(workspace: &Path, raw_path: &str) -> Option<Result<(String, String), String>> {
@@ -853,8 +862,12 @@ pub fn tool_read_file_range(
     raw_path: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
+    max: usize,
 ) -> Result<String, String> {
     let p = resolve_path(workspace, raw_path);
+    if p.is_dir() {
+        return tool_list_files(workspace, raw_path);
+    }
     if !p.is_file() {
         return Err(not_found("File non trovato", workspace, &p));
     }
@@ -879,16 +892,19 @@ pub fn tool_read_file_range(
         if total == 0 {
             return Ok(format!("File vuoto: {}", p.display()));
         }
-        let s = start_line.unwrap_or(1).max(1).min(total);
-        let e = end_line.unwrap_or((s + 249).min(total)).max(s).min(total);
+        if start_line.is_some_and(|s| s > total) {
+            return Err(format!("Errore: {} ha solo {total} righe.", p.display()));
+        }
+        let s = start_line.unwrap_or(1).max(1);
+        let e = end_line.unwrap_or(total).max(s).min(total);
         let mut out = format!("=== {} (righe {s}-{e} di {total}) ===\n", p.display());
         for (idx, line) in lines.iter().enumerate().take(e).skip(s - 1) {
             out.push_str(&format!("{:>5} | {line}\n", idx + 1));
         }
-        return Ok(clip_lines(out, s, total));
+        return Ok(clip_lines(out, s, total, max));
     }
     // a long text file: whole lines from the start, and how to read the rest
-    if !is_structured_doc && data.len() > 28_000 && !data.iter().take(4096).any(|&b| b == 0) {
+    if !is_structured_doc && data.len() > max && !data.iter().take(4096).any(|&b| b == 0) {
         let text = String::from_utf8_lossy(&data);
         let total = text.lines().count();
         let mut out = format!("=== {} (righe 1-{total} di {total}) ===\n", p.display());
@@ -896,15 +912,14 @@ pub fn tool_read_file_range(
             out.push_str(&format!("{:>5} | {l}\n", i + 1));
             if out.len() > 120_000 { break; }
         }
-        return Ok(clip_lines(out, 1, total));
+        return Ok(clip_lines(out, 1, total, max));
     }
     extract_any_bytes(name, &data)
 }
 
-/// Keeps whole numbered lines up to ~28k characters and says where to continue.
-fn clip_lines(out: String, first: usize, total: usize) -> String {
-    const MAX: usize = 28_000;
-    if out.chars().count() <= MAX {
+/// Keeps whole numbered lines up to `max` characters and says where to continue.
+fn clip_lines(out: String, first: usize, total: usize, max: usize) -> String {
+    if out.chars().count() <= max {
         return out;
     }
     let mut kept = String::new();
@@ -912,10 +927,10 @@ fn clip_lines(out: String, first: usize, total: usize) -> String {
     let mut used = 0usize;
     for (i, l) in out.lines().enumerate() {
         let c = l.chars().count() + 1;
-        if used + c > MAX {
+        if used + c > max {
             if n == 0 {
                 // one enormous line (minified code): a piece of it
-                kept.push_str(&l.chars().take(MAX - used).collect::<String>());
+                kept.push_str(&l.chars().take(max - used).collect::<String>());
                 kept.push_str("…\n");
                 n = 1;
             }
@@ -1010,31 +1025,62 @@ fn glob_to_regex(glob: &str) -> Result<regex::Regex, String> {
         .map_err(|e| format!("Pattern glob non valido `{glob}`: {e}"))
 }
 
-fn walk_workspace_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+/// The files of a folder, the nearest first. False = there were too many, some were not seen.
+fn walk_workspace_files(root: &Path) -> (Vec<PathBuf>, bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut next = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = next.pop_front() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         children.sort();
         for p in children {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if p.is_dir() {
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name) {
-                    stack.push(p);
+                // a link to a folder may come back to where it started
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name) && !p.is_symlink() {
+                    next.push_back(p);
                 }
             } else if p.is_file() {
                 out.push(p);
-                if out.len() >= max_files {
-                    return out;
-                }
             }
+        }
+        if out.len() >= 50_000 || std::time::Instant::now() > until {
+            return (out, next.is_empty());
+        }
+    }
+    (out, true)
+}
+const NOT_ALL: &str = "\n[La cartella è molto grande e non l'ho vista tutta: ripeti con `path` su una cartella più precisa.]";
+
+/// OpenCode-style `glob_files`: fast native recursive file finder (works on Linux & Android).
+/// The files a request names ("risposta.json", "src/app.py") that are not there: not "Node.js", not an address.
+pub fn named_and_missing(workspace: &Path, request: &str) -> Vec<String> {
+    const KINDS: [&str; 47] = ["json", "txt", "md", "csv", "tsv", "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "py", "ipynb", "rs", "go", "java", "kt", "c", "cpp", "h", "cs", "php", "rb", "sh", "bat", "ps1", "sql", "xml", "yaml", "yml", "toml", "ini", "docx", "xlsx", "pptx", "pdf", "svg", "png", "jpg", "jpeg", "webp", "gif", "zip", "log", "db"];
+    const PRODUCTS: [&str; 14] = ["node.js", "vue.js", "next.js", "nuxt.js", "three.js", "d3.js", "express.js", "chart.js", "react.js", "p5.js", "alpine.js", "ember.js", "angular.js", "socket.io.js"];
+    let mut out: Vec<String> = Vec::new();
+    for n in crate::compact::paths(request) {
+        let name = n.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+        // "example.org/data.csv" is a page
+        if n.split_once('/').is_some_and(|(site, _)| site.contains('.') && !site.starts_with('.')) { continue; }
+        if name.rsplit_once('.').is_some_and(|(_, e)| KINDS.contains(&e)) && !PRODUCTS.contains(&name.as_str()) && !resolve_path(workspace, &n).exists() && !out.contains(&n) && out.len() < 8 {
+            out.push(n);
         }
     }
     out
 }
 
-/// OpenCode-style `glob_files`: fast native recursive file finder (works on Linux & Android).
+/// Those of `names` that are in no folder of the work folder either. Of one too big to be seen whole nothing is said.
+pub fn nowhere(workspace: &Path, mut names: Vec<String>) -> Vec<String> {
+    names.retain(|n| !resolve_path(workspace, n).exists());
+    if names.is_empty() { return names; }
+    let (files, all) = walk_workspace_files(workspace);
+    if !all { return vec![]; }
+    let there: std::collections::HashSet<String> = files.iter().filter_map(|f| f.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)).collect();
+    names.retain(|n| !there.contains(&n.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase()));
+    names
+}
+
 pub fn tool_glob_files(workspace: &Path, pattern: &str, rel_path: &str) -> Result<String, String> {
     let base = if rel_path.trim().is_empty() {
         workspace.to_path_buf()
@@ -1047,8 +1093,9 @@ pub fn tool_glob_files(workspace: &Path, pattern: &str, rel_path: &str) -> Resul
     let pat = if pattern.trim().is_empty() { "**/*" } else { pattern.trim() };
     let re = glob_to_regex(pat)?;
     let match_name_only = !pat.contains('/');
-    let mut hits: Vec<(String, u64)> = Vec::new();
-    for file in walk_workspace_files(&base, 8000) {
+    let (files, all) = walk_workspace_files(&base);
+    let mut hits: Vec<(std::time::SystemTime, String, u64)> = Vec::new();
+    for file in files {
         let rel = file
             .strip_prefix(&base)
             .unwrap_or(&file)
@@ -1056,22 +1103,21 @@ pub fn tool_glob_files(workspace: &Path, pattern: &str, rel_path: &str) -> Resul
             .replace('\\', "/");
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if re.is_match(&rel) || (match_name_only && re.is_match(name)) {
-            let sz = file.metadata().map(|m| m.len()).unwrap_or(0);
-            hits.push((rel, sz));
-            if hits.len() >= 200 {
-                break;
-            }
+            let m = file.metadata().ok();
+            hits.push((m.as_ref().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH), rel, m.map(|m| m.len()).unwrap_or(0)));
         }
     }
-    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    let rest = if all { "" } else { NOT_ALL };
     if hits.is_empty() {
-        return Ok(format!("Nessun file trovato per `{pat}` in {}.", base.display()));
+        return Ok(format!("Nessun file trovato per `{pat}` in {}.{rest}", base.display()));
     }
-    let mut out = format!("Trovati {} file per `{pat}` in {}:\n", hits.len(), base.display());
-    for (rel, sz) in hits {
-        out.push_str(&format!("- {rel} ({})\n", format_bytes(sz)));
+    // the ones just worked on are the ones that matter
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = format!("Trovati {} file per `{pat}` in {}{}:\n", hits.len(), base.display(), if hits.len() > 200 { " (i 200 più recenti)" } else { "" });
+    for (_, rel, sz) in hits.iter().take(200) {
+        out.push_str(&format!("{rel} ({})\n", format_bytes(*sz)));
     }
-    Ok(out)
+    Ok(out + rest)
 }
 
 /// OpenCode-style `grep_search`: fast native regex search across workspace files (works on Linux & Android).
@@ -1081,6 +1127,7 @@ pub fn tool_grep_search(
     rel_path: &str,
     include_glob: &str,
     case_insensitive: bool,
+    context: usize,
 ) -> Result<String, String> {
     let pat = pattern.trim();
     if pat.is_empty() {
@@ -1105,16 +1152,23 @@ pub fn tool_grep_search(
     } else {
         resolve_path(workspace, rel_path)
     };
-    let files = if target.is_file() {
-        vec![target.clone()]
+    let (files, mut all) = if target.is_file() {
+        (vec![target.clone()], true)
     } else if target.is_dir() {
-        walk_workspace_files(&target, 6000)
+        walk_workspace_files(&target)
     } else {
         return Err(not_found("Percorso non trovato", workspace, &target));
     };
+    let context = context.min(10);
+    let max = if context > 0 { 40 } else { 120 };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut matches = Vec::new();
     let mut files_with_hits = 0usize;
     for f in files {
+        if std::time::Instant::now() > until {
+            all = false;
+            break;
+        }
         let rel = f
             .strip_prefix(workspace)
             .unwrap_or(&f)
@@ -1135,13 +1189,23 @@ pub fn tool_grep_search(
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let show = |l: &str| if context > 0 { l.trim_end() } else { l.trim() }.chars().take(200).collect::<String>();
         let mut hit_in_file = false;
-        for (idx, line) in text.lines().enumerate() {
+        let mut shown = 0; // lines of this file already given
+        for (idx, line) in lines.iter().enumerate() {
             if re.is_match(line) {
                 hit_in_file = true;
-                let snippet: String = line.trim().chars().take(180).collect();
-                matches.push(format!("{rel}:{}: {snippet}", idx + 1));
-                if matches.len() >= 120 {
+                if context == 0 {
+                    matches.push(format!("{rel}:{}: {}", idx + 1, show(line)));
+                } else {
+                    let from = idx.saturating_sub(context).max(shown);
+                    let to = (idx + context + 1).min(lines.len()).max(from);
+                    let part: Vec<String> = (from..to).map(|k| format!("{rel}:{}{} {}", k + 1, if re.is_match(lines[k]) { ":" } else { "-" }, show(lines[k]))).collect();
+                    shown = to;
+                    if !part.is_empty() { matches.push(part.join("\n") + "\n--"); }
+                }
+                if matches.len() >= max {
                     break;
                 }
             }
@@ -1149,16 +1213,17 @@ pub fn tool_grep_search(
         if hit_in_file {
             files_with_hits += 1;
         }
-        if matches.len() >= 120 {
+        if matches.len() >= max {
             break;
         }
     }
+    let rest = if all { "" } else { NOT_ALL };
     if matches.is_empty() {
-        return Ok(format!("Nessuna corrispondenza per `{pat}` in {}.", target.display()));
+        return Ok(format!("Nessuna corrispondenza per `{pat}` in {}.{rest}", target.display()));
     }
-    let truncated = if matches.len() >= 120 { " (prime 120 corrispondenze)" } else { "" };
+    let truncated = if matches.len() >= max { format!(" (le prime {max}: per le altre usa un testo più preciso, `path` o `include`)") } else { String::new() };
     Ok(format!(
-        "Trovate {} corrispondenze in {files_with_hits} file per `{pat}`{truncated}:\n{}",
+        "Trovate {} corrispondenze in {files_with_hits} file per `{pat}`{truncated}:\n{}{rest}",
         matches.len(),
         matches.join("\n")
     ))
@@ -1206,38 +1271,41 @@ fn lines_at(text: &str, at: &[usize]) -> String {
     v.join(", ")
 }
 
-/// Where `find` is in `text`: exact, else with Windows line endings, else line by line ignoring the spaces at
-/// the end of the lines. Byte ranges, in order.
-fn find_ranges(text: &str, find: &str) -> Vec<(usize, usize)> {
-    let exact = |f: &str| text.match_indices(f).map(|(i, m)| (i, i + m.len())).collect::<Vec<_>>();
-    let r = exact(find);
-    if !r.is_empty() {
-        return r;
+/// Quotes, dashes and spaces that look the same, as models write them.
+fn alike(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        c => c,
     }
-    let lf = find.replace("\r\n", "\n");
-    if text.contains("\r\n") && lf.contains('\n') {
-        let r = exact(&lf.replace('\n', "\r\n"));
-        if !r.is_empty() {
-            return r;
-        }
-    }
-    let want: Vec<&str> = lf.lines().map(|l| l.trim_end()).collect();
+}
+
+/// The lines of a text: where each begins and ends, without its line ending.
+fn line_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    text.split_inclusive('\n').map(|l| {
+        let r = (at, at + l.trim_end_matches(['\n', '\r']).len());
+        at += l.len();
+        r
+    }).collect()
+}
+
+/// `find` line by line: `same(line of the file, line of find)`. Byte ranges, in order.
+fn find_lines(text: &str, find: &str, same: impl Fn(&str, &str) -> bool) -> Vec<(usize, usize)> {
+    let want: Vec<&str> = find.lines().map(|l| l.trim_end()).collect();
     if want.iter().all(|l| l.is_empty()) {
         return Vec::new();
     }
-    let mut lines: Vec<(usize, usize)> = Vec::new(); // without the line ending
-    let mut at = 0;
-    for l in text.split_inclusive('\n') {
-        lines.push((at, at + l.trim_end_matches(['\n', '\r']).len()));
-        at += l.len();
-    }
+    let lines = line_spans(text);
     let mut out = Vec::new();
     let mut i = 0;
     while i + want.len() <= lines.len() {
-        if want.iter().enumerate().all(|(k, w)| text[lines[i + k].0..lines[i + k].1].trim_end() == *w) {
+        if want.iter().enumerate().all(|(k, w)| same(text[lines[i + k].0..lines[i + k].1].trim_end(), w)) {
             // a find text ending with a newline takes the newline with it
             let last = i + want.len() - 1;
-            let end = if lf.ends_with('\n') { lines.get(last + 1).map(|l| l.0).unwrap_or(text.len()) } else { lines[last].1 };
+            let end = if find.ends_with('\n') { lines.get(last + 1).map(|l| l.0).unwrap_or(text.len()) } else { lines[last].1 };
             out.push((lines[i].0, end));
             i += want.len();
         } else {
@@ -1247,24 +1315,113 @@ fn find_ranges(text: &str, find: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// "   12 | code": the numbers of read_file copied together with the text.
+fn without_numbers(t: &str) -> Option<String> {
+    let l: Option<Vec<&str>> = t.lines().map(|l| {
+        let (n, rest) = l.split_once('|')?;
+        (!n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit())).then(|| rest.strip_prefix(' ').unwrap_or(rest))
+    }).collect();
+    l.filter(|l| !l.is_empty()).map(|l| l.join("\n") + if t.ends_with('\n') { "\n" } else { "" })
+}
+
+/// Where `find` is in `text`, and `replace` as it must be written there. Exact; else without doubt the same text: with
+/// other line endings, look-alike quotes and dashes, spaces at the end of the lines, the same indentation missing (or
+/// too much) on every line, line numbers copied with it. Byte ranges, in order (ideas from pi, opencode and Aider).
+fn locate(text: &str, find: &str, replace: &str) -> (Vec<(usize, usize)>, String) {
+    let same = replace.to_string();
+    let exact = |f: &str| text.match_indices(f).map(|(i, m)| (i, i + m.len())).collect::<Vec<_>>();
+    let r = exact(find);
+    if !r.is_empty() {
+        return (r, same);
+    }
+    let lf = find.replace("\r\n", "\n");
+    if text.contains("\r\n") && lf.contains('\n') {
+        let r = exact(&lf.replace('\n', "\r\n"));
+        if !r.is_empty() {
+            return (r, same);
+        }
+    }
+    let r = find_lines(text, &lf, |a, b| a == b);
+    if !r.is_empty() {
+        return (r, same);
+    }
+    // a part of a line, with other quotes or spaces: character by character
+    if !lf.contains('\n') && !lf.trim().is_empty() {
+        let hay: Vec<(usize, char)> = text.char_indices().map(|(i, c)| (i, alike(c))).collect();
+        let want: Vec<char> = lf.chars().map(alike).collect();
+        let mut r = Vec::new();
+        let mut i = 0;
+        while i + want.len() <= hay.len() {
+            if hay[i].1 == want[0] && want.iter().enumerate().all(|(k, c)| hay[i + k].1 == *c) {
+                r.push((hay[i].0, hay.get(i + want.len()).map(|x| x.0).unwrap_or(text.len())));
+                i += want.len();
+            } else {
+                i += 1;
+            }
+        }
+        if !r.is_empty() {
+            return (r, same);
+        }
+    }
+    let eq = |a: &str, b: &str| a.chars().map(alike).eq(b.chars().map(alike));
+    let r = find_lines(text, &lf, eq);
+    if !r.is_empty() {
+        return (r, same);
+    }
+    // the indentation: the same difference on every line, or it is another text
+    let first = lf.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let indent = |l: &str| l[..l.len() - l.trim_start().len()].to_string();
+    let own = indent(first);
+    if first.trim().chars().count() >= 3 {
+        let mut tried = std::collections::HashSet::new();
+        for (a, b) in line_spans(text) {
+            let l = &text[a..b];
+            if l.trim_end().len() != l.trim_start().trim_end().len() + indent(l).len() || !eq(l.trim(), first.trim()) { continue; }
+            let there = indent(l);
+            if there == own || !tried.insert(there.clone()) || tried.len() > 6 { continue; }
+            let (more, less) = match (there.strip_suffix(&own), own.strip_suffix(&there)) {
+                (Some(m), _) => (m.to_string(), String::new()),
+                (_, Some(m)) => (String::new(), m.to_string()),
+                _ => continue, // tabs for spaces
+            };
+            let shift = |l: &str| if l.trim().is_empty() { Some(l.to_string()) } else if less.is_empty() { Some(format!("{more}{l}")) } else { l.strip_prefix(&less).map(String::from) };
+            let all = |t: &str| t.split('\n').map(shift).collect::<Option<Vec<_>>>().map(|v| v.join("\n"));
+            let (Some(f), Some(rep)) = (all(&lf), all(&replace.replace("\r\n", "\n"))) else { continue };
+            let r = find_lines(text, &f, eq);
+            if !r.is_empty() {
+                return (r, rep);
+            }
+        }
+    }
+    if let Some(f) = without_numbers(&lf) {
+        let rep = without_numbers(replace).unwrap_or(same);
+        return locate(text, &f, &rep);
+    }
+    (Vec::new(), String::new())
+}
+
 /// Replaces `find` in `text`. The text must be found exactly once, unless `all` is set: a vague edit must not
 /// change places the model did not mean (same rule as Pi's edit tool, MIT).
 fn replace_unique(text: &str, find: &str, replace: &str, all: bool, name: &str) -> Result<(String, usize), String> {
     if find.is_empty() {
-        return Err("Errore: `find` è vuoto. Scrivi il testo esatto da sostituire; per creare un file usa write_file.".into());
+        return Err("Errore: `old_string` è vuoto. Scrivi il testo esatto da sostituire; per creare un file usa write_file.".into());
     }
-    let r = find_ranges(text, find);
+    if find == replace {
+        return Err("Errore: `old_string` e `new_string` sono uguali, non c'è niente da cambiare.".into());
+    }
+    let (r, new) = locate(text, find, replace);
     if r.is_empty() {
-        return Err(format!("Testo `{}` non trovato in {name}.{}", find.chars().take(300).collect::<String>(), closest_lines(&text.replace("\r\n", "\n"), find)));
+        let done = replace.trim().chars().count() >= 20 && text.replace("\r\n", "\n").contains(replace.replace("\r\n", "\n").trim());
+        return Err(format!("Errore: `old_string` non è in {name}. {}", if done { "Il testo nuovo invece c'è già: forse questa modifica è già stata fatta, controlla.".to_string() } else { closest_lines(&text.replace("\r\n", "\n"), find) }));
     }
     if r.len() > 1 && !all {
         return Err(format!(
-            "Errore: il testo da sostituire compare {} volte in {name} (righe {}). Non ho cambiato nulla: allunga `find` con le righe vicine finché è unico, oppure usa `replace_all`: true se vuoi cambiarle tutte.",
+            "Errore: il testo da sostituire compare {} volte in {name} (righe {}). Non ho cambiato nulla: allunga `old_string` con le righe vicine finché è unico, oppure usa `replace_all`: true se vuoi cambiarle tutte.",
             r.len(),
             lines_at(text, &r.iter().map(|x| x.0).collect::<Vec<_>>())
         ));
     }
-    let new = if text.contains("\r\n") { replace.replace("\r\n", "\n").replace('\n', "\r\n") } else { replace.to_string() };
+    let new = if text.contains("\r\n") { new.replace("\r\n", "\n").replace('\n', "\r\n") } else { new };
     let mut out = String::with_capacity(text.len() + new.len());
     let mut at = 0;
     for (a, b) in &r {
@@ -1370,10 +1527,10 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
         ("harness::rtf", |s| { strip_rtf_basic(s); }),
         ("harness::closest_lines", |s| { let k = s.chars().skip(3).take(40).collect::<String>(); closest_lines(s, &k); }),
-        ("harness::clip_lines", |s| { clip_lines(s.to_string(), 1, 9); }),
+        ("harness::clip_lines", |s| { clip_lines(s.to_string(), 1, 9, 28_000); clip_lines(s.to_string(), 3, 9, 20); }),
         ("harness::glob", |s| { let _ = glob_to_regex(s); }),
         ("harness::diff", |s| { let r: String = s.chars().rev().collect(); format_unified_diff("a", s, &r); }),
-        ("harness::replace", |s| { let k = s.chars().skip(2).take(9).collect::<String>(); find_ranges(s, &k); let _ = replace_unique(s, &k, "İ", true, "a"); let _ = replace_unique(s, &format!("{k} \n"), "", false, "a"); }),
+        ("harness::replace", |s| { let k = s.chars().skip(2).take(9).collect::<String>(); locate(s, &k, s); locate(s, &s.lines().map(str::trim).collect::<Vec<_>>().join("\n"), &k); without_numbers(s); closest_lines(s, s); let _ = replace_unique(s, &k, "İ", true, "a"); let _ = replace_unique(s, &format!("{k} \n"), "", false, "a"); }),
         ("harness::files", |s| { for e in ["docx", "xlsx", "pptx", "odt", "rtf", "zip", "epub", "csv", "json", "png", "bin"] { let _ = extract_any_bytes(&format!("a.{e}"), s.as_bytes()); extract_embedded_images(&format!("a.{e}"), s.as_bytes()); } }),
     ]
 }
@@ -1441,10 +1598,10 @@ mod attachment_tests {
         let g = tool_glob_files(&ws, "**/*.rs", "").unwrap();
         assert!(g.contains("src/main.rs") && !g.contains("node_modules"), "{g}");
 
-        let gr = tool_grep_search(&ws, "alpha", "", "*.rs", true).unwrap();
+        let gr = tool_grep_search(&ws, "alpha", "", "*.rs", true, 0).unwrap();
         assert!(gr.contains("src/main.rs:1:") && !gr.contains("node_modules"), "{gr}");
 
-        let rd = tool_read_file_range(&ws, "src/main.rs", Some(2), Some(3)).unwrap();
+        let rd = tool_read_file_range(&ws, "src/main.rs", Some(2), Some(3), MAX_READ).unwrap();
         assert!(rd.contains("2 |     println!") && !rd.contains("fn beta"), "{rd}");
 
         // Whitespace-tolerant edit fallback (note missing trailing spaces in `find`)
@@ -1491,6 +1648,54 @@ mod attachment_tests {
     }
 
     #[test]
+    fn an_edit_finds_the_text_a_model_means() {
+        let ok = |text: &str, find: &str, replace: &str| replace_unique(text, find, replace, false, "f").unwrap().0;
+        let no = |text: &str, find: &str, replace: &str| replace_unique(text, find, replace, false, "f").unwrap_err();
+        let py = "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n";
+        // the indentation left out on every line, or too much: the new text gets the one of the file
+        assert_eq!(ok(py, "def f(self):\n    return 1", "def f(self):\n    x = 1\n\n    return x"), py.replace("return 1", "x = 1\n\n        return x"));
+        assert_eq!(ok(py, "        def g(self):\n            return 2", "        def g(self):\n            return 3"), py.replace("return 2", "return 3"));
+        // not the same difference on every line: another text
+        assert!(no(py, "def f(self):\nreturn 1", "x").contains("2 |     def f(self):\n    3 |         return 1"), "{}", no(py, "def f(self):\nreturn 1", "x"));
+        // copied with the numbers of read_file
+        assert_eq!(ok(py, "    2 |     def f(self):\n    3 |         return 1", "    2 |     def f(self):\n    3 |         return 9"), py.replace("return 1", "return 9"));
+        // quotes, dashes and spaces that look the same; what is around stays as it is
+        assert_eq!(ok("a “uno” – b\u{a0}c, “due”", "\"uno\" - b c", "tre"), "a tre, “due”");
+        assert_eq!(ok("x\n“uno” \ndue\n", "\"uno\"\ndue", "ok"), "x\nok\n");
+        // already done, equal, nothing similar
+        assert!(no("let totale = 12345678;\n", "let totale = 1;", "let totale = 12345678;").contains("c'è già"));
+        assert!(no("a", "a", "a").contains("uguali") && no("a", "zzz zzz", "b").contains("Rileggi"));
+        // two places with another indentation are two places
+        assert!(no("  a = 1;\n    b\n  a = 1;\n    b\n", "a = 1;\n  b", "c").contains("2 volte"));
+    }
+
+    #[test]
+    fn searches_tell_what_is_around_and_what_is_missing() {
+        let ws = std::env::temp_dir().join(format!("daemon-cerca-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(ws.join("b/c")).unwrap();
+        std::fs::write(ws.join("b/uno.txt"), "a\nb\nTROVA\nd\ntrova\nf\ng\nh\n").unwrap();
+        std::fs::write(ws.join("b/c/due.txt"), "x").unwrap();
+        std::fs::write(ws.join(".nascosto"), "x").unwrap();
+        let g = |c| tool_grep_search(&ws, "trova", "", "", true, c).unwrap();
+        assert!(g(0).ends_with("b/uno.txt:3: TROVA\nb/uno.txt:5: trova"), "{}", g(0));
+        assert!(g(1).ends_with("b/uno.txt:2- b\nb/uno.txt:3: TROVA\nb/uno.txt:4- d\n--\nb/uno.txt:5: trova\nb/uno.txt:6- f\n--"), "{}", g(1));
+        // the newest first
+        let old = std::fs::File::options().write(true).open(ws.join("b/uno.txt")).unwrap();
+        old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(900)).unwrap();
+        let f = tool_glob_files(&ws, "**/*.txt", "").unwrap();
+        assert!(f.find("due.txt").unwrap() < f.find("uno.txt").unwrap() && f.contains("Trovati 2 file"), "{f}");
+        let l = tool_list_files(&ws, "").unwrap();
+        assert!(l.contains("(1 elementi, più 1 nascosti)") && l.ends_with("b/\n"), "{l}");
+        assert!(tool_list_files(&ws, "b/uno.txt").unwrap_err().contains("read_file"));
+        // a folder read as a file is listed; past the end it says so; a small context gets a small piece
+        assert!(tool_read_file(&ws, "b").unwrap().contains("uno.txt"));
+        assert!(tool_read_file_range(&ws, "b/uno.txt", Some(50), None, MAX_READ).unwrap_err().contains("ha solo 8 righe"));
+        let few = tool_read_file_range(&ws, "b/uno.txt", Some(2), None, 60).unwrap();
+        assert!(few.contains("Continua con start_line="), "{few}");
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
     fn a_long_file_says_how_to_continue() {
         let ws = std::env::temp_dir().join(format!("colab_ai_read_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&ws).unwrap();
@@ -1498,7 +1703,7 @@ mod attachment_tests {
         let mut next = 1usize;
         let mut seen = 0usize;
         for _ in 0..40 {
-            let r = if next == 1 { tool_read_file(&ws, "l.txt") } else { tool_read_file_range(&ws, "l.txt", Some(next), Some(5000)) }.unwrap();
+            let r = if next == 1 { tool_read_file(&ws, "l.txt") } else { tool_read_file_range(&ws, "l.txt", Some(next), Some(5000), MAX_READ) }.unwrap();
             let nums: Vec<usize> = r.lines().filter_map(|l| l.split_once(" | ").and_then(|(n, _)| n.trim().parse().ok())).collect();
             assert_eq!(nums[0], next);
             seen += nums.len();

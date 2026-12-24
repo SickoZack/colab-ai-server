@@ -74,7 +74,7 @@ fn targets() -> Vec<Target> {
         crate::hub::fuzz_targets(), crate::media_meta::fuzz_targets(), crate::gguf::fuzz_targets(), crate::adblock::fuzz_targets(),
         crate::shell::fuzz_targets(), crate::mcp::fuzz_targets(), crate::skills::fuzz_targets(), crate::web_guidance::fuzz_targets(),
         crate::providers::fuzz_targets(), crate::agent_tools::fuzz_targets(), crate::desktop_hooks::fuzz_targets(),
-        crate::image_api::fuzz_targets(), crate::tailscale::fuzz_targets(),
+        crate::image_api::fuzz_targets(), crate::tailscale::fuzz_targets(), crate::lint::fuzz_targets(),
     ].concat()
 }
 

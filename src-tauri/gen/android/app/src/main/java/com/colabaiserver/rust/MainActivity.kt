@@ -224,6 +224,13 @@ class PowerBridge(private val activity: Activity) {
   @JavascriptInterface
   fun askPermission(id: String, label: String) = PermissionNotice.show(activity.applicationContext, id, label.take(300))
 
+  /** A question of the agent (a JSON list of suggested answers), to answer from the notification. */
+  @JavascriptInterface
+  fun askQuestion(id: String, label: String, options: String) {
+    val l = try { JSONArray(options) } catch (_: Exception) { JSONArray() }
+    PermissionNotice.show(activity.applicationContext, id, label.take(300), (0 until minOf(l.length(), 4)).map { l.optString(it).take(80) })
+  }
+
   @JavascriptInterface
   fun clearPermission(id: String) = PermissionNotice.clear(activity.applicationContext, id)
 

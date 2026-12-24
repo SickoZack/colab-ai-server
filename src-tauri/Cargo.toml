@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.97"
+version = "1.0.98"
 description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"
@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] } # the arguments of a tool reach the model in the order written
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "deflate"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
@@ -61,4 +61,7 @@ webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 dirs = "7"
 tauri-winrt-notification = "0.7"
+
+# the text of PDF files, where there is no `pdftotext`
+[target.'cfg(any(windows, target_os = "android"))'.dependencies]
 lopdf = { version = "0.38", default-features = false }

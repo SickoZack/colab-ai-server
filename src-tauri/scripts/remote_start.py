@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -535,7 +536,10 @@ def ft_error_line(text: str) -> str:
 # ---------------------------------------------------------------------------------------------------------
 ST_HOME = "/content/strata"
 ST_PATTERN = "/content/strata/"  # every Strata process (supervisor, server, engine) runs from this folder
-ST_INSTALL = "https://github.com/Niko1221/Strata/releases/latest/download/install.sh"
+# The installer tried with this app, run only if it is exactly that one. It takes the newest engine by itself, and checks
+# the signed list of the release.
+ST_INSTALL = "https://github.com/Niko1221/Strata/releases/download/v0.2.41/install.sh"
+ST_INSTALL_SHA256 = "78dcd25f3263436f9af8b0cd19734859097610f586d0557b7b489f56e74a61dc"
 # GGUF architectures Strata can start (same list as hub.rs and model-settings.js). It says no by itself to a file it
 # does not know: the start then goes on with llama.cpp.
 ST_ARCHS = ("nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop")
@@ -567,8 +571,12 @@ def ensure_strata() -> str:
     log("Installo Strata su questa macchina (solo la prima volta)...")
     os.makedirs(ST_HOME, exist_ok=True)
     script = f"{ST_HOME}/install.sh"
-    with urllib.request.urlopen(ST_INSTALL, timeout=60) as r, open(script, "wb") as f:
-        f.write(r.read())
+    with urllib.request.urlopen(ST_INSTALL, timeout=60) as r:
+        code = r.read()
+    if hashlib.sha256(code).hexdigest() != ST_INSTALL_SHA256:
+        raise RuntimeError("installazione Strata fallita: l'installatore non è quello verificato, non lo eseguo")
+    with open(script, "wb") as f:
+        f.write(code)
     res = subprocess.run(["sh", script], env=strata_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
     if res.returncode != 0 or not os.path.exists(st):
         raise RuntimeError("installazione Strata fallita: " + strata_error_line(res.stdout + "\n" + res.stderr))
@@ -882,6 +890,21 @@ def prompt_cache_mib(ram_gib: float, model_gib: float) -> int:
     return min(mib, 24576) if mib > 8192 else 0
 
 
+def steady_args(model_path: str, extra_args: list[str]) -> list[str]:
+    """The makers choose the temperature for the whole model. With three bits or less for each number the small mistakes
+    become words that do not belong there (seen: Chinese in an Italian answer): fewer unlikely words. What the user
+    chooses in the app comes with each request and still wins."""
+    bits = re.findall(r"(?i)(?:^|[-_.])T?I?Q(\d+)(?=[-_.]|$)", os.path.basename(model_path))
+    if not bits or int(bits[-1]) > 3:
+        return []
+    try:
+        own = extra_args[extra_args.index("--temp") + 1] if "--temp" in extra_args else read_gguf_meta(model_path).get("general.sampling.temp")
+        own = float(own) if own is not None else 0.8
+    except Exception:
+        own = 0.8
+    return ["--temp", str(round(min(own, 0.7), 2)), "--min-p", "0.05"]
+
+
 def try_launch_llama(
     model_path: str,
     ldd_env: dict[str, str],
@@ -961,6 +984,7 @@ def try_launch_llama(
         cmd.append("--kv-unified")
     if extra_args:
         cmd.extend(extra_args)
+    cmd.extend(steady_args(model_path, extra_args or []))
     cram = prompt_cache_mib(total_ram_gib(), split_size_gib(model_path))
     if cram:
         cmd.extend(["--cache-ram", str(cram)])

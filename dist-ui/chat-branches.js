@@ -200,14 +200,17 @@ function userTools(msg, idx, el) {
     nav.append(go("‹", cur - 1, "Conversazione precedente"), lbl, go("›", cur + 1, "Conversazione successiva"));
     row.append(nav);
   }
-  row.append(btn("edit", "Modifica e riparti da qui", () => { row.remove(); startEditMessage(idx, el); }), btn("rewind", "Riavvolgi a qui", () => rewindTo(idx)));
+  const edit = btn("edit", "Modifica e riparti da qui", () => { row.remove(); startEditMessage(idx, el); });
+  edit.dataset.edit = "";
+  row.append(edit, btn("rewind", "Riavvolgi a qui", () => rewindTo(idx)));
   return row;
 }
 
 // ---------------------------------------------------------------- short list of the agent's steps
 // For the devices that do not have the full log of the answer (steplog.rs)
 function condensedSteps(m) {
-  const st = (m.toolSteps || []).filter((x) => x.done && x.label && !["todo", "approval", "compact"].includes(x.kind) && !isPrefillStep(x));
+  const st = (m.toolSteps || []).filter((x) => x.done && x.label && !["todo", "approval", "compact"].includes(x.kind) && !isPrefillStep(x))
+    .map((x) => (x.kind === "question" ? { ...x, label: `Domanda all'utente: ${x.label} → ${x.detail}` } : x));
   if (!st.length) return undefined;
   const lines = st.map((x) => `- ${String(x.label).slice(0, 160)}`);
   return (lines.length > 40 ? [...lines.slice(0, 10), `- … altri ${lines.length - 40} passi`, ...lines.slice(-30)] : lines).join("\n");
@@ -273,16 +276,21 @@ async function refreshJobs() {
 const askedFor = new Map(); // step of an answer → id of its question
 function permissionWaiting(step, { id: chat, msg, open }) {
   const key = `${msg.id} ${step.id}`;
-  if (!open) { renderLiveStrip(); renderChatDrawer(); }
+  if (open) updateSendButton();
+  else { renderLiveStrip(); renderChatDrawer(); }
   if (step.done) { window.AndroidPowerBridge?.clearPermission?.(askedFor.get(key) || ""); return; }
   const id = String(step.detail || "").split("\u0001")[0];
   if (!id || askedFor.has(key)) return;
   askedFor.set(key, id);
   if (!document.hidden && document.hasFocus()) {
-    if (!open || !chatInView()) notify(`La chat «${chatTitle(chat)}» chiede un permesso.`, "warn", 15000, () => goToChat(chat));
+    const q = step.kind === "question";
+    if (!open || !chatInView()) notify(q ? `La chat «${chatTitle(chat)}» ha una domanda.` : `La chat «${chatTitle(chat)}» chiede un permesso.`, "warn", 15000, () => goToChat(chat));
     return;
   }
-  if (window.AndroidPowerBridge?.askPermission) window.AndroidPowerBridge.askPermission(id, step.label);
+  if (step.kind === "question") {
+    if (window.AndroidPowerBridge?.askQuestion) window.AndroidPowerBridge.askQuestion(id, step.label, JSON.stringify(askOf(step).options));
+    else invoke("notify_native", { title: "Daemon ha una domanda", body: step.label }).catch(() => {});
+  } else if (window.AndroidPowerBridge?.askPermission) window.AndroidPowerBridge.askPermission(id, step.label);
   else invoke("notify_native", { title: "Daemon aspetta un permesso", body: step.label }).catch(() => {});
 }
 // answered from the Android notification
