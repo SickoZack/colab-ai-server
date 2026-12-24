@@ -28,6 +28,7 @@ pub mod storage;
 pub mod providers;
 pub mod adblock;
 pub mod compact;
+pub mod recall;
 pub mod image_api;
 
 use crate::auth::ColabAuth;
@@ -147,22 +148,23 @@ mode = ""
 ctx = 0
 alive = False
 
-st_llm, _ = probe("http://127.0.0.1:11435/health")
+st_llm, body_h = probe("http://127.0.0.1:11435/health")
 if st_llm == 200:
     alive = True
     mode = "qwen4"
+    try:
+        ctx = int(json.loads(body_h).get("max_context") or 0)  # Strata says it here
+    except Exception:
+        pass
     st_m, body_m = probe("http://127.0.0.1:11435/v1/models", {"Authorization": f"Bearer {api_key}"})
     if st_m == 200:
         try:
             jm = json.loads(body_m)
-            mid = (jm.get("data") or [{}])[0].get("id", "")
-            alias_map = {
-                "qwen4-35b-a3b": "qwen4",
-            }
-            if mid in alias_map:
-                mode = alias_map[mid]
-            elif mid.startswith("custom_"):
-                mode = mid
+            # Strata lists a name of its own first, then the one the app gave
+            for mid in [str(d.get("id") or "") for d in jm.get("data") or []]:
+                if mid.startswith("custom_"):
+                    mode = mid
+                    break
         except Exception:
             pass
     try:
@@ -201,7 +203,7 @@ if launcher.get("status") == "running" and launcher.get("pid_alive"):
     starting = True
 if not alive and not starting:
     try:
-        ps = subprocess.check_output(["pgrep", "-af", "llama-server|ftenv/bin/ft|ComfyUI/main\\.py|gradio_qwen_ui\\.py"], text=True, timeout=2)
+        ps = subprocess.check_output(["pgrep", "-af", "llama-server|ftenv/bin/ft|/content/strata/|ComfyUI/main\\.py|gradio_qwen_ui\\.py"], text=True, timeout=2)
         lines = [ln for ln in ps.splitlines() if ln.strip() and "pgrep" not in ln]
         if lines:
             starting = True
@@ -1489,10 +1491,12 @@ async fn refresh_status(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> 
 /// Shared by the app and by the live test tool so both run exactly the same remote code.
 /// Private Hugging Face repo holding llama.cpp builds with native kernels for T4 (sm_75) and A100 (sm_80):
 /// the official release only ships PTX for them, which the driver recompiles on every new VM (~6 min on T4).
-/// Last configuration that started fine, per "<GPU>|<model>" (launch_hints.json in the app data dir).
+/// Last automatic configuration that started fine, per "<GPU>|<model>" (launch_hints.json in the app data dir).
+/// The ones without "auto" are from versions that also kept starts with settings chosen by hand: a small context
+/// chosen once would have stayed for ever.
 fn launch_hint_get(dir: &std::path::Path, key: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("launch_hints.json")).ok()?).ok()?;
-    v.get(key).cloned()
+    v.get(key).filter(|h| h["auto"] == true).cloned()
 }
 
 fn launch_hint_put(dir: &std::path::Path, key: &str, mut hint: Value) {
@@ -1618,12 +1622,15 @@ async fn start_or_switch_server(
     }
 
     let mut model = model_by_id(&selected_model_id);
-    // "Use the RAM too" or the FreeToken engine (model settings): MoE experts may go to the machine RAM, so more GPUs can run it
+    let ms = sync::model_settings_for(&ctrl_state, &model.id);
+    let engine = ms.as_ref().and_then(|s| s.get("engine").and_then(|v| v.as_str())).unwrap_or("").to_string();
+    if model.is_llm() && engine == "strata" {
+        model.timeout_sec = 4500; // the first start prepares the model's files; if it fails, llama.cpp starts after it
+    }
+    // "Use the RAM too" or an engine made for it (model settings): MoE experts may go to the machine RAM, so more GPUs can run it
     if model.is_llm() && model.id.starts_with("custom_") {
-        let ms = sync::model_settings_for(&ctrl_state, &model.id);
-        let engine = ms.as_ref().and_then(|s| s.get("engine").and_then(|v| v.as_str())).unwrap_or("").to_string();
         let use_ram = ms.as_ref().and_then(|s| s.get("useRam").and_then(|v| v.as_bool())).unwrap_or(false);
-        // "Solo GPU" keeps the GPU-only list; GPU + RAM, FreeToken (falls back to llama.cpp + RAM) and Automatico
+        // "Solo GPU" keeps the GPU-only list; GPU + RAM, FreeToken and Strata (llama.cpp + RAM takes over) and Automatico
         // (picks the RAM when the GPU alone is not enough) may use the machine RAM
         if let Some(cm) = hub::custom_spec(&model.id) {
             if engine != "gpu" && (use_ram || !engine.is_empty() || ms.as_ref().is_none_or(|s| s.get("cpuMoe").is_none())) {
@@ -2137,10 +2144,12 @@ async fn start_or_switch_server(
                         || s.get("cpuMoe").and_then(|v| v.as_u64()).unwrap_or(0) > 0
                 });
                 let facts = gguf::start_facts(&ctrl.data_dir, &model.id, &assignment.accelerator, &hf_tok).await;
-                // Engram of each version: the VM keeps it in RAM and leaves it out when it picks the version
-                if let Some(f) = facts.as_ref().filter(|f| !f.engram.is_empty()) {
+                // the architecture (which engines can read it) and the Engram of each version: the VM keeps it in RAM
+                // and leaves it out when it picks the version
+                if let Some(f) = facts.as_ref() {
                     if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(env_vars.get("CUSTOM_LLM").map(|s| s.as_str()).unwrap_or("")) {
                         spec["engram"] = serde_json::json!(f.engram);
+                        spec["arch"] = serde_json::json!(f.arch);
                         env_vars.insert("CUSTOM_LLM".into(), spec.to_string());
                     }
                 }
@@ -2156,6 +2165,7 @@ async fn start_or_switch_server(
                     }
                 }
             }
+            let automatic = saved_ms.is_none();
             if let Some(ms) = saved_ms {
                 env_vars.insert("MODEL_SETTINGS".into(), ms.to_string());
                 ctrl.append_log(&app, "Uso le tue impostazioni manuali per questo modello.").await;
@@ -2229,8 +2239,9 @@ async fn start_or_switch_server(
                             if let Ok(j) = serde_json::from_str::<Value>(rest.trim()) {
                                 let url = j.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let ctx = j.get("ctx").and_then(|v| v.as_i64()).unwrap_or(0);
-                                if ctx > 0 && j.get("slots").is_some() {
+                                if automatic && ctx > 0 && j.get("slots").is_some() {
                                     launch_hint_put(&hint_dir_cb, &hint_key_cb, serde_json::json!({
+                                        "auto": true,
                                         "ctx": ctx,
                                         "slots": j.get("slots").cloned().unwrap_or(Value::Null),
                                         "mm_cpu": j.get("mm_cpu").cloned().unwrap_or(Value::Bool(false)),
@@ -2563,11 +2574,12 @@ async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
     None
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // each one is a field sent by the page
-async fn send_chat_message(
+/// The conversation and the choices of the page. The same for an answer and for a compaction, whose request must
+/// start like the answers' (chat/memory.rs).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatRequest {
     history: Vec<WireMessage>,
-    message_id: String,
     web_search: Option<bool>,
     agent_mode: Option<bool>,
     system_prompt: Option<String>,
@@ -2576,12 +2588,42 @@ async fn send_chat_message(
     subagents: Option<bool>,
     deep_research: Option<bool>,
     search_focus: Option<String>,
-    app: AppHandle,
-    ctrl_state: State<'_, Arc<AppController>>,
-) -> Result<(), String> {
+}
+
+impl ChatRequest {
+    fn web(&self) -> bool {
+        self.web_search.unwrap_or(false) || self.deep_research.unwrap_or(false)
+    }
+    fn agent(&self) -> bool {
+        self.agent_mode.unwrap_or(true)
+    }
+    fn temperature(&self) -> f64 {
+        self.temperature.unwrap_or(0.7)
+    }
+    /// Gives the chat client the tools and the options of this request. Returns the work folder.
+    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>) -> std::path::PathBuf {
+        let ws_dir = ctrl.workspace_dir.lock().await.clone();
+        ctrl.chat.set_search_key(&ctrl.auth.get_search_api_key().await);
+        let host = agent_tools::build_host(app, ctrl, ws_dir.clone(), self.agent(), self.web()).await;
+        ctrl.chat.set_options(crate::chat::ChatOptions {
+            subagents: self.subagents.unwrap_or(false),
+            goal: self.goal.clone().unwrap_or_default(),
+            deep_research: self.deep_research.unwrap_or(false),
+            search_focus: self.search_focus.clone().unwrap_or_else(|| "all".into()),
+            data_dir: Some(ctrl.data_dir.clone()),
+            host,
+        });
+        ws_dir
+    }
+}
+
+const NO_CHAT_MODEL: &str = "Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.";
+
+#[tauri::command]
+async fn send_chat_message(request: ChatRequest, message_id: String, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<(), String> {
     let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
     let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
-        return Err("Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.".into());
+        return Err(NO_CHAT_MODEL.into());
     };
 
     // One answer at a time: an older one still winding down (Stop was just pressed) is finished first,
@@ -2596,35 +2638,22 @@ async fn send_chat_message(
     *ctrl_state.chat_state.lock().unwrap_or_else(|e| e.into_inner()) = crate::chat::ChatStreamState::start(&message_id);
     let chat_state = Arc::clone(&ctrl_state.chat_state);
     let ctrl = Arc::clone(&ctrl_state);
-    let use_deep = deep_research.unwrap_or(false);
-    let use_web = web_search.unwrap_or(false) || use_deep;
-    let use_agent = agent_mode.unwrap_or(true);
-    let ws_dir = ctrl_state.workspace_dir.lock().await.clone();
-    let temp = temperature.unwrap_or(0.7);
-    ctrl_state.chat.set_search_key(&ctrl_state.auth.get_search_api_key().await);
-    let host = agent_tools::build_host(&app, &ctrl_state, ws_dir.clone(), use_agent, use_web).await;
-    ctrl_state.chat.set_options(crate::chat::ChatOptions {
-        subagents: subagents.unwrap_or(false),
-        goal: goal.unwrap_or_default(),
-        deep_research: use_deep,
-        search_focus: search_focus.unwrap_or_else(|| "all".into()),
-        data_dir: Some(ctrl_state.data_dir.clone()),
-        host,
-    });
+    let ws_dir = request.ready(&app, &ctrl).await;
     let chat_state_after = Arc::clone(&chat_state);
     let handle = tokio::spawn(async move {
         let app_ev = app.clone();
+        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
         let answer = ctrl.chat
             .stream_chat(
                 &url,
                 &alias,
-                history,
+                request.history,
                 &effort,
-                use_web,
-                use_agent,
+                web,
+                agent,
                 ws_dir,
-                system_prompt,
-                temp,
+                request.system_prompt,
+                temperature,
                 message_id,
                 move |ev| {
                     chat_state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
@@ -2694,19 +2723,18 @@ async fn get_chat_stream_state(
 }
 
 #[tauri::command]
-async fn compact_chat_context(
-    transcript: String,
-    previous: Option<String>,
-    user_messages: Option<Vec<String>>,
-    ctrl_state: State<'_, Arc<AppController>>,
-) -> Result<String, String> {
+async fn compact_chat_context(request: ChatRequest, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
+    let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
     let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
-        return Err("Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.".into());
+        return Err(NO_CHAT_MODEL.into());
     };
-    ctrl_state
-        .chat
-        .compact_conversation(&url, &alias, previous.as_deref().unwrap_or(""), &transcript, &user_messages.unwrap_or_default())
-        .await
+    finish_previous_answer(&app, &ctrl_state).await;
+    let ctrl = Arc::clone(&ctrl_state);
+    let ws_dir = request.ready(&app, &ctrl).await;
+    let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
+    let mut on = |label: String| { let _ = app.emit("compact-progress", serde_json::json!({ "label": label })); };
+    let work = ctrl.chat.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on);
+    guarded(work).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()))
 }
 
 #[tauri::command]
@@ -4045,6 +4073,22 @@ mod tests {
         assert_eq!(p("{% if enable_thinking %}", serde_json::json!([])), Reasoning::OnOff);
         assert_eq!(p("x", serde_json::Value::Null), Reasoning::Fixed);
         assert_eq!(crate::chat::parse_reasoning(&serde_json::json!({})), Reasoning::Unknown);
+        // Strata lists no levels: its template says which model it is
+        let s = |t: &str| crate::chat::parse_reasoning(&serde_json::json!({ "build_info": "Strata 0.1.84", "chat_template": t, "chat_template_caps": { "supports_tools": true } }));
+        assert_eq!(s("{{- '[MODEL_SETTINGS]' -}}"), lv(&["low", "high", "max"]));
+        assert_eq!(s("Reasoning effort is set to {{ e }}. enable_thinking"), lv(&["low", "high", "xhigh"]));
+        assert_eq!(s("{% if enable_thinking %}"), Reasoning::OnOff);
+    }
+
+    #[test]
+    fn a_context_chosen_by_hand_does_not_stay() {
+        let dir = std::env::temp_dir().join(format!("daemon-hints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("launch_hints.json"), r#"{"L4|qwen4":{"ctx":32768,"slots":1,"updatedAt":1}}"#).unwrap();
+        assert!(launch_hint_get(&dir, "L4|qwen4").is_none(), "kept by an old version, maybe after a start with settings by hand");
+        launch_hint_put(&dir, "L4|qwen4", serde_json::json!({ "auto": true, "ctx": 196608, "slots": 3 }));
+        assert_eq!(launch_hint_get(&dir, "L4|qwen4").unwrap()["ctx"], 196608);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

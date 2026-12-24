@@ -6,6 +6,8 @@ A **Windows**, **Linux** and **Android** app (Rust + Tauri v2) that uses **Googl
 to run AI models in the cloud, or talks to API providers when you have no GPU running.
 
 - **Chat (LLM)** with llama.cpp: GGUF models from Hugging Face, with context size and quantization picked automatically for the GPU;
+- **Other engines** for big mixture-of-experts models, chosen per model: [FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0) and [Strata](https://github.com/Niko1221/Strata) (MIT). They are downloaded from their authors onto the Colab machine at the first start; if one does not start, llama.cpp takes over;
+- **Long conversations**: when the context fills up, the model writes a structured memory with the whole conversation in front of it and goes on from there. Nothing is deleted: the original messages stay in the chat, the pieces that match a new question are given back to the model, and it can search the rest;
 - **API models** from OpenRouter, Google AI Studio (Gemini), DeepSeek, Groq, Mistral, OpenAI or any OpenAI-compatible server; the reasoning level you pick is sent in the format each provider expects;
 - **Agent, web search and Deep Research** in the chat: search one or several sources at once (academic, coding, social, news), with permissions from read-only to full;
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI (Flux, SDXL, Qwen-Image, Wan, LTX and more);
@@ -24,6 +26,12 @@ to run AI models in the cloud, or talks to API providers when you have no GPU ru
 - fonts are bundled with the app: Google Sans Flex for text and Silkscreen for the pixel titles (both SIL Open Font License, see `dist-ui/fonts/`).
 
 The icon, "Ombra", is a shadow demon drawn for this app; its sources are in `design/`.
+
+## Ideas from other projects
+
+The way long conversations are compacted and searched takes ideas, not code, from
+[pi](https://github.com/earendil-works/pi), [opencode](https://github.com/anomalyco/opencode), [deepagents](https://github.com/langchain-ai/deepagents) and
+[lossless-claw](https://github.com/Martian-Engineering/lossless-claw), all under the MIT licence.
 
 ## Building
 

@@ -221,13 +221,17 @@ function galleryThumbsHtml(detail) {
 
 // ---------------------------------------------------------------- edit + rewind
 function startEditMessage(idx, el) {
-  if (snap?.isChatStreaming) return;
+  if (chatBusy()) return;
   const msg = chatHistory[idx];
   const box = document.createElement("div");
   box.className = "edit-box";
   const ta = document.createElement("textarea");
   ta.value = msg.content || "";
-  ta.rows = Math.min(10, Math.max(2, ta.value.split("\n").length));
+  ta.rows = 2;
+  ta.setAttribute("aria-label", "Modifica il messaggio");
+  // as tall as its text, up to a part of the screen
+  const grow = () => { ta.style.height = "auto"; ta.style.height = `${ta.scrollHeight + 2}px`; };
+  ta.addEventListener("input", grow);
   const row = document.createElement("div");
   row.className = "edit-actions";
   const cancel = document.createElement("button");
@@ -239,8 +243,18 @@ function startEditMessage(idx, el) {
   row.append(cancel, ok);
   box.append(ta, row);
   el.replaceChildren(box);
-  ta.focus();
-  cancel.addEventListener("click", () => renderChat(true));
+  grow();
+  ta.focus({ preventScroll: true });
+  // all of it in view, buttons too: now and when the phone's keyboard takes its room
+  const show = () => {
+    if (box.isConnected) el.scrollIntoView({ block: "nearest" });
+    else window.removeEventListener("resize", show);
+  };
+  window.addEventListener("resize", show);
+  show();
+  chatAutoStick = false; // the chat stays here while the message is changed
+  updateJumpButton();
+  cancel.addEventListener("click", () => { renderChat(true); updateJumpButton(); });
   ok.addEventListener("click", async () => {
     const t = ta.value.trim();
     if (!t) return;
@@ -544,7 +558,7 @@ let syncEnabled = localStorage.getItem("syncChats") !== "false";
 let syncTimer = null, syncBusy = false, lastStamp = "";
 async function syncChatsNow() {
   if (!syncEnabled || syncBusy || !snap?.isSignedIn) return;
-  if (snap?.isChatStreaming) return; // never swap chats under a running answer
+  if (snap?.isChatStreaming || compacting) return; // never swap chats under a running answer
   syncBusy = true;
   if ($("syncState") && !$("syncState").dataset.synced) {
     $("syncState").textContent = "Sincronizzazione in corso…";
@@ -552,7 +566,7 @@ async function syncChatsNow() {
   try {
     const merged = JSON.parse(await invoke("sync_chats"));
     try { lastStamp = await invoke("sync_remote_stamp"); } catch (_) {}
-    if (!Array.isArray(merged) || snap?.isChatStreaming) return;
+    if (!Array.isArray(merged) || snap?.isChatStreaming || compacting) return;
     savedChats = merged;
     await window.ChatFolders?.load();
     window.Addons?.load();
@@ -563,6 +577,7 @@ async function syncChatsNow() {
     // the open chat was continued on another device: show the newer copy
     if (cur && curLast && curLast !== shownLast && cur.messages.length > chatHistory.length) {
       chatHistory = cur.messages.map((m) => ({ ...m }));
+      recountContext();
       renderChat(true);
     }
     renderChatDrawer();

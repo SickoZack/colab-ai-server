@@ -276,15 +276,14 @@ async fn main() {
                     if let Ok(ms) = std::env::var("PROBE_MS") {
                         env.insert("MODEL_SETTINGS".into(), ms);
                     }
-                    // like the app's start: Engram of each version and the engine of "Automatico" for this GPU
+                    // like the app's start: architecture, Engram of each version and the engine of "Automatico" for this GPU
                     if m.id.starts_with("custom_") {
                         let gpu = std::env::var("PROBE_GPU").unwrap_or_else(|_| "T4".into());
                         if let Some(f) = colab_ai_server_lib::gguf::start_facts(&data_dir(), &m.id, &gpu, hf.trim()).await {
-                            if !f.engram.is_empty() {
-                                if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(env.get("CUSTOM_LLM").map(|s| s.as_str()).unwrap_or("")) {
-                                    spec["engram"] = serde_json::json!(f.engram);
-                                    env.insert("CUSTOM_LLM".into(), spec.to_string());
-                                }
+                            if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(env.get("CUSTOM_LLM").map(|s| s.as_str()).unwrap_or("")) {
+                                spec["engram"] = serde_json::json!(f.engram);
+                                spec["arch"] = serde_json::json!(f.arch);
+                                env.insert("CUSTOM_LLM".into(), spec.to_string());
                             }
                             if std::env::var("PROBE_MS").is_err() {
                                 println!("Motore automatico su {gpu}: {}", f.auto_engine);
@@ -296,7 +295,8 @@ async fn main() {
                     let t = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(m.timeout_sec);
                     (script.to_string(), env, t)
                 }
-                "discover" => (remote_scripts().0.to_string(), HashMap::new(), 30),
+                // with the server's key, as the app does: some engines want it to say which model is running
+                "discover" => (remote_scripts().0.to_string(), heartbeat_env(&model_by_id("qwen4")), 30),
                 "heartbeat" => {
                     let m = model_by_id(args.get(1).expect("model id"));
                     (remote_scripts().1.to_string(), heartbeat_env(&m), 60)
@@ -384,6 +384,11 @@ async fn main() {
                 }
                 None => println!("NO FINAL EVENT"),
             }
+        }
+        // levels <url> <alias>: the thinking levels the chat offers for that server
+        "levels" => {
+            let c = colab_ai_server_lib::chat::LlmChatClient::new();
+            println!("LEVELS {:?}", c.reasoning_levels(args.get(1).expect("url"), args.get(2).expect("alias")).await);
         }
         "precheck" => {
             for acc in ["T4", "L4", "A100"] {

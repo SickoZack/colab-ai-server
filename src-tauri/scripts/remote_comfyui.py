@@ -496,7 +496,7 @@ def main() -> None:
             _stop_metrics.wait(1.0)
 
     threading.Thread(target=_metrics_loop, daemon=True).start()
-    for pat in ("llama-server", "ftenv/bin/ft", "ComfyUI/main.py", "gradio_qwen_ui.py", "cloudflared"):
+    for pat in ("llama-server", "ftenv/bin/ft", "/content/strata/", "ComfyUI/main.py", "gradio_qwen_ui.py", "cloudflared"):
         subprocess.run(["pkill", "-f", pat], check=False)
     # The previous model's runtime config / tunnel log must never be mistaken for the new model's
     for stale_file in ("/content/comfy_runtime.json", "/content/cf.log", "/content/gradio_qwen_ui.py"):
@@ -878,7 +878,7 @@ fi
                     os.remove(_stale)
             except OSError:
                 pass
-        subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft"], check=False)
+        subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft|/content/strata/"], check=False)
         subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
         subprocess.run(["pkill", "-f", "gradio_qwen_ui.py"], check=False)
         subprocess.run(["pkill", "-f", "cloudflared"], check=False)
@@ -1085,6 +1085,7 @@ wait
 
     cur_free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
     if cur_free_gb < 45.0:
+        shutil.rmtree("/content/strata", ignore_errors=True)  # Strata's copy of a chat model: it comes back when needed
         keep_names = {
             x
             for x in (
@@ -1188,7 +1189,7 @@ wait
                 os.remove(_stale)
         except OSError:
             pass
-    subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft"], check=False)
+    subprocess.run(["pkill", "-f", "llama-server|ftenv/bin/ft|/content/strata/"], check=False)
     subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
     subprocess.run(["pkill", "-f", "gradio_qwen_ui.py"], check=False)
     subprocess.run(["pkill", "-f", "cloudflared"], check=False)

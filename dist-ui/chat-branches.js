@@ -24,6 +24,8 @@ function slimMessage(m, depth = 0) {
     beforeTokens: m.beforeTokens ?? undefined,
     afterTokens: m.afterTokens ?? undefined,
     auto: m.auto || undefined,
+    short: m.short || undefined,
+    until: m.until || undefined,
     statusNote: m.statusNote || "",
     versions: Array.isArray(m.versions) && m.versions.length > 1 ? m.versions.slice(-8) : undefined,
     versionIdx: typeof m.versionIdx === "number" ? m.versionIdx : undefined,
@@ -57,14 +59,14 @@ function withNewBranch(parked, msg) {
   return { ...msg, branches: list, branchIdx: list.length - 1 };
 }
 function showBranch(idx, k) {
-  if (chatSnap()?.isChatStreaming) return;
+  if (chatBusy()) return;
   const { list } = parkTail(chatHistory.slice(idx));
   const tail = list[k];
   if (!tail) return;
   list[k] = null;
   tail[0] = { ...tail[0], branches: list, branchIdx: k };
   chatHistory = [...chatHistory.slice(0, idx), ...tail];
-  lastRealContextTokens = 0;
+  dropStaleMemory();
   SoundFX.click();
   renderChat(true);
   persistChats();
@@ -75,13 +77,14 @@ async function resendFrom(idx, text) {
   const old = chatHistory[idx];
   const parked = parkTail(chatHistory.slice(idx));
   chatHistory = [...chatHistory.slice(0, idx), withNewBranch(parked, { ...old, content: text, id: `u-${Date.now()}` })];
-  lastRealContextTokens = 0;
+  dropStaleMemory();
   renderChat();
+  await maybeAutoCompact();
   await triggerAssistantTurn();
 }
 
 // ---------------------------------------------------------------- rewind
-let rewound = null; // { at, list, cur }: what was after the point the chat was taken back to
+let rewound = null; // { at, list, cur, memory }: what was after the point the chat was taken back to
 function setRewound(r) { rewound = r; renderRewindBar(); }
 function renderRewindBar() {
   let bar = $("rewindBar");
@@ -99,11 +102,13 @@ function renderRewindBar() {
 }
 function undoRewind() {
   if (!rewound) return;
-  const { list, cur } = rewound;
+  const { list, cur, memory } = rewound;
   const tail = list[cur];
+  for (const { at, msg } of memory || []) chatHistory.splice(at, 0, msg);
   if (list.length > 1) { const l = [...list]; l[cur] = null; tail[0] = { ...tail[0], branches: l, branchIdx: cur }; }
   chatHistory = [...chatHistory, ...tail];
   rewound = null;
+  recountContext();
   if ($("chatInput").value.trim() === (tail[0].content || "").trim()) $("chatInput").value = "";
   SoundFX.click();
   renderChat();
@@ -118,7 +123,7 @@ function adoptRewound(msg) {
   return withNewBranch(r, msg);
 }
 async function rewindTo(idx) {
-  if (chatSnap()?.isChatStreaming) return;
+  if (chatBusy()) return;
   const msg = chatHistory[idx];
   const ids = chatHistory.slice(idx).filter((m) => m.role === "assistant").map((m) => m.id).filter(Boolean);
   let files = [];
@@ -146,8 +151,8 @@ async function rewindTo(idx) {
   if (pick === "files") return;
   const parked = parkTail(chatHistory.slice(idx));
   chatHistory = chatHistory.slice(0, idx);
-  lastRealContextTokens = 0;
-  setRewound({ at: idx, ...parked });
+  const memory = dropStaleMemory();
+  setRewound({ at: chatHistory.length, memory, ...parked });
   const input = $("chatInput");
   if (!input.value.trim()) { input.value = msg.content || ""; input.dispatchEvent(new Event("input")); }
   SoundFX.click();

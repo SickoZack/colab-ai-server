@@ -676,7 +676,8 @@ html.ui-shell-zoom .app-shell { zoom: var(--ui-scale); }
 .prov-img { font-style: normal; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; background: var(--selected); color: var(--on-selected); padding: 1px 6px; border-radius: 6px; margin-left: 6px; vertical-align: 1px; }
 
 /* ---------- lighter long chats: off-screen messages are not laid out or painted ---------- */
-#chatMessages > .msg:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 260px; }
+#chatMessages > .msg { contain-intrinsic-size: auto 260px; } /* the last one too: its real height is remembered */
+#chatMessages > .msg:not(:last-child) { content-visibility: auto; }
 .drawer-list > .drawer-item { content-visibility: auto; contain-intrinsic-size: auto 52px; }
 
 /* ---------- phone turned sideways (little height): the tabs become a rail on the left, slimmer top bar ---------- */

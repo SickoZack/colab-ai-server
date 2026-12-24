@@ -35,7 +35,11 @@
   // The VM checks the installed FreeToken itself, so a newer FreeToken is still used even before this list is updated.
   const FT_ARCHS = new Set(["flint", "deepseek4", "deepseek41", "gemma4", "gpt-oss", "glm4moe", "glm5-next", "glm5next", "llama",
     "minimax-m2", "minimax-m3", "muse-glimmer", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3vl", "qwen3vlmoe", "qwen4exp", "ricursive"]);
+  // GGUF architectures Strata can start; same list as hub.rs and remote_start.py
+  const ST_ARCHS = ["nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop"];
   const ftCompat = (a) => (a && a.arch ? FT_ARCHS.has(String(a.arch)) : null); // null = architecture unknown
+  const stCompat = (a) => (a && a.arch ? ST_ARCHS.includes(String(a.arch)) : null);
+  const ENGINE = { gpu: "Solo GPU", ram: "GPU + RAM", freetoken: "FreeToken", strata: "Strata" };
   const ramBudget = (g) => Math.max(0, (HOST_RAM[g] || 12.7) - 7); // same formula as hub.rs / remote_start.py
 
   // ------------------------------------------------------------------ storage + Server tab label
@@ -48,7 +52,7 @@
     if (s.quant) p.push(s.quant);
     if (s.file) p.push(s.file.split("/").pop().replace(/\.(safetensors|gguf)$/i, ""));
     if (s.ctx) p.push(`contesto ${kfmt(s.ctx)}`);
-    if (s.engine === "freetoken") p.push("FreeToken");
+    if (s.engine === "freetoken" || s.engine === "strata") p.push(ENGINE[s.engine]);
     else if (s.engine === "gpu") p.push("solo GPU");
     else if (s.cpuMoe) p.push(`${s.cpuMoe} esperti su CPU`);
     else if (s.engine === "ram" || s.useRam) p.push("GPU + RAM");
@@ -86,7 +90,7 @@
   }
 
   // ------------------------------------------------------------------ LLM model facts
-  // Motore: "gpu" | "ram" | "freetoken"; "" = Automatico (the app picks for each GPU: `a.engine`)
+  // Motore: "gpu" | "ram" | "freetoken" | "strata"; "" = Automatico (the app picks for each GPU: `a.engine`)
   function factsFor(gpu, quant) {
     const engine = st.engine || "";
     const key = `${modelId()}|${quant || ""}|${gpu}|${engine}`;
@@ -125,6 +129,27 @@
    *  model and the wanted context (yours, or 32k when automatic) fit the GPU. A manual "Esperti sulla CPU" wins. */
   function full(a, vram, s) {
     const eng = s.engine || a.engine || "gpu"; // Automatico: what the app picked for this GPU
+    if (eng === "strata") {
+      if (stCompat(a) === false) return { ...full(a, vram, { ...s, engine: "ram" }), stNoArch: true };
+      // Strata divides the experts between GPU and RAM by itself; NemoChonk has files of its own, of another size
+      const k = a.stNemo ? a.stNemo.gib / a.weightsGiB : 1;
+      const own = { ...a, weightsGiB: a.weightsGiB * k, expertsGiB: a.expertsGiB * k, tokEmbdGiB: a.tokEmbdGiB * k };
+      const cache = a.arch === "nemochonk" ? "f16" : "q8_0";
+      const mine = { ...s, engine: "ram", cpuMoe: 0, kvK: cache, kvV: cache };
+      // the longest context comes first, and the experts that no longer fit the GPU go to the RAM
+      const top = Math.min(a.trainCtx, estimate(own, vram, { ...mine, cpuMoe: a.moeLayers }).fit);
+      const ctx = s.ctx || Math.max(MIN_CTX, Math.min(top, vram >= 70 ? 524288 : 262144));
+      let e = full(own, vram, { ...mine, ctx });
+      if (a.stNemo) {
+        // NemoChonk: all the experts are kept in the RAM, and what is left of the GPU is a cache of the most used ones
+        e = estimate(own, vram, { ...mine, ctx, cpuMoe: a.moeLayers });
+        e.autoMoe = 0;
+        e.ramMax = ramBudget(gpuOf(vram));
+        e.ramOk = e.moeOff <= e.ramMax;
+        e.fits = e.used <= vram && e.ramOk;
+      }
+      return { ...e, fit: Math.max(top, e.fit), st: true };
+    }
     if (eng === "freetoken" && ftCompat(a) === false) {
       // FreeToken can't read this architecture: the start uses llama.cpp + RAM
       return { ...full(a, vram, { ...s, engine: "ram" }), ftNoArch: true };
@@ -326,32 +351,46 @@
     const moeTxt = a.expertCount > 0 ? ` · MoE ${a.expertUsed || "?"}/${a.expertCount} esperti attivi` : "";
     el("msetVersion").textContent = `Versione ${a.version}${a.builtin ? "" : " · dalla scheda Modelli"} · contesto massimo ${kfmt(a.trainCtx)}${moeTxt}`;
     const eng = st.engine || a.engine || "gpu";
-    el("msMoeSec").hidden = !a.moeLayers || eng === "freetoken";
+    const compat = ftCompat(a), stOk = stCompat(a);
+    const ft = eng === "freetoken" && compat !== false; // not compatible: llama.cpp runs, its settings stay
+    const st1 = eng === "strata" && stOk !== false;
+    const nemo = st1 && a.arch === "nemochonk"; // files of its own, one conversation at a time
+    el("msMoeSec").hidden = !a.moeLayers || eng === "freetoken" || st1;
     el("msMoe").max = String(a.moeLayers || 0);
     el("msMoeMax").textContent = String(a.moeLayers || 0);
-    el("msEngramSec").hidden = !a.engram;
-    el("msLoopsSec").hidden = !a.loops;
+    el("msEngramSec").hidden = !a.engram || st1;
+    el("msLoopsSec").hidden = !a.loops || st1;
     document.querySelectorAll('#msLoopsSec .seg button').forEach((b) => { b.hidden = Number(b.dataset.v) > a.maxLoops; });
-    const compat = ftCompat(a);
-    const ft = eng === "freetoken" && compat !== false; // not compatible: llama.cpp runs, its settings stay
-    for (const id of ["msMoeSec", "msKvSec", "msSpecSec", "msBatchSec"]) if (el(id) && ft) el(id).hidden = true;
-    if (!ft) { el("msKvSec").hidden = false; el("msSpecSec").hidden = false; el("msBatchSec").hidden = false; }
-    el("msFtVal").textContent = compat === true ? "FreeToken ✓ compatibile" : compat === false ? "FreeToken ✗ non compatibile" : "";
-    el("msFtVal").classList.toggle("ok", compat === true);
-    el("msFtVal").classList.toggle("no", compat === false);
-    const ENG_LABEL = { gpu: "Solo GPU", ram: "GPU + RAM", freetoken: "FreeToken" };
+    el("msKvSec").hidden = el("msBatchSec").hidden = ft || st1;
+    el("msSpecSec").hidden = ft;
+    el("msSlotsSec").hidden = nemo;
+    el("msFtVal").replaceChildren(...[["FreeToken", compat], ["Strata", stOk]].filter((x) => x[1] !== null).map(([name, ok]) => {
+      const x = document.createElement("span");
+      x.className = ok ? "ok" : "no";
+      x.title = ok ? "compatibile" : "non compatibile";
+      x.textContent = `${name} ${ok ? "✓" : "✗"}`;
+      return x;
+    }));
     const why = {
       gpu: a.moeLayers ? "il modello entra tutto nella GPU, la scelta più veloce." : "il modello non è MoE: nella RAM andrebbe a circa 1 token al secondo.",
       ram: "il modello non entra nella GPU: gli esperti che avanzano vanno nella RAM.",
       freetoken: "il modello non entra nella GPU: esperti nella RAM, i più usati in cache sulla GPU.",
     };
     const notes = [];
-    if (!st.engine) notes.push(`Automatico su ${plan}: ${ENG_LABEL[eng] || eng}, perché ${why[eng] || ""}`);
+    if (!st.engine) notes.push(`Automatico su ${plan}: ${ENGINE[eng] || eng}, perché ${why[eng] || ""}`);
     if (eng === "freetoken" && compat === false) notes.push(`FreeToken non supporta ancora l'architettura «${a.arch}» di questo modello: partirà llama.cpp con GPU + RAM.`);
     else if (eng === "freetoken" && a.moeLayers) {
       notes.push(`Su ${plan}: esperti nella RAM (fino a ~${fmt(ramBudget(plan))} GB), i più usati in cache sulla GPU.`);
       if (plan === "T4") notes.push("Sulla T4 non è garantito: se non parte, torna a llama.cpp.");
     } else if (eng === "freetoken") notes.push("Questo modello non è MoE: FreeToken lo tiene tutto sulla GPU, come llama.cpp.");
+    if (eng === "strata") {
+      if (stOk === false) notes.push(`Strata non supporta ancora l'architettura «${a.arch}» di questo modello: partirà llama.cpp con GPU + RAM.`);
+      else if (nemo) {
+        if (a.stNemo) notes.push(`Strata usa una versione di NemoChonk preparata dai suoi autori (${a.stNemo.name}, ${fmt(a.stNemo.gib)} GB), non i file GGUF della lista.`);
+        notes.push("Una conversazione alla volta.");
+      } else notes.push("Il primo avvio prepara i file del modello: qualche minuto in più e altrettanto spazio sul disco.");
+      if (stOk !== false) notes.push("Se non parte, torna a llama.cpp.");
+    }
     if (eng === "ram" && !a.moeLayers) notes.push("Solo per modelli MoE: un modello normale nella RAM andrebbe a circa 1 token al secondo.");
     else if (eng === "ram") notes.push(`Su ${plan}: fino a ~${fmt(ramBudget(plan))} GB di esperti nella RAM della macchina.`);
     el("msFtNote").replaceChildren(...notes.flatMap((t, k) => { const x = document.createElement("span"); x.textContent = t; return k ? [" ", x] : [x]; }));
@@ -373,12 +412,12 @@
     if (none && !st.ctx) el("msCtxNum").value = "";
     el("msCtxVal").textContent = none ? "non entra" : st.ctx ? `${exact(st.ctx)} token` : `Auto · ${exact(e.ctx)} token`;
     el("msCtxFit").textContent = !none ? `su ${plan} entra fino a ${exact(floorK(e.fit))} token`
-      : a.moeLayers && eng === "gpu" ? `con Solo GPU il modello non entra su ${plan}: scegli Automatico, GPU + RAM o FreeToken`
+      : a.moeLayers && eng === "gpu" ? `con Solo GPU il modello non entra su ${plan}: scegli Automatico, GPU + RAM, FreeToken o Strata`
       : `su ${plan} non resta spazio per il contesto: scegli una versione più piccola o una GPU più grande`;
     const slotsAuto = vram < 19.5 ? 2 : vram < 29.3 ? 3 : 4;
     const pick = {
-      kvK: e.kK, kvV: e.kV, slots: String(slotsAuto),
-      vision: vram >= 30 ? "gpu" : "cpu", spec: "", batch: vram >= 37 ? "2048" : "1024", ubatch: "512",
+      kvK: e.kK, kvV: e.kV, slots: st1 ? "" : String(slotsAuto), // Strata finds the number right for the GPU
+      vision: st1 ? "" : vram >= 30 ? "gpu" : "cpu", spec: "", batch: vram >= 37 ? "2048" : "1024", ubatch: "512",
       engram: vram < 20 ? "disk" : "ram",
       engine: eng, loops: String(a.loops || ""),
     };
@@ -388,12 +427,14 @@
     }
     document.querySelectorAll("#msQuant .mset-chip").forEach((c) => c.classList.toggle("auto-pick", !st.quant && c.dataset.v === a.version));
     const used = [
-      `motore ${{ gpu: "Solo GPU", ram: "GPU + RAM", freetoken: "FreeToken" }[eng] || eng}`,
-      `versione ${st.quant || a.version}`, `contesto ${kfmt(e.ctx)}`, `cache ${e.kK}/${e.kV}`,
-      `${st.slots || slotsAuto} chat`, `immagini su ${(st.vision || pick.vision) === "off" ? "—" : (st.vision || pick.vision).toUpperCase()}`,
+      `motore ${ENGINE[eng] || eng}`,
+      `versione ${nemo && a.stNemo ? a.stNemo.name : st.quant || a.version}`, `contesto ${kfmt(e.ctx)}`,
+      ...(st1 ? [] : [`cache ${e.kK}/${e.kV}`]),
+      ...(st1 && (nemo || !st.slots) ? [] : [`${st.slots || slotsAuto} chat`]),
+      ...(st1 && !st.vision ? [] : [`immagini su ${(st.vision || pick.vision) === "off" ? "—" : (st.vision || pick.vision).toUpperCase()}`]),
     ];
-    if (a.loops) used.push(`cicli: ${st.loops || a.loops}`);
-    if (a.engram) used.push(`Engram in ${(st.engram || pick.engram) === "disk" ? "disco" : "RAM"}`);
+    if (a.loops && !st1) used.push(`cicli: ${st.loops || a.loops}`);
+    if (a.engram && !st1) used.push(`Engram in ${(st.engram || pick.engram) === "disk" ? "disco" : "RAM"}`);
     el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
     el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB`
       : e.autoMoe ? `Auto (RAM): ${e.autoMoe} di ${a.moeLayers} strati · ${fmt(e.moeOff)} GB in RAM` : "nessuno (tutto in GPU)";
@@ -416,6 +457,10 @@
     }
     if (e.ft && e.ramOk && ok) {
       parts.push(`✓ Con FreeToken entra su ${plan}: esperti nella RAM (${fmt(e.moeOff)} GB), la VRAM libera fa da cache degli esperti più usati.`);
+    } else if (e.st && ok && a.stNemo) {
+      parts.push(`✓ Con Strata entra su ${plan}: esperti nella RAM (${fmt(e.moeOff)} GB), la VRAM libera fa da cache degli esperti più usati.`);
+    } else if (e.st && ok && e.autoMoe) {
+      parts.push(`✓ Con Strata entra su ${plan}: circa ${fmt(e.moeOff)} GB di esperti nella RAM, il resto sulla GPU.`);
     } else if (!e.ramOk) {
       parts.push(`✗ Su ${plan} non basta la RAM della macchina: servono ${fmt(e.moeOff)} GB di esperti in RAM, disponibili circa ${fmt(e.ramMax)} GB.`,
         "Prova una versione più piccola o una GPU più grande.");
@@ -430,12 +475,12 @@
       if (e.kV !== "q4_0") tips.push("valori (V) in q4_0");
       const smaller = quants.find((q) => q.size < a.weightsGiB * GIB * 0.9);
       if (smaller) tips.push(`versione ${smaller.name}`);
-      if (a.moeLayers && eng === "gpu" && !st.cpuMoe) tips.push("Motore «GPU + RAM» o «FreeToken»");
+      if (a.moeLayers && eng === "gpu" && !st.cpuMoe) tips.push("Motore «GPU + RAM», «FreeToken» o «Strata»");
       else if (a.moeLayers && eng === "gpu" && (st.cpuMoe || 0) < a.moeLayers) tips.push("qualche esperto sulla CPU");
       if (tips.length) parts.push(["Prova:", ...tips.flatMap((t, k) => (k ? [", oppure", t] : [t])), "."]);
     }
-    if (e.ram > 0.5 && (!(e.autoMoe || e.ft) || e.ram - e.moeOff > 0.5)) parts.push(`In RAM della macchina: ${fmt(e.ram)} GB${a.engram ? " (memoria Engram)" : ""}.`);
-    if (a.estTps > 0 && a.fitLabel) {
+    if (e.ram > 0.5 && (!(e.autoMoe || e.ft || e.st) || e.ram - e.moeOff > 1)) parts.push(`In RAM della macchina: ${fmt(e.ram)} GB${a.engram ? " (memoria Engram)" : ""}.`);
+    if (a.estTps > 0 && a.fitLabel && !e.st) {
       const gpuNote = a.gpuPct != null && a.gpuPct < 100 ? ` · ${a.gpuPct}% GPU` : "";
       const label = gpuNote ? `${a.fitLabel}${gpuNote}` : a.fitLabel;
       parts.push(`· Stima ~${a.estTps} tok/s (${label}).`);
@@ -450,7 +495,7 @@
     document.querySelectorAll("#msQuant .mset-chip").forEach((c) => {
       const q = quants.find((x) => x.name === c.dataset.v);
       let onGpu = q ? q.size / GIB - a.cpuGiB - a.tokEmbdGiB : 0;
-      if (q && (eng === "ram" || eng === "freetoken") && a.moeLayers && a.weightsGiB > 0) {
+      if (q && eng !== "gpu" && a.moeLayers && a.weightsGiB > 0) {
         // experts of this version (scaled from the analysed one) may go to RAM, up to the machine's budget
         onGpu -= Math.min(a.expertsGiB * (q.size / GIB) / a.weightsGiB, ramBudget(plan));
       }
@@ -463,7 +508,7 @@
       if (f.error) return "";
       const x = full(f, v, st);
       const fits = x.fits;
-      const inRam = x.autoMoe || x.ft;
+      const inRam = x.autoMoe || x.ft || (x.st && x.moeOff > 0);
       const tip = `${fmt(x.used)} di ${fmt(v)} GB${inRam ? ` + ${fmt(x.moeOff)} GB in RAM` : ""}`;
       return `<button class="fit-chip ${fits ? "ok" : "no"}${g === plan ? " sel" : ""}" data-gpu="${g}" title="${tip}">${g} ${fits ? (inRam ? "✓ RAM" : "✓") : "✗"}</button>`;
     }).join("");

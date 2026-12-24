@@ -38,7 +38,6 @@ let appTheme = localStorage.getItem("appTheme") || "dark";
 let soundEnabled = localStorage.getItem("soundEnabled") !== "false";
 let lastRealContextTokens = 0;
 let prevIsRunning = false;
-let isCompacting = false;
 // While the user is choosing (or just chose) a model/GPU, stale backend snapshots (emitted every
 // second while a model runs) must not overwrite the dropdowns.
 let selectionLockUntil = 0;
@@ -905,30 +904,11 @@ function fmtTok(n) {
   return String(Math.round(n));
 }
 
-function estimateHistoryTokens() {
-  let chars = (customSystemPrompt || "").length + 400;
-  let imgs = 0;
-  for (const m of chatHistory) {
-    chars += (m.content || "").length + (m.reasoning || "").length;
-    if (m.files) {
-      for (const f of m.files) chars += (f.textContent || "").length;
-    }
-    if (m.images) imgs += m.images.length;
-  }
-  const draft = $("chatInput")?.value || "";
-  chars += draft.length;
-  return Math.ceil(chars / 3.8) + imgs * 1024 + pendingAttachments.reduce((t, a) => t + attachmentTokens(a), 0);
-}
-
-// Compaction starts by itself above this share of the window (like Claude): leaves room for the summary + the next turn
-const AUTO_COMPACT_PCT = 80;
-let autoCompactOn = localStorage.getItem("autoCompact") !== "false";
-
 // How the window is used (Claude style): instructions + tools, conversation, attachments, free
 function contextBreakdown() {
   const sys = Math.ceil(((customSystemPrompt || "").length + 1600) / 3.8) + (agentModeEnabled ? 2600 : 900);
   let att = 0, conv = 0, imgs = 0;
-  for (const m of chatHistory) {
+  for (const m of sentPart()) {
     conv += (m.content || "").length;
     for (const it of m.timeline || []) if (it.t === "note" || it.t === "user") conv += (it.text || "").length;
     for (const f of m.files || []) att += (f.textContent || "").length;
@@ -973,10 +953,7 @@ function updateContextMeter(hintText = null) {
   const btnCompact = $("btnCompactChat");
   if (!lbl || !bar) return;
 
-  const est = chatHistory.length === 0 && !($("chatInput")?.value) && pendingAttachments.length === 0
-    ? 0
-    : estimateHistoryTokens();
-  const used = Math.max(est, chatHistory.length > 0 ? lastRealContextTokens : 0);
+  const used = usedTokens();
   const ci = chatCtxInfo();
   const maxCtx = ci.max;
   const maxStr = ci.known ? fmtTok(maxCtx) : `~${fmtTok(maxCtx)}`;
@@ -1020,88 +997,8 @@ function updateContextMeter(hintText = null) {
   if (btnCompact) {
     const activeModel = snap ? modelById(snap.activeModelId) : null;
     const llmReady = (snap?.isRunning && activeModel?.category === "llm") || !!window.apiTarget;
-    btnCompact.disabled = isCompacting || !llmReady || !!snap?.isChatStreaming || chatHistory.length < 2;
+    btnCompact.disabled = !!compacting || !llmReady || !!snap?.isChatStreaming || !chatHistory.some((m) => m.role === "assistant");
     btnCompact.classList.toggle("pulse-warn", pct >= 70 && !btnCompact.disabled);
-  }
-}
-
-function contextPct() {
-  const maxCtx = chatCtxInfo().max;
-  const used = Math.max(estimateHistoryTokens(), chatHistory.length > 0 ? lastRealContextTokens : 0);
-  return (used / maxCtx) * 100;
-}
-
-async function maybeAutoCompact() {
-  if (!autoCompactOn || isCompacting || snap?.isChatStreaming || chatHistory.length < 4) return false;
-  if (contextPct() < AUTO_COMPACT_PCT) return false;
-  await compactChat(true);
-  return true;
-}
-
-async function compactChat(auto = false) {
-  const snap = chatSnap();
-  if (isCompacting || snap?.isChatStreaming || chatHistory.length < 2) return;
-  const beforeTokens = Math.max(estimateHistoryTokens(), lastRealContextTokens);
-  isCompacting = true;
-  const btn = $("btnCompactChat");
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Compattazione…";
-  }
-  updateContextMeter("Compattazione AI in corso...");
-
-  try {
-    // Keep last 2 messages verbatim when conversation has >= 4 messages, otherwise compact everything
-    const keepTail = chatHistory.length >= 4 ? 2 : 0;
-    const toCompact = keepTail > 0 ? chatHistory.slice(0, -keepTail) : chatHistory.slice();
-    const tail = keepTail > 0 ? chatHistory.slice(-keepTail) : [];
-
-    // the last summary is updated, not summarised again; the user's messages are kept word for word by the
-    // app; a long transcript is read in chunks on the Rust side (nothing is cut here)
-    const previous = toCompact.filter((m) => m.role === "compacted").map((m) => m.content || "").pop() || "";
-    const lastCmp = toCompact.map((m) => m.role).lastIndexOf("compacted");
-    const fresh = toCompact.slice(lastCmp + 1);
-    const userMessages = fresh.filter((m) => m.role === "user" && (m.content || "").trim()).map((m) => m.content.trim());
-    const transcript = fresh
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .map((m) => {
-        const who = m.role === "user" ? "Utente" : "Assistente";
-        const files = (m.files || []).map((f) => f.name || f.path).filter(Boolean);
-        return `[${who}]${files.length ? ` (allegati: ${files.join(", ")})` : ""}\n${m.role === "assistant" && condensedSteps(m) ? `(passi fatti)\n${condensedSteps(m)}\n` : ""}${m.content || ""}`;
-      })
-      .join("\n\n");
-
-    const summary = await invoke("compact_chat_context", { transcript, previous, userMessages });
-    chatHistory = [
-      {
-        id: `cmp-${Date.now()}`,
-        role: "compacted",
-        content: summary,
-        images: [],
-        files: [],
-        reasoning: "",
-        isStreaming: false,
-        auto,
-      },
-      ...tail,
-    ];
-    lastRealContextTokens = 0;
-    const afterTokens = estimateHistoryTokens();
-    chatHistory[0].beforeTokens = beforeTokens;
-    chatHistory[0].afterTokens = afterTokens;
-    const savedPct = beforeTokens > 0 ? Math.max(0, Math.round((1 - afterTokens / beforeTokens) * 100)) : 0;
-    SoundFX.compact();
-    renderChat();
-    persistChats();
-    updateContextMeter(`✓ Compattato: ${fmtTok(beforeTokens)} → ${fmtTok(afterTokens)} (-${savedPct}%)`);
-  } catch (e) {
-    SoundFX.error();
-    updateContextMeter(`⚠ ${e}`);
-    notify(`Compattazione contesto fallita: ${errText(e)}`);
-  } finally {
-    isCompacting = false;
-    if (btn) btn.textContent = "Compatta con riassunto";
-    updateContextMeter();
   }
 }
 
@@ -1269,6 +1166,7 @@ function updateKeepAlive(s) {
   let label = "";
   if (s.isStarting) label = "Avvio del modello sulla GPU in corso";
   else if (s.isChatStreaming) label = "Risposta della chat in corso";
+  else if (compacting) label = "Compatto la conversazione";
   else if (gen) label = `Generazione in corso · ${s.metrics.genPct || 0}%`;
   const key = label ? label.replace(/ · \d+%$/, "") : "";
   if (key === keepAliveState) return;
@@ -1522,7 +1420,7 @@ function attachmentBudgetLeft(self) {
   const maxCtx = chatCtxInfo().max;
   const others = pendingAttachments.filter((a) => a !== self).reduce((t, a) => t + attachmentTokens(a), 0);
   const mine = attachmentTokens(self);
-  const historyAndDraft = estimateHistoryTokens() - others - mine;
+  const historyAndDraft = usedTokens() - others - mine;
   const cap = Math.floor(maxCtx * 0.45) - others - mine;
   const hard = maxCtx - historyAndDraft - others - mine - 8000;
   return Math.max(0, Math.min(cap, hard));
@@ -2207,10 +2105,15 @@ function isNearBottom(scroller, px = 120) {
 
 // Auto-scroll while a reply streams, but only while the user wants it. On Android the old "near the bottom"
 // check kept snapping the view back down every frame, so a finger could never scroll up during generation.
+// Messages out of view have an estimated height (theme.css) and take the real one when they come near: the end of the
+// chat then moves by itself, and that must be told from the user going up.
 let chatAutoStick = true;
 let chatTouching = false;
+let chatHandAt = -1e9; // when a finger last dragged the chat, or the mouse held its scrollbar
 let chatLastScrollTop = 0;
+let chatLastMax = 0;
 let chatExpectedTop = -1; // scrollTop we set ourselves: a scroll event landing there is not the user
+let chatSettleUntil = 0; // just taken to the end: the messages around it are still changing height
 
 function chatStickToBottom(scroller, force = false) {
   if (!scroller) return;
@@ -2219,13 +2122,16 @@ function chatStickToBottom(scroller, force = false) {
   scroller.scrollTop = scroller.scrollHeight;
   chatExpectedTop = scroller.scrollTop;
   chatLastScrollTop = scroller.scrollTop;
+  chatLastMax = scroller.scrollHeight - scroller.clientHeight;
+  chatSettleUntil = performance.now() + 500;
 }
 
 function updateJumpButton() {
   const btn = $("btnChatJump");
   if (!btn) return;
   const scroller = $("chatScroll");
-  btn.style.display = !chatAutoStick && scroller && !isNearBottom(scroller, 40) ? "flex" : "none";
+  const editing = document.getElementsByClassName("edit-box").length > 0; // it would lie on the buttons of the edited message
+  btn.style.display = !editing && !chatAutoStick && scroller && !isNearBottom(scroller, 40) ? "flex" : "none";
 }
 
 function setupChatScrollTracking() {
@@ -2236,22 +2142,50 @@ function setupChatScrollTracking() {
     if (isNearBottom(scroller, 40)) chatAutoStick = true;
     updateJumpButton();
   };
+  let holding = false; // the mouse button is down: scrollbar, or text being selected
+  scroller.addEventListener("pointerdown", (e) => { holding = e.pointerType === "mouse"; });
+  for (const ev of ["pointerup", "pointercancel"]) window.addEventListener(ev, () => { holding = false; });
+  window.addEventListener("pointermove", (e) => { if (holding && !e.buttons) holding = false; }, { passive: true });
   scroller.addEventListener("touchstart", () => { chatTouching = true; }, { passive: true });
+  scroller.addEventListener("touchmove", () => { chatHandAt = performance.now(); }, { passive: true });
   scroller.addEventListener("touchend", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
   scroller.addEventListener("touchcancel", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
   scroller.addEventListener("wheel", (e) => { if (e.deltaY < 0) chatAutoStick = false; updateJumpButton(); }, { passive: true });
+  document.addEventListener("keydown", (e) => {
+    if (["PageUp", "Home", "ArrowUp"].includes(e.key) && !e.target.closest?.("input, textarea, select, [contenteditable]")) chatHandAt = performance.now();
+  }, true);
   scroller.addEventListener("scroll", () => {
-    const top = scroller.scrollTop;
+    const top = scroller.scrollTop, max = scroller.scrollHeight - scroller.clientHeight, now = performance.now();
     if (Math.abs(top - chatExpectedTop) < 2) {
       // our own auto-scroll
     } else if (top < chatLastScrollTop - 2) {
-      chatAutoStick = false; // the user moved up: stop following the stream
+      if (holding) chatHandAt = now;
+      const byHand = chatTouching || now - chatHandAt < 1000;
+      if (byHand) chatHandAt = now; // a flick goes on by itself after the finger has left
+      const shorter = chatLastMax - max; // the messages above took less room than estimated: the browser moved the chat
+      if (!byHand && shorter > 2 && chatLastScrollTop - top <= shorter + 100) chatStickToBottom(scroller);
+      else chatAutoStick = false; // the user moved up: stop following the stream
     } else if (!chatTouching && isNearBottom(scroller, 40)) {
       chatAutoStick = true; // back at the bottom: follow again
     }
-    chatLastScrollTop = top;
+    chatLastScrollTop = scroller.scrollTop;
+    chatLastMax = max;
     updateJumpButton();
   }, { passive: true });
+  // opening something in the chat makes it taller too, and it must stay in front of who opened it
+  scroller.addEventListener("click", () => { chatSettleUntil = 0; }, true);
+  // who was at the end stays there when the messages take their real height, the keyboard opens or the box below grows
+  if (window.ResizeObserver) {
+    let seen = scroller.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const h = scroller.clientHeight, atEnd = scroller.scrollHeight - scroller.scrollTop - seen < 40;
+      if (performance.now() < chatSettleUntil || (h !== seen && atEnd)) chatStickToBottom(scroller);
+      seen = h;
+      updateJumpButton();
+    });
+    ro.observe(scroller);
+    ro.observe($("chatMessages"));
+  }
   const jump = $("btnChatJump");
   if (jump) jump.addEventListener("click", () => { chatStickToBottom(scroller, true); updateJumpButton(); });
 }
@@ -2949,6 +2883,22 @@ function scheduleStreamingRender(msgId) {
   }, wait);
 }
 
+/** How tall each message was: drawn again, the ones out of view keep their room and the chat does not jump. */
+const msgHeights = new Map();
+function keepHeights(container) {
+  const zoom = container.offsetWidth / container.getBoundingClientRect().width || 1;
+  const edges = {}; // padding and border, the same for all the messages of a kind (asking for each is slow in WebKit)
+  for (const el of container.children) {
+    if (!el.dataset.msgId || el.querySelector(":scope > .edit-box")) continue;
+    if (edges[el.className] == null) {
+      const s = getComputedStyle(el);
+      edges[el.className] = ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"].reduce((t, k) => t + (parseFloat(s[k]) || 0), 0);
+    }
+    const h = el.getBoundingClientRect().height * zoom - edges[el.className];
+    if (h > 0) msgHeights.set(el.dataset.msgId, h);
+  }
+}
+
 function renderChat(preserveScroll = false) {
   const snap = chatSnap();
   if (typeof renderGoalBar === "function") renderGoalBar();
@@ -2987,6 +2937,7 @@ function renderChat(preserveScroll = false) {
     return;
   }
 
+  keepHeights(container);
   container.innerHTML = "";
   wireChatFolds();
 
@@ -2995,23 +2946,12 @@ function renderChat(preserveScroll = false) {
     el.className = `msg ${msg.role}`;
     if (!msg.id && msg.role === "assistant") msg.id = `old-${idx}-${Date.now().toString(36)}`; // chats saved before ids existed
     if (msg.id) el.dataset.msgId = msg.id;
+    if (msgHeights.has(msg.id)) el.style.containIntrinsicSize = `auto 260px auto ${msgHeights.get(msg.id)}px`;
 
     if (msg.role === "assistant") {
       buildAssistantInner(el, msg, idx, null);
     } else if (msg.role === "compacted") {
-      const det = document.createElement("details");
-      const sum = document.createElement("summary");
-      det.className = "compact-notice";
-      const saved = (msg.beforeTokens || 0) - (msg.afterTokens || 0);
-      sum.innerHTML = msg.beforeTokens
-        ? `<span class="cn-line"></span><span class="cn-text">${msg.auto ? "Compattata automaticamente" : "Conversazione compattata"} · ${fmtTok(msg.beforeTokens)} → ${fmtTok(msg.afterTokens)} token · <b>${fmtTok(saved)} risparmiati</b> (−${Math.round((saved / msg.beforeTokens) * 100)}%)</span><span class="cn-line"></span>`
-        : `<span class="cn-line"></span><span class="cn-text">Contesto precedente compattato · leggi il riassunto</span><span class="cn-line"></span>`;
-      const body = document.createElement("div");
-      body.className = "compacted-body";
-      body.textContent = msg.content || "";
-      det.appendChild(sum);
-      det.appendChild(body);
-      el.appendChild(det);
+      el.appendChild(memoryCard(msg, idx));
     } else {
       // User bubble
       if (msg.statusNote) {
@@ -3046,6 +2986,7 @@ function renderChat(preserveScroll = false) {
 
     container.appendChild(el);
   });
+  showCompacting();
   chatStickToBottom(scroller);
   updateJumpButton();
   updateContextMeter();
@@ -3090,7 +3031,8 @@ function snapshotAssistantVersion(m) {
 
 let pendingPrevVersions = null;
 async function regenerateLast() {
-  if (snap?.isChatStreaming) return;
+  if (chatBusy()) return;
+  while (chatHistory[chatHistory.length - 1]?.role === "compacted") chatHistory.pop(); // its memory tells the answer being redone
   if (chatHistory.length < 2) return;
   pendingPrevVersions = null;
   if (chatHistory[chatHistory.length - 1].role === "assistant") {
@@ -3167,7 +3109,7 @@ async function persistChats() {
   const slimMsgs = chatHistory.map((m) => slimMessage(m));
   const existingIdx = savedChats.findIndex((c) => c.id === currentChatId);
   const entry = { id: currentChatId, title, updatedAt: Date.now(), messages: slimMsgs };
-  if (rewound) entry.rewound = { at: rewound.at, cur: rewound.cur, list: rewound.list.map((t) => (t ? t.map((m) => slimMessage(m, 1)) : null)) };
+  if (rewound) entry.rewound = { at: rewound.at, cur: rewound.cur, list: rewound.list.map((t) => (t ? t.map((m) => slimMessage(m, 1)) : null)), memory: rewound.memory?.map((x) => ({ at: x.at, msg: slimMessage(x.msg) })) };
   if (existingIdx >= 0) {
     savedChats[existingIdx] = entry;
   } else {
@@ -3222,16 +3164,7 @@ function startNewChat() {
 }
 
 async function triggerAssistantTurn() {
-  const wireHistory = chatHistory.map((m) => ({
-    role: m.role === "compacted" ? "user" : m.role,
-    content:
-      m.role === "compacted"
-        ? `[Contesto precedente compattato della conversazione]\n${m.content || ""}`
-        : buildWireContent(m),
-    id: m.id,
-    sent: m.role === "user" ? sentAt(m) : undefined,
-    steps: m.role === "assistant" ? condensedSteps(m) : undefined,
-  }));
+  const request = chatRequest();
   const assistantId = `a-${Date.now()}`;
   const inheritedVersions = pendingPrevVersions ? [...pendingPrevVersions] : null;
   pendingPrevVersions = null;
@@ -3259,18 +3192,7 @@ async function triggerAssistantTurn() {
   persistChats();
 
   try {
-    await invoke("send_chat_message", {
-      history: wireHistory,
-      messageId: assistantId,
-      webSearch: webSearchEnabled || deepResearchEnabled,
-      agentMode: agentModeEnabled,
-      systemPrompt: withReplyLanguage(customSystemPrompt),
-      temperature: chatTemperature,
-      goal: typeof currentGoal === "function" ? currentGoal() : "",
-      subagents: typeof subagentsEnabled !== "undefined" ? subagentsEnabled : false,
-      deepResearch: deepResearchEnabled,
-      searchFocus,
-    });
+    await invoke("send_chat_message", { request, messageId: assistantId });
   } catch (err) {
     const target = chatHistory.find((m) => m.id === assistantId);
     if (target) {
@@ -3313,9 +3235,15 @@ async function sendChat() {
     SoundFX.error();
     return;
   }
-  if (autoCompactOn && contextPct() >= AUTO_COMPACT_PCT && chatHistory.length >= 4) {
-    await maybeAutoCompact();
+  // first the memory: the message waits in the box
+  if (compacting) {
+    if (compacting.waiting) return;
+    compacting.waiting = true;
+    notify("Finisco di compattare la conversazione, poi invio il messaggio.", "info", 3500);
+    await compacting.done;
+    return sendChat();
   }
+  if (await maybeAutoCompact()) return sendChat();
   input.value = "";
   SoundFX.send();
 
@@ -3582,10 +3510,13 @@ async function init() {
     if (!ta) return;
     // hidden (app opened on another tab): measuring now would give 0 and squash the box until the next key
     if (!ta.clientWidth) { ta.style.height = ""; return; }
+    const chat = $("chatScroll"), top = chat?.scrollTop;
     ta.style.height = "auto";
     const max = Math.round(window.innerHeight * 0.33);
     ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
     ta.style.overflowY = ta.scrollHeight > max ? "auto" : "hidden";
+    // measured on one line, the box left more room to the chat for a moment, and WebKit had moved it
+    if (chat && chat.scrollTop !== top) chat.scrollTop = top;
   };
   // text set from code (send clears it, starters and slash commands fill it) resizes the box too
   {
@@ -3949,6 +3880,7 @@ async function init() {
   });
   $("btnExportChat").addEventListener("click", () => {
     const md = chatHistory
+      .filter((m, i) => m.role !== "compacted" || i === 0) // the messages it covers are there
       .map((m) => `### ${m.role === "user" ? "Utente" : "Assistente"}\n\n${m.content}`)
       .join("\n\n---\n\n");
     navigator.clipboard?.writeText(md || "(chat vuota)");

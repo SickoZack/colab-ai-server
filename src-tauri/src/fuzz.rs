@@ -70,7 +70,7 @@ pub(crate) type Target = (&'static str, fn(&str));
 
 fn targets() -> Vec<Target> {
     [
-        crate::chat::fuzz_targets(), crate::harness::fuzz_targets(), crate::compact::fuzz_targets(), crate::permissions::fuzz_targets(),
+        crate::chat::fuzz_targets(), crate::harness::fuzz_targets(), crate::compact::fuzz_targets(), crate::recall::fuzz_targets(), crate::permissions::fuzz_targets(),
         crate::hub::fuzz_targets(), crate::media_meta::fuzz_targets(), crate::gguf::fuzz_targets(), crate::adblock::fuzz_targets(),
         crate::shell::fuzz_targets(), crate::mcp::fuzz_targets(), crate::skills::fuzz_targets(), crate::web_guidance::fuzz_targets(),
         crate::providers::fuzz_targets(), crate::agent_tools::fuzz_targets(), crate::desktop_hooks::fuzz_targets(),

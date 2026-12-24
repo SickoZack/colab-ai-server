@@ -797,8 +797,8 @@
 
             <div class="mset-sec mset-ft" id="msFtSec">
               <div class="mset-lab"><b>Motore</b><button class="mset-q" data-help="ft" aria-label="Spiegazione">?</button><span class="mset-val" id="msFtVal"></span></div>
-              <div class="mset-help" data-for="ft" hidden><b>Automatico</b> (consigliato): usa Solo GPU, il più veloce, se il modello entra nella GPU; se non entra, FreeToken (o GPU + RAM se FreeToken non supporta il modello). <b>Solo GPU</b>: llama.cpp con tutto il modello sulla GPU, il più veloce, ma su GPU piccole entra solo una versione più compressa. <b>GPU + RAM</b>: llama.cpp; gli «esperti» dei modelli MoE che non entrano nella GPU vanno nella RAM della macchina Colab, così entrano versioni e contesti più grandi, ma è più lento. <b>FreeToken</b> (github.com/FlashML-org/FreeToken): motore fatto per i modelli MoE; tiene tutti gli esperti nella RAM e sulla GPU quelli usati più spesso, di solito più veloce di GPU + RAM. Il primo avvio su ogni macchina lo installa (qualche minuto in più); se non parte, l'app torna da sola a llama.cpp.</div>
-              <div class="seg small" data-key="engine"><button data-v="">Automatico</button><button data-v="gpu">Solo GPU</button><button data-v="ram">GPU + RAM</button><button data-v="freetoken">FreeToken</button></div>
+              <div class="mset-help" data-for="ft" hidden><b>Automatico</b> (consigliato): usa Solo GPU, il più veloce, se il modello entra nella GPU; se non entra, FreeToken (o GPU + RAM se FreeToken non supporta il modello). <b>Solo GPU</b>: llama.cpp con tutto il modello sulla GPU, il più veloce, ma su GPU piccole entra solo una versione più compressa. <b>GPU + RAM</b>: llama.cpp; gli «esperti» dei modelli MoE che non entrano nella GPU vanno nella RAM della macchina Colab, così entrano versioni e contesti più grandi, ma è più lento. <b>FreeToken</b> (github.com/FlashML-org/FreeToken): motore fatto per i modelli MoE; tiene tutti gli esperti nella RAM e sulla GPU quelli usati più spesso, di solito più veloce di GPU + RAM. <b>Strata</b> (github.com/Niko1221/Strata): motore per grandi modelli MoE; riempie la GPU il più possibile e tiene il resto nella RAM. Per NemoChonk usa una versione preparata dai suoi autori, che legge anche le immagini. FreeToken e Strata si installano al primo avvio su ogni macchina (qualche minuto in più); se non partono, l'app torna da sola a llama.cpp.</div>
+              <div class="seg small" data-key="engine"><button data-v="">Automatico</button><button data-v="gpu">Solo GPU</button><button data-v="ram">GPU + RAM</button><button data-v="freetoken">FreeToken</button><button data-v="strata">Strata</button></div>
               <div class="mset-note" id="msFtNote"></div>
             </div>
 
@@ -818,7 +818,7 @@
             <div class="mset-sec" id="msMoeSec" hidden>
               <div class="mset-lab"><b>Esperti sulla CPU</b><button class="mset-q" data-help="moe" aria-label="Spiegazione">?</button><span class="mset-val" id="msMoeVal"></span></div>
               <div class="mset-help" data-for="moe" hidden>Questo modello è fatto di tanti «esperti» e ne usa pochi per volta. Puoi spostarne una parte nella RAM della macchina: libera VRAM per una versione più precisa o per più contesto, ma la generazione diventa più lenta. <b>Consigliato:</b> 0 (tutto sulla GPU) se entra; alzalo solo se ti serve spazio.</div>
-              <div class="mset-slide"><span class="mset-min">0</span><input type="range" id="msMoe" min="0" max="40" step="1" value="0"><span class="mset-min" id="msMoeMax"></span></div>
+              <div class="mset-slide"><span class="mset-min">0</span><input type="range" id="msMoe" aria-label="Esperti sulla CPU" min="0" max="40" step="1" value="0"><span class="mset-min" id="msMoeMax"></span></div>
             </div>
 
             <div class="mset-sec" id="msKvSec">
@@ -828,7 +828,7 @@
               <div class="mset-two"><span>Valori (V)</span><div class="seg small" data-key="kvV"><button data-v="">Auto</button><button data-v="f16">f16</button><button data-v="q8_0">q8_0</button><button data-v="q4_0">q4_0</button></div></div>
             </div>
 
-            <div class="mset-sec">
+            <div class="mset-sec" id="msSlotsSec">
               <div class="mset-lab"><b>Chat in contemporanea</b><button class="mset-q" data-help="slots" aria-label="Spiegazione">?</button></div>
               <div class="mset-help" data-for="slots" hidden>Quante conversazioni possono ricevere risposta nello stesso momento (per esempio telefono e computer insieme). Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre sono attive. <b>Consigliato:</b> 1 se usi un solo dispositivo alla volta.</div>
               <div class="seg small" data-key="slots"><button data-v="">Auto</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
@@ -954,6 +954,7 @@
   <script src="pixel.js"></script>
   <script src="access.js"></script>
   <script src="app.js"></script>
+  <script src="chat-memory.js"></script>
   <script src="chat-branches.js"></script>
   <script src="chat-extra.js"></script>
   <script src="studio.js"></script>

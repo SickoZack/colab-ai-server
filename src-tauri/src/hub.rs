@@ -182,6 +182,18 @@ pub fn pick_quant_freetoken(quants: &[Quant], vram_gib: f64, ram_gib: f64) -> Op
 pub const FT_ARCHS: &[&str] = &["flint", "deepseek4", "deepseek41", "gemma4", "gpt-oss", "glm4moe", "glm5-next", "glm5next", "llama",
     "minimax-m2", "minimax-m3", "muse-glimmer", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3vl", "qwen3vlmoe", "qwen4exp", "ricursive"];
 
+/// GGUF architectures Strata (github.com/Niko1221/Strata) can start. Same list as remote_start.py and model-settings.js.
+/// "Automatico" never picks it: it is there to be chosen by hand.
+pub const ST_ARCHS: &[&str] = &["nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop"];
+/// NemoChonk for Strata: files prepared by its authors, never the GGUF. Best first, GiB; same table as remote_start.py.
+const ST_NEMO: &[(&str, f64)] = &[("Ultra", 47.22), ("Compact", 35.53)];
+
+/// The NemoChonk version Strata starts on a GPU: the best that fits in it and in the machine RAM.
+pub fn strata_nemo(vram_gib: f64, ram_gib: f64) -> Option<(&'static str, f64)> {
+    let room = weight_budget_gib(vram_gib) + ram_offload_budget_gib(ram_gib);
+    ST_NEMO.iter().copied().find(|(_, gib)| *gib <= room)
+}
+
 /// The engine "Automatico" uses for a model on a GPU: "gpu" (llama.cpp, all on the GPU), "ram" (llama.cpp,
 /// the experts that don't fit go to the machine RAM) or "freetoken". All on the GPU always comes first (fastest):
 /// only a MoE with no version that fits the GPU goes to FreeToken when it can read the architecture, else to
@@ -2781,6 +2793,11 @@ mod tests {
         assert_eq!(auto_engine(&small, &small, 15.0, host_ram_gib("T4"), true, "gpt-oss"), "gpu");
         // a dense model never goes to RAM
         assert_eq!(auto_engine(&qwen, &qwen, 22.5, host_ram_gib("L4"), false, "llama"), "gpu");
+        // Strata's own NemoChonk files: the bigger one wherever GPU and RAM hold it
+        assert_eq!(strata_nemo(22.5, host_ram_gib("L4")), Some(("Ultra", 47.22)));
+        assert_eq!(strata_nemo(22.5, 32.0), Some(("Compact", 35.53)));
+        assert_eq!(strata_nemo(15.0, 12.7), None);
+        assert!(ST_ARCHS.iter().all(|a| LLAMA_ARCHS.contains(a)), "llama.cpp must be able to take over");
         // with its 10.7 GB of Engram in RAM, the 2-bit versions fit the L4 and the T4: all on the GPU first
         let less = vec![q("IQ2_XXS", 10.9), q("IQ3_S", 18.3), q("Q4_K_M", 23.0), q("Q6_K", 32.4), q("Q8_0", 36.0)];
         assert_eq!(auto_engine(&qwen, &less, 22.5, host_ram_gib("L4"), true, "qwen4exp"), "gpu");

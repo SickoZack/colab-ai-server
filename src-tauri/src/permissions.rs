@@ -596,7 +596,7 @@ mod tests {
         for (n, a) in [("write_file", json!({"path": "a"})), ("edit_file", json!({"path": "a"})), ("run_shell", json!({"command": "ls"})), ("extract_zip", json!({"zip_path": "a.zip"}))] {
             assert!(needs_question(Mode::Ask, n, &a, &w).is_some(), "{n}");
         }
-        for n in ["read_file", "list_files", "web_search", "fetch_url", "web_guidance", "todo_write", "browser_open"] {
+        for n in ["read_file", "list_files", "web_search", "fetch_url", "web_guidance", "todo_write", "chat_history", "browser_open"] {
             assert!(needs_question(Mode::Ask, n, &json!({}), &w).is_none(), "{n}");
         }
     }
@@ -613,7 +613,7 @@ mod tests {
             assert!(is_plan_blocked(Mode::Plan, n), "{n}");
             assert!(!is_plan_blocked(Mode::Auto, n), "{n}");
         }
-        for n in ["read_file", "list_files", "grep_search", "glob_files", "web_search", "fetch_url", "todo_write"] {
+        for n in ["read_file", "list_files", "grep_search", "glob_files", "web_search", "fetch_url", "todo_write", "chat_history"] {
             assert!(!is_plan_blocked(Mode::Plan, n), "{n}");
         }
     }

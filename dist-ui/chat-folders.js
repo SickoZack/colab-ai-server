@@ -85,8 +85,8 @@
     }
     cancelPendingStreamFrame();
     currentChatId = chat.id;
-    lastRealContextTokens = 0;
     chatHistory = (chat.messages || []).map((m) => ({ ...m, isStreaming: false }));
+    recountContext();
     closeChatDrawer();
     render();
     renderChat();

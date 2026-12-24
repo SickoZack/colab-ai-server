@@ -179,6 +179,10 @@ fn disk_cache_read_locked() -> HashMap<String, Value> {
     CACHE_FILE.get().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// What `analyse` found, in gguf_cache.json. Another name when the sums change: "a:" counted the indexer of
+/// NemoChonk on every layer, twice the cache it needs.
+const FACTS: &str = "a2:";
+
 /// Facts already read survive restarts: opening the sheet again is instant.
 fn disk_cache() -> HashMap<String, Value> {
     let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -188,6 +192,7 @@ fn disk_cache_put(key: &str, v: &Value) {
     if let Some(p) = CACHE_FILE.get() {
         let _g = DISK_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         let mut m = disk_cache_read_locked();
+        m.retain(|k, _| !k.starts_with("a:"));
         m.insert(key.to_string(), v.clone());
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_string(&m).unwrap_or_default()).is_ok() {
@@ -278,7 +283,7 @@ fn kv_shape(meta: &HashMap<String, Value>, arch: &str) -> KvShape {
         to = from + max("recurrent_layer_count").unwrap_or(0.0) as usize;
         passes = if raw("recurrent_kv_cache_mode").and_then(|v| v.as_str()) == Some("last_loop") { 1.0 } else { n };
     }
-    let mut out = KvShape { window, attn_layers: (0..n).filter(|i| attention(*i)).count() as f64, ..Default::default() };
+    let mut out = KvShape { window, attn_layers: (0..n).filter(|i| heads_of(*i) > 0.0).count() as f64, ..Default::default() };
     for i in 0..n.min(own) {
         let h = heads_of(i) * if (from..to).contains(&i) { passes } else { 1.0 };
         if local(i) {
@@ -314,7 +319,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
     if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(v.clone());
     }
-    if let Some(v) = disk_cache().get(&format!("a:{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("loops").is_some()) {
+    if let Some(v) = disk_cache().get(&format!("{FACTS}{key}")).filter(|v| v.get("tensorCount").is_some() && v.get("loops").is_some()) {
         CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, v.clone());
         return Ok(v.clone());
     }
@@ -373,7 +378,7 @@ async fn analyse(repo: &str, files: &[String], token: &str) -> Result<Value, Str
         "loops": loops, "maxLoops": g("loop_conditioning.max_loops").unwrap_or(loops), "loopElems": loop_elems,
         "expertCount": expert_count, "expertUsed": expert_used, "tensorCount": tensor_count,
     });
-    disk_cache_put(&format!("a:{key}"), &out);
+    disk_cache_put(&format!("{FACTS}{key}"), &out);
     CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, out.clone());
     Ok(out)
 }
@@ -495,6 +500,7 @@ pub fn engram_less(quants: &[hub::Quant], engram: &HashMap<String, f64>) -> Vec<
 /// each version (empty when the model has none). None for the built-in models or when the model can't be read.
 pub struct StartFacts {
     pub auto_engine: &'static str,
+    pub arch: String,
     pub engram: HashMap<String, f64>,
     pub gpu_quants: Vec<hub::Quant>,
 }
@@ -512,8 +518,9 @@ pub async fn start_facts(data_dir: &std::path::Path, model_id: &str, gpu: &str, 
     let engram = if cpu > 0.05 { engram_estimates(&quants, &reference, cpu) } else { HashMap::new() };
     let gpu_quants = engram_less(&quants, &engram);
     let vram = hub::GPUS.iter().find(|g| g.0.eq_ignore_ascii_case(gpu)).map(|g| g.1).unwrap_or(15.0);
-    let auto_engine = hub::auto_engine(&quants, &gpu_quants, vram, hub::host_ram_gib(gpu), moe, v["arch"].as_str().unwrap_or(""));
-    Some(StartFacts { auto_engine, engram, gpu_quants })
+    let arch = v["arch"].as_str().unwrap_or("").to_string();
+    let auto_engine = hub::auto_engine(&quants, &gpu_quants, vram, hub::host_ram_gib(gpu), moe, &arch);
+    Some(StartFacts { auto_engine, arch, engram, gpu_quants })
 }
 
 /// The engine "Automatico" uses at the start of a downloaded model on `gpu` ("gpu" | "ram" | "freetoken"; None for
@@ -534,11 +541,12 @@ pub async fn model_arch(
 ) -> Result<Value, String> {
     let _ = CACHE_FILE.set(ctrl.data_dir.join("gguf_cache.json"));
     let token = ctrl.auth.get_hf_token().await;
-    // "gpu" | "ram" | "freetoken" chosen in the settings; "" / "auto" = Automatico (older apps send the two flags)
+    // "gpu" | "ram" | "freetoken" | "strata" chosen in the settings; "" / "auto" = Automatico (older apps send the two flags)
     let asked = match engine.as_deref().unwrap_or("") {
         "gpu" => "gpu",
         "ram" => "ram",
         "freetoken" => "freetoken",
+        "strata" => "strata",
         _ if freetoken.unwrap_or(false) => "freetoken",
         _ if use_ram.unwrap_or(false) => "ram",
         _ => "",
@@ -584,8 +592,8 @@ pub async fn model_arch(
             // FreeToken: every expert must fit the machine RAM (host RAM of that GPU's VM); none fits → llama.cpp + RAM
             None if eng == "freetoken" => hub::pick_quant_freetoken(&quants, vram, hub::host_ram_gib(gpu))
                 .or_else(|| hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu))),
-            // "GPU + RAM": the biggest version that fits GPU + machine RAM
-            None if eng == "ram" => hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu)),
+            // "GPU + RAM" and Strata: the biggest version that fits GPU + machine RAM
+            None if eng == "ram" || eng == "strata" => hub::pick_quant_ram(&quants, vram, hub::host_ram_gib(gpu)),
             None => hub::pick_quant(&gpu_quants, vram).and_then(by_name),
         }
         .or_else(|| quants.iter().min_by_key(|q| q.size))
@@ -612,6 +620,9 @@ pub async fn model_arch(
     };
     let (eng, q_engram) = eng;
     v["engine"] = json!(eng);
+    if eng == "strata" && v["arch"] == "nemochonk" {
+        v["stNemo"] = json!(hub::strata_nemo(vram, hub::host_ram_gib(gpu)).map(|(name, gib)| json!({ "name": name, "gib": gib })));
+    }
     v["fixedElems"] = json!(window_elems(&v, vram_mb));
     let gib = 1024f64.powi(3);
     let cpu = v["cpuGiB"].as_f64().unwrap_or(0.0);

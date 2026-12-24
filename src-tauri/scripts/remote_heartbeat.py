@@ -152,6 +152,7 @@ def _wait_cf_dns_authoritative(tunnel_url: str, max_wait: float = 25.0) -> bool:
 
 CF_BACKOFF = "/content/cf_backoff.json"
 WATCHDOG_TS = "/content/.watchdog_restart_ts"
+LLM_ENGINES = "llama-server|ftenv/bin/ft|/content/strata/"  # llama.cpp, FreeToken, Strata
 
 
 def _proc_running(pattern: str) -> bool:
@@ -236,7 +237,7 @@ def main() -> None:
     else:
         is_ui = (
             os.path.exists("/content/comfy_runtime.json")
-            and subprocess.run(["pgrep", "-f", "llama-server|ftenv/bin/ft"], capture_output=True).returncode != 0
+            and subprocess.run(["pgrep", "-f", LLM_ENGINES], capture_output=True).returncode != 0
         )
     port = "7860" if is_ui else "11435"
 
@@ -292,8 +293,8 @@ def main() -> None:
         backend_ok = comfy_ok and gradio_ok
     else:
         backend_ok = _probe_http(f"http://127.0.0.1:{port}/health", timeout=3.0)
-        # llama-server or FreeToken (`ft serve`): restart only when no engine process is alive (not while loading)
-        if (not backend_ok) and (not _proc_running("llama-server|ftenv/bin/ft")) and os.path.exists("/content/llama_cmd.json") and _watchdog_can_restart():
+        # restart only when no engine process is alive (not while loading)
+        if (not backend_ok) and (not _proc_running(LLM_ENGINES)) and os.path.exists("/content/llama_cmd.json") and _watchdog_can_restart():
             try:
                 with open("/content/llama_cmd.json", encoding="utf-8") as lf:
                     meta = json.load(lf) or {}
@@ -304,7 +305,7 @@ def main() -> None:
                     if meta.get("ld_library_path"):
                         env["LD_LIBRARY_PATH"] = str(meta["ld_library_path"])
                     with open("/content/llama.log", "a", encoding="utf-8") as llama_log:
-                        llama_log.write("\n[watchdog] Auto-restart llama-server...\n")
+                        llama_log.write("\n[watchdog] Auto-restart...\n")
                         subprocess.Popen(
                             saved_cmd,
                             env=env,
