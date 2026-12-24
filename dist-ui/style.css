@@ -2058,13 +2058,15 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .mset-presets .btn-chip small { font-size:11px; font-weight:500; color:var(--muted); }
 .mset-presets .btn-chip.on { border-color:var(--accent); background:var(--accent-soft); }
 .mset-slide { display:flex; align-items:center; gap:12px; }
-.mset-slide input[type="range"] { flex:1; -webkit-appearance:none; appearance:none; height:8px; border-radius:6px; background:var(--surface-2); border:1px solid var(--border); outline:none; }
-.mset-slide input[type="range"]::-webkit-slider-thumb { -webkit-appearance:none; width:22px; height:22px; border-radius:50%; background:var(--accent); border:3px solid var(--surface); box-shadow:0 1px 6px rgba(0,0,0,.4); cursor:pointer; }
-.mset-slide input[type="range"]::-moz-range-thumb { width:18px; height:18px; border-radius:50%; background:var(--accent); border:3px solid var(--surface); cursor:pointer; }
+/* the whole height takes the finger, only the line is drawn: full up to the handle, striped where it does not fit */
+.mset-slide input[type="range"] { flex: 1; min-width: 0; -webkit-appearance: none; appearance: none; height: 34px; margin: 0; background: none; border: 0; outline: none; cursor: pointer; --at: calc(12px + (100% - 24px) * var(--v, 0)); --end: calc(12px + (100% - 24px) * var(--fits, 1)); }
+.mset-slide input[type="range"]::-webkit-slider-runnable-track { height: 10px; border-radius: 5px; background: repeating-linear-gradient(135deg, var(--danger) 0 2px, transparent 2px 6px) no-repeat right / calc(100% - var(--end)) 100%, linear-gradient(90deg, var(--orange) var(--at), transparent var(--at)), var(--surface-2); }
+.mset-slide input[type="range"]:focus-visible::-webkit-slider-runnable-track { outline: 2px solid var(--text); outline-offset: 2px; }
+.mset-slide input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; box-sizing: border-box; width: 24px; height: 24px; margin-top: -7px; border-radius: 50%; background: var(--accent); border: 4px solid var(--surface); box-shadow: 0 1px 5px rgba(0, 0, 0, .35); }
 .mset-slide input[type="range"]:disabled { opacity:.45; }
 .seg-pill { height:34px; padding:0 14px; border-radius:11px; border:1px solid var(--border); background:var(--surface-2); color:var(--muted); font-weight:600; font-size:13px; cursor:pointer; }
 .seg-pill.on { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
-.mset-scale { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:5px; padding:0 2px 0 64px; }
+.mset-scale { display:flex; justify-content:space-between; gap:10px; font-size:11px; color:var(--muted); margin-top:5px; padding:0 2px 0 64px; }
 .mset-chips { display:flex; flex-wrap:wrap; gap:6px; max-height:158px; overflow:auto; padding-top:8px; margin-top:-8px; } /* room for the "auto" tag */
 .mset-chip { padding:6px 10px; border-radius:11px; border:1px solid var(--border); background:var(--surface-2); color:var(--text); font-size:12.5px; font-weight:600; cursor:pointer; }
 .mset-chip small { color:var(--muted); font-size:11.5px; font-weight:500; margin-left:5px; }
@@ -2109,7 +2111,6 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .mset-min { color:var(--muted); font-size:12px; min-width:18px; text-align:center; }
 .mset-slide input[type="range"].is-auto::-webkit-slider-thumb { background:var(--muted); }
 .mset-chip.big { color:var(--muted); background:transparent; text-decoration:line-through; }
-.mset-card .st-actions { position:sticky; bottom:-1px; background:var(--surface); margin:14px -2px 0; padding:12px 2px 2px; border-top:1px solid var(--border); z-index:2; }
 
 #msetSheet .seg-pill.on { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
 .mset-num { display:inline-flex; align-items:center; gap:4px; color:var(--muted); font-size:12px; font-weight:600; }
@@ -2399,14 +2400,25 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 }
 
 /* Impostazioni del modello: margini regolari, barra di scorrimento sottile, pulsanti in fondo a tutta larghezza */
-#msetSheet .mset-card { padding: 22px 22px 0; border-radius: 20px; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
-#msetSheet .mset-card::-webkit-scrollbar { width: 12px; }
-#msetSheet .mset-card::-webkit-scrollbar-track { background: transparent; margin: 20px 0; }
-#msetSheet .mset-card::-webkit-scrollbar-thumb { background: var(--border); border-radius: 12px; border: 4px solid var(--surface); }
-#msetSheet .mset-card::-webkit-scrollbar-button { display: none; height: 0; }
+#msetSheet .mset-card { display: flex; flex-direction: column; padding: 0; border-radius: 20px; overflow: hidden; position: relative; --side: 22px; }
+.mset-scroll { flex: 1; min-height: 0; overflow-y: scroll; overscroll-behavior: contain; padding: 22px calc(var(--side) - 12px) 18px var(--side); }
+.mset-scroll::-webkit-scrollbar { width: 12px; }
+.mset-scroll::-webkit-scrollbar-track { background: transparent; margin: 20px 0; }
+.mset-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 12px; border: 4px solid var(--surface); }
+.mset-scroll::-webkit-scrollbar-button { display: none; height: 0; }
 #msetSheet .hub-sheet-head { margin-bottom: 16px; }
-#msetSheet .mset-card .st-actions { margin: 20px -22px 0; padding: 14px 22px calc(18px + env(safe-area-inset-bottom)); bottom: 0; border-radius: 0 0 20px 20px; }
-@media (max-width: 600px) { #msetSheet .mset-card { padding: 18px 16px 0; } #msetSheet .mset-card .st-actions { margin: 18px -16px 0; padding: 12px 16px calc(14px + env(safe-area-inset-bottom)); } }
+#msetSheet .st-actions { position: static; align-items: stretch; gap: 10px; margin: 0; padding: 14px var(--side) 18px; background: var(--surface); border-top: 1px solid var(--border); }
+#msetSheet .st-actions button { min-height: 48px; height: auto; }
+.mset-top { position: absolute; inset: 0 0 auto; z-index: 3; padding: 12px var(--side) 10px; background: var(--surface); border-bottom: 1px solid var(--border); cursor: pointer; opacity: 0; transform: translateY(-100%); visibility: hidden; transition: opacity .18s ease, transform .18s ease, visibility 0s .18s; }
+.mset-top.on { opacity: 1; transform: none; visibility: visible; transition-delay: 0s; }
+.mset-top .mset-mem-bar { height: 12px; background: var(--surface-2); }
+.mset-top .mset-mem-legend { flex-wrap: nowrap; gap: 10px; margin-top: 7px; line-height: 17px; white-space: nowrap; }
+.mset-top .mset-mem-legend div { display: flex; flex: 1; flex-wrap: wrap; gap: 0 10px; height: 17px; overflow: hidden; }
+.mset-top .mset-mem-legend span { gap: 5px; }
+.mset-top .mset-mem-legend b { font-weight: inherit; }
+.mset-top.no .tot { color: var(--danger); }
+.mset-top.no .tot::before { content: "✗"; }
+@media (max-width: 600px) { #msetSheet .mset-card { --side: 16px; } .mset-scroll { padding-top: 18px; } #msetSheet .st-actions { padding: 12px 16px; } }
 
 /* ===== Goccia: panels grow out of the button that opened them (transform + opacity only) ===== */
 .drop-in { animation: dropIn .44s cubic-bezier(.22, 1, .36, 1); transform-origin: var(--drop-ox, 50%) var(--drop-oy, 0); will-change: transform, opacity; }

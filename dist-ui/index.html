@@ -778,6 +778,11 @@
 
         <div class="hub-sheet" id="msetSheet" hidden>
           <div class="card hub-sheet-card mset-card">
+            <div class="mset-top" id="msTop" aria-hidden="true">
+              <div class="mset-mem-bar" id="msTopBar"><i class="w"></i><i class="c"></i><i class="s"></i></div>
+              <div class="mset-mem-legend" id="msTopLegend"></div>
+            </div>
+            <div class="mset-scroll" id="msetScroll">
             <div class="hub-sheet-head">
               <div><div class="hub-sheet-name" id="msetName"></div><div class="hub-sheet-repo" id="msetVersion"></div></div>
               <div class="mset-head-btns"><button class="btn-mini" id="msGuide">Guida</button><button class="btn-mini" id="msetClose">Chiudi</button></div>
@@ -814,7 +819,7 @@
 
             <div class="mset-sec">
               <div class="mset-lab"><b>Contesto</b><button class="mset-q" data-help="ctx" aria-label="Spiegazione">?</button><span class="mset-val" id="msCtxVal"></span></div>
-              <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta nella parte verde entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div>
+              <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta fuori dalla parte a righe entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div>
               <div class="mset-slide"><button class="seg-pill" id="msCtxAuto">Auto</button><input type="range" id="msCtx" aria-label="Contesto" min="0" max="1000" step="1" value="0"><label class="mset-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric">k</label></div>
               <div class="mset-scale"><span>4k</span><span id="msCtxFit"></span><span id="msCtxMax"></span></div>
             </div>
@@ -939,6 +944,7 @@
               </details>
             </div>
 
+            </div>
             <div class="st-actions">
               <button class="btn-chip" id="msetReset">Torna ad automatico</button>
               <button class="btn-primary" id="msetSave">Salva</button>

@@ -184,6 +184,11 @@
     e.ramMax = ramBudget(gpuOf(vram));
     e.ramOk = !ram || e.moeOff <= e.ramMax;
     e.fits = e.used <= vram && e.ramOk;
+    // the longest context is the one with as many experts out of the GPU as the RAM takes, not with those of this choice
+    for (let n = a.moeLayers; auto && n >= 0; n--) {
+      const x = estimate(a, vram, { ...s, cpuMoe: n });
+      if (x.moeOff <= e.ramMax) { e.fit = x.fit; break; }
+    }
     return e;
   }
 
@@ -227,6 +232,26 @@
       variantFile: chosen?.file || "",
       backend: s.backend || (effArch.startsWith("diffusers_") ? "diffusers" : prof.backend || "comfyui"),
     };
+  }
+
+  /** What fills the memory of the GPU: in its box, and in the strip that stays in sight when the box is scrolled away. */
+  function drawMemory(parts, used, vram, fits) {
+    const total = Math.max(vram, used);
+    for (const id of ["msMem", "msTop"]) {
+      const bar = el(`${id}Bar`);
+      parts.forEach(([, gb], k) => { bar.children[k].style.width = `${(gb / total) * 100}%`; });
+      bar.style.setProperty("--limit", `${(vram / total) * 100}%`);
+    }
+    const tot = `<span class="tot">${fmt(used)} di ${fmt(vram)} GB</span>`;
+    el("msMemLegend").innerHTML = parts.map(([name, gb], k) => `<span><i class="${"wcs"[k]}"></i>${name} ${fmt(gb)} GB</span>`).join("") + tot;
+    // on one line: on a small screen the last one is left out, never cut
+    el("msTopLegend").innerHTML = `<div>${parts.map(([name, gb], k) => `<span><i class="${"wcs"[k]}"></i><b>${name}</b> ${fmt(gb)}</span>`).join("")}</div>${tot}`;
+    el("msTop").classList.toggle("no", !fits);
+  }
+  /** A slider full up to its handle; after `fits` (0-1) the choice does not fit in the memory. */
+  function paintSlide(x, fits = 1) {
+    x.style.setProperty("--v", String((x.value - x.min) / Math.max(1, x.max - x.min)));
+    x.style.setProperty("--fits", String(fits < 1 ? fits : 2)); // 2 = past the end: no stripes at all
   }
 
   // ------------------------------------------------------------------ rendering (LLM)
@@ -303,15 +328,7 @@
     ];
     el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
 
-    const total = Math.max(vram, e.used);
-    const bar = el("msMemBar").children;
-    bar[0].style.width = `${(e.denoiser / total) * 100}%`;
-    bar[1].style.width = `${(e.aux / total) * 100}%`;
-    bar[2].style.width = `${(e.act / total) * 100}%`;
-    el("msMemBar").style.setProperty("--limit", `${(vram / total) * 100}%`);
-    el("msMemLegend").innerHTML =
-      `<span><i class="w"></i>Modello ${fmt(e.denoiser)} GB</span><span><i class="c"></i>Encoder/VAE ${fmt(e.aux)} GB</span>` +
-      `<span><i class="s"></i>Buffer ${fmt(e.act)} GB</span><span class="tot">${fmt(e.used)} di ${fmt(vram)} GB</span>`;
+    drawMemory([["Modello", e.denoiser], ["Encoder/VAE", e.aux], ["Buffer", e.act]], e.used, vram, e.fits);
 
     const free = vram - e.used;
     let msg;
@@ -396,14 +413,14 @@
     el("msFtNote").replaceChildren(...notes.flatMap((t, k) => { const x = document.createElement("span"); x.textContent = t; return k ? [" ", x] : [x]; }));
     const e = full(a, vram, st);
     if (e.autoMoe && !st.cpuMoe) el("msMoe").value = String(e.autoMoe);
+    paintSlide(el("msMoe"));
 
-    const pct = e.fit >= MIN_CTX ? toSlider(e.fit) / 10 : 0;
-    el("msCtx").style.background = `linear-gradient(90deg, var(--ok) 0%, var(--ok) ${pct}%, var(--danger) ${pct}%, var(--danger) 100%)`;
     el("msCtx").classList.toggle("is-auto", !st.ctx);
     if (!st.ctx) {
       el("msCtx").value = String(toSlider(e.ctx));
       if (document.activeElement !== el("msCtxNum")) el("msCtxNum").value = String(Math.round(e.ctx / 1024));
     }
+    paintSlide(el("msCtx"), e.fit >= MIN_CTX ? Math.min(1, toSlider(e.fit) / 1000) : 0);
     // nothing fits (e.g. "Solo GPU" with a model bigger than the GPU): no context to pick, say what to do instead
     const none = e.fit < MIN_CTX;
     el("msCtx").closest(".mset-slide").classList.toggle("none", none);
@@ -439,15 +456,7 @@
     el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB`
       : e.autoMoe ? `Auto (RAM): ${e.autoMoe} di ${a.moeLayers} strati · ${fmt(e.moeOff)} GB in RAM` : "nessuno (tutto in GPU)";
 
-    const total = Math.max(vram, e.used);
-    const bar = el("msMemBar").children;
-    bar[0].style.width = `${(e.weights / total) * 100}%`;
-    bar[1].style.width = `${(e.context / total) * 100}%`;
-    bar[2].style.width = `${(e.system / total) * 100}%`;
-    el("msMemBar").style.setProperty("--limit", `${(vram / total) * 100}%`);
-    el("msMemLegend").innerHTML =
-      `<span><i class="w"></i>Modello ${fmt(e.weights)} GB</span><span><i class="c"></i>Contesto ${fmt(e.context)} GB</span>` +
-      `<span><i class="s"></i>Sistema ${fmt(e.system)} GB</span><span class="tot">${fmt(e.used)} di ${fmt(vram)} GB</span>`;
+    drawMemory([["Modello", e.weights], ["Contesto", e.context], ["Sistema", e.system]], e.used, vram, e.fits);
     const free = vram - e.used;
     const ok = e.fits;
     // one sentence per piece: each is translated on its own (i18n.js)
@@ -571,6 +580,7 @@
     el("msetLlmBody").hidden = mediaMode;
     el("msetMediaBody").hidden = !mediaMode;
     el("msetSheet").hidden = false;
+    el("msetScroll").scrollTop = 0;
 
     if (mediaMode) {
       mediaProf = null;
@@ -702,6 +712,11 @@
     el("msetSheet")?.addEventListener("click", (e) => { if (e.target === el("msetSheet")) close(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("msetSheet").hidden) close(); });
     el("msetSave")?.addEventListener("click", save);
+    // the memory stays in sight while the settings that change it are further down
+    if (el("msTop")) {
+      new IntersectionObserver(([x]) => el("msTop").classList.toggle("on", !x.isIntersecting && x.boundingClientRect.top < x.rootBounds?.top), { root: el("msetScroll") }).observe(el("msMemLegend"));
+      el("msTop").addEventListener("click", () => el("msetScroll").scrollTo({ top: 0, behavior: "smooth" }));
+    }
     el("msetReset")?.addEventListener("click", reset);
     el("msFallback")?.addEventListener("change", () => { st.fallback = el("msFallback").checked || undefined; });
     el("msGuide")?.addEventListener("click", () => {
