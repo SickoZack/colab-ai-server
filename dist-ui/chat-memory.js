@@ -4,8 +4,9 @@
 // The work is done in src-tauri/src/chat/memory.rs; here: when, the marker on screen, and "Annulla".
 const AUTO_COMPACT_PCT = 80; // leaves room for the memory and the next answer
 let autoCompactOn = localStorage.getItem("autoCompact") !== "false";
-let compacting = null; // the compaction in progress: { chat, label, done }
-let autoTried = ""; // the state of the chat already tried: a failed one is not repeated at every message
+const compactions = new Map(); // the ones in progress, one for each chat: { chat, label, done }
+const compactionOf = (id = currentChatId) => compactions.get(id);
+const autoTried = new Set(); // the state of the chats already tried: a failed one is not repeated at every message
 
 const lastMarker = (list = chatHistory) => list.map((m) => m.role).lastIndexOf("compacted");
 /** The messages the model gets: from the last memory on. */
@@ -13,14 +14,14 @@ const sentPart = () => chatHistory.slice(Math.max(0, lastMarker()));
 /** When a message was made, from its id ("u-1766400000000"). */
 const madeAt = (m) => +(String(m?.id || "").match(/-(\d{12,})$/) || [])[1] || 0;
 /** An answer or a compaction is running on this chat: it cannot be changed under it. */
-const chatBusy = () => !!snap?.isChatStreaming || (!!compacting && compacting.chat === currentChatId);
+const chatBusy = () => answering() || !!compactionOf();
 
 // ---------------------------------------------------------------- what is sent
 /** The conversation and the choices, the same for an answer and for a compaction: the server then finds the beginning
  *  of the request in its cache. Everything is sent (the old part is only searched), pictures only where they are seen. */
-function chatRequest() {
-  const from = lastMarker();
-  const history = chatHistory.map((m, i) => ({
+function chatRequest(messages = chatHistory, id = currentChatId) {
+  const from = lastMarker(messages);
+  const history = messages.map((m, i) => ({
     role: m.role,
     content: buildWireContent(i < from ? { ...m, images: [] } : m),
     id: m.id,
@@ -34,7 +35,7 @@ function chatRequest() {
     agentMode: agentModeEnabled,
     systemPrompt: withReplyLanguage(customSystemPrompt),
     temperature: chatTemperature,
-    goal: typeof currentGoal === "function" ? currentGoal() : "",
+    goal: currentGoal(id),
     subagents: typeof subagentsEnabled !== "undefined" ? subagentsEnabled : false,
     deepResearch: deepResearchEnabled,
     searchFocus,
@@ -69,51 +70,39 @@ function usedTokens() {
 const contextPct = () => (usedTokens() / chatCtxInfo().max) * 100;
 
 // ---------------------------------------------------------------- compaction
+const chatState = () => `${currentChatId}:${chatHistory[chatHistory.length - 1]?.id}`;
 async function maybeAutoCompact() {
-  if (!autoCompactOn || compacting || snap?.isChatStreaming || window.apiTarget?.isImage || contextPct() < AUTO_COMPACT_PCT) return false;
-  const state = `${currentChatId}:${chatHistory[chatHistory.length - 1]?.id}`;
-  if (state === autoTried) return false;
-  autoTried = state;
+  if (!autoCompactOn || chatBusy() || window.apiTarget?.isImage || contextPct() < AUTO_COMPACT_PCT) return false;
+  if (autoTried.has(chatState())) return false;
+  autoTried.add(chatState());
   return compactChat(true);
 }
 
 /** True when the conversation was compacted. */
 function compactChat(auto = false) {
-  if (compacting) return compacting.done;
-  if (chatSnap()?.isChatStreaming || !chatHistory.some((m) => m.role === "assistant")) return Promise.resolve(false);
-  compacting = { chat: currentChatId, auto, label: "Preparo la conversazione…" };
-  compacting.done = runCompaction(compacting, auto).finally(() => {
-    compacting = null;
-    showCompacting();
-    updateContextMeter();
-    updateKeepAlive(snap || {});
-  });
-  showCompacting();
-  updateKeepAlive(snap || {}); // on the phone it goes on with the screen off
-  updateContextMeter("");
-  return compacting.done;
+  if (compactionOf()) return compactionOf().done;
+  if (answering() || !chatHistory.some((m) => m.role === "assistant")) return Promise.resolve(false);
+  const run = { chat: currentChatId, auto, label: "Preparo la conversazione…" };
+  compactions.set(run.chat, run);
+  const changed = () => { showCompacting(); updateSendButton(); updateContextMeter(); updateKeepAlive(snap || {}); }; // on the phone it goes on with the screen off
+  run.done = runCompaction(run, auto).finally(() => { compactions.delete(run.chat); changed(); });
+  changed();
+  return run.done;
 }
 
 async function runCompaction(run, auto) {
   try {
-    const r = await invoke("compact_chat_context", { request: chatRequest(), used: lastRealContextTokens || null });
+    const r = await invoke("compact_chat_context", { request: chatRequest(), chatId: run.chat, used: lastRealContextTokens || null });
     const mark = { id: `cmp-${Date.now()}`, role: "compacted", content: r.memory, short: r.short?.length ? r.short : undefined, beforeTokens: r.before, afterTokens: r.after, auto, isStreaming: false };
-    if (run.chat === currentChatId) {
-      const list = withMarker(chatHistory, mark, r.keep);
-      if (!list) return false;
+    const open = run.chat === currentChatId;
+    const list = withMarker(messagesOf(run.chat), mark, r.keep);
+    if (!list || !open && !aside.has(run.chat)) return false; // its messages, or the chat, are gone
+    if (open) {
       chatHistory = list;
       lastRealContextTokens = r.after;
       renderChat(true);
-      await persistChats();
-    } else {
-      // another chat was opened in the meantime: the memory goes to its own
-      const chat = savedChats.find((c) => c.id === run.chat);
-      const list = chat && withMarker(chat.messages || [], mark, r.keep);
-      if (!list) return false;
-      chat.messages = list;
-      chat.updatedAt = Date.now();
-      await invoke("save_chats", { jsonData: JSON.stringify(savedChats) });
-    }
+    } else aside.get(run.chat).messages = list; // another chat was opened in the meantime
+    await persistChats(run.chat);
     SoundFX.compact();
     return true;
   } catch (e) {
@@ -152,7 +141,7 @@ function undoCompaction(id) {
   chatHistory = chatHistory.filter((m) => m.id !== id);
   recountContext();
   // not again at once: only after the next message
-  autoTried = `${currentChatId}:${chatHistory[chatHistory.length - 1]?.id}`;
+  autoTried.add(chatState());
   SoundFX.click();
   renderChat(true);
   persistChats();
@@ -165,7 +154,8 @@ const CN_LINE = '<span class="cn-line"></span>';
 /** At the end of the chat, while it works: what it is doing and a button to stop it. */
 function showCompacting() {
   let el = $("compactLive");
-  if (!compacting || compacting.chat !== currentChatId) { el?.remove(); return; }
+  const compacting = compactionOf();
+  if (!compacting) { el?.remove(); return; }
   const box = $("chatMessages");
   if (!el) {
     el = document.createElement("div");
@@ -173,7 +163,7 @@ function showCompacting() {
     el.className = "msg compacted live";
     el.setAttribute("role", "status");
     el.innerHTML = `<div class="compact-notice"><div class="cn-row">${CN_LINE}<span class="cn-text"></span><button type="button" class="btn-mini">Ferma</button>${CN_LINE}</div></div>`;
-    el.querySelector("button").addEventListener("click", () => { invoke("stop_chat_stream").catch(() => {}); });
+    el.querySelector("button").addEventListener("click", () => { invoke("stop_chat_stream", { chatId: currentChatId }).catch(() => {}); });
   }
   const placed = el.parentNode === box && box.lastElementChild === el;
   if (!placed) box.appendChild(el);
@@ -224,7 +214,8 @@ function memoryCard(msg, idx) {
 }
 
 window.__TAURI__?.event?.listen("compact-progress", (ev) => {
-  if (!compacting) return;
-  compacting.label = ev.payload?.label || compacting.label;
-  showCompacting();
+  const run = compactions.get(ev.payload?.chat);
+  if (!run) return;
+  run.label = ev.payload.label || run.label;
+  if (run.chat === currentChatId) showCompacting();
 });

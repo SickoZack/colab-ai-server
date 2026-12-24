@@ -86,7 +86,7 @@
     const input = $("chatInput");
     input.value = `Crea una skill per questo: ${what}\nSe ti manca qualcosa di importante chiedimelo, poi salvala con skill_save.`;
     input.dispatchEvent(new Event("input"));
-    if (!input.value.trim() || chatSnap()?.isChatStreaming) return;
+    if (!input.value.trim() || answering()) return;
     sendChat();
   }
   function importFile() {

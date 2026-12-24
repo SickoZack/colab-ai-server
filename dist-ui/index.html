@@ -230,6 +230,8 @@
           </div>
         </div>
 
+        <div class="live-strip" id="liveStrip" aria-label="Altre chat al lavoro" hidden></div>
+
         <!-- Slide-over Multi-Chat Sidebar -->
         <div class="drawer-backdrop" id="chatDrawerBackdrop" style="display:none">
           <aside class="chat-drawer">
@@ -835,7 +837,7 @@
 
             <div class="mset-sec" id="msSlotsSec">
               <div class="mset-lab"><b>Chat in contemporanea</b><button class="mset-q" data-help="slots" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="slots" hidden>Quante conversazioni possono ricevere risposta nello stesso momento (per esempio telefono e computer insieme). Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre sono attive. <b>Consigliato:</b> 1 se usi un solo dispositivo alla volta.</div>
+              <div class="mset-help" data-for="slots" hidden>Quante chat possono ricevere risposta nello stesso momento: più chat aperte insieme nell'app, oppure telefono e computer. Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre lavorano. <b>Consigliato:</b> Auto.</div>
               <div class="seg small" data-key="slots"><button data-v="">Auto</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
             </div>
 
@@ -960,6 +962,7 @@
   <script src="access.js"></script>
   <script src="app.js"></script>
   <script src="gpu-choice.js"></script>
+  <script src="chat-live.js"></script>
   <script src="chat-memory.js"></script>
   <script src="chat-branches.js"></script>
   <script src="chat-extra.js"></script>

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
@@ -477,7 +477,12 @@ mod desktop {
 
     #[cfg(target_os = "linux")]
     pub async fn eval(app: &AppHandle, js: &str) -> Result<String, String> {
-        let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
+        eval_in(app, LABEL, js).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn eval_in(app: &AppHandle, label: &str, js: &str) -> Result<String, String> {
+        let w = app.get_webview(label).ok_or("Il browser non è aperto: usa prima browser_open.")?;
         let (tx, rx) = oneshot::channel::<Result<String, String>>();
         let js = js.to_string();
         w.with_webview(move |pv| {
@@ -1240,9 +1245,93 @@ fn normalize_url(u: &str) -> String {
 
 // ---------------------------------------------------------------- the host
 
+// ---------------------------------------------------------------- whose turn it is at the browser
+
+/// The browser is one for all the chats: while one works with it the others wait. It is free again when the answer
+/// ends, or when it has not been used for a while (the agent went on with something else).
+#[derive(Default)]
+struct Turns {
+    /// The chat whose page is open
+    chat: String,
+    /// Its last action (None: its answer is over)
+    last: Option<Instant>,
+    /// The page a chat had open when another one took the browser: told to it when it comes back
+    left: HashMap<String, String>,
+}
+const BROWSER_IDLE: Duration = Duration::from_secs(45);
+static TURNS: std::sync::LazyLock<Mutex<Turns>> = std::sync::LazyLock::new(Default::default);
+
+fn turns() -> std::sync::MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn uses_browser(tool: &str) -> bool {
+    tool.starts_with("browser_") && tool != "browser_downloads" || tool == "preview_app"
+}
+
+/// An action of a chat in the browser: one at a time, and its turn lasts from the end of the last one.
+struct Acting {
+    chat: String,
+    _alone: tokio::sync::MutexGuard<'static, ()>,
+}
+impl Acting {
+    async fn start(app: &AppHandle, chat: &str, tool: &str) -> Result<Self, String> {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let alone = ONE.lock().await;
+        let from_another = { let t = turns(); t.chat != chat && !t.chat.is_empty() };
+        let url = if from_another { b_eval(app, "location.href").await.unwrap_or_default() } else { String::new() };
+        turns().take(chat, tool, &url, Instant::now())?;
+        Ok(Acting { chat: chat.to_string(), _alone: alone })
+    }
+}
+impl Drop for Acting {
+    fn drop(&mut self) {
+        let mut t = turns();
+        if t.chat == self.chat && t.last.is_some() { t.last = Some(Instant::now()); }
+    }
+}
+
+impl Turns {
+    fn busy_for(&self, chat: &str, now: Instant) -> bool {
+        self.chat != chat && self.last.is_some_and(|t| now.duration_since(t) < BROWSER_IDLE)
+    }
+
+    /// `chat` wants to use the browser with `tool`; `url` = the page open now. Err: what the model is told instead.
+    fn take(&mut self, chat: &str, tool: &str, url: &str, now: Instant) -> Result<(), String> {
+        if self.busy_for(chat, now) {
+            return Err("Il browser è ancora occupato da un'altra chat. Continua con web_search e fetch_url, oppure riprova più tardi.".into());
+        }
+        if self.chat != chat {
+            let before = std::mem::replace(&mut self.chat, chat.to_string());
+            if !before.is_empty() && !url.is_empty() {
+                if self.left.len() > 50 { self.left.clear(); }
+                self.left.insert(before, url.to_string());
+            }
+        }
+        self.last = Some(now);
+        if matches!(tool, "browser_open" | "preview_app") {
+            self.left.remove(chat);
+        } else if let Some(mine) = self.left.get(chat) {
+            return Err(format!("La tua pagina non è più aperta: nel frattempo un'altra chat ha usato il browser. Riaprila con browser_open (era {mine}), poi riprova."));
+        }
+        Ok(())
+    }
+
+    fn done(&mut self, chat: &str) {
+        if self.chat == chat { self.last = None; }
+    }
+}
+
+/// The answer of this chat is over: the others can use the browser.
+pub fn browser_free(chat: &str) {
+    turns().done(chat);
+}
+
 pub struct AppToolHost {
     app: AppHandle,
     ctrl: Arc<AppController>,
+    /// The chat it works for
+    chat: String,
     workspace: std::path::PathBuf,
     browser: bool,
     /// picture / video makers the chat can use now (GPU sessions and the API picture model)
@@ -1296,14 +1385,14 @@ async fn gpu_media_on(ctrl: &AppController, cat: ModelCategory) -> bool {
     false
 }
 
-pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
+pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, chat: &str, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
     // pictures and videos can be asked for in any chat, also without agent mode or web search
     let media = media_sources(ctrl).await;
     if !agent_mode && !web && media.is_empty() {
         return None;
     }
     let plugins = if agent_mode { crate::mcp::ready(Duration::from_secs(20)).await } else { vec![] };
-    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
+    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), chat: chat.to_string(), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
 }
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -1400,8 +1489,14 @@ impl ToolHost for AppToolHost {
         }
     }
 
+    fn busy(&self, name: &str) -> Option<String> {
+        (uses_browser(name) && turns().busy_for(&self.chat, Instant::now()))
+            .then(|| "Browser occupato: aspetto il mio turno…".into())
+    }
+
     fn call(&self, name: &str, args: Value) -> HostFuture {
         let app = self.app.clone();
+        let chat = self.chat.clone();
         let ctrl = Arc::clone(&self.ctrl);
         let ws = self.workspace.clone();
         let name = name.to_string();
@@ -1410,6 +1505,7 @@ impl ToolHost for AppToolHost {
             if let Some(r) = crate::mcp::call(&plugins, &name, args.clone()).await {
                 return r;
             }
+            let _acting = if uses_browser(&name) { Some(Acting::start(&app, &chat, &name).await?) } else { None };
             #[cfg(any(target_os = "linux", windows))]
             if name.starts_with("browser_") || name == "preview_app" {
                 desktop::wake(&app).await;
@@ -1638,6 +1734,29 @@ async fn ads_seen(app: &AppHandle) -> String {
 pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
+        // COLAB_AB_PAGE=/path/script.js: runs a script in the app's own page, with an LLM at COLAB_AB_LLM_URL taken for
+        // the one on the GPU, and writes the report the script leaves in `window.__report` (COLAB_AB_WAIT: seconds)
+        #[cfg(target_os = "linux")]
+        if let Ok(js) = std::env::var("COLAB_AB_PAGE").map(|p| std::fs::read_to_string(p).unwrap_or_default()) {
+            if let Ok(u) = std::env::var("COLAB_AB_LLM_URL") {
+                {
+                    let mut st = ctrl.inner.lock().await;
+                    (st.snapshot.is_running, st.snapshot.active_url, st.snapshot.active_model_id) = (true, u.clone(), "qwen4".into());
+                }
+                ctrl.chat.reasoning(&u, &model_by_id("qwen4").alias).await;
+                ctrl.emit_snapshot(&app).await;
+            }
+            let mut rep = desktop::eval_in(&app, "main", &js).await.err().unwrap_or_default();
+            let secs = std::env::var("COLAB_AB_WAIT").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(60);
+            for _ in 0..secs * 10 {
+                if !rep.is_empty() { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                rep = desktop::eval_in(&app, "main", "window.__report || ''").await.unwrap_or_default();
+            }
+            let _ = std::fs::write(&out, rep);
+            app.exit(0);
+            return;
+        }
         let mut media = vec![];
         if let (Ok(u), Ok(m)) = (std::env::var("COLAB_AB_MEDIA_URL"), std::env::var("COLAB_AB_MEDIA_MODEL")) {
             // pretend the second session runs this media model (isolated data dir, nothing is started)
@@ -1651,7 +1770,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
         }
         let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
         let _ = std::fs::create_dir_all(&ws);
-        let host = AppToolHost { app: app.clone(), ctrl, workspace: ws, browser: true, media, agent: false, plugins: vec![] };
+        let host = AppToolHost { app: app.clone(), ctrl, chat: "prova".into(), workspace: ws, browser: true, media, agent: false, plugins: vec![] };
         if !host.media.is_empty() {
             let r = host.call("generate_image", json!({ "prompt": "a wood-fired neapolitan pizza on a rustic table, warm light, photo", "width": 768, "height": 768 })).await;
             let mut rep = format!("===== generate_image =====\n{}\n", match &r { Ok(s) => s.clone(), Err(e) => format!("ERRORE: {e}") });
@@ -1776,7 +1895,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             crate::permissions::set_mode("full");
             let client = crate::chat::LlmChatClient::new();
             let ws2 = std::env::temp_dir().join("colab-ai-selftest-ws");
-            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), workspace: ws2.clone(), browser: true, media: vec![], agent: false, plugins: vec![] });
+            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), chat: host.chat.clone(), workspace: ws2.clone(), browser: true, media: vec![], agent: false, plugins: vec![] });
             client.set_options(crate::chat::ChatOptions { host: Some(host2), ..Default::default() });
             let t0 = std::time::Instant::now();
             let mut lines = Vec::new();
@@ -1848,6 +1967,31 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_goes_to_one_chat_at_a_time() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut t = Turns::default();
+        assert_eq!(t.take("a", "browser_read", "https://utente.it/", at(0)), Ok(()), "a page the user opened can be read");
+        assert!(!t.busy_for("a", at(1)) && t.busy_for("b", at(1)));
+        assert!(t.take("b", "browser_open", "", at(44)).unwrap_err().contains("occupato"));
+        // the first one has gone on with something else: the browser goes to the second
+        assert!(!t.busy_for("b", at(45)));
+        assert_eq!(t.take("b", "browser_open", "https://uno.it/", at(45)), Ok(()));
+        // the first one comes back: it waits, then it must not click on the page of the other
+        assert!(t.busy_for("a", at(50)));
+        t.done("b");
+        assert!(!t.busy_for("a", at(50)));
+        let e = t.take("a", "browser_click", "https://due.it/", at(50)).unwrap_err();
+        assert!(e.contains("browser_open") && e.contains("https://uno.it/"), "{e}");
+        assert_eq!(t.take("a", "browser_open", "", at(51)), Ok(()));
+        assert_eq!(t.take("a", "browser_click", "", at(52)), Ok(()));
+        // the end of an answer that no longer has the browser changes nothing
+        t.done("b");
+        assert!(t.busy_for("b", at(53)));
+        assert!(uses_browser("browser_click") && uses_browser("preview_app") && !uses_browser("browser_downloads") && !uses_browser("generate_image"));
+    }
 
     #[test]
     fn devtools_keys() {

@@ -42,6 +42,19 @@ function slimMessage(m, depth = 0) {
   return s;
 }
 
+/** The answers of the open chat, also those in the other branches and versions: what "Annulla" can take back. */
+function answerIds() {
+  const ids = new Set();
+  const walk = (list) => (list || []).forEach((m) => {
+    if (!m) return;
+    if (m.role === "assistant") { ids.add(m.id); (m.versions || []).forEach((v) => v?.id && ids.add(v.id)); }
+    (m.branches || []).forEach(walk);
+  });
+  walk(chatHistory);
+  (rewound?.list || []).forEach(walk);
+  return [...ids].filter(Boolean);
+}
+
 // ---------------------------------------------------------------- branches
 // A user message with alternatives has `branches`: one list of messages (itself and what followed) for each,
 // null for the one on screen (`branchIdx`).
@@ -76,11 +89,12 @@ function showBranch(idx, k) {
 async function resendFrom(idx, text) {
   const old = chatHistory[idx];
   const parked = parkTail(chatHistory.slice(idx));
-  chatHistory = [...chatHistory.slice(0, idx), withNewBranch(parked, { ...old, content: text, id: `u-${Date.now()}` })];
+  chatHistory = [...chatHistory.slice(0, idx), withNewBranch(parked, { ...old, content: text, id: `u-${Date.now()}`, awaits: true })];
   dropStaleMemory();
   renderChat();
+  const chat = currentChatId;
   await maybeAutoCompact();
-  await triggerAssistantTurn();
+  await triggerAssistantTurn(chat); // also if another chat is on the screen now
 }
 
 // ---------------------------------------------------------------- rewind
@@ -142,7 +156,7 @@ async function rewindTo(idx) {
   const pick = opts[c].id;
   if (pick !== "chat") {
     try {
-      const r = await invoke("rewind_files", { messageIds: ids });
+      const r = await invoke("rewind_files", { chatId: currentChatId || "", messageIds: ids });
       if (r?.problems?.length) notify(`File non ripristinati: ${r.problems.join(" · ")}`, "warn", 9000);
       if (r?.restored) notify(r.restored === 1 ? "1 file rimesso com'era." : `${r.restored} file rimessi com'erano.`, "ok", 3500);
       refreshUndoBtn();
@@ -211,7 +225,7 @@ async function answerNow(btn) {
   btn.disabled = true;
   const msg = chatHistory.find((m) => m.isStreaming);
   if (msg) { msg.answerAsked = true; setTimeout(() => { msg.answerAsked = false; }, 12000); } // the redraws keep it
-  try { await invoke("answer_now"); SoundFX.click(); } catch (e) { if (msg) msg.answerAsked = false; notify(errText(e), "info", 2500); }
+  try { await invoke("answer_now", { chatId: currentChatId }); SoundFX.click(); } catch (e) { if (msg) msg.answerAsked = false; notify(errText(e), "info", 2500); }
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest?.('[data-action="answer-now"]');
@@ -225,7 +239,7 @@ let jobsTimer = null;
 async function refreshJobs() {
   clearTimeout(jobsTimer);
   let list = [];
-  try { list = (await invoke("shell_jobs")) || []; } catch (_) {}
+  try { list = ((await invoke("shell_jobs")) || []).filter((j) => j.chat === currentChatId); } catch (_) {}
   const q = $("steerQueue");
   let box = $("jobsBar");
   if (!box) {
@@ -256,13 +270,18 @@ async function refreshJobs() {
 }
 
 // ---------------------------------------------------------------- the agent is waiting for a yes / no
-const askedFor = new Set();
-function permissionWaiting(step) {
+const askedFor = new Map(); // step of an answer → id of its question
+function permissionWaiting(step, { id: chat, msg, open }) {
+  const key = `${msg.id} ${step.id}`;
+  if (!open) { renderLiveStrip(); renderChatDrawer(); }
+  if (step.done) { window.AndroidPowerBridge?.clearPermission?.(askedFor.get(key) || ""); return; }
   const id = String(step.detail || "").split("\u0001")[0];
-  if (step.done) { window.AndroidPowerBridge?.clearPermission?.(); return; }
-  if (!id || askedFor.has(id)) return;
-  askedFor.add(id);
-  if (!document.hidden && document.hasFocus()) return;
+  if (!id || askedFor.has(key)) return;
+  askedFor.set(key, id);
+  if (!document.hidden && document.hasFocus()) {
+    if (!open || !chatInView()) notify(`La chat «${chatTitle(chat)}» chiede un permesso.`, "warn", 15000, () => goToChat(chat));
+    return;
+  }
   if (window.AndroidPowerBridge?.askPermission) window.AndroidPowerBridge.askPermission(id, step.label);
   else invoke("notify_native", { title: "Daemon aspetta un permesso", body: step.label }).catch(() => {});
 }

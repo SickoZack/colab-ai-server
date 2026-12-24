@@ -936,16 +936,12 @@ fn clip_lines(out: String, first: usize, total: usize) -> String {
 // ---------------------------------------------------------------- Undo and code tools
 
 /// Undo lives in `journal.rs`: on disk, one entry per change, tagged with the chat answer that made it.
-pub fn undo_count() -> usize {
-    crate::journal::global().count()
+pub fn undo_count(answers: &[String]) -> usize {
+    crate::journal::global().count(answers)
 }
 
-pub fn tool_undo_last() -> Result<String, String> {
-    crate::journal::global().undo_last(None)
-}
-
-pub fn tool_undo_last_in(workspace: Option<&Path>) -> Result<String, String> {
-    crate::journal::global().undo_last(workspace)
+pub fn undo_last(answers: &[String]) -> Result<String, String> {
+    crate::journal::global().undo_last(answers)
 }
 
 /// Runs a change of `path` with its journal entry: kept when it worked, dropped when it failed.
@@ -1453,13 +1449,14 @@ mod attachment_tests {
 
         // Whitespace-tolerant edit fallback (note missing trailing spaces in `find`)
         let one = |f: &str, r: &str| vec![(f.to_string(), r.to_string())];
-        let (_, cnt, diff) = tool_edit_file_multi(&ws, "src/main.rs", &one("    println!(\"hello\");", "    println!(\"world\");"), false).unwrap();
+        let edit = || tool_edit_file_multi(&ws, "src/main.rs", &one("    println!(\"hello\");", "    println!(\"world\");"), false);
+        let (_, cnt, diff) = crate::journal::as_answer("annulla-1", edit).unwrap();
         assert_eq!(cnt, 1);
         assert!(diff.contains("-     println!(\"hello\");") && diff.contains("+     println!(\"world\");"), "{diff}");
         assert!(std::fs::read_to_string(ws.join("src/main.rs")).unwrap().contains("world"));
 
         // Undo restores the original file content
-        let u = tool_undo_last_in(Some(&ws)).unwrap();
+        let u = undo_last(&["annulla-1".into()]).unwrap();
         assert!(u.contains("main.rs"), "{u}");
         assert!(std::fs::read_to_string(ws.join("src/main.rs")).unwrap().contains("hello"));
 

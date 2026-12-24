@@ -134,7 +134,7 @@ impl LlmChatClient {
             let mut show = |ev: ChatDeltaEvent| {
                 let label = match &ev.tool_step {
                     Some(s) if s.label.starts_with("Lettura del prompt: ") => format!("Rileggo la conversazione: {}%", s.label["Lettura del prompt: ".len()..].split('%').next().unwrap_or("")),
-                    Some(s) if s.kind == "net" => s.label.clone(),
+                    Some(s) if s.kind == "net" || s.kind == "wait" && !s.done => s.label.clone(),
                     Some(_) => return,
                     None if !ev.content_delta.is_empty() => {
                         now.push_str(&ev.content_delta);
@@ -260,7 +260,6 @@ impl LlmChatClient {
     pub async fn compact_chat(&self, base_url: &str, model_alias: &str, history: Vec<WireMessage>, reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: std::path::PathBuf, custom_system_prompt: Option<String>, temperature: f64, used: usize, on: &mut (dyn FnMut(String) + Send)) -> Result<Compacted, String> {
         let (tx, mut rx) = watch::channel(false);
         *self.cancel_tx.lock().await = Some(tx);
-        self.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
         let su = self.prepare(base_url, model_alias, &history, reasoning_effort, web_search, agent_mode, &workspace_dir, custom_system_prompt, temperature).await;
         let recall = su.any_tools && su.wire.archive.is_some();
         let messages = su.messages();

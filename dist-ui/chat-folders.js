@@ -48,18 +48,32 @@
 
   // ---- list
   const closed = () => { try { return new Set(JSON.parse(localStorage.getItem("closedFolders") || "[]")); } catch (_) { return new Set(); } };
+  /** Under the title: what the chat is doing now, else how long it is and when it was. */
+  function metaHtml(c, dt) {
+    const now = liveState(c.id);
+    return now ? `<span class="drawer-item-meta lc-now" data-state="${now[0]}"><i class="lc-mark" aria-hidden="true"></i><span>${now[1]}</span></span>`
+      : `<span class="drawer-item-meta">${c.messages?.length || 0} msg · ${dt}</span>`;
+  }
+  /** How many are at work, and how many the model in use can follow. */
+  function workLine() {
+    const runs = snap?.chatRuns || [], places = snap?.chatPlaces || 0;
+    if (!runs.length || !places) return "";
+    const line = runs.filter((r) => r.waiting).length;
+    return `<div class="df-work"><b>${runs.length - line} chat al lavoro</b>${line ? `<b>${line} in coda</b>` : ""}<span>${places === 1 ? "Questo modello ne segue una alla volta" : `Questo modello ne segue ${places} insieme`}</span></div>`;
+  }
   function itemHtml(c) {
     const dt = new Date(c.updatedAt || Date.now()).toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
-    return `<div class="drawer-item${c.id === currentChatId ? " active" : ""}" data-chat="${escapeHtml(c.id)}"><button class="drawer-item-main" data-open><span class="drawer-item-title" data-no-i18n>${escapeHtml(titleOf(c))}</span><span class="drawer-item-meta">${c.messages?.length || 0} msg · ${dt}</span></button><button class="drawer-more" data-more aria-label="Altro" title="Altro">${DOTS}</button></div>`;
+    return `<div class="drawer-item${c.id === currentChatId ? " active" : ""}" data-chat="${escapeHtml(c.id)}"><button class="drawer-item-main" data-open><span class="drawer-item-title" data-no-i18n>${escapeHtml(titleOf(c))}</span>${metaHtml(c, dt)}</button><button class="drawer-more" data-more aria-label="Altro" title="Altro">${DOTS}</button></div>`;
   }
+  let drawn = null; // the list as it is now: the same one is not drawn again
   function render() {
     const list = $("chatDrawerList");
     if (!list) return;
-    if (!savedChats.length && !folders.length) { list.innerHTML = `<div class="dg-empty">Nessuna chat salvata.</div>`; return; }
+    if (!savedChats.length && !folders.length) { list.innerHTML = drawn = `<div class="dg-empty">Nessuna chat salvata.</div>`; return; }
     const chats = [...savedChats].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const pinned = chats.filter((c) => placeOf(c.id).pinned);
     const shut = closed();
-    let h = "";
+    let h = workLine();
     if (pinned.length) h += `<div class="df-group" data-drop="pin"><div class="df-title">${PIN}<span>Fissate</span></div>${pinned.map(itemHtml).join("")}</div>`;
     for (const f of folders) {
       const inside = chats.filter((c) => { const p = placeOf(c.id); return p.folder === f.id && !p.pinned; });
@@ -69,29 +83,16 @@
     }
     const rest = chats.filter((c) => { const p = placeOf(c.id); return !p.pinned && !p.folder; });
     h += `<div class="df-group" data-drop="out">${pinned.length || folders.length ? `<div class="df-title"><span>Altre chat</span></div>` : ""}${rest.map(itemHtml).join("")}</div>`;
+    if (drawn === h) return;
     const top = list.scrollTop;
-    list.innerHTML = h;
+    list.innerHTML = drawn = h;
     list.scrollTop = top;
   }
 
   // ---- actions
-  async function openChat(chat) {
-    if (snap?.isChatStreaming) {
-      // Finish the running answer cleanly before switching, so it is saved in its own chat
-      try { await invoke("stop_chat_stream"); } catch (_) {}
-      const streaming = chatHistory.find((m) => m.isStreaming);
-      if (streaming) streaming.isStreaming = false;
-      await persistChats();
-    }
-    cancelPendingStreamFrame();
-    currentChatId = chat.id;
-    chatHistory = (chat.messages || []).map((m) => ({ ...m, isStreaming: false }));
-    recountContext();
+  function openChat(chat) {
     closeChatDrawer();
-    render();
-    renderChat();
-    setRewound(chat.rewound || null);
-    updateContextMeter("");
+    showChat(chat);
   }
   async function saveAll(failText) {
     try {
@@ -101,7 +102,10 @@
   }
   async function deleteChat(chat) {
     if (!(await askConfirm("Eliminare questa chat? Sparisce da tutti i tuoi dispositivi.", "Elimina"))) return;
+    invoke("stop_chat_stream", { chatId: chat.id }).catch(() => {}); // the answer, and the commands it left running
     if (currentChatId === chat.id) startNewChat();
+    aside.delete(chat.id);
+    renderLiveStrip();
     savedChats = savedChats.filter((c) => c.id !== chat.id);
     render();
     saveAll("Eliminazione chat non salvata su disco");
@@ -255,7 +259,7 @@
     document.addEventListener("pointercancel", () => endDrag(false));
     load().then(render);
   }
-  window.ChatFolders = { load, render, trim };
+  window.ChatFolders = { load, render, trim, titleOf };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

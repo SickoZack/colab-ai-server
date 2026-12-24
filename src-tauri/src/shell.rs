@@ -20,6 +20,8 @@ const TAIL_CHARS: usize = 6500;
 #[serde(rename_all = "camelCase")]
 pub struct JobInfo {
     pub id: u32,
+    /// The chat that started it
+    pub chat: String,
     pub command: String,
     pub seconds: u64,
     pub running: bool,
@@ -98,6 +100,8 @@ mod desktop {
 
     pub struct Job {
         pub id: u32,
+        /// The chat that started it: the others do not see it, and its Stop does not touch theirs
+        chat: String,
         pub command: String,
         pub log: PathBuf,
         started: Instant,
@@ -187,16 +191,16 @@ mod desktop {
         std::env::temp_dir().join("daemon-comandi")
     }
 
-    /// Starts a command. It belongs to the job list until it ends (or is stopped).
-    pub async fn start(workspace: &Path, command: &str) -> Result<Arc<Job>, String> {
+    /// Starts a command for a chat. It belongs to the job list until it ends (or is stopped).
+    pub async fn start(workspace: &Path, command: &str, chat: &str) -> Result<Arc<Job>, String> {
         if command.trim().is_empty() {
             return Err("Errore: il comando è vuoto.".into());
         }
         let watch = if only_reads(command) {
             None
         } else {
-            let ws = workspace.to_path_buf();
-            tokio::task::spawn_blocking(move || crate::journal::global().watch(&ws)).await.ok().flatten()
+            let (ws, answer) = (workspace.to_path_buf(), crate::journal::answer());
+            tokio::task::spawn_blocking(move || crate::journal::global().watch(&ws, answer)).await.ok().flatten()
         };
         let mut child = shell_command(command)
             .current_dir(workspace)
@@ -218,6 +222,7 @@ mod desktop {
         let log = dir.join(format!("{}-{id}.log", std::process::id()));
         let job = Arc::new(Job {
             id,
+            chat: chat.to_string(),
             command: command.to_string(),
             out: Mutex::new(Out { log: std::fs::File::create(&log).ok(), ..Default::default() }),
             log,
@@ -278,7 +283,7 @@ mod desktop {
             self.ended_after.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| self.started.elapsed()).as_secs()
         }
         pub fn info(&self) -> JobInfo {
-            JobInfo { id: self.id, command: self.command.clone(), seconds: self.started.elapsed().as_secs(), running: self.alive() }
+            JobInfo { id: self.id, chat: self.chat.clone(), command: self.command.clone(), seconds: self.started.elapsed().as_secs(), running: self.alive() }
         }
 
         /// Ends when the command does, or after `max`.
@@ -339,18 +344,23 @@ mod desktop {
         JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|j| j.id == id).cloned()
     }
 
-    /// The newest job still running (the agent forgot the number).
-    pub fn latest() -> Option<Arc<Job>> {
+    /// A job of this chat; without a number (the agent forgot it) the newest one, better if still running.
+    pub fn job_of(chat: &str, id: Option<u32>) -> Option<Arc<Job>> {
         let l = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        l.iter().rev().find(|j| j.alive()).or_else(|| l.last()).cloned()
+        let mut own = l.iter().rev().filter(|j| j.chat == chat);
+        match id {
+            Some(n) => own.find(|j| j.id == n).cloned(),
+            None => own.clone().find(|j| j.alive()).or_else(|| own.next()).cloned(),
+        }
     }
 
     pub fn running() -> Vec<JobInfo> {
         JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).map(|j| j.info()).collect()
     }
 
-    pub async fn stop_all() {
-        let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).cloned().collect();
+    /// Closes everything a chat left running.
+    pub async fn stop_of(chat: &str) {
+        let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.chat == chat && j.alive()).cloned().collect();
         futures_util::future::join_all(l.iter().map(|j| j.stop())).await;
     }
 
@@ -483,7 +493,7 @@ mod desktop {
             d
         }
         async fn run(cmd: &str) -> Arc<Job> {
-            let j = start(&ws(), cmd).await.unwrap();
+            let j = start(&ws(), cmd, "c").await.unwrap();
             assert!(j.wait(Duration::from_secs(40)).await, "{cmd}");
             j
         }
@@ -508,7 +518,7 @@ mod desktop {
 
         #[tokio::test]
         async fn a_long_command_goes_on_and_can_be_waited_for() {
-            let j = start(&ws(), &sh("echo parto; sleep 3; echo finito", "'parto'; Start-Sleep 3; 'finito'")).await.unwrap();
+            let j = start(&ws(), &sh("echo parto; sleep 3; echo finito", "'parto'; Start-Sleep 3; 'finito'"), "c").await.unwrap();
             assert!(!j.wait(Duration::from_millis(1200)).await);
             assert!(j.report().contains("ancora in esecuzione"));
             assert!(j.wait(Duration::from_secs(40)).await);
@@ -521,7 +531,7 @@ mod desktop {
             // the grandchild writes a file after 4 s: it must never do it
             let d = ws();
             let cmd = sh("(sleep 4; echo x > tardi.txt) & sleep 60", "Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 6; Set-Content tardi.txt x'; Start-Sleep 60");
-            let j = start(&d, &cmd).await.unwrap();
+            let j = start(&d, &cmd, "c").await.unwrap();
             assert!(!j.wait(Duration::from_millis(1500)).await);
             let t = Instant::now();
             j.stop().await;
@@ -534,13 +544,28 @@ mod desktop {
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn a_server_left_in_the_background_is_known_and_stoppable() {
-            let j = start(&ws(), "sleep 300 & echo avviato").await.unwrap();
+            let j = start(&ws(), "sleep 300 & echo avviato", "c").await.unwrap();
             assert!(j.wait(Duration::from_secs(10)).await, "the shell itself ends");
             assert!(j.alive());
             assert!(j.report().contains("restano accesi"), "{}", j.report());
             assert!(running().iter().any(|x| x.id == j.id));
             j.stop().await;
             assert!(!j.alive());
+        }
+
+        /// The Stop of a chat closes only its own commands, and a chat does not reach those of another one.
+        #[tokio::test]
+        async fn each_chat_has_its_own_commands() {
+            let long = sh("sleep 60", "Start-Sleep 60");
+            let (a, b) = (start(&ws(), &long, "uno").await.unwrap(), start(&ws(), &long, "due").await.unwrap());
+            assert_eq!(job_of("uno", None).map(|j| j.id), Some(a.id), "the newest of its own");
+            assert!(job_of("uno", Some(b.id)).is_none() && job_of("tre", None).is_none());
+            assert_eq!(job_of("due", Some(b.id)).map(|j| j.id), Some(b.id));
+            stop_of("uno").await;
+            assert!(!a.alive() && b.alive());
+            assert_eq!(running().iter().find(|j| j.id == b.id).map(|j| j.chat.as_str()), Some("due"));
+            stop_of("due").await;
+            assert!(!b.alive());
         }
     }
 }

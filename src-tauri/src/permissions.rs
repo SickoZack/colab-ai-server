@@ -7,7 +7,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::oneshot;
 
@@ -85,13 +85,6 @@ pub fn is_plan_blocked(mode: Mode, name: &str) -> bool {
 pub fn answer(id: &str, allow: bool) {
     if let Some(tx) = pending().lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
         let _ = tx.send(allow);
-    }
-}
-
-/// Stop pressed: every open question counts as "no".
-pub fn deny_all() {
-    for (_, tx) in pending().lock().unwrap_or_else(|e| e.into_inner()).drain() {
-        let _ = tx.send(false);
     }
 }
 
@@ -511,18 +504,22 @@ pub fn needs_question(mode: Mode, name: &str, args: &Value, ws: &Path) -> Option
     None
 }
 
-/// Asks the UI and waits (10 minutes max, Stop = no). Returns true when allowed.
-pub async fn ask(id: &str, emit_open: impl FnOnce()) -> bool {
-    let (tx, rx) = oneshot::channel();
-    pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), tx);
-    emit_open();
-    match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            pending().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-            false
+/// A question asked by a step of an answer: `emit` puts it on the screen with the id that `answer` wants, a different
+/// one each time (more chats, or more agents of the same one, can ask together). Waits 10 minutes at most, then it is
+/// a no; dropped before (Stop), nobody waits for it any more.
+pub async fn ask(step: &str, emit: impl FnOnce(&str)) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    struct Open(String);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
         }
     }
+    let open = Open(format!("{step}:{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let (tx, rx) = oneshot::channel();
+    pending().lock().unwrap_or_else(|e| e.into_inner()).insert(open.0.clone(), tx);
+    emit(&open.0);
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(600), rx).await, Ok(Ok(true)))
 }
 
 pub fn interactive() -> bool {
@@ -651,14 +648,19 @@ mod tests {
 
     #[tokio::test]
     async fn answers_and_stop() {
-        let a = tokio::spawn(ask_test("t1"));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        answer("t1", true);
-        assert!(a.await.unwrap());
-        let b = tokio::spawn(ask_test("t2"));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        deny_all();
-        assert!(!b.await.unwrap());
+        // two agents ask at the same step of the same answer: two questions, each with its own reply
+        let (tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let open = || { let tx = tx.clone(); tokio::spawn(async move { ask("m1:step_1", |id| tx.send(id.to_string()).unwrap()).await }) };
+        let (a, id_a) = (open(), asked.recv().await.unwrap());
+        let (b, id_b) = (open(), asked.recv().await.unwrap());
+        assert_ne!(id_a, id_b);
+        answer(&id_b, false);
+        answer(&id_a, true);
+        assert!(a.await.unwrap() && !b.await.unwrap());
+        // stopped: nobody waits for that question any more
+        let (c, id_c) = (open(), asked.recv().await.unwrap());
+        c.abort();
+        assert!(c.await.unwrap_err().is_cancelled());
+        assert!(!pending().lock().unwrap().contains_key(&id_c));
     }
-    async fn ask_test(id: &'static str) -> bool { ask(id, || {}).await }
 }

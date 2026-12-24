@@ -1,5 +1,6 @@
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+export RUSTC_WRAPPER="$PWD/rustc-no-home.sh"
 echo "versione: alpha $(python3 bump-version.py)"
 curl -fsSL -o src-tauri/assets/modern-web-guidance.zip.new https://codeload.github.com/GoogleChrome/modern-web-guidance/zip/refs/heads/main && mv src-tauri/assets/modern-web-guidance.zip.new src-tauri/assets/modern-web-guidance.zip || echo "guide Chrome: uso la copia già presente"
 npx tauri build --bundles deb 2>&1 | tail -4
@@ -33,6 +34,14 @@ rm -f dist/colab-ai-server-*
 cp src-tauri/target/release/colab-ai-server "dist/colab-ai-server-$V-linux"
 cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/colab-ai-server-$V-linux.deb"
 cp /tmp/signed.apk "dist/colab-ai-server-$V-android.apk"
+# anyone can download the packages: no folder of this computer and no name of who builds may be in them
+P="$(mktemp -d)"
+unzip -q "dist/colab-ai-server-$V-android.apk" -d "$P/apk"
+mkdir "$P/deb" && (cd "$P/deb" && ar x "$OLDPWD/dist/colab-ai-server-$V-linux.deb" && for a in *.tar.*; do tar xf "$a"; done)
+if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/colab-ai-server-$V-linux" "$P"; then
+  echo "STOP: these files hold the folders or the name of who builds"; exit 1
+fi
+rm -r "$P"
 # copy of the packages: OUT_DIR, or "Colab AI Server" in the Documents folder (xdg)
 OUT="${OUT_DIR:-$(xdg-user-dir DOCUMENTS 2>/dev/null || echo "$HOME/Documents")/Colab AI Server}"
 mkdir -p "$OUT"

@@ -4,7 +4,7 @@
 
 // ---------------------------------------------------------------- settings / goal
 let subagentsEnabled = localStorage.getItem("subagentsEnabled") === "true";
-function currentGoal() { return currentChatId ? localStorage.getItem(`goal:${currentChatId}`) || "" : pendingGoal; }
+function currentGoal(id = currentChatId) { return id ? localStorage.getItem(`goal:${id}`) || "" : pendingGoal; }
 let pendingGoal = ""; // goal set before the chat has an id
 function setGoal(g) {
   if (currentChatId) {
@@ -33,7 +33,7 @@ const SLASH = [
     if (!a) { notify("Scrivi cosa ricordare dopo /ricorda", "info", 2500); return; }
     try { await invoke("memory_put", { text: a, category: "preferenze" }); if (typeof refreshMemoryList === "function") refreshMemoryList(); scheduleSync(800); notify("Salvato nella memoria persistente", "ok", 2500); } catch (e) { notify(errText(e), "warn"); }
   } },
-  { cmd: "/undo", desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => $("btnUndoEdit")?.click() || invoke("undo_last_agent_edit").then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")) },
+  { cmd: "/undo", desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => $("btnUndoEdit")?.click() || invoke("undo_last_agent_edit", { messageIds: answerIds() }).then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")) },
   { cmd: "/piano", args: "<compito>", desc: "Prima crea la lista dei passi (to-do), poi esegui", send: (a) => `Prima crea il piano con todo_write, poi eseguilo passo per passo:\n${a}` },
   { cmd: "/cerca", args: "<domanda>", desc: "Ricerca web approfondita con fonti", send: (a) => `Cerca sul web in modo approfondito (più query, leggi le pagine) e rispondi con le fonti:\n${a}`, web: true },
   { cmd: "/browser", args: "<url o compito>", desc: "Usa il browser integrato", send: (a) => `Usa il browser integrato (browser_open ecc.) per: ${a}` },
@@ -268,7 +268,7 @@ function startEditMessage(idx, el) {
 // So the browser can stay hidden and the globe still tells whether the agent is browsing.
 const BR_HOLD_MS = 7000; // the model thinks between two browser actions: stay "live" across those pauses
 let brOpened = false, brShown = false, brLastAct = 0, brLive = null, brTimer = null;
-const chatRunning = () => chatHistory.some((m) => m.role === "assistant" && m.isStreaming);
+const chatRunning = () => [currentChatId, ...aside.keys()].some((id) => unfinished(id));
 /** An answer is running and has already used the browser: the agent may need the page again. */
 const agentBrowsing = () => chatRunning() && brOpened;
 function updateBrowserBtn() {
@@ -565,22 +565,36 @@ function wireMediaSession() {
 // ---------------------------------------------------------------- chat sync between devices (Google Drive)
 let syncEnabled = localStorage.getItem("syncChats") !== "false";
 let syncTimer = null, syncBusy = false, lastStamp = "";
+/** The list after a sync that began at `since`. What was written here in the meantime is newer, and the chats at work
+ *  stay as they are (the app does not send them until they are over). */
+function adoptChats(merged, since) {
+  const here = new Map(savedChats.map((c) => [c.id, c]));
+  const mine = (c) => unfinished(c.id) || compactions.has(c.id);
+  const out = merged.map((c) => {
+    const h = here.get(c.id);
+    here.delete(c.id);
+    if (h && (mine(h) || (h.updatedAt || 0) > (c.updatedAt || 0))) return h;
+    if (h && (h.updatedAt || 0) < (c.updatedAt || 0) && aside.has(c.id)) aside.get(c.id).messages = null; // it went on elsewhere
+    return c;
+  });
+  savedChats = [...[...here.values()].filter((h) => mine(h) || (h.updatedAt || 0) >= since), ...out];
+}
 async function syncChatsNow() {
   if (!syncEnabled || syncBusy || !snap?.isSignedIn) return;
-  if (snap?.isChatStreaming || compacting) return; // never swap chats under a running answer
   syncBusy = true;
+  const since = Date.now();
   if ($("syncState") && !$("syncState").dataset.synced) {
     $("syncState").textContent = "Sincronizzazione in corso…";
   }
   try {
     const merged = JSON.parse(await invoke("sync_chats"));
     try { lastStamp = await invoke("sync_remote_stamp"); } catch (_) {}
-    if (!Array.isArray(merged) || snap?.isChatStreaming || compacting) return;
-    savedChats = merged;
+    if (!Array.isArray(merged)) return;
+    adoptChats(merged, since);
     await window.ChatFolders?.load();
     window.Addons?.load();
     window.Providers?.load(); // providers and models chosen on the other devices
-    const cur = merged.find((c) => c.id === currentChatId);
+    const cur = chatBusy() ? null : savedChats.find((c) => c.id === currentChatId); // never swapped under a running answer
     const shownLast = chatHistory[chatHistory.length - 1]?.id;
     const curLast = cur?.messages?.[cur.messages.length - 1]?.id;
     // the open chat was continued on another device: show the newer copy
@@ -688,7 +702,7 @@ function wireChatExtras() {
   setTimeout(syncChatsNow, 2500);
   // near-instant pull: a tiny probe every 8 s, the real download only when the Drive file changed
   setInterval(async () => {
-    if (document.hidden || !syncEnabled || syncBusy || !snap?.isSignedIn || snap?.isChatStreaming) return;
+    if (document.hidden || !syncEnabled || syncBusy || !snap?.isSignedIn) return;
     try { const st = await invoke("sync_remote_stamp"); if (st && st !== lastStamp) syncChatsNow(); } catch (_) {}
   }, 8000);
   setInterval(() => { if (!document.hidden) syncChatsNow(); }, 180000);

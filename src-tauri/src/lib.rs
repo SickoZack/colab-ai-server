@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod chat;
+pub mod chat_runs;
 pub mod colab_api;
 pub mod desktop_hooks;
 pub mod harness;
@@ -37,7 +38,7 @@ use crate::catalog::{
     all_gpus, all_models, gpu_rank, model_by_id, AiModelOption, BadgeStyle, ColabAssignment,
     GpuOption, HardwareMetrics, ServerSnapshot, UsageInfo, api_key,
 };
-use crate::chat::{LlmChatClient, WireMessage};
+use crate::chat::{ChatDeltaEvent, LlmChatClient, WireMessage};
 use crate::colab_api::{parse_metrics_json, ColabApiClient};
 use crate::jupyter::ColabJupyterClient;
 use serde::Serialize;
@@ -344,7 +345,8 @@ pub struct AppController {
     inner: Arc<Mutex<RuntimeInternals>>,
     gpu_active_flag: Arc<AtomicBool>,
     allow_close_flag: Arc<AtomicBool>,
-    chat_state: Arc<std::sync::Mutex<crate::chat::ChatStreamState>>,
+    /// The chats at work, on any of the two sessions or on an API model
+    runs: Arc<chat_runs::Runs>,
     /// Second GPU session (e.g. images/video while the LLM keeps running): same code, own Colab runtime
     is_media: bool,
     peer: std::sync::OnceLock<std::sync::Weak<AppController>>,
@@ -394,8 +396,8 @@ impl AppController {
             .map(|s| std::path::PathBuf::from(s.trim()))
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| harness::default_workspace_dir(&data_dir));
-        let (auth, api, chat) = match shared {
-            Some(m) => (Arc::clone(&m.auth), Arc::clone(&m.api), Arc::clone(&m.chat)),
+        let (auth, api, chat, runs) = match shared {
+            Some(m) => (Arc::clone(&m.auth), Arc::clone(&m.api), Arc::clone(&m.chat), Arc::clone(&m.runs)),
             None => {
                 hub::init(&data_dir);
                 providers::init(&data_dir);
@@ -403,7 +405,7 @@ impl AppController {
                 tauri::async_runtime::spawn(adblock::refresh_if_old());
                 let auth = Arc::new(ColabAuth::new(data_dir.clone()));
                 let api = Arc::new(ColabApiClient::new(Arc::clone(&auth)));
-                (auth, api, Arc::new(LlmChatClient::new()))
+                (auth, api, Arc::new(LlmChatClient::new()), Default::default())
             }
         };
         let jupyter = Arc::new(ColabJupyterClient::new());
@@ -417,7 +419,7 @@ impl AppController {
             inner: Default::default(),
             gpu_active_flag: Arc::new(AtomicBool::new(false)),
             allow_close_flag: Arc::new(AtomicBool::new(false)),
-            chat_state: Arc::new(std::sync::Mutex::new(Default::default())),
+            runs,
             is_media: shared.is_some(),
             peer: std::sync::OnceLock::new(),
             media: std::sync::OnceLock::new(),
@@ -565,13 +567,22 @@ impl AppController {
     }
 
     async fn emit_snapshot(&self, app: &AppHandle) {
-        let snap = {
+        let mut snap = {
             let st = self.inner.lock().await;
             let active = st.snapshot.is_running || st.snapshot.is_starting || st.active_assignment.is_some();
             self.gpu_active_flag.store(active, Ordering::SeqCst);
             st.snapshot.clone()
         };
+        self.fill_chats(&mut snap).await;
         let _ = app.emit(if self.is_media { "media-state-update" } else { "state-update" }, snap);
+    }
+
+    /// The chats at work and how many the model in use answers together: the page gets them with the rest.
+    async fn fill_chats(&self, snap: &mut ServerSnapshot) {
+        if !self.is_media {
+            snap.chat_runs = self.runs.list();
+            snap.chat_places = chat_endpoint(self).await.map(|m| m.places()).unwrap_or(0);
+        }
     }
 
     async fn stop_background_loops(&self) {
@@ -623,10 +634,8 @@ impl AppController {
         tunnel_fail_streak: &std::sync::atomic::AtomicU32,
         force_cf: bool,
     ) {
-        let (cur_url_pre, is_streaming) = {
-            let st = self.inner.lock().await;
-            (st.snapshot.active_url.clone(), st.snapshot.is_chat_streaming)
-        };
+        let cur_url_pre = self.inner.lock().await.snapshot.active_url.clone();
+        let is_streaming = self.runs.on(&cur_url_pre);
         // a chat that failed on an old address: the link may have been replaced meanwhile and work already
         if force_cf && model.is_llm() && !cur_url_pre.is_empty() && self.api.probe_llm_models(&cur_url_pre).await {
             return;
@@ -1075,6 +1084,7 @@ impl AppController {
                                 }
                                 if model.is_llm() {
                                     let mut hook_logs = Vec::new();
+                                    crate::chat::forget_server(&url);
                                     let reasoning = self.chat.reasoning(&url, &model.alias).await;
                                     desktop_hooks::sync_local_desktop_harness(&url, &model, ctx, &reasoning, &mut |m| hook_logs.push(m));
                                     for hl in hook_logs {
@@ -1251,7 +1261,7 @@ impl AppController {
                             (
                                 st.snapshot.is_running,
                                 m.is_image_or_video(),
-                                st.snapshot.is_chat_streaming,
+                                ctrl.runs.on(&st.snapshot.active_url),
                                 st.snapshot.metrics.gpu_util,
                                 st.snapshot.metrics.gen_active,
                                 st.snapshot.active_url.clone(),
@@ -1419,7 +1429,10 @@ async fn get_initial_state(ctrl: State<'_, Arc<AppController>>) -> Result<Initia
     let has_civitai = !ctrl.auth.get_civitai_token().await.is_empty();
     let has_hf = !ctrl.auth.get_hf_token().await.is_empty();
     let has_dsh = desktop_hooks::has_dsh_installed();
+    let mut chats = ServerSnapshot::default();
+    ctrl.fill_chats(&mut chats).await;
     let mut st = ctrl.inner.lock().await;
+    (st.snapshot.chat_runs, st.snapshot.chat_places) = (chats.chat_runs, chats.chat_places);
     st.snapshot.is_signed_in = signed_in;
     st.snapshot.has_civitai_token = has_civitai;
     st.snapshot.has_hf_token = has_hf;
@@ -1480,7 +1493,7 @@ async fn set_reasoning_effort(
 /// said), whether it can be switched `off`, and `reasons` = false for a model that never does.
 #[tauri::command]
 async fn model_reasoning_levels(ctrl: State<'_, Arc<AppController>>) -> Result<serde_json::Value, String> {
-    let Some((url, alias)) = chat_endpoint(&ctrl).await else {
+    let Some(ChatModel { url, alias, .. }) = chat_endpoint(&ctrl).await else {
         return Ok(serde_json::Value::Null);
     };
     let t = if providers::is_external(&url) {
@@ -2496,6 +2509,7 @@ async fn start_or_switch_server(
 
                 // Optional Linux desktop DeepSeek Harness sync
                 let mut hook_logs = Vec::new();
+                crate::chat::forget_server(&final_url);
                 let reasoning = ctrl.chat.reasoning(&final_url, &model.alias).await;
                 desktop_hooks::sync_local_desktop_harness(&final_url, &model, final_ctx, &reasoning, &mut |m| {
                     hook_logs.push(m);
@@ -2619,13 +2633,30 @@ async fn stop_server(slot: Option<String>, app: AppHandle, ctrl_main: State<'_, 
     Ok(())
 }
 
-/// Which session runs the chat LLM: the main one, else the second one. Returns (url, model id).
-/// Where the chat sends its messages: (base url, model alias). An API model chosen in the chat wins, else the
-/// LLM running on the Colab GPU.
-async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
-    if let Some(t) = providers::chat_target() {
-        return Some(t);
+/// Who answers the chats now.
+struct ChatModel {
+    url: String,
+    alias: String,
+    /// The Colab GPU it runs on; None = an API model
+    gpu: Option<String>,
+}
+
+impl ChatModel {
+    /// The line its chats wait in: one for each GPU model, one for each API provider.
+    fn line(&self) -> String {
+        if self.gpu.is_some() { format!("gpu|{}", self.alias) } else { self.url.clone() }
     }
+    /// How many chats it answers at the same time.
+    fn places(&self) -> usize {
+        match &self.gpu {
+            None => chat_runs::API_PLACES,
+            Some(g) => crate::chat::slots_of(&self.url, &self.alias).unwrap_or_else(|| catalog::chats_on(g)),
+        }
+    }
+}
+
+/// The LLM on the Colab GPU: on the main session, else on the second one.
+async fn gpu_chat_endpoint(ctrl: &AppController) -> Option<ChatModel> {
     let mut slots: Vec<&AppController> = vec![ctrl];
     let ms = ctrl.media_slot();
     if let Some(m) = ms.as_deref() {
@@ -2633,11 +2664,29 @@ async fn chat_endpoint(ctrl: &AppController) -> Option<(String, String)> {
     }
     for c in slots {
         let st = c.inner.lock().await;
-        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model_by_id(&st.snapshot.active_model_id).is_llm() {
-            return Some((st.snapshot.active_url.clone(), model_by_id(&st.snapshot.active_model_id).alias));
+        let model = model_by_id(&st.snapshot.active_model_id);
+        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model.is_llm() {
+            let gpu = st.active_assignment.as_ref().map(|a| a.accelerator.clone()).unwrap_or_default();
+            return Some(ChatModel { url: st.snapshot.active_url.clone(), alias: model.alias, gpu: Some(gpu) });
         }
     }
     None
+}
+
+impl ChatModel {
+    /// The same choice when the turn of a chat comes: while it was in line the GPU may have got another address, or
+    /// another model.
+    async fn now(self, ctrl: &AppController) -> Option<ChatModel> {
+        if self.gpu.is_some() { gpu_chat_endpoint(ctrl).await } else { Some(self) }
+    }
+}
+
+/// Where the chat sends its messages: an API model chosen in the chat wins, else the LLM running on the Colab GPU.
+async fn chat_endpoint(ctrl: &AppController) -> Option<ChatModel> {
+    match providers::chat_target() {
+        Some((url, alias)) => Some(ChatModel { url, alias, gpu: None }),
+        None => gpu_chat_endpoint(ctrl).await,
+    }
 }
 
 /// The conversation and the choices of the page. The same for an answer and for a compaction, whose request must
@@ -2666,12 +2715,13 @@ impl ChatRequest {
     fn temperature(&self) -> f64 {
         self.temperature.unwrap_or(0.7)
     }
-    /// Gives the chat client the tools and the options of this request. Returns the work folder.
-    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>) -> std::path::PathBuf {
+    /// Gives the client of this answer the tools and the options of the request. Returns the work folder.
+    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>, run: &chat_runs::Run) -> std::path::PathBuf {
         let ws_dir = ctrl.workspace_dir.lock().await.clone();
-        ctrl.chat.set_search_key(&ctrl.auth.get_search_api_key().await);
-        let host = agent_tools::build_host(app, ctrl, ws_dir.clone(), self.agent(), self.web()).await;
-        ctrl.chat.set_options(crate::chat::ChatOptions {
+        run.client.set_search_key(&ctrl.auth.get_search_api_key().await);
+        let host = agent_tools::build_host(app, ctrl, &run.chat, ws_dir.clone(), self.agent(), self.web()).await;
+        run.client.set_options(crate::chat::ChatOptions {
+            chat: run.chat.clone(),
             subagents: self.subagents.unwrap_or(false),
             goal: self.goal.clone().unwrap_or_default(),
             deep_research: self.deep_research.unwrap_or(false),
@@ -2685,122 +2735,139 @@ impl ChatRequest {
 
 const NO_CHAT_MODEL: &str = "Avvia prima un modello LLM nella tab Server GPU, oppure scegli un modello API nella chat.";
 
-#[tauri::command]
-async fn send_chat_message(request: ChatRequest, message_id: String, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<(), String> {
-    let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
-    let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
-        return Err(NO_CHAT_MODEL.into());
-    };
-
-    // One answer at a time: an older one still winding down (Stop was just pressed) is finished first,
-    // otherwise both would run on the same client and the new one would undo the old one's Stop.
-    finish_previous_answer(&app, &ctrl_state).await;
-    {
-        let mut st = ctrl_state.inner.lock().await;
-        st.snapshot.is_chat_streaming = true;
+/// What a chat in line reads. Short: it is one line on the phone.
+fn queue_label(places: usize, ahead: usize) -> String {
+    match (ahead, places) {
+        (0, 1) => "In coda: c'è già una chat al lavoro".into(),
+        (0, n) => format!("In coda: lavorano già {n} chat"),
+        (1, _) => "In coda: prima c'è un'altra chat".into(),
+        (n, _) => format!("In coda: prima ci sono altre {n} chat"),
     }
-    ctrl_state.emit_snapshot(&app).await;
+}
 
-    *ctrl_state.chat_state.lock().unwrap_or_else(|e| e.into_inner()) = crate::chat::ChatStreamState::start(&message_id);
-    let chat_state = Arc::clone(&ctrl_state.chat_state);
+#[tauri::command]
+async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: String, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<(), String> {
     let ctrl = Arc::clone(&ctrl_state);
-    let ws_dir = request.ready(&app, &ctrl).await;
-    let chat_state_after = Arc::clone(&chat_state);
-    let handle = tokio::spawn(async move {
-        let app_ev = app.clone();
-        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
-        let answer = ctrl.chat
-            .stream_chat(
-                &url,
-                &alias,
-                request.history,
-                &effort,
-                web,
-                agent,
-                ws_dir,
-                request.system_prompt,
-                temperature,
-                message_id,
-                move |ev| {
-                    chat_state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
-                    let _ = app_ev.emit("chat-delta", ev);
-                },
-            );
-        if guarded(answer).await.is_none() {
-            ctrl.chat.reset().await;
-            // the text written so far stays; the chat says why it stopped
-            let mut st = chat_state_after.lock().unwrap_or_else(|e| e.into_inner());
-            st.error = Some(INTERNAL_ERROR.into());
-            st.done = true;
-            let id = st.message_id.clone();
-            drop(st);
-            let _ = app.emit("chat-delta", serde_json::json!({ "messageId": id, "contentDelta": "", "keepAsNote": false, "reasoningDelta": "", "done": true, "error": INTERNAL_ERROR }));
-        }
-        let last_err = chat_state_after.lock().unwrap_or_else(|e| e.into_inner()).error.clone().unwrap_or_default();
-        {
-            let mut st = ctrl.inner.lock().await;
-            st.snapshot.is_chat_streaming = false;
-        }
+    let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
+    let model = chat_endpoint(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
+    finish_previous_answer(&app, &ctrl, &chat_id).await;
+    let run = ctrl.runs.add(&chat_id, &message_id, ctrl.chat.for_answer(), &model.line(), model.places());
+    ctrl.emit_snapshot(&app).await;
+    let mine = Arc::clone(&run);
+    let task = tokio::spawn(async move {
+        let unreachable = guarded(answer_chat(&app, &ctrl, &mine, request, &effort, model)).await.unwrap_or(false);
+        agent_tools::browser_free(&mine.chat);
+        ctrl.runs.end(&mine);
         ctrl.emit_snapshot(&app).await;
-        let err_l = last_err.to_ascii_lowercase();
-        if !last_err.is_empty()
-            && (err_l.contains("errore rete")
-                || err_l.contains("dns")
-                || err_l.contains("lookup")
-                || err_l.contains("502")
-                || err_l.contains("503")
-                || err_l.contains("530")
-                || err_l.contains("1033")
-                || err_l.contains("timeout"))
-            && !providers::is_external(&url)
-            && !ctrl.api.probe_llm_models(&url).await
-        {
-            let model = model_by_id(&ctrl.inner.lock().await.snapshot.active_model_id);
-            let asg_opt = ctrl.inner.lock().await.active_assignment.clone();
-            if let Some(asg) = asg_opt {
-                ctrl.append_log(
-                    &app,
-                    "La chat non raggiunge la GPU: controllo il collegamento e, se serve, ne apro uno nuovo senza ricaricare il modello...",
-                )
-                .await;
-                let ds = std::sync::atomic::AtomicU32::new(0);
-                let tf = std::sync::atomic::AtomicU32::new(0);
-                ctrl.run_heartbeat(&app, &asg, &model, &ds, &tf, true).await;
-            }
+        if unreachable {
+            check_link(&app, &ctrl).await;
         }
     });
-    *CHAT_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-
+    run.set_task(task.abort_handle());
     Ok(())
 }
 
-/// The full state of the current/last chat answer, used by the UI to resync after the app was
+/// Waits for the turn of this chat, then writes its answer. True = the GPU could not be reached.
+async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_runs::Run>, request: ChatRequest, effort: &str, model: ChatModel) -> bool {
+    let send = {
+        let (app, run) = (app.clone(), Arc::clone(run));
+        move |ev: ChatDeltaEvent| {
+            run.state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
+            let _ = app.emit("chat-delta", ev);
+        }
+    };
+    let since = std::time::Instant::now();
+    let mut queued = false;
+    let in_line = |label: String, done: bool| {
+        let why = match run.places() {
+            1 => "Questo modello segue una chat alla volta: questa comincia da sola appena l'altra finisce.".into(),
+            n => format!("Questo modello segue {n} chat insieme: questa comincia da sola appena una finisce."),
+        };
+        crate::chat::step_event(&run.message, "queue", "wait", label, Some(why), done, None)
+    };
+    let turn = ctrl.runs.turn(run, |ahead| {
+        queued = true;
+        send(in_line(queue_label(run.places(), ahead), false));
+    }).await;
+    if queued {
+        let s = since.elapsed().as_secs();
+        send(in_line(if s < 60 { format!("In coda per {s} s") } else { format!("In coda per {} min", s / 60) }, true));
+        ctrl.emit_snapshot(app).await;
+    }
+    if !turn {
+        send(ChatDeltaEvent::end(&run.message, None)); // stopped while it waited
+        return false;
+    }
+    let Some(ChatModel { url, alias, gpu }) = model.now(ctrl).await else {
+        send(ChatDeltaEvent::end(&run.message, Some(NO_CHAT_MODEL.into())));
+        return false;
+    };
+    run.set_url(&url);
+    let work = async {
+        let ws_dir = request.ready(app, ctrl, run).await;
+        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
+        run.client
+            .stream_chat(&url, &alias, request.history, effort, web, agent, ws_dir, request.system_prompt, temperature, run.message.clone(), send.clone())
+            .await;
+    };
+    if guarded(journal::for_answer(&run.message, work)).await.is_none() {
+        // the text written so far stays; the chat says why it stopped
+        send(ChatDeltaEvent::end(&run.message, Some(INTERNAL_ERROR.into())));
+    }
+    let err = run.state.lock().unwrap_or_else(|e| e.into_inner()).error.clone().unwrap_or_default().to_ascii_lowercase();
+    let no_link = ["errore rete", "dns", "lookup", "502", "503", "530", "1033", "timeout"].iter().any(|x| err.contains(x));
+    gpu.is_some() && no_link && !ctrl.api.probe_llm_models(&url).await
+}
+
+/// A chat did not reach the GPU: checks the link and opens a new one if needed. Once, also when more chats fail together.
+async fn check_link(app: &AppHandle, ctrl: &Arc<AppController>) {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_one) = ONE.try_lock() else { return };
+    let (model, asg) = {
+        let st = ctrl.inner.lock().await;
+        (model_by_id(&st.snapshot.active_model_id), st.active_assignment.clone())
+    };
+    let Some(asg) = asg else { return };
+    ctrl.append_log(
+        app,
+        "La chat non raggiunge la GPU: controllo il collegamento e, se serve, ne apro uno nuovo senza ricaricare il modello...",
+    )
+    .await;
+    let ds = std::sync::atomic::AtomicU32::new(0);
+    let tf = std::sync::atomic::AtomicU32::new(0);
+    ctrl.run_heartbeat(app, &asg, &model, &ds, &tf, true).await;
+}
+
+/// Everything written so far by the chats at work and by the last answers that ended: the page catches up after it was
 /// in the background (Android screen off) and missed streaming events.
 #[tauri::command]
-async fn get_chat_stream_state(
-    ctrl: State<'_, Arc<AppController>>,
-) -> Result<crate::chat::ChatStreamState, String> {
-    let mut st = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // If the stream task already ended (e.g. stopped) make sure the UI never waits forever
-    if !st.done && !ctrl.inner.lock().await.snapshot.is_chat_streaming && !st.message_id.is_empty() {
-        st.done = true;
-    }
-    Ok(st)
+async fn get_chat_states(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<crate::chat::ChatStreamState>, String> {
+    Ok(ctrl.runs.states())
 }
 
 #[tauri::command]
-async fn compact_chat_context(request: ChatRequest, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
-    let effort = ctrl_state.inner.lock().await.snapshot.reasoning_effort.clone();
-    let Some((url, alias)) = chat_endpoint(&ctrl_state).await else {
-        return Err(NO_CHAT_MODEL.into());
-    };
-    finish_previous_answer(&app, &ctrl_state).await;
+async fn compact_chat_context(request: ChatRequest, chat_id: String, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
     let ctrl = Arc::clone(&ctrl_state);
-    let ws_dir = request.ready(&app, &ctrl).await;
-    let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
-    let mut on = |label: String| { let _ = app.emit("compact-progress", serde_json::json!({ "label": label })); };
-    let work = ctrl.chat.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on);
-    guarded(work).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()))
+    let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
+    let model = chat_endpoint(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
+    finish_previous_answer(&app, &ctrl, &chat_id).await;
+    let run = ctrl.runs.add(&chat_id, "", ctrl.chat.for_answer(), &model.line(), model.places());
+    ctrl.emit_snapshot(&app).await;
+    let mut on = |label: String| { let _ = app.emit("compact-progress", serde_json::json!({ "chat": chat_id, "label": label })); };
+    let work = async {
+        if !ctrl.runs.turn(&run, |ahead| on(queue_label(run.places(), ahead))).await {
+            return Err("Compattazione interrotta.".into());
+        }
+        let ChatModel { url, alias, .. } = model.now(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
+        run.set_url(&url);
+        let ws_dir = request.ready(&app, &ctrl, &run).await;
+        let (web, agent, temperature) = (request.web(), request.agent(), request.temperature());
+        run.client.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on).await
+    };
+    let r = guarded(work).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()));
+    ctrl.runs.end(&run);
+    ctrl.emit_snapshot(&app).await;
+    r
 }
 
 #[tauri::command]
@@ -2814,12 +2881,13 @@ async fn load_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, Strin
 
 #[tauri::command]
 async fn save_chats(json_data: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    let path = ctrl.data_dir.join("chats_store.json");
-    if let Ok(old) = tokio::fs::read_to_string(&path).await {
-        crate::sync::note_deletions(&ctrl, &old, &json_data);
-    }
-    storage::atomic_write_str(&path, &json_data, true)
-        .map_err(|e| format!("Errore salvataggio chat: {e}"))
+    let chats: Vec<Value> = serde_json::from_str(&json_data).map_err(|e| format!("Errore salvataggio chat: {e}"))?;
+    storage::update_list(&ctrl.data_dir.join("chats_store.json"), |saved| {
+        crate::sync::note_deletions(&ctrl, saved, &chats);
+        *saved = chats;
+        Ok(())
+    })
+    .map_err(|e| format!("Errore salvataggio chat: {e}"))
 }
 
 #[tauri::command]
@@ -3168,13 +3236,14 @@ async fn get_media_state(ctrl: State<'_, Arc<AppController>>) -> Result<Option<S
     }
 }
 
+/// A message written while its chat is at work. False = the answer has just ended: it has to be sent the usual way.
 #[tauri::command]
-fn queue_chat_message(text: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    let t = text.trim().to_string();
-    if !t.is_empty() {
-        ctrl.chat.push_steer(t);
+fn queue_chat_message(chat_id: String, text: String, ctrl: State<'_, Arc<AppController>>) -> bool {
+    let run = ctrl.runs.of(&chat_id).filter(|r| !r.client.is_stopped());
+    if let Some(r) = &run {
+        r.client.push_steer(text.trim().to_string());
     }
-    Ok(())
+    run.is_some()
 }
 
 /// The permission mode chosen in the chat (ask / auto / full), synced with the other devices by the UI.
@@ -3190,8 +3259,11 @@ fn tool_approval_answer(id: String, allow: bool) {
 
 /// "Rispondi subito" while the model is thinking.
 #[tauri::command]
-async fn answer_now(ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    ctrl.chat.answer_now().await
+async fn answer_now(chat_id: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    match ctrl.runs.of(&chat_id) {
+        Some(r) => r.client.answer_now().await,
+        None => Err("La risposta è già finita.".into()),
+    }
 }
 
 /// Files changed by these answers, and what "Riavvolgi" would do to each one.
@@ -3201,8 +3273,8 @@ async fn rewind_preview(message_ids: Vec<String>) -> Vec<journal::Change> {
 }
 
 #[tauri::command]
-async fn rewind_files(message_ids: Vec<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
-    if ctrl.inner.lock().await.snapshot.is_chat_streaming {
+async fn rewind_files(chat_id: String, message_ids: Vec<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+    if ctrl.runs.of(&chat_id).is_some() {
         return Err("Ferma prima la risposta in corso.".into());
     }
     let (ok, problems) = tauri::async_runtime::spawn_blocking(move || journal::global().rewind(&message_ids)).await.map_err(|e| e.to_string())?;
@@ -3228,17 +3300,16 @@ async fn shell_job_stop(id: u32) {
     let _ = id;
 }
 
+/// The last change to the files made by these answers (the ones of the chat on the screen).
 #[tauri::command]
-fn undo_last_agent_edit() -> Result<String, String> {
-    crate::harness::tool_undo_last()
+fn undo_last_agent_edit(message_ids: Vec<String>) -> Result<String, String> {
+    crate::harness::undo_last(&message_ids)
 }
 
 #[tauri::command]
-fn get_undo_count() -> usize {
-    crate::harness::undo_count()
+fn get_undo_count(message_ids: Vec<String>) -> usize {
+    crate::harness::undo_count(&message_ids)
 }
-
-static CHAT_TASK: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 const INTERNAL_ERROR: &str = "Errore interno di Daemon: questa operazione si è fermata, l'app resta aperta. Riprova; il dettaglio è nel log diagnostico.";
 
@@ -3249,39 +3320,24 @@ async fn guarded<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
     std::panic::AssertUnwindSafe(f).catch_unwind().await.ok()
 }
 
-/// Stops the answer still running (if any) and waits for it to end; after 15 s it is dropped (that closes its
-/// request, so the server frees the slot) and the app gets its "done", so no bubble stays spinning.
-async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>) {
-    let Some(h) = CHAT_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    if h.is_finished() {
-        return;
-    }
-    ctrl.chat.cancel().await;
-    let abort = h.abort_handle();
-    if tokio::time::timeout(std::time::Duration::from_secs(15), h).await.is_err() {
-        abort.abort();
-        let old_id = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner()).message_id.clone();
-        if !old_id.is_empty() {
-            let mut st = ctrl.chat_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.done = true;
-            drop(st);
-            let _ = app.emit("chat-delta", serde_json::json!({ "messageId": old_id, "contentDelta": "", "keepAsNote": false, "reasoningDelta": "", "done": true }));
-        }
+/// One answer at a time in a chat: an older one still winding down (Stop was just pressed) is over before the next.
+async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>, chat: &str) {
+    if let Some(dropped) = ctrl.runs.finish(chat, std::time::Duration::from_secs(15)).await {
+        agent_tools::browser_free(chat);
+        let _ = app.emit("chat-delta", ChatDeltaEvent::end(&dropped.message, None)); // so no bubble stays spinning
     }
 }
 
+/// Stop, for one chat: the others go on.
 #[tauri::command]
-async fn stop_chat_stream(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    permissions::deny_all();
-    ctrl.chat.cancel().await;
-    // Stop means everything: the commands left in the background too
-    #[cfg(any(target_os = "linux", windows))]
-    shell::stop_all().await;
-    {
-        let mut st = ctrl.inner.lock().await;
-        st.snapshot.is_chat_streaming = false;
+async fn stop_chat_stream(chat_id: String, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    if let Some(run) = ctrl.runs.of(&chat_id) {
+        run.client.cancel().await;
     }
     ctrl.emit_snapshot(&app).await;
+    // Stop means everything: the commands it left in the background too
+    #[cfg(any(target_os = "linux", windows))]
+    shell::stop_of(&chat_id).await;
     Ok(())
 }
 
@@ -3428,7 +3484,7 @@ pub fn run() {
             agent_tools::open_agent_browser,
             agent_tools::agent_browser_bounds,
             agent_tools::agent_browser_dock,
-            get_chat_stream_state,
+            get_chat_states,
             compact_chat_context,
             load_chats,
             save_chats,

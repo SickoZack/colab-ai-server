@@ -362,7 +362,7 @@ function toggleSearchFocus(f) {
 }
 async function refreshUndoBtn() {
   try {
-    const n = await invoke("get_undo_count");
+    const n = await invoke("get_undo_count", { messageIds: answerIds() });
     const b = $("btnUndoEdit");
     if (!b) return;
     b.hidden = !(n > 0);
@@ -929,7 +929,7 @@ function contextBreakdown() {
 function chatSnap() {
   const m = typeof mediaSnap !== "undefined" ? mediaSnap : null;
   const isLlm = (x) => x && x.isRunning && x.activeUrl && catalog.models.find((mm) => mm.id === x.activeModelId)?.category === "llm";
-  if (!isLlm(snap) && isLlm(m)) return { ...m, isChatStreaming: !!snap?.isChatStreaming, isSignedIn: snap?.isSignedIn };
+  if (!isLlm(snap) && isLlm(m)) return { ...m, isSignedIn: snap?.isSignedIn };
   return snap;
 }
 
@@ -999,7 +999,7 @@ function updateContextMeter(hintText = null) {
   if (btnCompact) {
     const activeModel = snap ? modelById(snap.activeModelId) : null;
     const llmReady = (snap?.isRunning && activeModel?.category === "llm") || !!window.apiTarget;
-    btnCompact.disabled = !!compacting || !llmReady || !!snap?.isChatStreaming || !chatHistory.some((m) => m.role === "assistant");
+    btnCompact.disabled = !llmReady || chatBusy() || !chatHistory.some((m) => m.role === "assistant");
     btnCompact.classList.toggle("pulse-warn", pct >= 70 && !btnCompact.disabled);
   }
 }
@@ -1120,7 +1120,7 @@ function placeToastHost() {
 }
 window.addEventListener("resize", () => placeToastHost());
 
-function notify(message, level = "error", ms = null) {
+function notify(message, level = "error", ms = null, act = null) {
   const icon = { error: "⚠", warn: "⚠", info: "ℹ", ok: "✓" }[level] || "ℹ";
   appendLogLine(`${icon} ${message}`);
   // a sign-in is needed: a window that offers to do it, instead of a notice that goes away
@@ -1146,7 +1146,7 @@ function notify(message, level = "error", ms = null) {
   el.setAttribute("role", level === "error" ? "alert" : "status");
   el.innerHTML = `<span class="toast-icon">${icon}</span><span class="toast-text"></span><button class="toast-x" aria-label="Chiudi">×</button>`;
   el.querySelector(".toast-text").textContent = message;
-  el.addEventListener("click", () => el.remove());
+  el.addEventListener("click", (e) => { el.remove(); if (!e.target.closest(".toast-x")) act?.(); });
   host.appendChild(el);
   while (host.children.length > 4) host.firstElementChild.remove();
   el.dataset.timer = String(setTimeout(() => el.remove(), ms ?? (level === "error" ? 9000 : 6000)));
@@ -1168,8 +1168,9 @@ function updateKeepAlive(s) {
   let label = "";
   if (s.isStarting && s.gpuSearch) label = s.gpuSearch.arrived ? `È arrivata una ${s.gpuSearch.arrived}: scegli entro 2 minuti` : "Cerco una GPU libera";
   else if (s.isStarting) label = "Avvio del modello sulla GPU in corso";
-  else if (s.isChatStreaming) label = "Risposta della chat in corso";
-  else if (compacting) label = "Compatto la conversazione";
+  else if (s.chatRuns?.length > 1) label = `${s.chatRuns.length} chat al lavoro`;
+  else if (s.chatRuns?.some((r) => r.message)) label = "Risposta della chat in corso";
+  else if (compactions.size) label = "Compatto la conversazione";
   else if (gen) label = `Generazione in corso · ${s.metrics.genPct || 0}%`;
   const key = label ? label.replace(/ · \d+%$/, "") : "";
   if (key === keepAliveState) return;
@@ -1186,6 +1187,7 @@ function renderSnapshot(s) {
   }
   prevIsRunning = !!s.isRunning;
   snap = s;
+  chatRunsChanged(s);
   try { renderTsUi(); } catch (_) {}
   $("platformBadge").textContent = ((s.platform || "linux") === "android" ? "Android" : s.platform === "windows" ? "Windows" : "Linux") + (appVersion ? ` · ${appVersion}` : "");
 
@@ -1342,8 +1344,9 @@ function updateSendButton(llmReadyArg) {
   if (!sendBtn) return;
   const typed = !!($("chatInput")?.value || "").trim();
   const ci = $("chatInput");
-  if (ci) ci.placeholder = s.isChatStreaming ? "Aggiungi istruzioni mentre lavora… (invio vuoto = ferma)" : "Scrivi un messaggio…";
-  const wantStop = !!s.isChatStreaming && !typed;
+  const atWork = answering();
+  if (ci) ci.placeholder = atWork ? "Aggiungi istruzioni mentre lavora… (invio vuoto = ferma)" : "Scrivi un messaggio…";
+  const wantStop = atWork && !typed;
   if (sendBtn.dataset.mode !== (wantStop ? "stop" : "send")) {
     sendBtn.dataset.mode = wantStop ? "stop" : "send";
     sendBtn.innerHTML = wantStop
@@ -1352,7 +1355,8 @@ function updateSendButton(llmReadyArg) {
     sendBtn.setAttribute("aria-label", wantStop ? "Ferma la risposta" : "Invia");
   }
   sendBtn.classList.toggle("stop", wantStop);
-  sendBtn.disabled = !llmReady && !s.isChatStreaming;
+  sendBtn.disabled = !llmReady && !atWork;
+  $("chatMessages").classList.toggle("busy", chatBusy()); // no "Modifica" and "Riavvolgi" under an answer being written
 
   renderMediaTab();
 }
@@ -2227,6 +2231,7 @@ const TOOL_ICONS = {
   memory: '<path d="M12 2a7 7 0 0 0-4 12.7V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.3A7 7 0 0 0 12 2z"/><path d="M9 22h6"/>',
   compact: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
   verify: '<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
+  wait: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   plan: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
 };
 
@@ -2349,19 +2354,6 @@ function renderSteerQueue() {
     chip.appendChild(x);
     box.appendChild(chip);
   }
-}
-// what the agent did not get to read is sent as the next normal message
-function flushSteerQueue() {
-  if (!steerQueue.length) return;
-  const rest = steerQueue.map((q) => q.text).join("\n\n");
-  steerQueue = [];
-  renderSteerQueue();
-  setTimeout(() => {
-    const input = $("chatInput");
-    const draft = input.value;
-    input.value = rest;
-    sendChat().finally(() => { if (draft) input.value = draft; });
-  }, 400);
 }
 
 // Updates `oldEl` to look like `newEl` touching only what changed, so a streaming answer does not
@@ -2917,11 +2909,13 @@ function renderChat(preserveScroll = false) {
       : snap?.isRunning && activeModel?.category === "llm"
       ? `Connesso a ${activeModel.badgeTag} su ${snap.activeHardware}. Ricerca web multi-sito e lettura pagine attive.`
       : "Avvia un modello LLM nella tab Server GPU per iniziare a chattare qui con ricerca web, lettura siti e allegati.";
+    // how many chats can work together: said where a new one starts
+    const places = snap?.chatPlaces > 1 ? `Segue fino a ${snap.chatPlaces} chat insieme.` : "";
     container.innerHTML = `
       <div class="chat-welcome">
         <div class="welcome-top">
           <div class="logo" data-logo aria-hidden="true"></div>
-          <div><h2>Come posso aiutarti oggi?</h2><p>${escapeHtml(subtitle)}</p></div>
+          <div><h2>Come posso aiutarti oggi?</h2><p><span>${escapeHtml(subtitle)}</span> <span>${places}</span></p></div>
         </div>
         <div class="starter-grid">
           <button class="starter-card" data-prompt="Cerca le ultime notizie AI e tech di oggi sul web e riassumile con le fonti"><i data-px="news"></i>Ultime notizie AI di oggi<span>Ricerca live multi-sito</span></button>
@@ -2984,7 +2978,7 @@ function renderChat(preserveScroll = false) {
       textNode.textContent = msg.content || "";
       el.appendChild(textNode);
       container.appendChild(el);
-      if (!snap?.isChatStreaming) container.appendChild(userTools(msg, idx, el));
+      container.appendChild(userTools(msg, idx, el));
       return;
     }
 
@@ -3020,6 +3014,7 @@ function buildWireContent(msg) {
 
 function snapshotAssistantVersion(m) {
   return {
+    id: m.id,
     content: m.content || "",
     reasoning: m.reasoning || "",
     sources: m.sources || [],
@@ -3102,18 +3097,22 @@ async function runEmbeddedDsh(forceRestart) {
   }
 }
 
-async function persistChats() {
-  if (!currentChatId && chatHistory.length === 0) return;
-  if (!currentChatId) {
-    currentChatId = `chat-${Date.now()}`;
+/** Saves the open chat (a new one gets its id here), or the one at work aside with this id. */
+async function persistChats(id = currentChatId) {
+  if (id !== currentChatId && !aside.get(id)?.messages) return;
+  if (!currentChatId && id === currentChatId) {
+    if (chatHistory.length === 0) return;
+    id = currentChatId = `chat-${Date.now()}`;
     if (typeof pendingGoal !== "undefined" && pendingGoal) { localStorage.setItem(`goal:${currentChatId}`, pendingGoal); pendingGoal = ""; }
   }
-  const firstUser = chatHistory.find((m) => m.role === "user") || rewound?.list[rewound.cur]?.[0];
+  const messages = messagesOf(id);
+  const back = id === currentChatId ? rewound : aside.get(id).rewound;
+  const firstUser = messages.find((m) => m.role === "user") || back?.list[back.cur]?.[0];
   const title = (firstUser?.content || "Nuova chat").trim().slice(0, 48);
-  const slimMsgs = chatHistory.map((m) => slimMessage(m));
-  const existingIdx = savedChats.findIndex((c) => c.id === currentChatId);
-  const entry = { id: currentChatId, title, updatedAt: Date.now(), messages: slimMsgs };
-  if (rewound) entry.rewound = { at: rewound.at, cur: rewound.cur, list: rewound.list.map((t) => (t ? t.map((m) => slimMessage(m, 1)) : null)), memory: rewound.memory?.map((x) => ({ at: x.at, msg: slimMessage(x.msg) })) };
+  const slimMsgs = messages.map((m) => slimMessage(m));
+  const existingIdx = savedChats.findIndex((c) => c.id === id);
+  const entry = { id, title, updatedAt: Date.now(), messages: slimMsgs };
+  if (back) entry.rewound = { at: back.at, cur: back.cur, list: back.list.map((t) => (t ? t.map((m) => slimMessage(m, 1)) : null)), memory: back.memory?.map((x) => ({ at: x.at, msg: slimMessage(x.msg) })) };
   if (existingIdx >= 0) {
     savedChats[existingIdx] = entry;
   } else {
@@ -3149,30 +3148,21 @@ function closeChatDrawer() {
 function renderChatDrawer() { window.ChatFolders?.render(); }
 
 function startNewChat() {
-  if (snap?.isChatStreaming) {
-    invoke("stop_chat_stream").catch(() => {});
-    const streaming = chatHistory.find((m) => m.isStreaming);
-    if (streaming) streaming.isStreaming = false;
-    persistChats();
-  }
-  cancelPendingStreamFrame();
-  currentChatId = null;
-  chatHistory = [];
-  setRewound(null);
-  lastRealContextTokens = 0;
   pendingAttachments = [];
   renderAttachments();
-  renderChatDrawer();
-  renderChat();
-  updateContextMeter("");
+  showChat(null);
 }
 
-async function triggerAssistantTurn() {
-  const request = chatRequest();
+/** Asks for the answer to the last message: of the open chat, or of one that went on aside. */
+async function triggerAssistantTurn(id = currentChatId) {
+  const messages = messagesOf(id);
+  if (!messages.length) return; // the chat was deleted in the meantime
+  for (const m of messages) m.awaits = false;
+  const request = chatRequest(messages, id);
   const assistantId = `a-${Date.now()}`;
   const inheritedVersions = pendingPrevVersions ? [...pendingPrevVersions] : null;
   pendingPrevVersions = null;
-  chatHistory.push({
+  messages.push({
     id: assistantId,
     role: "assistant",
     content: "",
@@ -3192,28 +3182,28 @@ async function triggerAssistantTurn() {
     model: chatModelName(),
     routed: window.apiTarget?.model.startsWith("openrouter/") ? window.apiTarget.provider : undefined,
   });
-  renderChat();
-  persistChats();
-
-  try {
-    await invoke("send_chat_message", { request, messageId: assistantId });
-  } catch (err) {
-    const target = chatHistory.find((m) => m.id === assistantId);
-    if (target) {
-      target.content = `Errore: ${err}`;
-      target.isStreaming = false;
-    }
+  const open = id === currentChatId;
+  persistChats(id);
+  if (open) {
+    id = currentChatId; // a new chat has its id now
     renderChat();
+    updateSendButton();
+  }
+  try {
+    await invoke("send_chat_message", { request, chatId: id, messageId: assistantId });
+  } catch (err) {
+    const home = homeOf(assistantId);
+    if (home) { home.msg.content = `⚠ ${errText(err)}`; answerOver(home, errText(err)); }
   }
 }
 
 async function sendChat() {
   const snap = chatSnap();
   chatAutoStick = true; // a new message always follows its reply
-  if (snap?.isChatStreaming) {
+  if (answering()) {
     const t = $("chatInput").value.trim();
     if (!t) {
-      await invoke("stop_chat_stream");
+      await stopChat();
       return;
     }
     // writing while it works adds to the queue instead of stopping it
@@ -3221,7 +3211,8 @@ async function sendChat() {
     steerQueue.push({ text: t });
     renderSteerQueue();
     SoundFX.send();
-    try { await invoke("queue_chat_message", { text: t }); } catch (_) {}
+    const read = await invoke("queue_chat_message", { chatId: currentChatId, text: t }).catch(() => false);
+    if (read === false && !answering() && steerQueue.length) sendUnread(currentChatId); // the answer ended just before
     updateSendButton();
     return;
   }
@@ -3240,14 +3231,18 @@ async function sendChat() {
     return;
   }
   // first the memory: the message waits in the box
+  const compacting = compactionOf();
   if (compacting) {
     if (compacting.waiting) return;
     compacting.waiting = true;
     notify("Finisco di compattare la conversazione, poi invio il messaggio.", "info", 3500);
     await compacting.done;
-    return sendChat();
+    return currentChatId === compacting.chat ? sendChat() : undefined; // the box belongs to another chat now
   }
-  if (await maybeAutoCompact()) return sendChat();
+  const here = currentChatId;
+  const compacted = await maybeAutoCompact();
+  if (currentChatId !== here) return;
+  if (compacted) return sendChat();
   input.value = "";
   SoundFX.send();
 
@@ -3284,28 +3279,28 @@ async function sendChat() {
 async function imageTurn(prompt) {
   const at = window.apiTarget;
   const msg = {
-    id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true, model: chatModelName(),
+    id: `a-${Date.now()}`, role: "assistant", content: "", images: [], files: [], reasoning: "", isStreaming: true, picture: true, model: chatModelName(),
     startedAt: Date.now(), timelineCollapsed: false,
     toolSteps: [{ id: "img1", kind: "image", label: `Genero l'immagine con ${at.model}…`, done: false }],
   };
   chatHistory.push(msg);
   renderChat(true);
+  persistChats();
+  let failed = null;
   try {
     const r = await invoke("api_image_generate", { prompt, width: null, height: null });
     const names = r?.names || [];
     msg.toolSteps[0] = { id: "img1", kind: "image", label: `Immagine creata con ${r.model} (${r.provider})`, done: true, detail: names.map((n) => `[gallery:${n}]`).join("\n") };
     msg.content = names.length > 1 ? `Ecco ${names.length} immagini. Le trovi anche nella Galleria.` : "Ecco l'immagine. La trovi anche nella Galleria.";
     if (typeof Studio !== "undefined") Studio.refreshGallery?.();
-    SoundFX.done();
   } catch (e) {
     msg.toolSteps[0] = { id: "img1", kind: "image", label: "Immagine non creata", done: true };
-    msg.content = `⚠ ${errText(e)}`;
-    SoundFX.error();
+    failed = errText(e);
+    msg.content = `⚠ ${failed}`;
   }
-  msg.isStreaming = false;
   msg.workMs = Date.now() - msg.startedAt;
-  renderChat(true);
-  persistChats();
+  const home = homeOf(msg.id); // another chat may be on the screen now
+  if (home) answerOver(home, failed);
 }
 
 async function init() {
@@ -3357,98 +3352,7 @@ async function init() {
     if (card) card.classList.remove("drop-active");
     handleNativeDroppedPaths(ev.payload);
   });
-  await listen("chat-delta", (ev) => {
-    const d = ev.payload;
-    lastDeltaAt = Date.now();
-    const msg = chatHistory.find((m) => m.id === d.messageId);
-    if (!msg) return;
-    if (!msg.timeline) msg.timeline = [];
-    const tl = msg.timeline;
-    if (d.reasoningDelta) {
-      const last = tl[tl.length - 1];
-      if (last && last.t === "think") last.text += d.reasoningDelta;
-      else tl.push({ t: "think", text: d.reasoningDelta });
-    }
-    if (d.toolStep && d.toolStep.kind === "user") {
-      // a message the user added while the agent worked, now read by the model
-      tl.push({ t: "user", text: d.toolStep.label });
-      const qi = steerQueue.findIndex((q) => q.text === d.toolStep.label);
-      if (qi >= 0) steerQueue.splice(qi, 1);
-      renderSteerQueue();
-    } else if (d.toolStep) {
-      if (d.toolStep.kind === "approval") permissionWaiting(d.toolStep);
-      if (d.toolStep.kind === "shell") { clearTimeout(jobsTimer); jobsTimer = setTimeout(refreshJobs, 1500); }
-      if (!tl.some((x) => x.t === "step" && x.id === d.toolStep.id)) {
-        // text written before the tools ran is a progress note: it stays visible, in order
-        if ((msg.content || "").trim()) tl.push({ t: "note", text: msg.content });
-        msg.content = "";
-        tl.push({ t: "step", id: d.toolStep.id });
-      }
-      if (!msg.toolSteps) msg.toolSteps = [];
-      const existing = msg.toolSteps.find((s) => s.id === d.toolStep.id);
-      if (existing) {
-        existing.label = d.toolStep.label;
-        existing.done = d.toolStep.done;
-        if (d.toolStep.detail != null) existing.detail = d.toolStep.detail;
-      } else {
-        msg.toolSteps.push(d.toolStep);
-        SoundFX.search();
-      }
-    }
-    if (d.sources && d.sources.length > 0) {
-      msg.sources = d.sources;
-    }
-    if (d.createdFiles && d.createdFiles.length > 0) {
-      msg.createdFiles = d.createdFiles;
-    }
-    if (d.reasoningDelta) msg.reasoning += d.reasoningDelta;
-    if (d.replaceContent != null) {
-      if (d.keepAsNote && (msg.content || "").trim()) tl.push({ t: "note", text: msg.content });
-      msg.content = d.replaceContent;
-      msg._shown = Math.min(msg._shown ?? 0, msg.content.length);
-    } else if (d.contentDelta) {
-      if (msg._shown == null) msg._shown = (msg.content || "").length;
-      msg.content += d.contentDelta;
-      smoothText(msg);
-      if (msg.id === chatHistory[chatHistory.length - 1]?.id) Haptic.tick(); // the answer being watched
-    }
-    // time spent working before the answer started (shown as "Ha lavorato per X s")
-    if (msg.workMs == null && msg.startedAt && (msg.content || d.done)) msg.workMs = Date.now() - msg.startedAt;
-    if (d.tokensPerSec != null) msg.tps = d.tokensPerSec;
-    if (d.totalTokens != null) msg.totalTokens = d.totalTokens;
-    if (d.cacheUse) msg.cacheUse = d.cacheUse;
-    if (d.promptTokens != null) msg.promptTokens = d.promptTokens;
-    if (d.promptTokens != null) {
-      lastRealContextTokens = d.promptTokens + (d.totalTokens || 0);
-      if (!d.done) liveContextMeter(); // it follows the agent's steps, not only the end of the answer
-    }
-    if (d.error) msg.content += (msg.content ? "\n\n" : "") + `⚠ ${d.error}`;
-    if (d.done) {
-      cancelPendingStreamFrame();
-      msg.isStreaming = false;
-      msg._shown = null; // the whole answer at once
-      // nothing keeps spinning once the answer is over (stopped, failed or finished)
-      for (const st of msg.toolSteps || []) if (!st.done && st.kind !== "approval") st.done = true;
-      if (!d.error && !(msg.content || "").trim() && !(msg.timeline || []).some((x) => x.t === "note")) msg.statusNote = "Fermata prima della risposta: premi Rigenera per riprovare.";
-      if (Array.isArray(msg.versions)) {
-        const vi = typeof msg.versionIdx === "number" ? msg.versionIdx : msg.versions.length;
-        msg.versions[vi] = snapshotAssistantVersion(msg);
-        msg.versionIdx = vi;
-      }
-      if (d.error) { SoundFX.error(); Access.fromMessage(d.error); }
-      else SoundFX.done();
-      persistChats();
-      patchStreamingMessage(d.messageId);
-      if (msg.routed) noteRealModel(msg).then(() => { persistChats(); patchStreamingMessage(d.messageId); });
-      updateContextMeter();
-      refreshUndoBtn();
-      refreshJobs();
-      if (steerQueue.length) flushSteerQueue();
-      else setTimeout(() => { if (!snap?.isChatStreaming) maybeAutoCompact(); }, 1200);
-    } else {
-      scheduleStreamingRender(d.messageId);
-    }
-  });
+  await listen("chat-delta", (ev) => chatDelta(ev.payload));
 
   // Theme, sound and dropdown menus
   applyTheme(appTheme);
@@ -3483,7 +3387,7 @@ async function init() {
   });
   $("btnUndoEdit")?.addEventListener("click", async () => {
     try {
-      const msg = await invoke("undo_last_agent_edit");
+      const msg = await invoke("undo_last_agent_edit", { messageIds: answerIds() });
       notify(msg, "ok", 4000);
       SoundFX.click();
     } catch (e) {
@@ -3932,47 +3836,7 @@ async function resyncAfterResume() {
       const ms = await invoke("get_media_state");
       if (ms && typeof renderMediaSession === "function") renderMediaSession(ms);
     } catch (_) {}
-    const cs = await invoke("get_chat_stream_state");
-    if (!cs || !cs.messageId) return;
-    let msg = chatHistory.find((m) => m.id === cs.messageId);
-    if (!msg) {
-      // The page was reloaded while answering: reopen the chat that owns this answer
-      const chat = savedChats.find((c) => (c.messages || []).some((m) => m.id === cs.messageId));
-      if (!chat) return;
-      cancelPendingStreamFrame();
-      currentChatId = chat.id;
-      chatHistory = (chat.messages || []).map((m) => ({ ...m }));
-      msg = chatHistory.find((m) => m.id === cs.messageId);
-      renderChatDrawer();
-      if (!msg) return;
-    }
-    const errTxt = cs.error ? `${cs.content ? "\n\n" : ""}⚠ ${cs.error}` : "";
-    const fresh = (cs.content || "") + errTxt;
-    const changed = msg.content !== fresh
-      || msg.isStreaming !== !cs.done
-      || (msg.reasoning || "") !== (cs.reasoning || "")
-      || JSON.stringify(msg.toolSteps || []) !== JSON.stringify(cs.toolSteps || []);
-    msg.content = fresh;
-    msg.reasoning = cs.reasoning || "";
-    msg.toolSteps = cs.toolSteps || [];
-    if (cs.sources?.length) msg.sources = cs.sources;
-    if (cs.createdFiles?.length) msg.createdFiles = cs.createdFiles;
-    if (cs.tokensPerSec != null) msg.tps = cs.tokensPerSec;
-    if (cs.totalTokens != null) msg.totalTokens = cs.totalTokens;
-    if (cs.promptTokens != null) {
-      msg.promptTokens = cs.promptTokens;
-      lastRealContextTokens = cs.promptTokens + (cs.totalTokens || 0);
-      liveContextMeter();
-    }
-    if (cs.cacheUse) msg.cacheUse = cs.cacheUse;
-    msg.isStreaming = !cs.done;
-    if (changed) {
-      if (cs.done) { msg._shown = null; persistChats(); renderChat(true); }
-      else { // still answering: only its own message is updated
-        if (msg._shown != null) msg._shown = Math.min(msg._shown, msg.content.length);
-        patchStreamingMessage(msg.id);
-      }
-    }
+    await catchUpAll();
   } catch (_) {
   } finally {
     resyncRunning = false;
@@ -3984,13 +3848,6 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", () => resyncAfterResume());
 window.addEventListener("online", () => resyncAfterResume());
-// Safety net: a message still marked as streaming must never stay stuck if its final event was lost.
-// Only when nothing arrived for a while: while the answer flows, a full check would redraw the chat.
-let lastDeltaAt = 0;
-setInterval(() => {
-  if (!document.hidden && Date.now() - lastDeltaAt > 8000 && chatHistory.some((m) => m.isStreaming)) resyncAfterResume();
-}, 4000);
-
 applyTheme(appTheme);
 paintSystemBars();
 window.addEventListener("DOMContentLoaded", init);

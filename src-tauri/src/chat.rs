@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 
 mod memory;
+mod room;
 pub use memory::Compacted;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +210,34 @@ static CTX_SIZES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
 /// Does the running llama-server read images (`/props` modalities.vision)?
 static VISION: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// How many conversations the running server answers at the same time (`/props` total_slots), and whether they share
+/// one memory (llama.cpp, see chat/room.rs).
+static SLOTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (usize, bool)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn parse_slots(props: &Value) -> Option<(usize, bool)> {
+    let n = props["total_slots"].as_u64().filter(|n| *n > 0)? as usize;
+    Some((n, !props["build_info"].as_str().is_some_and(|b| b.starts_with("Strata"))))
+}
+
+/// Conversations at the same time on a running server, as it said (None: not asked yet, or it does not say).
+pub fn slots_of(base_url: &str, model_alias: &str) -> Option<usize> {
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).map(|x| x.0)
+}
+
+/// A model has just started at this address: what the one before said (context, levels, places) is no longer true.
+/// With Tailscale the address never changes.
+pub fn forget_server(base_url: &str) {
+    fn drop_of<T>(m: &std::sync::Mutex<HashMap<String, T>>, start: &str) {
+        m.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(start));
+    }
+    let start = format!("{}|", base_url.trim_end_matches('/'));
+    drop_of(&REASONING_LEVELS, &start);
+    drop_of(&REASONING, &start);
+    drop_of(&CTX_SIZES, &start);
+    drop_of(&VISION, &start);
+    drop_of(&SLOTS, &start);
+}
 
 /// A tool result can carry a picture after this mark (browser screenshot): text, then a data URL.
 pub const IMG_MARK: &str = "\u{1}IMG\u{1}";
@@ -473,6 +502,9 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
         CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_ctx_size(&props));
         VISION.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
         REASONING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_reasoning(&props));
+        if let Some(s) = parse_slots(&props) {
+            SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s);
+        }
         parse_reasoning_levels(&props)
     } else {
         CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), 0);
@@ -1879,7 +1911,13 @@ fn tool_definitions(web_search: bool, agent_mode: bool) -> Value {
     Value::Array(defs)
 }
 
-fn step_event(
+/// The answer waits for a part of the memory of the model (chat/room.rs); `why` = who has it.
+fn room_step(message_id: &str, id: &str, why: &str, done: bool) -> ChatDeltaEvent {
+    let label = if done { "Ha aspettato la memoria del modello" } else { "Memoria del modello occupata: aspetto…" };
+    step_event(message_id, id, "wait", label.into(), Some(why.into()), done, None)
+}
+
+pub(crate) fn step_event(
     message_id: &str,
     step_id: &str,
     kind: &str,
@@ -2010,6 +2048,15 @@ fn says_loading(code: u16, body: &str) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Engine {
+    /// Putting the model in memory (`says_loading`)
+    Loading,
+    Ready,
+    /// No answer, or not one of ours
+    Silent,
+}
+
 /// Errors worth retrying (phone asleep, Wi-Fi/4G switch, tunnel hiccup) — not model/config errors.
 pub fn is_network_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
@@ -2026,6 +2073,13 @@ impl ChatDeltaEvent {
     fn without_step(mut self) -> Self {
         self.tool_step = None;
         self
+    }
+
+    /// The answer is over; `error` = why it stopped.
+    pub fn end(message_id: &str, error: Option<String>) -> Self {
+        let mut ev = step_event(message_id, "", "", String::new(), None, true, None).without_step();
+        (ev.done, ev.error) = (true, error);
+        ev
     }
 }
 
@@ -2076,10 +2130,16 @@ pub trait ToolHost: Send + Sync {
     /// Step kind + label shown while the tool runs
     fn step_label(&self, name: &str, args: &Value) -> (String, String);
     fn call(&self, name: &str, args: Value) -> HostFuture;
+    /// The tool is one for all the chats and another one is using it: what to say while waiting for it.
+    fn busy(&self, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Default, Clone)]
 pub struct ChatOptions {
+    /// The chat being answered: its commands and its turn at the browser go under this id
+    pub chat: String,
     pub subagents: bool,
     /// Session goal set with /goal: the agent keeps working until it is reached
     pub goal: String,
@@ -2146,18 +2206,27 @@ impl LlmChatClient {
                 }
             }
         }
-        let http = builder.build().expect("reqwest chat client");
+        Self::with(builder.build().expect("reqwest chat client"), "", ChatOptions::default(), false)
+    }
+
+    fn with(http: Client, search_key: &str, opts: ChatOptions, sub: bool) -> Self {
         Self {
             http,
             cancel_tx: Arc::new(Mutex::new(None)),
-            search_key: std::sync::RwLock::new(String::new()),
+            search_key: std::sync::RwLock::new(search_key.to_string()),
             steer: std::sync::Mutex::new(Vec::new()),
-            opts: std::sync::RwLock::new(ChatOptions::default()),
+            opts: std::sync::RwLock::new(opts),
             stopped: std::sync::atomic::AtomicBool::new(false),
-            in_sub: std::sync::atomic::AtomicBool::new(false),
+            in_sub: std::sync::atomic::AtomicBool::new(sub),
             live: std::sync::Mutex::new(None),
             answer_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    /// A client for one answer: same connections, its own options, Stop, added messages and "Rispondi subito". Several
+    /// chats are answered at the same time, each with one of these.
+    pub fn for_answer(&self) -> Self {
+        Self::with(self.http.clone(), "", ChatOptions::default(), false)
     }
 
     #[cfg(test)]
@@ -2168,17 +2237,7 @@ impl LlmChatClient {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest chat client no_proxy");
-        Self {
-            http,
-            cancel_tx: Arc::new(Mutex::new(None)),
-            search_key: std::sync::RwLock::new(String::new()),
-            steer: std::sync::Mutex::new(Vec::new()),
-            opts: std::sync::RwLock::new(ChatOptions::default()),
-            stopped: std::sync::atomic::AtomicBool::new(false),
-            in_sub: std::sync::atomic::AtomicBool::new(false),
-            live: std::sync::Mutex::new(None),
-            answer_notify: tokio::sync::Notify::new(),
-        }
+        Self::with(http, "", ChatOptions::default(), false)
     }
 
     pub fn set_search_key(&self, key: &str) {
@@ -2403,17 +2462,8 @@ impl LlmChatClient {
 
     /// A client for one agent of a swarm: same connection, search key and tools, its own stop and context.
     fn child(&self) -> LlmChatClient {
-        LlmChatClient {
-            http: self.http.clone(),
-            cancel_tx: Arc::new(Mutex::new(None)),
-            search_key: std::sync::RwLock::new(self.search_key.read().map(|k| k.clone()).unwrap_or_default()),
-            steer: std::sync::Mutex::new(Vec::new()),
-            opts: std::sync::RwLock::new(self.options()),
-            stopped: std::sync::atomic::AtomicBool::new(false),
-            in_sub: std::sync::atomic::AtomicBool::new(true),
-            live: std::sync::Mutex::new(None),
-            answer_notify: tokio::sync::Notify::new(),
-        }
+        let key = self.search_key.read().map(|k| k.clone()).unwrap_or_default();
+        Self::with(self.http.clone(), &key, self.options(), true)
     }
 
     /// "Rispondi subito": ends the thinking and lets the answer start. llama-server does it on the running
@@ -2451,6 +2501,17 @@ impl LlmChatClient {
         *rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends when Stop is pressed, also before the answer has started.
+    pub async fn until_cancelled(&self) {
+        while !self.is_stopped() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Ends when Stop is pressed. Looks at the flag too: a sub-agent replaces the channel (see `run_subagent`).
     async fn until_stopped(&self, rx: &watch::Receiver<bool>) {
         while !self.stop_asked(rx) {
@@ -2458,16 +2519,8 @@ impl LlmChatClient {
         }
     }
 
-    /// After an internal error in an answer: nothing of it may weigh on the next ones.
-    pub async fn reset(&self) {
-        crate::permissions::deny_all();
-        self.in_sub.store(false, std::sync::atomic::Ordering::SeqCst);
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.cancel_tx.lock().await = None;
-    }
-
+    /// Stop: ends the answer of this client, for good.
     pub async fn cancel(&self) {
-        crate::permissions::deny_all();
         self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut guard = self.cancel_tx.lock().await;
         if let Some(tx) = guard.take() {
@@ -2950,15 +3003,47 @@ impl LlmChatClient {
         };
         let mut back = "Connessione ripristinata";
         let mut loads = 0;
+        let mut crowds = 0;
+        let mut closed = 0;
 
         // 1) Whole-turn retries while nothing usable arrived
         let mut attempt = 0usize;
+        const OTHERS: &str = "Questa chat e le altre al lavoro sono troppo lunghe per stare insieme nella memoria del modello: riparte da sola appena c'è posto.";
+        const ELSEWHERE: &str = "Un altro dispositivo sta usando lo stesso modello e insieme non ci state nella sua memoria: riprovo tra poco.";
         let mut res = loop {
+            let mut waited = None;
+            let part = self.take_room(endpoint, &body, crowds > 0, rx, || {
+                let id = new_step(step_counter);
+                on_event(room_step(message_id, &id, OTHERS, false));
+                waited = Some(id);
+            }).await;
+            let Some(part) = part else { break TurnResult { cancelled: true, tps: last_tps, ..Default::default() } };
+            if let Some(id) = waited {
+                on_event(room_step(message_id, &id, OTHERS, true));
+            }
             let r = self
                 .run_single_completion_turn(endpoint, body.clone(), reasoning_effort, allow_tools, message_id, rx, last_tps, "", on_event)
                 .await;
+            drop(part);
             if r.answer_now {
                 body = without_thinking(body, &r.reasoning);
+                continue;
+            }
+            // together with the other conversations it filled the memory of the model, and the server dropped them all:
+            // the same request again, this time with the whole memory for itself
+            if !r.cancelled && crowds < WAITS.len() && r.fatal_error.as_deref().is_some_and(room::is_crowded) {
+                on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..net_step("", String::new(), false) }.without_step());
+                if crowds > 0 {
+                    // nobody else here: it is another device
+                    let id = new_step(step_counter);
+                    on_event(room_step(message_id, &id, ELSEWHERE, false));
+                    tokio::select! {
+                        _ = self.until_stopped(rx) => break TurnResult { cancelled: true, ..r },
+                        _ = tokio::time::sleep(if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(WAITS[crowds]) }) => {}
+                    }
+                    on_event(room_step(message_id, &id, ELSEWHERE, true));
+                }
+                crowds += 1;
                 continue;
             }
             let retryable = r.fatal_error.as_deref().map(|e| e == LOADING || is_network_error(e)).unwrap_or(false);
@@ -2974,6 +3059,11 @@ impl LlmChatClient {
                 }
                 back = "Modello di nuovo in memoria";
                 on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..net_step(&id, String::new(), false) }.without_step());
+                continue;
+            }
+            // Cloudflare closes a request that got no word for 100 s: if the engine is there, it is only busy
+            if closed < 15 && r.fatal_error.as_deref().is_some_and(|e| e.starts_with("HTTP 524")) && self.engine(endpoint).await == Engine::Ready {
+                closed += 1;
                 continue;
             }
             if attempt >= WAITS.len() {
@@ -3027,9 +3117,14 @@ impl LlmChatClient {
                 msgs.push(json!({ "role": "assistant", "content": prefix }));
             }
             apply_reasoning_params(&mut cont, "off");
+            let Some(part) = self.take_room(endpoint, &cont, false, rx, || {}).await else {
+                res.cancelled = true;
+                break;
+            };
             let r = self
                 .run_single_completion_turn(endpoint, cont, "off", false, message_id, rx, res.tps, &prefix, on_event)
                 .await;
+            drop(part);
             res.tps = r.tps.or(res.tps);
             res.total_tokens = r.total_tokens.or(res.total_tokens);
             if r.cancelled {
@@ -3046,7 +3141,7 @@ impl LlmChatClient {
                 on_event(net_step(&id, "Connessione ripristinata: risposta completata".into(), true));
                 break;
             }
-            if r.fatal_error.as_deref().map(|e| e != LOADING && !is_network_error(e)).unwrap_or(false) {
+            if r.fatal_error.as_deref().map(|e| e != LOADING && !is_network_error(e) && !room::is_crowded(e)).unwrap_or(false) {
                 on_event(net_step(&id, "Ripresa non riuscita: risposta incompleta (premi Rigenera)".into(), true));
                 break;
             }
@@ -3082,10 +3177,10 @@ impl LlmChatClient {
         r
     }
 
-    /// Is the engine putting the model in memory? (`says_loading`; an API provider never is)
-    async fn model_loading(&self, endpoint: &str) -> bool {
+    /// How the engine is, from its /health.
+    async fn engine(&self, endpoint: &str) -> Engine {
         if crate::providers::is_external(endpoint) {
-            return false;
+            return Engine::Silent; // an API provider has no such address
         }
         let url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
         let ask = async {
@@ -3093,7 +3188,16 @@ impl LlmChatClient {
             let code = r.status().as_u16();
             Some((code, r.text().await.ok()?))
         };
-        matches!(tokio::time::timeout(Duration::from_secs(10), ask).await, Ok(Some((code, body))) if says_loading(code, &body))
+        match tokio::time::timeout(Duration::from_secs(10), ask).await {
+            Ok(Some((code, body))) if says_loading(code, &body) => Engine::Loading,
+            Ok(Some((200, _))) => Engine::Ready,
+            _ => Engine::Silent,
+        }
+    }
+
+    /// Is the engine putting the model in memory?
+    async fn model_loading(&self, endpoint: &str) -> bool {
+        self.engine(endpoint).await == Engine::Loading
     }
 
     /// Waits until the model is in memory again, telling how long it has been. False: stopped by the user.
@@ -3132,46 +3236,53 @@ impl LlmChatClient {
         if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
             body["return_progress"] = Value::Bool(true);
         }
-        let send_fut = tokio::time::timeout(
-            Duration::from_secs(90),
-            self.http
-                .post(endpoint)
-                .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream")
-                .json(&body_for(endpoint, &body))
-                .send(),
-        );
+        let send_fut = self
+            .http
+            .post(endpoint)
+            .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .json(&body_for(endpoint, &body))
+            .send();
 
-        // no word after a while: is the model still being put in memory?
-        let loading = async {
-            let mut wait = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(8) };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let mut busy = false;
+
+        // Not a word after a while: the model is still being put in memory, or its places are all taken (other devices
+        // use it too) and the server says nothing until one is free.
+        let silence = async {
+            let t0 = std::time::Instant::now();
+            let (first, then, patience) = if cfg!(test) { (200, 200, 1_000) } else { (8_000, 20_000, 90_000) };
+            let mut wait = Duration::from_millis(first);
             loop {
                 tokio::time::sleep(wait).await;
-                if self.model_loading(endpoint).await {
-                    break;
+                let engine = self.engine(endpoint).await;
+                let silent = t0.elapsed();
+                if engine == Engine::Loading {
+                    return LOADING;
                 }
-                wait = Duration::from_secs(20);
+                if silent > Duration::from_secs(1800) || engine == Engine::Silent && silent >= Duration::from_millis(patience) {
+                    return "Timeout: il server LLM non ha risposto entro 90 secondi.";
+                }
+                if engine == Engine::Ready && silent >= Duration::from_millis(patience / 4) && !busy {
+                    busy = true;
+                    on_event(step_event(message_id, &format!("busy-{now}"), "wait", "Modello occupato: aspetto il mio turno…".into(), None, false, None));
+                }
+                wait = Duration::from_millis(then).min(Duration::from_millis(patience).saturating_sub(silent).max(Duration::from_millis(first)));
             }
         };
-        let resp_res = tokio::select! {
-            _ = wait_cancelled(rx) => {
-                return TurnResult { cancelled: true, tps: last_tps, ..Default::default() };
-            }
-            _ = loading => {
-                return TurnResult::failed(last_tps, LOADING);
-            }
-            r = send_fut => r
+        let first_word = tokio::select! {
+            _ = wait_cancelled(rx) => None,
+            why = silence => Some(Err(why.to_string())),
+            r = send_fut => Some(r.map_err(|e| format!("Errore rete LLM: {e}"))),
         };
-
-        let mut resp = match resp_res {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return TurnResult::failed(last_tps, format!("Errore rete LLM: {e}"));
-            }
-            Err(_) => {
-                return TurnResult::failed(last_tps, "Timeout: il server LLM non ha risposto entro 90 secondi.");
-            }
+        if busy {
+            on_event(step_event(message_id, &format!("busy-{now}"), "wait", "Ha aspettato il suo turno".into(), None, true, None));
+        }
+        let mut resp = match first_word {
+            None => return TurnResult { cancelled: true, tps: last_tps, ..Default::default() },
+            Some(Err(why)) => return TurnResult::failed(last_tps, why),
+            Some(Ok(r)) => r,
         };
 
         // Transparent auto-fallback on HTTP 400 (unsupported reasoning_effort and/or tools)
@@ -3274,31 +3385,13 @@ impl LlmChatClient {
         let mut interrupted = false;
         let mut finished = false;
         let mut finish = String::new();
-        let prefill_id = format!(
-            "prefill-{}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-        );
+        let prefill_id = format!("prefill-{now}");
+        let prefill_step = |label: String, done: bool| step_event(message_id, &prefill_id, "read", label, None, done, None);
         let mut prefill_shown = false;
         let mut prefill_closed = false;
         let mut prefill_last_emit = std::time::Instant::now() - Duration::from_secs(5);
         let mut stall_waits = 0u32;
         let health_url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
-        let prefill_step = |label: String, done: bool| ChatDeltaEvent {
-            message_id: message_id.to_string(),
-            content_delta: String::new(),
-            keep_as_note: false,
-            replace_content: None,
-            reasoning_delta: String::new(),
-            tokens_per_sec: None,
-            total_tokens: None,
-            cache_use: None,
-            prompt_tokens: None,
-            tool_step: Some(ToolStep { id: prefill_id.clone(), kind: "read".into(), label, detail: None, done }),
-            sources: None,
-            created_files: None,
-            done: false,
-            error: None,
-        };
 
         'stream_loop: loop {
             let next_chunk = tokio::select! {
@@ -3374,6 +3467,16 @@ impl LlmChatClient {
                         }
                         if let Ok(j) = serde_json::from_str::<Value>(payload) {
                             note_answer_model(message_id, &j);
+                            // the server gives this request up
+                            if let Some(why) = j["error"]["message"].as_str().or(j["error"].as_str()) {
+                                let why: String = why.chars().take(240).collect();
+                                if turn_content.is_empty() || !raw_tool_calls.is_empty() || room::is_crowded(&why) {
+                                    fatal_error = Some(format!("Il server ha interrotto la risposta: {why}"));
+                                } else {
+                                    interrupted = true;
+                                }
+                                break 'stream_loop;
+                            }
                             if let Some(pp) = j.get("prompt_progress") {
                                 let total = pp.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
                                 // how full the context is, as soon as the server knows it (the usage comes only at the end)
@@ -3762,10 +3865,6 @@ impl LlmChatClient {
             let log = crate::steplog::Log { answer, summary: compacted.then(String::new), messages: messages[from.min(messages.len())..].to_vec(), own: req + 1 - from, archive: gone.to_vec(), short: false };
             crate::steplog::save(d, message_id, log);
         };
-        if !is_sub {
-            crate::journal::global().set_message(&message_id);
-        }
-
         let mut all_sources: Vec<WebSource> = Vec::new();
         let mut all_created_files: Vec<CreatedFile> = Vec::new();
         let mut collected_tool_notes: Vec<String> = Vec::new();
@@ -3774,10 +3873,6 @@ impl LlmChatClient {
         let mut step_counter: usize = 0;
 
         // Like pi / Codex: the model keeps working until it is done; the cap is only a safety net.
-        if !is_sub {
-            let _ = self.take_steer(); // leftovers from an older reply are re-sent by the app as normal messages
-            self.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
         let allow_steer = (agent_mode || effective_web) && !is_sub;
         let max_tool_rounds = if agent_mode && opts.deep_research {
             36
@@ -4152,11 +4247,13 @@ impl LlmChatClient {
                 } else if crate::permissions::interactive() {
                     match crate::permissions::needs_question(cur_mode, &call.name, &call.arguments, &workspace_dir) {
                         Some(q) => {
-                            let ask_id = format!("{message_id}:{step_id}:ask");
                             let sid = format!("{step_id}_ask");
-                            let (mid, qq) = (message_id.clone(), (q.label.clone(), q.detail.clone()));
-                            let open_ev = step_event(&mid, &sid, "approval", qq.0.clone(), Some(format!("{}\u{1}{}", ask_id, qq.1)), false, None);
-                            let allowed = crate::permissions::ask(&ask_id, || on_event(open_ev)).await;
+                            let step = format!("{message_id}:{step_id}");
+                            let show = |id: &str| on_event(step_event(&message_id, &sid, "approval", q.label.clone(), Some(format!("{id}\u{1}{}", q.detail)), false, None));
+                            let allowed = tokio::select! {
+                                yes = crate::permissions::ask(&step, show) => yes,
+                                _ = self.until_stopped(&rx) => false,
+                            };
                             let verdict = if allowed { format!("Consentito: {}", q.label.trim_end_matches('?')) } else { format!("Rifiutato: {}", q.label.trim_end_matches('?')) };
                             on_event(step_event(&message_id, &sid, "approval", verdict, Some(q.detail.clone()), true, None));
                             if allowed { None } else { Some("L'utente NON ha dato il permesso per questa azione. Non ripeterla e non aggirarla con altri strumenti: spiega cosa volevi fare e chiedi come procedere.".to_string()) }
@@ -4721,12 +4818,12 @@ impl LlmChatClient {
                         let new = call.name == "run_shell";
                         let cmd = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let job = if new {
-                            shell::start(&workspace_dir, &cmd).await
+                            shell::start(&workspace_dir, &cmd, &opts.chat).await
                         } else {
-                            match int("id") { Some(n) => shell::job(n as u32), None => shell::latest() }.ok_or_else(|| "Errore: nessun comando con questo numero. Usa action \"list\".".to_string())
+                            shell::job_of(&opts.chat, int("id").map(|n| n as u32)).ok_or_else(|| "Errore: nessun comando con questo numero. Usa action \"list\".".to_string())
                         };
                         let out_str = if !new && action == "list" {
-                            let l = shell::running();
+                            let l: Vec<shell::JobInfo> = shell::running().into_iter().filter(|j| j.chat == opts.chat).collect();
                             if l.is_empty() { "Nessun comando in esecuzione.".to_string() } else { l.iter().map(|j| format!("#{} · {} s · {}", j.id, j.seconds, j.command)).collect::<Vec<_>>().join("\n") }
                         } else {
                             match job {
@@ -4865,6 +4962,14 @@ impl LlmChatClient {
                     other => {
                         if let Some(h) = self.options().host.filter(|h| h.tools().iter().any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some(other))) {
                             let (kind, label) = h.step_label(other, &call.arguments);
+                            let since = std::time::Instant::now();
+                            let mut told = false;
+                            while let Some(why) = h.busy(other).filter(|_| since.elapsed() < Duration::from_secs(300) && !self.stop_asked(&rx)) {
+                                if !std::mem::replace(&mut told, true) {
+                                    on_event(step_event(&message_id, &step_id, &kind, why, None, false, None));
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
                             on_event(step_event(&message_id, &step_id, &kind, label.clone(), None, false, None));
                             let out = tokio::select! {
                                 r = h.call(other, call.arguments.clone()) => match r {
@@ -5239,7 +5344,7 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
         ("chat::todo", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); let (l, _) = normalize_todo(&v); todo_text(&l); }),
         ("chat::split_tool_image", |s| { split_tool_image(s); }),
         ("chat::effort", |s| { pick_fallback_reasoning_effort("high", s); resolve_reasoning_effort(s, &[s.to_string()]); is_network_error(s); is_context_overflow(s); }),
-        ("chat::props", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); parse_ctx_size(&v); parse_reasoning_levels(&v); cached_from_usage(&v); }),
+        ("chat::props", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); parse_ctx_size(&v); parse_reasoning_levels(&v); parse_slots(&v); cached_from_usage(&v); }),
         ("chat::without_thinking", |s| { without_thinking(json!({ "messages": [{ "role": "user", "content": s }] }), s); }),
     ]
 }

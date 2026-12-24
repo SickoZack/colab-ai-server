@@ -32,16 +32,10 @@ fn write_tombstones(ctrl: &AppController, t: &HashMap<String, i64>) {
 }
 
 /// Called when the app saves its chats: chats that disappeared were deleted by the user.
-pub fn note_deletions(ctrl: &AppController, old_json: &str, new_json: &str) {
-    let ids = |s: &str| -> Vec<String> {
-        serde_json::from_str::<Vec<Value>>(s)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(String::from))
-            .collect()
-    };
-    let new_ids = ids(new_json);
-    let gone: Vec<String> = ids(old_json).into_iter().filter(|i| !new_ids.contains(i)).collect();
+pub fn note_deletions(ctrl: &AppController, old: &[Value], new: &[Value]) {
+    let ids = |l: &[Value]| -> HashSet<String> { l.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect() };
+    let new_ids = ids(new);
+    let gone: Vec<String> = ids(old).into_iter().filter(|i| !new_ids.contains(i)).collect();
     if gone.is_empty() {
         return;
     }
@@ -71,6 +65,17 @@ pub fn merge(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>, kep
         }
     });
     out
+}
+
+/// What this device keeps and what goes to Drive. A chat being answered now (`at_work`) stays as it is here and is not
+/// sent: the other devices keep the copy they have, and get the new one when the answer is over.
+fn merge_around(local: &[Value], remote: &[Value], tomb: &HashMap<String, i64>, kept: &HashSet<String>, at_work: &HashSet<String>) -> (Vec<Value>, Vec<Value>) {
+    let working = |c: &&Value| c["id"].as_str().is_some_and(|id| at_work.contains(id));
+    let quiet: Vec<Value> = local.iter().filter(|c| !working(c)).cloned().collect();
+    let shared = merge(&quiet, remote, tomb, kept);
+    let mut here: Vec<Value> = shared.iter().filter(|c| !working(c)).chain(local.iter().filter(working)).cloned().collect();
+    here.sort_by_key(|c| -updated(c));
+    (here, shared)
 }
 
 /// Chats pinned or inside a folder that still exists.
@@ -786,8 +791,6 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     let mut token = ctrl.auth.get_valid_access_token().await?;
     let mut quota_project = resolve_drive_quota_project(ctrl, &token, true).await;
     let path = ctrl.data_dir.join("chats_store.json");
-    let local: Vec<Value> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let mut tomb = read_tombstones(ctrl);
     let id = match find_file_meta(&token, quota_project.as_deref()).await {
         Ok(meta) => meta.map(|(i, _)| i),
         Err((401, _)) => {
@@ -808,6 +811,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         }
         Err((_, msg)) => return Err(msg),
     };
+    let mut tomb_remote: HashMap<String, i64> = HashMap::new();
     let mut remote: Vec<Value> = vec![];
     let mut remote_loras: Vec<Value> = vec![];
     let mut remote_settings: Vec<Value> = vec![];
@@ -827,19 +831,25 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         remote_hints = v.get("launchHints").cloned().unwrap_or(json!({}));
         remote_gallery = v.get("gallery").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         if let Some(rt) = v.get("deleted").and_then(|d| d.as_object()) {
-            for (k, t) in rt {
-                let t = t.as_i64().unwrap_or(0);
-                let e = tomb.entry(k.clone()).or_insert(t);
-                *e = (*e).max(t);
-            }
+            tomb_remote = rt.iter().map(|(k, t)| (k.clone(), t.as_i64().unwrap_or(0))).collect();
         }
+    }
+    let mut tomb = read_tombstones(ctrl);
+    for (k, t) in tomb_remote {
+        let e = tomb.entry(k).or_insert(t);
+        *e = (*e).max(t);
     }
     let loras = merge_into(&lora_path(ctrl), &remote_loras)?;
     let msettings = merge_into(&settings_path(ctrl), &remote_settings)?;
     let custom = merge_by_id(&crate::hub::sync_values(), &remote_custom, &tomb);
     crate::hub::sync_apply(&custom);
     let prefs = merge_into(&prefs_path(ctrl), &remote_prefs)?;
-    let merged = merge(&local, &remote, &tomb, &kept_chats(&prefs));
+    // the saved chats are read here, once the network is over: what was written in the meantime counts too
+    let (here, merged) = crate::storage::update_list(&path, |saved| {
+        let r = merge_around(saved, &remote, &tomb, &kept_chats(&prefs), &ctrl.runs.chats());
+        saved.clone_from(&r.0);
+        Ok(r)
+    })?;
     let memories = merge_into(&memory_path_for(&ctrl.data_dir), &remote_memories)?;
     // gallery index (files travel apart, see gallery_drive_sync); newest entry wins, deletions stick
     let gallery = merge_by_id(&crate::media::index_for_sync(ctrl), &remote_gallery, &tomb);
@@ -853,7 +863,6 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     tomb.retain(|_, t| *t > cutoff);
     write_tombstones(ctrl, &tomb);
     let merged_json = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
-    let _ = crate::storage::atomic_write_str(&path, &merged_json, true);
     let changed_remote = serde_json::to_string(&remote).unwrap_or_default() != merged_json
         || serde_json::to_string(&remote_loras).unwrap_or_default() != serde_json::to_string(&loras).unwrap_or_default()
         || serde_json::to_string(&remote_settings).unwrap_or_default() != serde_json::to_string(&msettings).unwrap_or_default()
@@ -865,7 +874,7 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     if id.is_none() || changed_remote {
         upload(&token, quota_project.as_deref(), id.as_deref(), &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
     }
-    Ok(merged_json)
+    serde_json::to_string(&here).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -874,6 +883,22 @@ mod tests {
 
     fn temp_list(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("colab_ai_{name}_{}.json", uuid::Uuid::new_v4().simple()))
+    }
+
+    #[test]
+    fn a_chat_being_answered_is_left_alone_and_the_others_travel() {
+        let c = |id: &str, at: i64, text: &str| json!({ "id": id, "updatedAt": at, "messages": text });
+        let ids = |l: &[Value]| l.iter().map(|c| format!("{}={}", c["id"].as_str().unwrap(), c["messages"].as_str().unwrap())).collect::<Vec<_>>();
+        let local = [c("lavora", 50, "a meta"), c("nuova", 60, "a meta"), c("finita", 40, "tutta")];
+        let remote = [c("lavora", 10, "prima"), c("telefono", 30, "dal telefono")];
+        let at_work = HashSet::from(["lavora".to_string(), "nuova".to_string()]);
+        let (here, shared) = merge_around(&local, &remote, &HashMap::new(), &HashSet::new(), &at_work);
+        assert_eq!(ids(&here), ["nuova=a meta", "lavora=a meta", "finita=tutta", "telefono=dal telefono"]);
+        assert_eq!(ids(&shared), ["finita=tutta", "telefono=dal telefono", "lavora=prima"]);
+        // the answers are over: everything goes
+        let (here, shared) = merge_around(&local, &shared, &HashMap::new(), &HashSet::new(), &HashSet::new());
+        assert_eq!(here, shared);
+        assert_eq!(ids(&here), ["nuova=a meta", "lavora=a meta", "finita=tutta", "telefono=dal telefono"]);
     }
 
     #[test]

@@ -130,6 +130,16 @@ pub fn gpu_rank(acc: &str) -> usize {
     }
 }
 
+/// Chats a model answers at the same time on this GPU, unless the user chose a number: same tiers as
+/// `parallel_slots_for` in remote_start.py. For the engines that do not say it (FreeToken).
+pub fn chats_on(acc: &str) -> usize {
+    match acc.to_uppercase().as_str() {
+        "T4" | "V100" => 2,
+        "L4" => 3,
+        _ => 4,
+    }
+}
+
 pub fn builtin_models() -> Vec<AiModelOption> {
     vec![
         AiModelOption {
@@ -455,7 +465,10 @@ pub struct ServerSnapshot {
     pub has_civitai_token: bool,
     pub has_hf_token: bool,
     pub reasoning_effort: String,
-    pub is_chat_streaming: bool,
+    /// The chats at work now (chat_runs.rs)
+    pub chat_runs: Vec<crate::chat_runs::RunInfo>,
+    /// How many chats the model in use answers at the same time; 0 = no model
+    pub chat_places: usize,
     pub platform: String,
     pub has_dsh: bool,
     #[serde(default)]
@@ -499,7 +512,8 @@ impl Default for ServerSnapshot {
             has_civitai_token: false,
             has_hf_token: false,
             reasoning_effort: "medium".into(),
-            is_chat_streaming: false,
+            chat_runs: Vec::new(),
+            chat_places: 0,
             platform,
             has_dsh: false,
             eligible_gpus: Vec::new(),

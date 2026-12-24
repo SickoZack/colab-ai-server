@@ -22,7 +22,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** "The agent needs a yes" as a notification with the two answers, when the app is not in front. */
+/** "The agent needs a yes" as a notification with the two answers, when the app is not in front. One for each question:
+ *  more chats can ask at the same time. */
 object PermissionNotice {
   private const val CHANNEL = "daemon_permission"
   private const val ID = 4720
@@ -34,7 +35,8 @@ object PermissionNotice {
     }
     fun answer(allow: Boolean): PendingIntent = PendingIntent.getBroadcast(
       ctx, if (allow) 1 else 2,
-      Intent(ctx, PermissionReceiver::class.java).putExtra("id", askId).putExtra("allow", allow),
+      // the address tells the questions apart: extras alone do not, and the last one would answer for all
+      Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId).putExtra("allow", allow),
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     // on the lock screen the phone must be unlocked first (Android 12+)
@@ -57,18 +59,18 @@ object PermissionNotice {
       )
     // before Android 12 the buttons would work without unlocking: there the notification only opens the app
     if (Build.VERSION.SDK_INT >= 31) b.addAction(action("Consenti", true)).addAction(action("Rifiuta", false))
-    nm.notify(ID, b.build())
+    nm.notify(askId, ID, b.build())
   }
 
-  fun clear(ctx: Context) {
-    (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ID)
+  fun clear(ctx: Context, askId: String) {
+    (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(askId, ID)
   }
 }
 
 class PermissionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    PermissionNotice.clear(context)
     val id = intent.getStringExtra("id") ?: return
+    PermissionNotice.clear(context, id)
     Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},${intent.getBooleanExtra("allow", false)})")
   }
 }

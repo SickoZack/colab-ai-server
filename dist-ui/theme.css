@@ -1111,6 +1111,40 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .cs-foot > button { height: 40px; }
 @media (max-width: 600px) { .chat-status { margin: 2px auto -4px; padding: 0 2px; } }
 
+/* ---------- the other chats at work: a strip of tiles under the header, only when there is one ---------- */
+.live-strip { display: flex; gap: 6px; box-sizing: border-box; width: 100%; max-width: calc(var(--chat-col) + 2 * var(--edge)); margin: 0 auto; padding: 4px var(--edge) 2px; overflow-x: auto; scrollbar-width: none; flex: 0 0 auto; }
+.live-strip[hidden] { display: none; }
+.live-strip::-webkit-scrollbar { display: none; }
+.lc-tile { flex: 1 1 0; min-width: 138px; max-width: calc((100% - 12px) / 3); display: flex; align-items: stretch; height: 46px; border-radius: 14px; background: var(--surface); }
+.lc-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: none; border: none; border-radius: 14px; color: var(--text); font: inherit; text-align: left; }
+.lc-text { min-width: 0; display: flex; flex-direction: column; }
+.lc-text b, .lc-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-text b { font-size: 13.5px; line-height: 18px; font-weight: 600; }
+.lc-text small { font-size: 12px; line-height: 16px; color: var(--muted); }
+.lc-x { flex: 0 0 auto; width: 36px; background: none; border: none; color: var(--muted); font-size: 12px; border-radius: 14px; }
+.lc-x:hover { color: var(--text); }
+@media (max-width: 600px) { .lc-tile { max-width: none; } }
+@media (hover: hover) { .lc-tile:not([data-state="ask"]):hover { background: var(--surface-2); } }
+/* the little square of the answers: full and breathing at work, empty in line, still when it is over */
+.lc-mark { flex: 0 0 auto; box-sizing: border-box; width: 9px; height: 9px; background: var(--orange); }
+[data-state="work"] .lc-mark { animation: lcBreath 1.6s ease-in-out infinite; }
+[data-state="wait"] .lc-mark { background: none; border: 2px solid currentColor; }
+[data-state="done"] .lc-mark { background: var(--text); }
+[data-state="error"] .lc-mark { background: var(--danger); }
+.lc-tile[data-state="ask"] { background: var(--selected); }
+.lc-tile[data-state="ask"] .lc-open, .lc-tile[data-state="ask"] small { color: var(--on-selected); }
+.lc-tile[data-state="ask"] .lc-mark { background: currentColor; animation: lcBreath 1s ease-in-out infinite; }
+@keyframes lcBreath { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .lc-mark { animation: none !important; } }
+.lc-now { display: flex; align-items: center; gap: 6px; }
+.lc-now .lc-mark { width: 7px; height: 7px; }
+.lc-now[data-state="ask"] { color: var(--text); font-weight: 600; }
+.drawer-item.active [data-state="done"] .lc-mark { background: var(--on-selected); }
+.df-work { display: flex; flex-wrap: wrap; column-gap: 12px; padding: 0 10px; font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.df-work b { color: var(--text); font-weight: 600; }
+.df-work span { flex-basis: 100%; }
+.chat-messages.busy .user-tools { opacity: .35; pointer-events: none; }
+
 /* ---------- saved chats: pinned, folders, the rest ---------- */
 .df-new { display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 8px; margin-bottom: 12px; }
 .df-new .drawer-new { margin: 0; height: 44px; justify-content: center; border-radius: var(--r-m); }

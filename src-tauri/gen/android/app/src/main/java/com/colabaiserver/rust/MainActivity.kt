@@ -225,7 +225,7 @@ class PowerBridge(private val activity: Activity) {
   fun askPermission(id: String, label: String) = PermissionNotice.show(activity.applicationContext, id, label.take(300))
 
   @JavascriptInterface
-  fun clearPermission() = PermissionNotice.clear(activity.applicationContext)
+  fun clearPermission(id: String) = PermissionNotice.clear(activity.applicationContext, id)
 
   /** Light haptic feedback through the system (no permission, follows the phone's touch-vibration setting).
    *  "tick" = one streamed piece of text, "tap" = a button, "send", "done", "error". */

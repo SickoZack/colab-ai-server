@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(not(target_os = "android"))]
 const MAX_FILE: u64 = 256 << 20;
@@ -66,7 +66,25 @@ struct State {
     dir: PathBuf,
     list: Vec<Entry>,
     next: u64,
-    msg: String,
+    /// The shadow copies that a command still running will need (see `watch`)
+    in_use: Vec<Weak<PathBuf>>,
+}
+
+tokio::task_local! {
+    /// The chat answer written by this task: several chats work at the same time, each change goes under its own.
+    static ANSWER: String;
+}
+/// Does the work of an answer: every file changed meanwhile is recorded under its id.
+pub async fn for_answer<T>(id: &str, work: impl std::future::Future<Output = T>) -> T {
+    ANSWER.scope(id.to_string(), work).await
+}
+/// The answer this task is writing ("" = none).
+pub fn answer() -> String {
+    ANSWER.try_with(|a| a.clone()).unwrap_or_default()
+}
+#[cfg(test)]
+pub(crate) fn as_answer<T>(id: &str, work: impl FnOnce() -> T) -> T {
+    ANSWER.sync_scope(id.to_string(), work)
 }
 
 pub struct Journal(Mutex<State>);
@@ -180,7 +198,7 @@ impl Journal {
     pub fn open(dir: PathBuf) -> Self {
         let list = read_list(&dir);
         let next = list.iter().map(|e| e.seq + 1).max().unwrap_or(1);
-        Journal(Mutex::new(State { dir, list, next, msg: String::new() }))
+        Journal(Mutex::new(State { dir, list, next, in_use: vec![] }))
     }
 
     pub fn set_dir(&self, dir: PathBuf) {
@@ -190,19 +208,10 @@ impl Journal {
         s.dir = dir;
     }
 
-    /// The chat answer the next changes belong to.
-    pub fn set_message(&self, id: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).msg = id.to_string();
-    }
-
-    pub fn message(&self) -> String {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).msg.clone()
-    }
-
     /// Call before changing `paths`; then `settle` once they are written.
     pub fn record(&self, paths: &[PathBuf], action: &str) -> Vec<u64> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let msg = s.msg.clone();
+        let msg = answer();
         let out = paths.iter().map(|p| s.push(p, action, &msg, p.is_file().then_some(p.as_path()), p.exists() && !p.is_file())).collect();
         s.save();
         out
@@ -228,24 +237,18 @@ impl Journal {
         s.save();
     }
 
-    /// How many changes "Annulla" can take back.
-    pub fn count(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|e| e.msg != "undo" && e.before != Before::Lost).count()
+    /// How many changes made by these answers "Annulla" can take back.
+    pub fn count(&self, msgs: &[String]) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|e| msgs.contains(&e.msg) && e.before != Before::Lost).count()
     }
 
-    /// Takes back the agent's last change (only below `within`, when given).
-    pub fn undo_last(&self, within: Option<&Path>) -> Result<String, String> {
+    /// Takes back the last change made by these answers (those of one chat: the others may be at work).
+    pub fn undo_last(&self, msgs: &[String]) -> Result<String, String> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let ws = within.map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
         let i = s
             .list
             .iter()
-            .rposition(|e| {
-                e.msg != "undo" && e.before != Before::Lost && match (&ws, within) {
-                    (Some(c), Some(w)) => e.path.starts_with(w) || std::fs::canonicalize(&e.path).map(|p| p.starts_with(c)).unwrap_or(false),
-                    _ => true,
-                }
-            })
+            .rposition(|e| msgs.contains(&e.msg) && e.before != Before::Lost)
             .ok_or("Nessuna modifica recente dell'agente da annullare.")?;
         let e = s.list[i].clone();
         let r = s.restore(&e, "annulla");
@@ -306,21 +309,30 @@ impl Journal {
         (ok, bad)
     }
 
-    /// Before a command: a shadow copy of the working folder (only the files changed since the last one are
-    /// copied again), or just the list of its files when it is too big.
-    pub fn watch(&self, ws: &Path) -> Option<Watch> {
+    /// Before a command of the answer `msg`: a shadow copy of the working folder (only the files changed since the
+    /// last one are copied again), or just the list of its files when it is too big.
+    pub fn watch(&self, ws: &Path, msg: String) -> Option<Watch> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _copying = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let files = scan(ws, SCAN_FILES)?;
-        let (dir, msg) = { let s = self.0.lock().unwrap_or_else(|e| e.into_inner()); (s.dir.clone(), s.msg.clone()) };
         let small = files.len() <= SHADOW_FILES && files.values().map(|x| x.0).sum::<u64>() <= SHADOW_BYTES;
-        let shadow = small.then(|| dir.join("shadow").join(hex(ws)));
+        let (dir, shadow, in_use) = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.in_use.retain(|w| w.strong_count() > 0);
+            let in_use: Vec<Arc<PathBuf>> = s.in_use.iter().filter_map(Weak::upgrade).collect();
+            let shadow = small.then(|| Arc::new(s.dir.join("shadow").join(hex(ws))));
+            s.in_use.extend(shadow.as_ref().map(Arc::downgrade));
+            (s.dir.clone(), shadow, in_use)
+        };
         if let Some(sh) = &shadow {
-            // one folder at a time: the shadow of the previous one is not needed any more
+            // what the previous command left is not needed any more, unless another chat has one still running
+            let idle = |d: &Path| !in_use.iter().any(|u| u.as_path() == d);
             for d in std::fs::read_dir(dir.join("shadow")).into_iter().flatten().flatten() {
-                if d.path() != *sh { let _ = std::fs::remove_dir_all(d.path()); }
+                if d.path() != sh.as_path() && idle(&d.path()) { let _ = std::fs::remove_dir_all(d.path()); }
             }
-            let _ = std::fs::create_dir_all(sh);
+            let _ = std::fs::create_dir_all(sh.as_path());
             let want: HashMap<String, &PathBuf> = files.iter().map(|(p, st)| (shadow_name(p, *st), p)).collect();
-            for d in std::fs::read_dir(sh).into_iter().flatten().flatten() {
+            for d in std::fs::read_dir(sh.as_path()).into_iter().flatten().flatten().filter(|_| idle(sh)) {
                 if !want.contains_key(&*d.file_name().to_string_lossy()) { let _ = std::fs::remove_file(d.path()); }
             }
             for (n, p) in &want {
@@ -367,7 +379,7 @@ impl Journal {
 pub struct Watch {
     ws: PathBuf,
     files: BTreeMap<PathBuf, (u64, u64)>,
-    shadow: Option<PathBuf>,
+    shadow: Option<Arc<PathBuf>>,
     msg: String,
 }
 
@@ -408,11 +420,14 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         (Journal::open(root.join("undo")), ws)
     }
-    fn write(j: &Journal, p: &Path, t: &str) {
-        let s = j.record(&[p.to_path_buf()], "write_file");
-        std::fs::write(p, t).unwrap();
-        j.settle(&s, true);
+    fn write(j: &Journal, msg: &str, p: &Path, t: &str) {
+        as_answer(msg, || {
+            let s = j.record(&[p.to_path_buf()], "write_file");
+            std::fs::write(p, t).unwrap();
+            j.settle(&s, true);
+        })
     }
+    fn ids(l: &[&str]) -> Vec<String> { l.iter().map(|x| x.to_string()).collect() }
     fn read(p: &Path) -> String { std::fs::read_to_string(p).unwrap() }
 
     #[test]
@@ -422,7 +437,7 @@ mod tests {
         std::fs::File::create(&p).unwrap().set_len(MAX_FILE + 1).unwrap(); // sparse: takes no space
         let s = j.record(std::slice::from_ref(&p), "edit_file");
         j.settle(&s, true);
-        assert!(j.undo_last(None).is_err());
+        assert!(j.undo_last(&[String::new()]).is_err());
         assert!(p.exists());
         let (ok, bad) = j.rewind(&[String::new()]);
         assert_eq!((ok, bad.len()), (0, 1));
@@ -434,12 +449,10 @@ mod tests {
         let (j, ws) = setup("rewind");
         let (a, b) = (ws.join("a.txt"), ws.join("b.txt"));
         std::fs::write(&a, "utente").unwrap();
-        j.set_message("m1");
-        write(&j, &a, "uno");
-        j.set_message("m2");
-        write(&j, &a, "due");
-        write(&j, &a, "tre");
-        write(&j, &b, "nuovo");
+        write(&j, "m1", &a, "uno");
+        write(&j, "m2", &a, "due");
+        write(&j, "m2", &a, "tre");
+        write(&j, "m2", &b, "nuovo");
         let dir = j.0.lock().unwrap_or_else(|e| e.into_inner()).dir.clone();
         let j = Journal::open(dir); // the app was restarted
         let pv = j.preview(&["m2".into()]);
@@ -449,15 +462,70 @@ mod tests {
         assert!(!b.exists());
         assert_eq!(j.rewind(&["m1".into(), "m2".into()]).0, 1);
         assert_eq!(read(&a), "utente");
-        assert_eq!(j.count(), 0);
+        assert_eq!(j.count(&ids(&["m1", "m2"])), 0);
+    }
+
+    #[test]
+    fn each_chat_takes_back_only_its_own_changes() {
+        let (j, ws) = setup("due-chat");
+        let (a, b) = (ws.join("a.txt"), ws.join("b.txt"));
+        std::fs::write(&a, "utente").unwrap();
+        write(&j, "prima-1", &a, "prima chat");
+        write(&j, "seconda-1", &b, "seconda chat");
+        let (one, two) = (ids(&["prima-1"]), ids(&["seconda-0", "seconda-1"]));
+        assert_eq!((j.count(&one), j.count(&two), j.count(&[])), (1, 1, 0));
+        j.undo_last(&one).unwrap(); // not the newest change of all
+        assert_eq!((read(&a).as_str(), read(&b).as_str()), ("utente", "seconda chat"));
+        assert!(j.undo_last(&one).is_err());
+        j.undo_last(&two).unwrap();
+        assert!(!b.exists());
+    }
+
+    /// Two chats with a command running at the same time, in the same folder and then in two: the copies that the
+    /// first one needs to take its changes back are still there when it ends.
+    #[test]
+    fn a_command_of_another_chat_does_not_drop_the_copies_in_use() {
+        for same in [true, false] {
+            let (j, ws) = setup("due-comandi");
+            let other = if same { ws.clone() } else { ws.with_file_name("ws2") };
+            std::fs::create_dir_all(&other).unwrap();
+            let (a, b) = (ws.join("a.txt"), other.join("b.txt"));
+            std::fs::write(&a, "a prima").unwrap();
+            std::fs::write(&b, "b prima").unwrap();
+            let one = j.watch(&ws, "m1".into()).unwrap();
+            std::fs::write(&a, "a dopo il comando").unwrap();
+            let two = j.watch(&other, "m2".into()).unwrap(); // here the copy of "a prima" was thrown away
+            assert_eq!(j.changed_since(one, "make"), 1);
+            std::fs::write(&b, "b dopo il comando").unwrap();
+            assert_eq!(j.changed_since(two, "make"), 1);
+            assert_eq!(j.rewind(&ids(&["m1"])), (1, vec![]), "same {same}");
+            assert_eq!((read(&a).as_str(), read(&b).as_str()), ("a prima", "b dopo il comando"));
+            assert_eq!(j.rewind(&ids(&["m2"])), (1, vec![]), "same {same}");
+            assert_eq!(read(&b), "b prima");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_change_belongs_to_the_answer_that_makes_it() {
+        let (j, ws) = setup("insieme");
+        let work = |id: &'static str| { let (j, p) = (&j, ws.join(id)); async move {
+            for t in ["uno", "due"] {
+                let s = j.record(std::slice::from_ref(&p), "write_file");
+                std::fs::write(&p, t).unwrap();
+                j.settle(&s, true);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await; // the other one goes on in the meantime
+            }
+        } };
+        tokio::join!(for_answer("m1", work("m1")), for_answer("m2", work("m2")));
+        assert_eq!((j.count(&ids(&["m1"])), j.count(&ids(&["m2"])), j.count(&[String::new()])), (2, 2, 0));
+        assert_eq!(answer(), "", "outside of an answer there is none");
     }
 
     #[test]
     fn later_changes_of_the_user_are_flagged_and_kept_aside() {
         let (j, ws) = setup("touch");
         let a = ws.join("a.txt");
-        j.set_message("m1");
-        write(&j, &a, "agente");
+        write(&j, "m1", &a, "agente");
         std::fs::write(&a, "poi l'utente ha scritto qui").unwrap();
         assert!(j.preview(&["m1".into()])[0].touched);
         j.rewind(&["m1".into()]);
@@ -473,8 +541,7 @@ mod tests {
         let (a, b, c) = (ws.join("a.txt"), ws.join("via.txt"), ws.join("sub/nuovo.txt"));
         std::fs::write(&a, "prima").unwrap();
         std::fs::write(&b, "cancellato").unwrap();
-        j.set_message("m1");
-        let w = j.watch(&ws).unwrap();
+        let w = j.watch(&ws, "m1".into()).unwrap();
         std::fs::write(&a, "dopo il comando").unwrap();
         std::fs::remove_file(&b).unwrap();
         std::fs::create_dir_all(ws.join("sub")).unwrap();
@@ -491,6 +558,6 @@ mod tests {
         let (j, ws) = setup("fail");
         let s = j.record(&[ws.join("x")], "write_file");
         j.settle(&s, false);
-        assert_eq!(j.count(), 0);
+        assert_eq!(j.count(&[String::new()]), 0);
     }
 }

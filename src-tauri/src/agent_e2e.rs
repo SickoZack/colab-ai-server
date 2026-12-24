@@ -2,6 +2,7 @@
 //! "Rispondi subito".
 use crate::chat::{ChatDeltaEvent, ChatOptions, LlmChatClient, WireMessage};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,8 @@ pub(crate) enum Turn {
     Think,
     /// Refused, with this HTTP code
     Refuse(u16, &'static str),
+    /// Writes this, then an error in the stream
+    Fail(&'static str, &'static str),
     /// Thinks until told to stop (`/control`), then says this
     ThinkUntilTold(&'static str),
 }
@@ -37,6 +40,45 @@ pub(crate) struct Seen {
     pub keeps: AtomicBool,
     /// Its answers when it is asked for the memory of the conversation; none left = a good one
     pub memories: Mutex<Vec<Turn>>,
+    /// More chats together: the script of each one, by the first words of its first message
+    pub scripts: Mutex<HashMap<&'static str, Vec<Turn>>>,
+    /// Like llama-server: how many requests it follows together (0 = all), the others get no word until one is over…
+    pub slots: AtomicUsize,
+    /// …the memory they share (0 = no limit), and how much more than its text a request takes
+    pub pool: AtomicUsize,
+    pub heavier: AtomicUsize,
+    /// How long it writes, in ms
+    pub writes_for: AtomicUsize,
+    /// The requests at work with their size, and the ones dropped because together they were too big
+    working: Mutex<Vec<(u64, usize)>>,
+    pub dropped: AtomicUsize,
+    /// The most requests ever at work together
+    pub together: AtomicUsize,
+}
+
+impl Seen {
+    /// The request takes a place. When all of them together do not fit any more, every one is dropped.
+    async fn enter(&self, n: u64, size: usize) {
+        loop {
+            {
+                let mut w = self.working.lock().unwrap();
+                let slots = self.slots.load(Ordering::SeqCst);
+                if slots == 0 || w.len() < slots {
+                    w.push((n, size + size * self.heavier.load(Ordering::SeqCst) / 100));
+                    self.together.fetch_max(w.len(), Ordering::SeqCst);
+                    let pool = self.pool.load(Ordering::SeqCst);
+                    if pool > 0 && w.len() > 1 && w.iter().map(|x| x.1).sum::<usize>() > pool {
+                        self.dropped.fetch_add(w.len(), Ordering::SeqCst);
+                        w.clear();
+                    }
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fn at_work(&self, n: u64) -> bool { self.working.lock().unwrap().iter().any(|x| x.0 == n) }
+    fn leave(&self, n: u64) { self.working.lock().unwrap().retain(|x| x.0 != n) }
 }
 
 pub(crate) const MEMORY: &str = "## Obiettivo\n- finire il lavoro\n## Stato attuale\n- a metà\n## Prossimo passo\n- leggere ancora\n## Cose ancora da fare\n—\n## Richieste e preferenze dell'utente\n—\n## Decisioni prese\n—\n## Fatti e risultati trovati\n- la porta è 8812\n## File, codice e comandi\n—\n## Errori e soluzioni\n—";
@@ -70,7 +112,7 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let reply = |code: &str, j: Value| { let t = j.to_string(); format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len()) };
     if path.ends_with("/props") {
-        let _ = s.write_all(reply("200 OK", json!({ "default_generation_settings": { "n_ctx": match seen.ctx.load(Ordering::SeqCst) { 0 => 100_000, n => n } } })).as_bytes()).await;
+        let _ = s.write_all(reply("200 OK", json!({ "default_generation_settings": { "n_ctx": match (seen.ctx.load(Ordering::SeqCst), seen.pool.load(Ordering::SeqCst)) { (0, 0) => 100_000, (0, n) | (n, _) => n } }, "total_slots": seen.slots.load(Ordering::SeqCst) })).as_bytes()).await;
         return;
     }
     let (loading, keeps) = (seen.loading.load(Ordering::SeqCst) > 0, seen.keeps.load(Ordering::SeqCst));
@@ -109,22 +151,42 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
         return;
     }
     let (list, or) = if memory { (&seen.memories, MEMORY) } else { (&*turns, "(fine)") };
-    let turn = { let mut t = list.lock().unwrap(); if t.is_empty() { Turn::Say(or) } else { t.remove(0) } };
+    let first = { let b = seen.bodies.lock().unwrap(); b[n as usize - 1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).unwrap_or("").to_string() };
+    let own = if memory { None } else { seen.scripts.lock().unwrap().iter_mut().find(|(k, _)| first.starts_with(*k)).map(|(_, t)| if t.is_empty() { Turn::Say(or) } else { t.remove(0) }) };
+    let turn = own.unwrap_or_else(|| { let mut t = list.lock().unwrap(); if t.is_empty() { Turn::Say(or) } else { t.remove(0) } });
     if let Turn::Refuse(code, why) = turn {
         let _ = s.write_all(reply(&format!("{code} No"), json!({ "error": why })).as_bytes()).await;
         return;
     }
+    seen.enter(n, size).await;
     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
     let _ = s.write_all(format!("data: {}\n\n", json!({ "choices": [], "prompt_progress": { "total": total, "cache": cached, "processed": 0 } })).as_bytes()).await;
+    let until = Instant::now() + Duration::from_millis(seen.writes_for.load(Ordering::SeqCst) as u64);
+    while Instant::now() < until && seen.at_work(n) {
+        if s.write_all(chunk(json!({ "content": "bozza " }), Value::Null).as_bytes()).await.is_err() { seen.leave(n); return; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !seen.at_work(n) {
+        // the turn it was writing is still to be said
+        if let Some((_, t)) = seen.scripts.lock().unwrap().iter_mut().find(|(k, _)| first.starts_with(*k)) { t.insert(0, turn); }
+        let _ = s.write_all(format!("data: {}\n\n", json!({ "error": { "code": 500, "message": "Context size has been exceeded.", "type": "server_error" } })).as_bytes()).await;
+        return;
+    }
     let out = match turn {
         Turn::Say(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop")),
         Turn::Cut(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("length")),
         Turn::Think => chunk(json!({ "reasoning_content": "penso e ripenso" }), Value::Null) + &chunk(json!({}), json!("length")),
         Turn::Refuse(..) => unreachable!(),
+        Turn::Fail(t, why) => {
+            let text = if t.is_empty() { String::new() } else { chunk(json!({ "content": t }), Value::Null) };
+            let _ = s.write_all(format!("{text}data: {}\n\n", json!({ "error": { "code": 500, "message": why } })).as_bytes()).await;
+            seen.leave(n);
+            return;
+        }
         Turn::Call(n, a) => chunk(json!({ "tool_calls": [{ "index": 0, "id": "", "function": { "name": n, "arguments": a.replace("JOB", &job) } }] }), Value::Null) + &chunk(json!({}), json!("tool_calls")),
         Turn::ThinkUntilTold(t) => {
             while !seen.told.load(Ordering::SeqCst) {
-                if s.write_all(chunk(json!({ "reasoning_content": "mmh " }), Value::Null).as_bytes()).await.is_err() { return; }
+                if s.write_all(chunk(json!({ "reasoning_content": "mmh " }), Value::Null).as_bytes()).await.is_err() { seen.leave(n); return; }
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop"))
@@ -132,6 +194,7 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
     };
     let usage = format!("data: {}\n\n", json!({ "choices": [], "usage": { "prompt_tokens": total, "completion_tokens": 7, "prompt_tokens_details": { "cached_tokens": cached } } }));
     let _ = s.write_all((out + &usage + "data: [DONE]\n\n").as_bytes()).await;
+    seen.leave(n);
 }
 
 pub(crate) struct Rig {
@@ -165,11 +228,21 @@ impl Rig {
         let ev = self.events.clone();
         ev.lock().unwrap().clear();
         let e2 = ev.clone();
-        self.client.stream_chat(&self.url, "m", history, "medium", false, agent, self.root.join("ws"), None, 0.5, id.into(), move |e| e2.lock().unwrap().push(e)).await;
+        let work = self.client.stream_chat(&self.url, "m", history, "medium", false, agent, self.root.join("ws"), None, 0.5, id.into(), move |e| e2.lock().unwrap().push(e));
+        crate::journal::for_answer(id, work).await;
         let mut st = crate::chat::ChatStreamState::start(id);
         for e in ev.lock().unwrap().iter() { st.apply(e); }
         assert!(st.done, "the answer ended");
         st.content
+    }
+    /// Another answer, as the app does it: a client of its own on the same server. `chat` = the chat it belongs to.
+    pub fn answer(&self, chat: &str) -> Rig {
+        let client = Arc::new(self.client.for_answer());
+        client.set_options(ChatOptions { chat: chat.into(), data_dir: Some(self.root.join("data")), ..Default::default() });
+        Rig { url: self.url.clone(), seen: self.seen.clone(), client, events: Default::default(), root: self.root.clone() }
+    }
+    fn labels(&self) -> Vec<String> {
+        self.events.lock().unwrap().iter().filter_map(|e| e.tool_step.as_ref()).map(|s| s.label.clone()).collect()
     }
     pub fn body(&self, i: usize) -> Value { self.seen.bodies.lock().unwrap()[i].clone() }
 }
@@ -296,7 +369,7 @@ async fn stop_ends_a_running_command_and_the_next_message_knows() {
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert!(!crate::shell::running().iter().any(|j| j.command == cmd));
     assert!(shown(), "the output is shown while it runs");
-    r.send(vec![m("user", "avvia", "u1"), m("assistant", "", "e2e-e1"), m("user", "allora?", "u2")], "e2e-e2").await;
+    r.answer("").send(vec![m("user", "avvia", "u1"), m("assistant", "", "e2e-e1"), m("user", "allora?", "u2")], "e2e-e2").await;
     let b = r.body(1);
     assert!(b["messages"].to_string().contains("fermato dopo"), "{b}");
 }
@@ -315,4 +388,143 @@ async fn a_long_command_goes_to_the_background_and_is_waited_for() {
     let tools: Vec<&str> = msgs.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
     assert!(tools[0].contains("ancora in esecuzione"), "{}", tools[0]);
     assert!(tools[1].starts_with("Exit code: 0") && tools[1].contains("pronto"), "{}", tools[1]);
+}
+
+// ---------------------------------------------------------------- more chats at the same time
+
+/// Two agents on the same model: each has its script, its files, its commands, its added messages and its Stop.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn two_chats_work_together_without_touching_each_other() {
+    let r = rig(vec![], true).await;
+    let long = if cfg!(windows) { "'parto'; Start-Sleep 62" } else { "echo parto; sleep 62" };
+    let write = |f: &str| Turn::Call("write_file", json!({ "path": f, "content": f }).to_string());
+    *r.seen.scripts.lock().unwrap() = HashMap::from([
+        ("prima", vec![write("prima.txt"), Turn::Call("run_shell", json!({ "command": long }).to_string()), Turn::Say("mai")]),
+        ("seconda", vec![write("seconda.txt"), Turn::Call("shell_job", json!({ "action": "list" }).to_string()), Turn::Call("shell_job", json!({ "action": "stop" }).to_string()), Turn::Call("read_file", json!({ "path": "seconda.txt" }).to_string()), Turn::Say("Finita.")]),
+    ]);
+    let (a, b) = (r.answer("chat-a"), r.answer("chat-b"));
+    let running = || a.labels().iter().any(|l| l.starts_with("Eseguo comando"));
+    let second = async {
+        while !running() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        a.client.push_steer("solo per la prima".into());
+        b.client.push_steer("solo per la seconda".into());
+        let text = b.send(vec![m("user", "seconda: scrivi un file", "u2")], "e2e-due-b").await;
+        assert_eq!(text, "Finita.");
+        assert!(!crate::shell::running().iter().all(|j| j.chat != "chat-a"), "the command of the first chat is still running");
+        a.client.cancel().await;
+        crate::shell::stop_of("chat-a").await;
+        Instant::now()
+    };
+    let (_, stopped) = tokio::join!(a.send(vec![m("user", "prima: avvia il server", "u1")], "e2e-due-a"), second);
+    assert!(stopped.elapsed() < Duration::from_secs(5), "{:?}", stopped.elapsed());
+    assert!(!crate::shell::running().iter().any(|j| j.chat == "chat-a"));
+    // what the second one could see: not the command of the first
+    let last = r.seen.bodies.lock().unwrap().iter().rfind(|b| b["messages"].to_string().contains("seconda: scrivi")).unwrap()["messages"].to_string();
+    assert!(last.contains("Nessun comando in esecuzione") && last.contains("nessun comando con questo numero"), "{last}");
+    assert!(last.contains("solo per la seconda") && !last.contains("solo per la prima"));
+    // each change belongs to its own answer
+    let j = crate::journal::global();
+    assert_eq!((j.count(&["e2e-due-a".into()]), j.count(&["e2e-due-b".into()])), (1, 1));
+    j.undo_last(&["e2e-due-a".into()]).unwrap();
+    assert!(!r.root.join("ws/prima.txt").exists() && r.root.join("ws/seconda.txt").exists());
+}
+
+/// Two long chats do not fit together in the memory of the model: they take turns, a request each, and the server
+/// never has to drop them.
+#[tokio::test]
+async fn two_long_chats_take_turns_at_the_memory() {
+    let r = rig(vec![], true).await;
+    r.seen.slots.store(2, Ordering::SeqCst);
+    r.seen.pool.store(26_000, Ordering::SeqCst);
+    r.seen.writes_for.store(1200, Ordering::SeqCst);
+    *r.seen.scripts.lock().unwrap() = HashMap::from([("uno", vec![Turn::Say("Primo.")]), ("due", vec![Turn::Say("Secondo.")]), ("tre", vec![Turn::Say("Terzo.")])]);
+    let long = |who: &str| vec![m("user", &format!("{who} {}", "parole ".repeat(6000)), "u1")]; // about 12000 tokens
+    let (a, b, c) = (r.answer("a"), r.answer("b"), r.answer("c"));
+    let (x, y) = tokio::join!(a.ask(long("uno"), "e2e-turni-a", false), b.ask(long("due"), "e2e-turni-b", false));
+    assert!(x.ends_with("Primo.") && y.ends_with("Secondo."), "{x} {y}");
+    assert_eq!((r.seen.dropped.load(Ordering::SeqCst), r.seen.together.load(Ordering::SeqCst)), (0, 1), "one after the other");
+    let said: Vec<String> = [a.labels(), b.labels()].concat();
+    assert_eq!(said, ["Memoria del modello occupata: aspetto…", "Ha aspettato la memoria del modello"]);
+    // a short one has room next to a long one
+    let (a, short) = (r.answer("a"), vec![m("user", "tre parole", "u1")]);
+    tokio::join!(a.ask(long("uno"), "e2e-turni-c", false), c.ask(short, "e2e-turni-d", false));
+    assert_eq!((r.seen.dropped.load(Ordering::SeqCst), r.seen.together.load(Ordering::SeqCst)), (0, 2), "together");
+}
+
+/// The texts took more room than expected (or a phone is using the model too): the server drops the two chats in the
+/// middle of the answer. They do it again one at a time; nothing is compacted, no half answer stays on the screen.
+#[tokio::test]
+async fn chats_dropped_by_a_full_memory_start_again_by_themselves() {
+    let r = rig(vec![], true).await;
+    r.seen.slots.store(2, Ordering::SeqCst);
+    r.seen.pool.store(44_000, Ordering::SeqCst);
+    r.seen.heavier.store(100, Ordering::SeqCst); // twice as many tokens
+    r.seen.writes_for.store(300, Ordering::SeqCst);
+    *r.seen.scripts.lock().unwrap() = HashMap::from([("uno", vec![Turn::Say("Primo.")]), ("due", vec![Turn::Say("Secondo.")])]);
+    let long = |who: &str| vec![m("user", &format!("{who} {}", "parole ".repeat(6000)), "u1")];
+    let (a, b) = (r.answer("a"), r.answer("b"));
+    let (x, y) = tokio::join!(a.ask(long("uno"), "e2e-piena-a", false), b.ask(long("due"), "e2e-piena-b", false));
+    assert_eq!(r.seen.dropped.load(Ordering::SeqCst), 2);
+    let clean = |t: &str, end: &str| t.strip_suffix(end).is_some_and(|d| d.len() < 300 / 20 * 6 + 60 && d.replace("bozza ", "").is_empty());
+    assert!(clean(&x, "Primo.") && clean(&y, "Secondo."), "{x} | {y}");
+    assert_eq!(r.seen.bodies.lock().unwrap().len(), 4, "the same two requests, twice");
+    assert!(r.seen.bodies.lock().unwrap().iter().all(|b| !asks_memory(b)));
+}
+
+/// All the places of the model are taken by other devices: the request waits, and it is not a lost connection.
+#[tokio::test]
+async fn a_busy_model_is_waited_for() {
+    let r = rig(vec![Turn::Say("Eccomi.")], true).await;
+    r.seen.slots.store(1, Ordering::SeqCst);
+    r.seen.enter(999, 10).await; // the phone
+    let seen = r.seen.clone();
+    tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(2500)).await; seen.leave(999); });
+    let t = Instant::now();
+    assert_eq!(r.send(vec![m("user", "ci sei?", "u1")], "e2e-occupato").await, "Eccomi.");
+    assert!(t.elapsed() > Duration::from_millis(2400), "{:?}", t.elapsed());
+    assert_eq!(r.labels(), ["Modello occupato: aspetto il mio turno…", "Ha aspettato il suo turno"]);
+    assert_eq!(r.seen.bodies.lock().unwrap().len(), 1, "never sent twice");
+}
+
+/// Cloudflare closes the requests that wait too long: with the engine there it is not a lost connection, however many
+/// times it happens.
+#[tokio::test]
+async fn a_request_closed_while_it_waited_is_sent_again() {
+    let mut turns = vec![Turn::Refuse(524, "error code: 524"); 8];
+    turns.push(Turn::Say("Eccomi."));
+    let r = rig(turns, true).await;
+    assert_eq!(r.send(vec![m("user", "ci sei?", "u1")], "e2e-524").await, "Eccomi.");
+    assert_eq!(r.labels(), Vec::<String>::new());
+    assert_eq!(r.seen.bodies.lock().unwrap().len(), 9);
+}
+
+/// An error in the middle of the answer: with nothing written yet it is told, a text already begun goes on.
+#[tokio::test]
+async fn an_error_in_the_middle_is_not_taken_for_the_end() {
+    let r = rig(vec![Turn::Fail("", "il modello è caduto")], true).await;
+    r.send(vec![m("user", "ciao", "u1")], "e2e-err-a").await;
+    let e = r.events.lock().unwrap().last().unwrap().error.clone().unwrap_or_default();
+    assert!(e.contains("Il server ha interrotto la risposta: il modello è caduto"), "{e}");
+    let r = rig(vec![Turn::Fail("La capitale è ", "Provider disconnected"), Turn::Say("Roma.")], true).await;
+    assert_eq!(r.send(vec![m("user", "capitale?", "u1")], "e2e-err-b").await, "La capitale è Roma.");
+    assert_eq!(last_text(&r.body(1)), "La capitale è ", "it goes on from where it was");
+}
+
+/// The same address (Tailscale) with a model started again: its context and its places are the new ones.
+#[tokio::test]
+async fn a_restarted_model_is_asked_again_what_it_can_do() {
+    use crate::chat::{fetch_ctx_size, forget_server, slots_of};
+    let r = rig(vec![], true).await;
+    let set = |slots, ctx| { r.seen.slots.store(slots, Ordering::SeqCst); r.seen.ctx.store(ctx, Ordering::SeqCst); };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(slots_of(&r.url, "m"), None);
+    set(2, 32_000);
+    assert_eq!((fetch_ctx_size(&http, &r.url, "m").await, slots_of(&r.url, "m")), (32_000, Some(2)));
+    set(4, 128_000);
+    assert_eq!(fetch_ctx_size(&http, &r.url, "m").await, 32_000, "remembered while it is the same");
+    forget_server(&r.url[..r.url.len() - 1]); // another address, that starts the same way
+    assert_eq!(slots_of(&r.url, "m"), Some(2));
+    forget_server(&format!("{}/", r.url));
+    assert_eq!((fetch_ctx_size(&http, &r.url, "m").await, slots_of(&r.url, "m")), (128_000, Some(4)));
 }
