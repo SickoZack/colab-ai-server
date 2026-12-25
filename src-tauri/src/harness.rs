@@ -1084,16 +1084,22 @@ pub fn named_and_missing(workspace: &Path, request: &str) -> Vec<String> {
         let name = n.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
         // "example.org/data.csv" is a page
         if n.split_once('/').is_some_and(|(site, _)| site.contains('.') && !site.starts_with('.')) { continue; }
-        if name.rsplit_once('.').is_some_and(|(_, e)| KINDS.contains(&e)) && !PRODUCTS.contains(&name.as_str()) && !resolve_path(workspace, &n).exists() && !out.contains(&n) && out.len() < 8 {
+        if name.rsplit_once('.').is_some_and(|(_, e)| KINDS.contains(&e)) && !PRODUCTS.contains(&name.as_str()) && !there(workspace, &n) && !out.contains(&n) && out.len() < 8 {
             out.push(n);
         }
     }
     out
 }
 
+/// Is this file there? Of one on another computer nothing is said: looking would already sign in there (places.rs).
+fn there(workspace: &Path, name: &str) -> bool {
+    let p = resolve_path(workspace, name);
+    crate::places::far(&p) || p.exists()
+}
+
 /// Those of `names` that are in no folder of the work folder either. Of one too big to be seen whole nothing is said.
 pub fn nowhere(workspace: &Path, mut names: Vec<String>) -> Vec<String> {
-    names.retain(|n| !resolve_path(workspace, n).exists());
+    names.retain(|n| !there(workspace, n));
     if names.is_empty() { return names; }
     let (files, all) = walk_workspace_files(workspace);
     if !all { return vec![]; }

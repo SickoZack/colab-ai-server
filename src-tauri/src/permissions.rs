@@ -162,7 +162,10 @@ fn lexical_clean(p: &Path) -> PathBuf {
 
 fn expand(raw: &str, ws: &Path) -> PathBuf {
     let t = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home().to_string_lossy().to_string();
+    // on Windows «~\x» too, as for who opens the file (`harness::resolve_path`)
+    let same = if cfg!(windows) && (t.starts_with("~\\") || t.starts_with("$HOME\\")) { t.replacen('\\', "/", 1) } else { String::new() };
+    let t = if same.is_empty() { t } else { &same };
     let t = if let Some(r) = t.strip_prefix("~/") {
         format!("{home}/{r}")
     } else if t == "~" {
@@ -176,13 +179,17 @@ fn expand(raw: &str, ws: &Path) -> PathBuf {
     lexical_clean(&if p.is_absolute() { p } else { ws.join(p) })
 }
 
-/// Where a path really leads, links included, also when its end is not there yet.
+/// Where a path really leads, links included, also when its end is not there yet. Another computer is not looked at: this
+/// comes before the question.
 pub(crate) fn real(p: &Path) -> PathBuf {
+    if crate::places::far(p) { return lexical_clean(p); }
+    #[cfg(windows)]
+    if let Some(to) = crate::places::linked_away(p) { return lexical_clean(&to); }
     fn go(p: &Path, left: u8) -> PathBuf {
         let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
         let mut at = p;
         loop {
-            let found = at.canonicalize().ok().or_else(|| {
+            let found = at.canonicalize().ok().map(crate::places::usual).or_else(|| {
                 // a link to something that is not there: writing in it makes the thing it points to
                 let to = std::fs::read_link(at).ok().filter(|_| left > 0)?;
                 Some(go(&lexical_clean(&at.parent().unwrap_or(at).join(to)), left - 1))
@@ -286,7 +293,8 @@ pub fn guides(path: &Path) -> bool {
 const STEERS: &str = "Guida l'agente in tutte le prossime chat di questa cartella.";
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+    let windows = || std::env::var("USERPROFILE").ok().filter(|_| cfg!(windows));
+    PathBuf::from(std::env::var("HOME").ok().or_else(windows).unwrap_or_default())
 }
 
 /// Things of the user outside of the work folder: their folders, other disks. Not the system, nor the tools of who makes programs.
@@ -316,7 +324,7 @@ fn tilde(p: &Path) -> String {
     if cfg!(target_os = "android") {
         return ["/data/data/com.colabaiserver.rust/workspace", "/storage/emulated/0"].iter().find_map(|d| p.strip_prefix(d).ok()).filter(|r| !r.as_os_str().is_empty()).unwrap_or(p).display().to_string();
     }
-    p.strip_prefix(home()).ok().filter(|_| !home().as_os_str().is_empty()).map_or_else(|| p.display().to_string(), |r| format!("~/{}", r.display()))
+    p.strip_prefix(home()).ok().filter(|_| !home().as_os_str().is_empty()).map_or_else(|| p.display().to_string(), |r| format!("~{}{}", std::path::MAIN_SEPARATOR, r.display()))
 }
 
 #[cfg(not(windows))]
@@ -799,6 +807,9 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
             }
         }
     }
+    if let Some(q) = away(m, name, args) {
+        return Some(q);
+    }
     match name {
         "write_file" | "edit_file" => {
             let p = s("path");
@@ -921,6 +932,23 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
     None
 }
 
+/// What a tool would open on another computer (Windows). Having spoken of it is not enough: the name can come from a page.
+fn away(m: &Moment, name: &str, args: &Value) -> Option<Question> {
+    let l: Vec<&str> = match name {
+        "read_file" | "list_files" | "grep_search" | "glob_files" => args["path"].as_str().into_iter().collect(),
+        "extract_zip" => args["zip_path"].as_str().into_iter().collect(),
+        "generate_image" | "generate_video" => args["images"].as_array().into_iter().flatten().chain([&args["image"]]).filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    let p = l.into_iter().map(|p| expand(p, m.ws)).find(|p| crate::places::far(p) && !p.starts_with(m.ws))?;
+    let g = away_grant(&p.to_string_lossy());
+    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], ..ask_for(format!("Posso leggere {}?", p.display()), "È su un altro computer della rete: per aprirlo Windows si presenta lì con il tuo nome utente e la tua password. Il sì vale per tutta la cartella condivisa, in questa chat.") })
+}
+
+fn away_grant(p: &str) -> String {
+    format!("away:{}", crate::places::share(p).to_lowercase())
+}
+
 /// The first photo asked for that is a thing of the user outside of the work folder, and that they have not spoken of.
 fn photo_outside(m: &Moment, args: &Value) -> Option<PathBuf> {
     args["images"].as_array().into_iter().flatten().chain([&args["image"]]).filter_map(|v| v.as_str()).map(|p| p.trim().trim_matches(['[', ']'])).filter(|p| !p.is_empty() && !p.starts_with("gallery:"))
@@ -948,7 +976,9 @@ fn own_tmp(p: &Path, ws: &Path) -> bool {
 /// What a command wants besides the words of its text: the places of `allow`, the devices and the programs it names, the
 /// folders of the user it reads.
 fn wanted(m: &Moment, args: &Value, cmd: &str) -> Vec<Risk> {
+    #[cfg(any(target_os = "linux", windows))]
     use crate::fence::sites;
+    let _ = cmd; // a phone has no commands
     let (places, hosts) = allow(args);
     let mut l: Vec<Risk> = Vec::new();
     for p in places {
@@ -961,16 +991,27 @@ fn wanted(m: &Moment, args: &Value, cmd: &str) -> Vec<Risk> {
     for h in hosts {
         l.push(Risk { why: format!("vuole collegarsi a {h}"), ..site(h) });
     }
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    let named = {
         for h in sites::named_in(cmd).into_iter().filter(|h| sites::near(h)) {
             l.push(Risk { why: format!("si collega a un apparecchio della tua rete ({h})"), ..site(h) });
         }
         l.extend(programs_here(m.chat, cmd));
-        for p in crate::fence::named_places(cmd, m.ws) {
-            let folder = if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
-            if personal(&p, m.ws) && !spoken_of(&p, m.said) && !folder.ancestors().any(|a| sites::granted(m.chat, &folder_grant(a))) {
-                l.push(Risk { grant: Some(folder_grant(&folder)), ..Risk::new(Goes::Inside, format!("legge fuori dalla cartella di lavoro ({})", tilde(&p))) });
-            }
+        crate::fence::named_places(cmd, m.ws)
+    };
+    #[cfg(windows)]
+    let named = {
+        let (away, here): (Vec<String>, Vec<String>) = crate::places::named(cmd, &m.ws.to_string_lossy(), &|k| std::env::var(k).ok()).into_iter().partition(|p| crate::places::leads_away(p));
+        for p in away {
+            l.push(Risk { grant: Some(away_grant(&p)), ..Risk::new(Goes::Far, format!("apre una cartella di un altro computer ({}), dove Windows si presenta con il tuo nome utente e la tua password", crate::places::share(&p))) });
+        }
+        here.iter().map(Path::new).filter(|p| p.exists()).map(real).collect::<Vec<_>>()
+    };
+    #[cfg(any(target_os = "linux", windows))]
+    for p in named {
+        let folder = if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
+        if personal(&p, m.ws) && !spoken_of(&p, m.said) && !folder.ancestors().any(|a| sites::granted(m.chat, &folder_grant(a))) {
+            l.push(Risk { grant: Some(folder_grant(&folder)), ..Risk::new(Goes::Inside, format!("legge fuori dalla cartella di lavoro ({})", tilde(&p))) });
         }
     }
     l

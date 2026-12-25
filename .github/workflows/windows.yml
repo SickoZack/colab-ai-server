@@ -1,4 +1,4 @@
-# Builds the Windows installer on a real Windows machine, installs it and tests it there.
+# Tests the app on real Windows machines, builds the installer, installs it and tries it there.
 name: Windows
 on:
   workflow_dispatch:
@@ -7,6 +7,38 @@ on:
 permissions:
   contents: read
 jobs:
+  # on a machine of its own: it takes less time, and one run says everything that is wrong
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: crates
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-tests-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-tests-
+            windows-
+      - name: Unit tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+      # the crates of others are kept for the next time, the app is built every time
+      - if: always() && steps.crates.outputs.cache-hit != 'true'
+        working-directory: src-tauri
+        run: cargo clean -p colab-ai-server
+      - uses: actions/cache/save@v4
+        if: always() && steps.crates.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-tests-${{ hashFiles('src-tauri/Cargo.lock') }}
   build:
     runs-on: windows-latest
     timeout-minutes: 75
@@ -14,19 +46,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: crates
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: windows-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: windows-build-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-build-
+            windows-
       - run: npm ci
-      - name: Unit tests
-        working-directory: src-tauri
-        run: cargo test --lib --locked
       - name: Installer
-        run: npx tauri build --bundles nsis
+        run: |
+          Remove-Item src-tauri/target/release/bundle -Recurse -Force -ErrorAction SilentlyContinue
+          npx tauri build --bundles nsis
       - name: Install it and drive the in-app browser
         shell: pwsh
         run: |
@@ -85,3 +120,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: windows, path: out }
+      - if: always() && steps.crates.outputs.cache-hit != 'true'
+        working-directory: src-tauri
+        run: cargo clean --release -p colab-ai-server
+      - uses: actions/cache/save@v4
+        if: always() && steps.crates.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-build-${{ hashFiles('src-tauri/Cargo.lock') }}

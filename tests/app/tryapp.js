@@ -11,7 +11,7 @@
     ok("the answer ends", await till(() => /RESULTS/.test(last().content || "") && !last().isStreaming, 75000), [last().content, (last().toolSteps || []).map((s) => s.label)]);
     const [phone, count, broken, ask, name, desktop, count2, scrolled, bad, notPage, again] = JSON.parse((last().content || "RESULTS[]").split("RESULTS")[1]);
     const has = (t, ...l) => l.every((x) => (t || "").includes(x));
-    ok("modules and data load, as on a real site", has(phone, "42 orders", "http://127.0.0.1:", "shop/index.html"), phone);
+    ok("modules and data load, as on a real site", has(phone, "42 orders", "http://127.0.0.1:") && /shop[\\/]index\.html/.test(phone), phone);
     ok("the errors of the console come back", has(phone, "Not loaded: /missing.png", "GET /missing.json → 404"), phone);
     ok("what is wrong is said", has(phone, "scrolls sideways", 'Field without a label: <input#name>', "little contrast", "Picture not shown: /missing.png"), phone);
     ok("on a phone it is as wide as a phone", has(phone, "width 390"), phone);

@@ -27,6 +27,7 @@ pub mod media;
 pub mod media_family;
 pub mod media_meta;
 pub mod permissions;
+pub mod places;
 pub mod preview;
 pub mod fence;
 pub mod gitguard;

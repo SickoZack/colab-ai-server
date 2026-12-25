@@ -203,10 +203,10 @@ pub fn put(folder: &Path, file: &Path, data: &[u8]) -> Result<(), String> {
 
 /// The existing places a command names in its text, whole paths: `~/Download/a.zip`, `/mnt/dati/*.csv` (the folder), "../x y".
 /// Not the root or the home, which would be everything.
+#[cfg(target_os = "linux")]
 pub fn named_places(cmd: &str, ws: &Path) -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let work = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
-    #[cfg(target_os = "linux")]
     let own = OwnTmp::of(ws).ok();
     let mut out: Vec<PathBuf> = Vec::new();
     for w in words(cmd) {
@@ -228,7 +228,6 @@ pub fn named_places(cmd: &str, ws: &Path) -> Vec<PathBuf> {
             continue;
         }
         // in /tmp what the agent has made comes first
-        #[cfg(target_os = "linux")]
         if own.as_ref().is_some_and(|o| real.starts_with(o.tmp.parent().unwrap_or(&o.tmp)) || inside_tmp(&plain, &o.tmp).is_some_and(|p| p.exists())) {
             continue;
         }
@@ -238,6 +237,7 @@ pub fn named_places(cmd: &str, ws: &Path) -> Vec<PathBuf> {
 }
 
 /// The words of a command, without the quotes around them.
+#[cfg(target_os = "linux")]
 fn words(cmd: &str) -> Vec<String> {
     let (mut out, mut now, mut quote) = (Vec::new(), String::new(), None);
     let mut c = cmd.chars();
@@ -288,7 +288,7 @@ pub mod sites;
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
-        ("fence::places", |s| { let w = Path::new("/home/x/work"); named_places(s, w); words(s); sites::named_in(s); sites::ports_here(s); sites::known(s); sites::near(s); note(s, w, &[], true); shown(s.into(), w); }),
+        ("fence::places", |s| { let w = Path::new("/home/x/work"); #[cfg(target_os = "linux")] { named_places(s, w); words(s); } sites::named_in(s); sites::ports_here(s); sites::known(s); sites::near(s); note(s, w, &[], true); shown(s.into(), w); }),
         #[cfg(target_os = "linux")]
         ("fence::net", |s| { net::broken(s); }),
     ]
@@ -304,6 +304,7 @@ mod tests {
         for k in ["PATH", "HOME", "LANG", "KEYBOARD", "EDITOR", "npm_config_cache"] { assert!(!private_variable(k), "{k}"); }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_places_a_command_names() {
         let root = std::env::temp_dir().join(format!("daemon-nomi-{}", uuid::Uuid::new_v4().simple()));
@@ -425,7 +426,7 @@ print("WORKS", open(f"{home}/.gitconfig").read(), open(f"{home}/.cargo/config.to
         assert!(!sees(&[], &config) && sees(&[], &ws.join("a.txt")));
         let yes = [config.clone()];
         assert!(sees(&yes, &config) && !sees(&yes, &key) && !sees(&yes, &link));
-        assert!(!sees(&[link.clone()], &key) && !sees(&[home.join(".ssh")], &key), "a link or a folder open nothing");
+        assert!(!sees(std::slice::from_ref(&link), &key) && !sees(&[home.join(".ssh")], &key), "a link or a folder open nothing");
         std::fs::remove_dir_all(root).unwrap();
     }
 

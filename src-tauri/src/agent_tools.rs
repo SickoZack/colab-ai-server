@@ -1403,7 +1403,7 @@ async fn snapshot(app: &Ui) -> Result<String, String> {
     }
     let url = v["url"].as_str().unwrap_or("");
     app.tell("agent-browser-url", url);
-    let file = crate::preview::file_of(url).map(|f| format!(" (file {})", f.display())).unwrap_or_default();
+    let file = crate::preview::file_of(url).map(|f| format!(" (file {})", crate::places::usual(f).display())).unwrap_or_default();
     // a page of this device says what its console has written since the last look
     let console = v["con"].as_array().map(|l| {
         let t: Vec<String> = l.iter().map(|x| format!("[{}] {}{}", x["kind"].as_str().unwrap_or(""), x["text"].as_str().unwrap_or(""), x["times"].as_u64().map(|n| format!(" (×{n})")).unwrap_or_default())).collect();
@@ -2313,7 +2313,7 @@ pub async fn agent_browser_go(what: String, app: AppHandle) -> Result<(), String
 pub async fn agent_browser_console(app: AppHandle) -> Result<Value, String> {
     let raw = b_eval(&Ui::from(&app), "JSON.stringify(window.__daemon?{url:location.href,log:window.__daemon.log.slice(-200)}:null)").await?;
     let mut v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    if let Some(f) = v["url"].as_str().and_then(crate::preview::file_of) { v["file"] = json!(f.display().to_string()); }
+    if let Some(f) = v["url"].as_str().and_then(crate::preview::file_of) { v["file"] = json!(crate::places::usual(f).display().to_string()); }
     Ok(v)
 }
 

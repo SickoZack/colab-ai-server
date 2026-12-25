@@ -1,6 +1,6 @@
 #!/bin/bash
 # The downloads page of this version on GitHub, with the packages of build-all.sh and the Windows installer of
-# windows-exe.sh: run it last. The notes are the message of the commit.
+# windows-exe.sh: run it last. The notes are the message of the last commit that starts with "Daemon <version>".
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 V="$(node -p "require('./package.json').version")"
@@ -17,7 +17,7 @@ for f in "${FILES[@]}"; do
   [ -s "${f%%#*}" ] || { echo "missing: ${f%%#*}"; exit 1; }
   ! grep -qaiF -e "$HOME" -e "$(id -un)" "${f%%#*}" || { echo "STOP: ${f%%#*} holds the folders or the name of who builds"; exit 1; }
 done
-NOTES="$(git log -1 --format=%b | sed '/^Co-Authored-By:/d')
+NOTES="$(git log -1 --grep="^Daemon ${V//./\\.}" --format=%b | sed '/^Co-Authored-By:/d')
 
 ## Download
 
