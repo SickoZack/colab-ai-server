@@ -9,7 +9,7 @@
     const last = () => messagesOf(id).at(-1) || {};
     ok("the panel opens by itself", await till(() => !$("browserPanel").hidden, 45000), $("browserPanel").hidden);
     ok("the answer ends", await till(() => /RESULTS/.test(last().content || "") && !last().isStreaming, 75000), [last().content, (last().toolSteps || []).map((s) => s.label)]);
-    const [phone, count, broken, ask, name, desktop, count2, scrolled, bad, notPage, again] = JSON.parse((last().content || "RESULTS[]").split("RESULTS")[1]);
+    const [phone, count, broken, ask, name, desktop, count2, scrolled, bad, notPage, again, story] = JSON.parse((last().content || "RESULTS[]").split("RESULTS")[1]);
     const has = (t, ...l) => l.every((x) => (t || "").includes(x));
     ok("modules and data load, as on a real site", has(phone, "42 orders", "http://127.0.0.1:") && /shop[\\/]index\.html/.test(phone), phone);
     ok("the errors of the console come back", has(phone, "Not loaded: /missing.png", "GET /missing.json → 404"), phone);
@@ -24,6 +24,8 @@
     ok("only the web can be opened", has(bad, "Errore") && !/URL:/.test(bad), bad);
     ok("only pages are tried", has(notPage, "non è una pagina"), notPage);
     ok("back to the phone", has(again, "width 390"), again);
+    ok("a link on two lines is pressed where it is", has(story, "the story is open"), story);
+    ok("and is not taken for something covered", !/cannot be pressed/.test(phone), phone);
     const con = await invoke("agent_browser_console"); ok("the panel can show the console", con?.file?.endsWith("index.html") && con.log.some((x) => x.kind === "error"), con);
     ok("the steps say what was tried", (last().toolSteps || []).some((s) => s.label === "Provo l'app: shop · telefono"), (last().toolSteps || []).map((s) => s.label));
   } catch (e) { out.push(`NO error: ${e} ${e.stack || ""}`); }

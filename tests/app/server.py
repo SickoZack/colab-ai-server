@@ -13,7 +13,8 @@ TRY = [("write_file", {"path": f"shop/{f.name}", "content": f.read_text()}) for 
     ("preview_app", {"path": "shop", "size": "phone"}), ("browser_click", {"press": "Count"}), ("browser_click", {"press": "Break"}),
     ("browser_click", {"press": "Ask"}), ("browser_type", {"press": "input.text", "text": "Lina Verdi"}),
     ("preview_app", {"path": "shop/index.html", "size": "desktop"}), ("browser_click", {"press": "Count"}), ("browser_scroll", {"direction": "down"}),
-    ("browser_open", {"url": "javascript:alert(1)"}), ("preview_app", {"path": "shop/data.json"}), ("preview_app", {"path": "shop", "size": "phone"})]
+    ("browser_open", {"url": "javascript:alert(1)"}), ("preview_app", {"path": "shop/data.json"}), ("preview_app", {"path": "shop", "size": "phone"}),
+    ("browser_click", {"press": "the whole story"})]
 PORT, PLACES = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 2
 places = threading.Semaphore(PLACES)
 MEMORY = """## Obiettivo

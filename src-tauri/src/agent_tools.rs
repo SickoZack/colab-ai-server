@@ -78,11 +78,18 @@ const MARKS_JS: &str = r#"(function(){
     var r = e.getBoundingClientRect();
     if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw || n > 120) return;
     n++;
-    var o = document.createElement('div');
-    o.style.cssText = 'position:fixed;border:1.5px solid #e8590c;border-radius:3px;left:'+r.left+'px;top:'+r.top+'px;width:'+r.width+'px;height:'+r.height+'px';
+    // a link on two lines: one frame for each piece, the number on the first
+    var l = [].slice.call(e.getClientRects()).filter(function(p){ return p.width > 1 && p.height > 1; }).slice(0, 4);
+    if (l.length < 2) l = [r];
+    l.forEach(function(p){
+      var o = document.createElement('div');
+      o.style.cssText = 'position:fixed;border:1.5px solid #e8590c;border-radius:3px;left:'+p.left+'px;top:'+p.top+'px;width:'+p.width+'px;height:'+p.height+'px';
+      box.appendChild(o);
+    });
+    r = l[0];
     var t = document.createElement('div'); t.textContent = e.getAttribute('data-ai-id');
     t.style.cssText = 'position:fixed;left:'+Math.max(0,r.left-1)+'px;top:'+Math.max(0,r.top-15)+'px;background:#e8590c;color:#fff;font:bold 11px/14px sans-serif;padding:0 3px;border-radius:3px';
-    box.appendChild(o); box.appendChild(t);
+    box.appendChild(t);
   });
   document.documentElement.appendChild(box);
   return JSON.stringify([innerWidth, innerHeight]);
@@ -170,10 +177,15 @@ fn seen(app: &Ui) -> bool {
 #[allow(dead_code)]
 static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Scrolls element `id` into view and returns its centre in CSS px, "[x,y]".
+/// The part of an element to press. A link that goes on a second line has the middle of the whole out of itself, often in the
+/// empty space between the two: its biggest piece is taken, among those that nothing covers.
+const PIECE_JS: &str = "(function(e){var l=[].slice.call(e.getClientRects()).filter(function(r){return r.width>1&&r.height>1});if(l.length<2)return e.getBoundingClientRect();\
+l.sort(function(a,b){return b.width*b.height-a.width*a.height});return l.find(function(r){var t=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return t&&e.contains(t)})||l[0];})";
+
+/// Scrolls element `id` into view and returns the point to press in CSS px, "[x,y]".
 fn center_js(id: u64) -> String {
     format!(
-        r#"(function(){{var e=document.querySelector('[data-ai-id="{id}"]');if(!e)return 'Elemento {id} non trovato: rileggi la pagina';e.scrollIntoView({{block:'center',inline:'center'}});var r=e.getBoundingClientRect();return JSON.stringify([r.left+r.width/2,r.top+r.height/2]);}})()"#
+        r#"(function(){{var e=document.querySelector('[data-ai-id="{id}"]');if(!e)return 'Elemento {id} non trovato: rileggi la pagina';e.scrollIntoView({{block:'center',inline:'center'}});var r={PIECE_JS}(e);return JSON.stringify([r.left+r.width/2,r.top+r.height/2]);}})()"#
     )
 }
 

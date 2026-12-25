@@ -1221,7 +1221,8 @@ mod tests {
         assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "/etc/passwd", "content": "x"}), &w).is_some());
         assert!(needs_question(Mode::Auto, "write_file", &json!({"path": "../x", "content": "x"}), &w).is_some());
         assert!(needs_question(Mode::Auto, "edit_file", &json!({"path": "~/x", "old_string": "a", "new_string": "b"}), &w).is_some());
-        assert!(needs_question(Mode::Auto, "read_file", &json!({"path": "/etc/passwd"}), &w).is_none());
+        // the system is nobody's
+        assert!(needs_question(Mode::Auto, "read_file", &json!({"path": if cfg!(windows) { r"C:\Windows\win.ini" } else { "/etc/passwd" }}), &w).is_none());
     }
 
     #[test]

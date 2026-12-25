@@ -1,4 +1,5 @@
 body { font: 16px sans-serif; background: #fff; color: #222; }
 .pale { color: #ddd; }
+.note { width: 180px; line-height: 40px; }
 .wide { width: 620px; background: #fc8; }
 button { padding: 10px 16px; }

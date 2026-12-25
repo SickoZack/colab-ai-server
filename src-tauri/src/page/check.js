@@ -27,10 +27,11 @@
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(tag) && !/hidden|submit|button|reset|image/.test(e.type) && !(e.labels && e.labels.length) && !e.getAttribute("aria-label") && !e.getAttribute("aria-labelledby") && !e.title) add(`Field without a label: ${name(e)}${e.placeholder ? ` (placeholder "${e.placeholder.slice(0, 30)}")` : ""}`);
     if ((tag === "BUTTON" || tag === "A" && e.href) && !(e.innerText || "").trim() && !e.getAttribute("aria-label") && !e.title && !e.querySelector("img[alt]:not([alt='']), svg title")) add(`Button or link without a name: ${name(e)}`);
   }
-  // covered: something else takes the click
+  // covered: something else takes the click (of a link on two lines, the piece the agent presses)
+  const piece = (e) => { const l = [...e.getClientRects()].filter((r) => r.width > 1 && r.height > 1).sort((a, b) => b.width * b.height - a.width * a.height); return l.length > 1 ? l[0] : e.getBoundingClientRect(); };
   const press = all.filter((e) => /^(BUTTON|A|INPUT|SELECT)$/.test(e.tagName) && !e.disabled);
   for (const e of press.slice(0, 80)) {
-    const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const r = piece(e), x = r.left + r.width / 2, y = r.top + r.height / 2;
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
     const top = document.elementFromPoint(x, y);
     if (top && top !== e && !e.contains(top) && !top.contains(e) && !(e.labels && [...e.labels].some((l) => l.contains(top)))) add(`${name(e)} cannot be pressed: ${name(top)} is on top of it`);

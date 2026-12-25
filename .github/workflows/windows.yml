@@ -97,6 +97,7 @@ jobs:
           $r = Get-Content out/report.txt -Raw -Encoding utf8
           foreach ($k in 'click:true', 'enter:ciao mondo:true', 'sel:10', 'range:', 'Scaricato: ') { if (-not $r.Contains($k)) { throw "missing in the report: $k" } }
       - name: The app's own page, and several chats at once
+        if: '!cancelled()'
         shell: pwsh
         run: |
           $exe = Get-ChildItem "$env:LOCALAPPDATA/Daemon/*.exe" | Where-Object Name -ne 'uninstall.exe' | Select-Object -First 1

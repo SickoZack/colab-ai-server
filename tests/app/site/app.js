@@ -6,6 +6,7 @@ $("add").addEventListener("click", () => { $("count").textContent = `count ${nex
 $("break").addEventListener("click", () => { throw new Error("the button is broken"); });
 $("ask").addEventListener("click", () => { $("hello").textContent = `answer ${confirm("Sure?")}`; });
 $("name").addEventListener("input", (e) => { $("hello").textContent = `hello ${e.target.value}`; });
+$("story").addEventListener("click", () => { $("hello").textContent = "the story is open"; });
 const width = () => { $("width").textContent = `width ${innerWidth}`; };
 addEventListener("resize", width);
 width();
