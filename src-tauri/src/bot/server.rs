@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> i32 {
 async fn serve(dir: PathBuf) -> i32 {
     crate::journal::global().set_dir(dir.join("undo"));
     let ctrl = Arc::new(AppController::new(dir.clone()));
-    println!("Daemon {} · {}", env!("CARGO_PKG_VERSION"), t("senza finestra", "without a window"));
+    println!("Daemon {} · {}", crate::RELEASE, t("senza finestra", "without a window"));
     // the first time this device is a home for the bot
     let new = !places(&dir).iter().any(|p| p.server && p.id.ends_with(&device(&dir)));
     if !ctrl.auth.is_signed_in().await && !sign_in(&ctrl).await { return 1; }
@@ -52,7 +52,7 @@ async fn serve(dir: PathBuf) -> i32 {
     phone::ready(&dir);
     // what the others say of the bot (its model, its tasks), before it comes to live here
     if let Some(access) = crate::sync::ready_access(&ctrl).await { let _ = link::meet(&dir, &access).await; }
-    on_change(hands::look_there);
+    on_change(hands::moved);
     move_in(&dir, new);
     crate::live::start(Arc::clone(&ctrl), None);
     let (c, d) = (Arc::clone(&ctrl), dir.clone());
@@ -65,7 +65,7 @@ async fn serve(dir: PathBuf) -> i32 {
         if next_at(&d).is_some_and(|t| t <= chrono::Utc::now().timestamp_millis()) {
             for s in work(&d, &me).await { println!("{} · {}: {}", Local::now().format("%d/%m %H:%M"), s.title, s.line); }
         }
-        tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 15 })).await;
+        hands::until_next(&d).await;
     }
 }
 

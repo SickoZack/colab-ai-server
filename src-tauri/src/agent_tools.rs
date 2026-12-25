@@ -1094,8 +1094,9 @@ async fn shot_raw(app: &Ui, vp: &str) -> Result<String, String> {
 async fn b_input(app: &Ui, op: &str, a: Value) -> Result<(), String> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        // points of the page → points of the view, where the page may be drawn smaller
-        let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) * desktop::zoom();
+        // points of the page → points of the view, where the page may be drawn smaller (WebView2 counts in points of the page)
+        let zoom = if cfg!(windows) { 1.0 } else { desktop::zoom() };
+        let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) * zoom;
         let ev = match op {
             "move" => desktop::Input::Move { x: f("x"), y: f("y") },
             "click" => desktop::Input::Click { x: f("x"), y: f("y"), button: a["button"].as_u64().unwrap_or(1) as u32, count: a["count"].as_u64().unwrap_or(1) as u32 },

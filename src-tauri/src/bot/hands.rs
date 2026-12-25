@@ -86,7 +86,7 @@ pub fn start(ctrl: Arc<AppController>, app: AppHandle) {
     present(&dir, false);
     allowed_before(&dir);
     let page = app.clone();
-    on_change(move || { let _ = page.emit("bot-changed", ()); LINK.notify_one(); });
+    on_change(move || { let _ = page.emit("bot-changed", ()); moved(); });
     let _ = APP.set((app.clone(), ctrl.clone()));
     let (a, c) = (app.clone(), ctrl.clone());
     tauri::async_runtime::spawn(async move {
@@ -99,7 +99,7 @@ pub fn start(ctrl: Arc<AppController>, app: AppHandle) {
         tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 12 })).await; // the page first
         loop {
             if next_at(&ctrl.data_dir).is_some_and(|t| t <= chrono::Utc::now().timestamp_millis()) { show(&hands, work(&ctrl.data_dir, &hands).await); }
-            tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 15 })).await;
+            until_next(&ctrl.data_dir).await;
         }
     });
 }
@@ -114,7 +114,7 @@ pub(super) async fn together(ctrl: &Arc<AppController>, tell: impl Fn(Vec<Said>)
             if let Some(access) = access(ctrl).await {
                 if !swept { link::sweep(&access).await; swept = true; }
                 match link::meet(dir, &access).await {
-                    Ok(m) => { if m.moved { if let Some((app, _)) = APP.get() { let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
+                    Ok(m) => { if m.moved { CLOCK.notify_one(); if let Some((app, _)) = APP.get() { let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
                     Err(e) => crate::storage::log_event("WARN", "bot", &format!("il bot non si allinea con gli altri dispositivi: {e}")),
                 }
             }
@@ -123,6 +123,25 @@ pub(super) async fn together(ctrl: &Arc<AppController>, tell: impl Fn(Vec<Said>)
             _ = LINK.notified() => tokio::time::sleep(Duration::from_millis(900)).await, // what changes together goes together
             _ = tokio::time::sleep(Duration::from_secs(180)) => {}
         }
+    }
+}
+
+/// Something has changed here: the other devices are told, and who looks at the time looks again (a task can be for now).
+pub(super) fn moved() {
+    LINK.notify_one();
+    CLOCK.notify_one();
+}
+static CLOCK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Until there is something to do, or something has changed. Never more than some seconds: a computer can have been asleep.
+/// And never less than one: what stays due after the work, whatever the reason, does not start again at once.
+pub(super) async fn until_next(dir: &Path) {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let most = if cfg!(debug_assertions) { 1_000 } else { 14_000 };
+    let left = next_at(dir).map(|t| t - chrono::Utc::now().timestamp_millis()).filter(|ms| (1..most).contains(ms)).unwrap_or(most);
+    tokio::select! {
+        _ = CLOCK.notified() => {}
+        _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
     }
 }
 

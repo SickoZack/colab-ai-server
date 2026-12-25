@@ -1,7 +1,7 @@
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export RUSTC_WRAPPER="$PWD/rustc-no-home.sh"
-echo "versione: alpha $(python3 bump-version.py)"
+echo "versione: $(python3 bump-version.py $KEEP)" # KEEP=--keep: the numbers stay as they are
 curl -fsSL -o src-tauri/assets/modern-web-guidance.zip.new https://codeload.github.com/GoogleChrome/modern-web-guidance/zip/refs/heads/main && mv src-tauri/assets/modern-web-guidance.zip.new src-tauri/assets/modern-web-guidance.zip || echo "guide Chrome: uso la copia già presente"
 npx tauri build --bundles deb 2>&1 | tail -4
 G=src-tauri/gen/android/gradle.properties
@@ -31,21 +31,21 @@ P="$(mktemp -d)"
 $BT/zipalign -f -p 4 "$UNS" "$P/aligned.apk"
 $BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
 rm -f dist/*.idsig
-V="alpha-$(node -p "require('./package.json').version")"
-rm -f dist/colab-ai-server-*
-cp src-tauri/target/release/colab-ai-server "dist/colab-ai-server-$V-linux"
-cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/colab-ai-server-$V-linux.deb"
-mv "$P/signed.apk" "dist/colab-ai-server-$V-android.apk"
+N="daemon-$(node -p "require('./package.json').release.replace(' ', '-')")" # daemon-beta-1.0.0
+rm -f dist/colab-ai-server-* dist/daemon-*
+cp src-tauri/target/release/colab-ai-server "dist/$N-linux"
+cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/$N-linux.deb"
+mv "$P/signed.apk" "dist/$N-android.apk"
 # anyone can download the packages: no folder of this computer and no name of who builds may be in them
-unzip -q "dist/colab-ai-server-$V-android.apk" -d "$P/apk"
-mkdir "$P/deb" && (cd "$P/deb" && ar x "$OLDPWD/dist/colab-ai-server-$V-linux.deb" && for a in *.tar.*; do tar xf "$a"; done)
-if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/colab-ai-server-$V-linux" "$P/apk" "$P/deb"; then
+unzip -q "dist/$N-android.apk" -d "$P/apk"
+mkdir "$P/deb" && (cd "$P/deb" && ar x "$OLDPWD/dist/$N-linux.deb" && for a in *.tar.*; do tar xf "$a"; done)
+if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/$N-linux" "$P/apk" "$P/deb"; then
   echo "STOP: these files hold the folders or the name of who builds"; exit 1
 fi
 rm -r "$P"
 # copy of the packages: OUT_DIR, or "Colab AI Server" in the Documents folder (xdg)
 OUT="${OUT_DIR:-$(xdg-user-dir DOCUMENTS 2>/dev/null || echo "$HOME/Documents")/Colab AI Server}"
 mkdir -p "$OUT"
-cp dist/colab-ai-server-$V-* "$OUT/"
-for n in colab-ai-server-rust colab-ai-server; do cp "dist/colab-ai-server-$V-linux" ~/.local/bin/$n.new && mv ~/.local/bin/$n.new ~/.local/bin/$n; done
+cp "dist/$N-"* "$OUT/"
+for n in colab-ai-server-rust colab-ai-server; do cp "dist/$N-linux" ~/.local/bin/$n.new && mv ~/.local/bin/$n.new ~/.local/bin/$n; done
 ls -la dist

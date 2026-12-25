@@ -148,7 +148,7 @@ pub fn init_logging(data_dir: &Path) {
             }
             prev_hook(info);
         }));
-        log_event("INFO", "app", &format!("Avvio Daemon v{}", env!("CARGO_PKG_VERSION")));
+        log_event("INFO", "app", &format!("Avvio Daemon {}", crate::RELEASE));
     }
 }
 
