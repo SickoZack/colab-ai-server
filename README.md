@@ -218,7 +218,7 @@ The Windows installer is also built and tested on a real Windows machine by the 
 (`.github/workflows/windows.yml`). It is not signed, so SmartScreen may ask for a confirmation the first time
 ("More info" → "Run anyway"). On Windows the agent runs PowerShell commands, and DeepSeek Harness is not available.
 
-`build-all.sh` does Linux and Android, bumps the version and copies the packages to `~/Documents/Colab AI Server`
+`build-all.sh` does Linux and Android, bumps the version (not with `KEEP=1`) and copies the packages to `~/Documents/Colab AI Server`
 (or to the folder set in `OUT_DIR`). After the push, `windows-exe.sh` waits for the Windows build and puts its
 installer there too, then `github-release.sh` publishes them all on the downloads page.
 
