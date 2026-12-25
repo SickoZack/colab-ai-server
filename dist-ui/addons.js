@@ -58,6 +58,7 @@
       field(phone() ? "Indirizzo" : "Indirizzo o comando", `<textarea id="adTarget" rows="2" autocapitalize="off" spellcheck="false" placeholder="https://…/mcp">${esc(p.target)}</textarea>`, local) +
       field("Chiave (se serve)", `<textarea id="adSecret" class="ad-secret" rows="2" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="${p.hasSecret ? "lascia vuoto per tenere quella salvata" : "chiave, oppure NOME=valore per un comando"}"></textarea>`) +
       `<div class="ad-row"><span class="ad-main"><b>Usa senza chiedere</b><small>L'agente usa i suoi strumenti senza il tuo permesso</small></span>${sw(p.trust, `data-trust aria-label="Usa senza chiedere"`)}</div>` +
+      (window.ChatStatus?.safety?.()?.fence ? `<div class="ad-row"><span class="ad-main"><b>Tienilo nel recinto</b><small>Se è un programma: scrive solo in una cartella sua e in quelle che il comando nomina, e non vede chiavi e documenti. Spegnilo se non funziona.</small></span>${sw(!p.free, `data-free aria-label="Tienilo nel recinto"`)}</div>` : "") +
       (p.tools?.length ? `<details class="ad-tools"><summary>Strumenti</summary>${p.tools.map((t) => `<div><b data-no-i18n>${esc(t.name)}</b> <span data-no-i18n>${esc(t.description)}</span></div>`).join("")}</details>` : "") +
       formButtons(p.id, "Salva e collega");
   }
@@ -142,7 +143,7 @@
   }
   async function putPlugin(p) {
     let id;
-    try { id = await invoke("plugin_put", { id: p.id || null, name: p.name, target: p.target, secret: p.secret || null, enabled: p.enabled ?? true, trust: !!p.trust }); } catch (e) { notify(errText(e), "warn"); return; }
+    try { id = await invoke("plugin_put", { id: p.id || null, name: p.name, target: p.target, secret: p.secret || null, enabled: p.enabled ?? true, trust: !!p.trust, free: !!p.free }); } catch (e) { notify(errText(e), "warn"); return; }
     synced();
     editing = null;
     await load();
@@ -183,6 +184,7 @@
       connect(p.id);
     } else if (d.sug != null) putPlugin(SUGGESTED.find((s) => s.name === d.sug));
     else if (d.trust != null) { editing.trust = !editing.trust; b.setAttribute("aria-checked", String(editing.trust)); b.firstElementChild.classList.toggle("on", editing.trust); }
+    else if (d.free != null) { editing.free = !editing.free; b.setAttribute("aria-checked", String(!editing.free)); b.firstElementChild.classList.toggle("on", !editing.free); }
     else if (d.rmfile != null) { keepTyped(); editing.files.splice(+d.rmfile, 1); render(); }
     else if (d.act === "ask") askModel();
     else if (d.act === "new") edit(tab === "skill" ? { name: "", description: "", body: "", files: [] } : { name: "", target: "" });

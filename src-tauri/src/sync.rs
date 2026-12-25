@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::State;
 
-const FILE_NAME: &str = "colab-ai-chats.json";
+pub(crate) const FILE_NAME: &str = "colab-ai-chats.json";
 
 fn http() -> reqwest::Client {
     crate::http_client_builder()
@@ -17,6 +17,19 @@ fn http() -> reqwest::Client {
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .unwrap_or_default()
+}
+
+/// Where Drive answers.
+fn drive() -> String {
+    pretend_drive().unwrap_or_else(|| "https://www.googleapis.com".into())
+}
+
+/// A pretend Drive for the tests (tests/app/drive.py), only in the debug program. With it nothing goes to Google, and the
+/// account is a pretend one too.
+pub fn pretend_drive() -> Option<String> {
+    if !cfg!(debug_assertions) { return None; }
+    static AT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AT.get_or_init(|| std::env::var("COLAB_AB_DRIVE").ok().or_else(|| std::fs::read_to_string("/data/data/com.colabaiserver.rust/test_drive.txt").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).clone()
 }
 
 fn tombstones_path(ctrl: &AppController) -> std::path::PathBuf {
@@ -408,12 +421,18 @@ fn merge_hints(local: &Value, remote: &Value) -> Value {
     Value::Object(out)
 }
 
+const QUOTA_PROJECT: &str = "drive_quota_project.txt";
 fn quota_project_path(ctrl: &AppController) -> std::path::PathBuf {
-    ctrl.data_dir.join("drive_quota_project.txt")
+    ctrl.data_dir.join(QUOTA_PROJECT)
 }
 
 fn read_quota_project(ctrl: &AppController) -> Option<String> {
-    std::fs::read_to_string(quota_project_path(ctrl))
+    quota_project_in(&ctrl.data_dir)
+}
+
+fn quota_project_in(dir: &std::path::Path) -> Option<String> {
+    if pretend_drive().is_some() { return Some("test".into()); }
+    std::fs::read_to_string(dir.join(QUOTA_PROJECT))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -439,7 +458,7 @@ fn apply_drive_auth(req: reqwest::RequestBuilder, token: &str, quota_project: Op
 async fn probe_drive_with_project(token: &str, project: &str) -> bool {
     let r = apply_drive_auth(
         http()
-            .get("https://www.googleapis.com/drive/v3/files")
+            .get(format!("{}/drive/v3/files", drive()))
             .query(&[("pageSize", "1"), ("spaces", "drive"), ("fields", "files(id)")]),
         token,
         Some(project),
@@ -450,7 +469,7 @@ async fn probe_drive_with_project(token: &str, project: &str) -> bool {
 }
 
 /// Lists active Google Cloud projects accessible with the signed-in OAuth token.
-async fn list_active_gcp_projects(token: &str) -> Vec<String> {
+pub(crate) async fn list_active_gcp_projects(token: &str) -> Vec<String> {
     let Ok(r) = http()
         .get("https://cloudresourcemanager.googleapis.com/v1/projects")
         .bearer_auth(token)
@@ -480,23 +499,22 @@ async fn list_active_gcp_projects(token: &str) -> Vec<String> {
     ids
 }
 
-/// Enables the free Google Drive API on a GCP project via Service Usage and waits briefly for propagation.
-async fn enable_drive_api_on_project(token: &str, project: &str) -> bool {
-    let url = format!(
-        "https://serviceusage.googleapis.com/v1/projects/{project}/services/drive.googleapis.com:enable"
-    );
-    let Ok(r) = http()
-        .post(&url)
+/// Switches a free Google service on for a Cloud project of the user (Drive for the synchronization, Colab for the GPUs).
+pub(crate) async fn enable_google_api(token: &str, project: &str, service: &str) -> bool {
+    let r = http()
+        .post(format!("https://serviceusage.googleapis.com/v1/projects/{project}/services/{service}:enable"))
         .bearer_auth(token)
         .header("x-goog-user-project", project)
         .header(reqwest::header::CONTENT_LENGTH, "0")
         .body("")
         .send()
-        .await
-    else {
-        return false;
-    };
-    if !r.status().is_success() {
+        .await;
+    r.is_ok_and(|r| r.status().is_success())
+}
+
+/// Enables the free Google Drive API on a GCP project and waits briefly for propagation.
+async fn enable_drive_api_on_project(token: &str, project: &str) -> bool {
+    if !enable_google_api(token, project, "drive.googleapis.com").await {
         return false;
     }
     for _ in 0..8 {
@@ -540,7 +558,7 @@ async fn resolve_drive_quota_project(ctrl: &AppController, token: &str, allow_en
 async fn find_file_meta(token: &str, quota_project: Option<&str>) -> Result<Option<(String, String)>, (u16, String)> {
     let r = apply_drive_auth(
         http()
-            .get("https://www.googleapis.com/drive/v3/files")
+            .get(format!("{}/drive/v3/files", drive()))
             .query(&[
                 ("q", format!("name='{FILE_NAME}' and trashed=false")),
                 ("spaces", "drive".into()),
@@ -588,10 +606,10 @@ pub async fn sync_remote_stamp(ctrl: State<'_, Arc<AppController>>) -> Result<St
         .unwrap_or_default())
 }
 
-async fn download(token: &str, quota_project: Option<&str>, id: &str) -> Result<Value, String> {
+pub(crate) async fn download(token: &str, quota_project: Option<&str>, id: &str) -> Result<Value, String> {
     let r = apply_drive_auth(
         http()
-            .get(format!("https://www.googleapis.com/drive/v3/files/{id}"))
+            .get(format!("{}/drive/v3/files/{id}", drive()))
             .query(&[("alt", "media")]),
         token,
         quota_project,
@@ -605,13 +623,19 @@ async fn download(token: &str, quota_project: Option<&str>, id: &str) -> Result<
     r.json().await.map_err(|_| "File di sincronizzazione non leggibile".into())
 }
 
-async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, body: &Value) -> Result<(), String> {
+/// Writes a file of the app: over `id`, or a new one with this name. Returns its id.
+pub(crate) async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, name: &str, body: &Value) -> Result<String, String> {
+    upload_told(token, quota_project, id, name, body).await.map(|r| r.0)
+}
+
+/// The same, with the moment of the change as Drive writes it.
+pub(crate) async fn upload_told(token: &str, quota_project: Option<&str>, id: Option<&str>, name: &str, body: &Value) -> Result<(String, String), String> {
     let data = serde_json::to_vec(body).unwrap_or_default();
     let r = match id {
         Some(id) => apply_drive_auth(
             http()
-                .patch(format!("https://www.googleapis.com/upload/drive/v3/files/{id}"))
-                .query(&[("uploadType", "media")])
+                .patch(format!("{}/upload/drive/v3/files/{id}", drive()))
+                .query(&[("uploadType", "media"), ("fields", "id,modifiedTime")])
                 .header("Content-Type", "application/json")
                 .body(data),
             token,
@@ -621,15 +645,15 @@ async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, body
         .await,
         None => {
             let boundary = "colabaisync7f3a";
-            let meta = json!({ "name": FILE_NAME, "mimeType": "application/json" }).to_string();
+            let meta = json!({ "name": name, "mimeType": "application/json" }).to_string();
             let mut b = Vec::new();
             b.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n").as_bytes());
             b.extend_from_slice(&data);
             b.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
             apply_drive_auth(
                 http()
-                    .post("https://www.googleapis.com/upload/drive/v3/files")
-                    .query(&[("uploadType", "multipart")])
+                    .post(format!("{}/upload/drive/v3/files", drive()))
+                    .query(&[("uploadType", "multipart"), ("fields", "id,modifiedTime")])
                     .header("Content-Type", format!("multipart/related; boundary={boundary}"))
                     .body(b),
                 token,
@@ -643,7 +667,54 @@ async fn upload(token: &str, quota_project: Option<&str>, id: Option<&str>, body
     if !r.status().is_success() {
         return Err(format!("Caricamento su Drive non riuscito ({})", r.status()));
     }
-    Ok(())
+    let v: Value = r.json().await.unwrap_or_default();
+    Ok((id.map(String::from).or_else(|| v["id"].as_str().map(String::from)).unwrap_or_default(), v["modifiedTime"].as_str().unwrap_or("").to_string()))
+}
+
+/// A file of the app on Drive: id, name, when it changed (ms).
+pub(crate) struct Found {
+    pub id: String,
+    pub name: String,
+    pub changed: String,
+    /// How long ago, by the clock of Drive
+    pub age_ms: i64,
+}
+
+/// The files of the app that answer to `q`, the last changed first.
+pub(crate) async fn find(token: &str, quota_project: Option<&str>, q: &str) -> Result<Vec<Found>, String> {
+    let r = apply_drive_auth(
+        http().get(format!("{}/drive/v3/files", drive())).query(&[("q", format!("({q}) and trashed=false").as_str()), ("spaces", "drive"), ("fields", "files(id,name,modifiedTime)"), ("orderBy", "modifiedTime desc"), ("pageSize", "40")]),
+        token,
+        quota_project,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("Drive non raggiungibile: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("Drive ha risposto {}", r.status()));
+    }
+    let ms = |t: &str| chrono::DateTime::parse_from_rfc3339(t).or_else(|_| chrono::DateTime::parse_from_rfc2822(t)).map(|d| d.timestamp_millis()).ok();
+    let now = r.headers().get("date").and_then(|d| d.to_str().ok()).and_then(ms).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let v: Value = r.json().await.map_err(|e| e.to_string())?;
+    let text = |f: &Value, k: &str| f[k].as_str().unwrap_or("").to_string();
+    Ok(v["files"].as_array().map(|l| l.iter().map(|f| Found { id: text(f, "id"), name: text(f, "name"), changed: text(f, "modifiedTime"), age_ms: ms(&text(f, "modifiedTime")).map(|t| (now - t).max(0)).unwrap_or(0) }).collect()).unwrap_or_default())
+}
+
+/// True = it was there.
+pub(crate) async fn remove(token: &str, quota_project: Option<&str>, id: &str) -> bool {
+    apply_drive_auth(http().delete(format!("{}/drive/v3/files/{id}", drive())), token, quota_project).send().await.is_ok_and(|r| r.status().is_success())
+}
+
+/// Is a file still there? With no network it is: nothing is known.
+pub(crate) async fn is_there(token: &str, quota_project: Option<&str>, id: &str) -> bool {
+    apply_drive_auth(http().get(format!("{}/drive/v3/files/{id}", drive())).query(&[("fields", "id")]), token, quota_project).send().await.map_or(true, |r| r.status().as_u16() != 404)
+}
+
+/// The access to Drive, when the first synchronisation has already prepared it.
+pub(crate) async fn ready_access(ctrl: &AppController) -> Option<(String, String)> {
+    if !ctrl.auth.is_signed_in().await { return None; }
+    let qp = read_quota_project(ctrl)?;
+    Some((ctrl.auth.get_valid_access_token().await.ok()?, qp))
 }
 
 /// Downloads the chats of the other devices, merges, saves locally and uploads the result.
@@ -681,13 +752,13 @@ async fn gallery_folder(ctrl: &AppController, token: &str, qp: Option<&str>) -> 
         return Ok(id);
     }
     let q = format!("name='{GALLERY_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false");
-    let r = apply_drive_auth(http().get("https://www.googleapis.com/drive/v3/files").query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id)")]), token, qp)
+    let r = apply_drive_auth(http().get(format!("{}/drive/v3/files", drive())).query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id)")]), token, qp)
         .send().await.map_err(|e| e.to_string())?;
     let v: Value = r.json().await.unwrap_or(Value::Null);
     let id = match v.pointer("/files/0/id").and_then(|x| x.as_str()) {
         Some(id) => id.to_string(),
         None => {
-            let r = apply_drive_auth(http().post("https://www.googleapis.com/drive/v3/files").query(&[("fields", "id")])
+            let r = apply_drive_auth(http().post(format!("{}/drive/v3/files", drive())).query(&[("fields", "id")])
                 .json(&json!({ "name": GALLERY_FOLDER, "mimeType": "application/vnd.google-apps.folder" })), token, qp)
                 .send().await.map_err(|e| e.to_string())?;
             if !r.status().is_success() {
@@ -711,7 +782,7 @@ fn mime_of(name: &str) -> &'static str {
 async fn drive_upload_file(token: &str, qp: Option<&str>, folder: &str, name: &str, path: &std::path::Path) -> Result<String, String> {
     let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
     let mime = mime_of(name);
-    let start = apply_drive_auth(http().post("https://www.googleapis.com/upload/drive/v3/files").query(&[("uploadType", "resumable"), ("fields", "id")])
+    let start = apply_drive_auth(http().post(format!("{}/upload/drive/v3/files", drive())).query(&[("uploadType", "resumable"), ("fields", "id")])
         .header("X-Upload-Content-Type", mime).header("X-Upload-Content-Length", bytes.len().to_string())
         .json(&json!({ "name": name, "parents": [folder], "mimeType": mime })), token, qp)
         .send().await.map_err(|e| e.to_string())?;
@@ -728,7 +799,7 @@ async fn drive_upload_file(token: &str, qp: Option<&str>, folder: &str, name: &s
 }
 
 async fn drive_download(token: &str, qp: Option<&str>, id: &str) -> Result<Vec<u8>, String> {
-    let r = apply_drive_auth(http().get(format!("https://www.googleapis.com/drive/v3/files/{id}")).query(&[("alt", "media")]), token, qp)
+    let r = apply_drive_auth(http().get(format!("{}/drive/v3/files/{id}", drive())).query(&[("alt", "media")]), token, qp)
         .timeout(std::time::Duration::from_secs(1800)).send().await.map_err(|e| e.to_string())?;
     if !r.status().is_success() {
         return Err(format!("File non scaricato da Drive ({})", r.status()));
@@ -753,7 +824,7 @@ pub async fn gallery_fetch(ctrl: &AppController, name: &str, thumb: bool) -> Res
 pub async fn drive_trash(ctrl: &AppController, ids: &[String]) {
     let Ok((token, qp)) = drive_auth(ctrl).await else { return };
     for id in ids {
-        let _ = apply_drive_auth(http().patch(format!("https://www.googleapis.com/drive/v3/files/{id}")).json(&json!({ "trashed": true })), &token, qp.as_deref()).send().await;
+        let _ = apply_drive_auth(http().patch(format!("{}/drive/v3/files/{id}", drive())).json(&json!({ "trashed": true })), &token, qp.as_deref()).send().await;
     }
 }
 
@@ -834,6 +905,13 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
             tomb_remote = rt.iter().map(|(k, t)| (k.clone(), t.as_i64().unwrap_or(0))).collect();
         }
     }
+    // the bots of before had a chat each, among the others: they are one now, with a file of its own (bot/talk.rs)
+    let had = remote.len();
+    let bots: Vec<Value> = remote.iter().filter(|c| crate::bot::talk::of_before(c)).cloned().collect();
+    if !bots.is_empty() {
+        remote.retain(|c| !crate::bot::talk::of_before(c));
+        crate::bot::talk::take_in(&ctrl.data_dir, &bots);
+    }
     let mut tomb = read_tombstones(ctrl);
     for (k, t) in tomb_remote {
         let e = tomb.entry(k).or_insert(t);
@@ -871,8 +949,8 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         || serde_json::to_string(&remote_memories).unwrap_or_default() != serde_json::to_string(&memories).unwrap_or_default()
         || remote_hints != hints
         || serde_json::to_string(&remote_gallery).unwrap_or_default() != serde_json::to_string(&gallery).unwrap_or_default();
-    if id.is_none() || changed_remote {
-        upload(&token, quota_project.as_deref(), id.as_deref(), &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
+    if id.is_none() || changed_remote || remote.len() != had {
+        upload(&token, quota_project.as_deref(), id.as_deref(), FILE_NAME, &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
     }
     serde_json::to_string(&here).map_err(|e| e.to_string())
 }

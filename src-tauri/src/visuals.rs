@@ -1,7 +1,7 @@
 //! The pages written by the model (```visual blocks, the preview of a web page) run their scripts in a frame that has
-//! nothing of the app. On the PC they also have an address of their own, `visual:`, because the app's page refuses any
-//! script that is not its own (the CSP in tauri.linux.conf.json and tauri.windows.conf.json) and a frame filled by the
-//! app would inherit that.
+//! nothing of the app. They also have an address of their own, `visual:`, because the app's page refuses any script that
+//! is not its own (the CSP in tauri.linux.conf.json, tauri.windows.conf.json and tauri.android.conf.json) and a frame
+//! filled by the app would inherit that.
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::VecDeque;

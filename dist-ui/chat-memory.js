@@ -74,7 +74,7 @@ const contextPct = () => (usedTokens() / chatCtxInfo().max) * 100;
 // ---------------------------------------------------------------- compaction
 const chatState = () => `${currentChatId}:${chatHistory[chatHistory.length - 1]?.id}`;
 async function maybeAutoCompact() {
-  if (!autoCompactOn || chatBusy() || window.apiTarget?.isImage || contextPct() < AUTO_COMPACT_PCT) return false;
+  if (!autoCompactOn || window.Bot?.here() || chatBusy() || window.apiTarget?.isImage || contextPct() < AUTO_COMPACT_PCT) return false;
   if (autoTried.has(chatState())) return false;
   autoTried.add(chatState());
   return compactChat(true);

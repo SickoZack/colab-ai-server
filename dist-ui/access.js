@@ -73,7 +73,7 @@ const Access = (() => {
   function close() {
     if (!open) return;
     open.off();
-    open.el.remove();
+    Motion.leave(open.el);
     open = null;
   }
 

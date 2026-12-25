@@ -104,13 +104,24 @@
   }
   async function deleteChat(chat) {
     if (!(await askConfirm("Eliminare questa chat? Sparisce da tutti i tuoi dispositivi.", "Elimina"))) return;
-    invoke("stop_chat_stream", { chatId: chat.id }).catch(() => {}); // the answer, and the commands it left running
-    if (currentChatId === chat.id) startNewChat();
-    aside.delete(chat.id);
+    drop(chat.id);
+  }
+  function drop(id) {
+    invoke("stop_chat_stream", { chatId: id }).catch(() => {}); // the answer, and the commands it left running
+    if (currentChatId === id) startNewChat();
+    aside.delete(id);
     renderLiveStrip();
-    savedChats = savedChats.filter((c) => c.id !== chat.id);
+    savedChats = savedChats.filter((c) => c.id !== id);
     render();
     saveAll("Eliminazione chat non salvata su disco");
+  }
+  /** A chat just deleted comes back, on the other devices too. */
+  function restore(chat) {
+    const c = { ...chat, updatedAt: Date.now() };
+    savedChats = [c, ...savedChats.filter((x) => x.id !== c.id)];
+    render();
+    saveAll("Le chat non sono state salvate su disco");
+    openChat(c);
   }
   async function deleteFolder(f) {
     if (!(await askConfirm("Eliminare la cartella? Le chat che contiene restano, tra le altre chat.", "Elimina"))) return;
@@ -261,7 +272,7 @@
     document.addEventListener("pointercancel", () => endDrag(false));
     load().then(render);
   }
-  window.ChatFolders = { load, render, trim, titleOf };
+  window.ChatFolders = { load, render, trim, titleOf, drop, restore, save: () => saveAll("Le chat non sono state salvate su disco") };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

@@ -16,6 +16,7 @@ const chatTitle = (id) => window.ChatFolders?.titleOf(savedChats.find((c) => c.i
 
 /** What a chat is doing: [state, words], null = nothing. */
 function liveState(id) {
+  if (remote.has(id)) return remoteState(id);
   const end = aside.get(id)?.end;
   if (end) return end === "error" ? ["error", "si è fermata"] : ["done", "ha finito"];
   const run = snap?.chatRuns?.find((r) => r.chat === id);
@@ -39,7 +40,7 @@ function homeOf(messageId) {
 function leaveChat() {
   cancelPendingStreamFrame();
   keepDraft();
-  if (currentChatId && (chatBusy() || unfinished())) {
+  if (currentChatId && !remoteOpen() && !window.Bot?.here() && (chatBusy() || unfinished())) {
     for (const m of chatHistory) m._shown = null; // no letter by letter while nobody looks
     aside.set(currentChatId, { messages: chatHistory, rewound, steer: steerQueue });
   }
@@ -52,7 +53,10 @@ function showChat(chat) {
   leaveChat();
   const left = chat && aside.get(chat.id);
   aside.delete(chat?.id);
+  const bots = window.Bot?.here();
   currentChatId = chat?.id || null;
+  $("tab-chat").classList.toggle("of-bot", !!window.Bot?.here());
+  if (window.Bot && bots !== Bot.here()) Providers.refresh(); // the chat of the bot has its own model
   restoreDraft();
   chatHistory = left?.messages || (chat?.messages || []).map((m) => ({ ...m, isStreaming: false }));
   steerQueue = left?.steer || [];
@@ -67,12 +71,17 @@ function showChat(chat) {
   updateContextMeter("");
   refreshUndoBtn();
   refreshJobs();
+  staleView = null;
+  followHere();
+  Motion.fresh($("chatMessages"));
 }
 
 /** Stop, for the open chat only. */
 function stopChat() {
+  if (window.Bot?.here()) return Bot.stop();
   for (const m of chatHistory) if (m.isStreaming) m.stopping = true; // for the buttons it is over, its last words may still come
   updateSendButton();
+  if (remoteOpen()) return remoteAsk("stop");
   return invoke("stop_chat_stream", { chatId: currentChatId }).catch(() => {});
 }
 
@@ -87,7 +96,7 @@ function chatDelta(d) {
   if (d.reasoningDelta) {
     const last = tl[tl.length - 1];
     if (last && last.t === "think") last.text += d.reasoningDelta;
-    else tl.push({ t: "think", text: d.reasoningDelta });
+    else tl.push({ t: "think", text: d.reasoningDelta, at: Date.now() });
   }
   if (d.toolStep && d.toolStep.kind === "user") {
     // a message the user added while the agent worked, now read by the model
@@ -97,6 +106,7 @@ function chatDelta(d) {
     if (qi >= 0) queue.splice(qi, 1);
     if (open) renderSteerQueue();
   } else if (d.toolStep) {
+    msg.heardStep = Date.now(); // the model starts to think again after this one
     if (d.toolStep.kind === "shell" && open) { clearTimeout(jobsTimer); jobsTimer = setTimeout(refreshJobs, 1500); }
     if (!tl.some((x) => x.t === "step" && x.id === d.toolStep.id)) {
       // text written before the tools ran is a progress note: it stays visible, in order
@@ -136,6 +146,9 @@ function chatDelta(d) {
   if (d.tokensPerSec != null) msg.tps = d.tokensPerSec;
   if (d.totalTokens != null) msg.totalTokens = d.totalTokens;
   if (d.cacheUse) msg.cacheUse = d.cacheUse;
+  // what the request just ended spent on thinking, written next to its thoughts
+  const thoughts = d.thinkTokens ? tl.filter((x) => x.t === "think").pop() : null;
+  if (thoughts) thoughts.n ??= d.thinkTokens;
   if (d.promptTokens != null) {
     msg.promptTokens = d.promptTokens;
     if (open) {
@@ -175,6 +188,7 @@ function answerOver({ id, msg, open }, error) {
   updateContextMeter();
   refreshUndoBtn();
   refreshJobs();
+  if (window.Bot?.here()) return; // the app goes on by itself with what was added
   if (steerQueue.length) sendUnread(id);
   else setTimeout(() => { if (!answering()) maybeAutoCompact(); }, 1200);
 }
@@ -216,7 +230,7 @@ function goToChat(id) {
 function renderLiveStrip() {
   const box = $("liveStrip");
   if (!box) return;
-  const tiles = [...aside.keys()].map((id) => [id, liveState(id)]).filter(([, s]) => s);
+  const tiles = [...new Set([...aside.keys(), ...[...remote.keys()].filter((id) => id !== currentChatId)])].map((id) => [id, liveState(id)]).filter(([, s]) => s);
   const html = tiles.map(([id, [state, words]]) =>
     `<div class="lc-tile" data-chat="${escapeHtml(id)}" data-state="${state}"><button type="button" class="lc-open"><i class="lc-mark" aria-hidden="true"></i><span class="lc-text"><b data-no-i18n>${escapeHtml(chatTitle(id))}</b><small>${words}</small></span></button>` +
     (state === "done" || state === "error" ? `<button type="button" class="lc-x" aria-label="Togli" title="Togli">✕</button>` : "") + `</div>`).join("");
@@ -259,8 +273,11 @@ function catchUp(cs) {
     if (!home) return;
   }
   const { id, msg, open } = home;
-  const errTxt = cs.error ? `${cs.content ? "\n\n" : ""}⚠ ${cs.error}` : "";
-  const fresh = (cs.content || "") + errTxt;
+  // what the agent wrote before using a tool is already a note of its work: it is not the answer too
+  const noted = !cs.done && cs.content && (msg.timeline || []).findLast((x) => x.t === "note")?.text === cs.content;
+  const said = noted ? "" : cs.content || "";
+  const errTxt = cs.error ? `${said ? "\n\n" : ""}⚠ ${cs.error}` : "";
+  const fresh = said + errTxt;
   const wasStreaming = !!msg.isStreaming;
   const changed = msg.content !== fresh
     || wasStreaming !== !cs.done
@@ -298,7 +315,7 @@ async function catchUpAll() {
   for (const cs of states) catchUp(cs);
   for (const id of [currentChatId, ...aside.keys()]) {
     for (const m of messagesOf(id)) {
-      if (!m.isStreaming || m.picture || states.some((s) => s.messageId === m.id) || Date.now() - (m.startedAt || 0) < 20000) continue; // it may still be waiting for the end of the previous one
+      if (!m.isStreaming || m.picture || m.remote || states.some((s) => s.messageId === m.id) || Date.now() - (m.startedAt || 0) < 20000) continue; // it may still be waiting for the end of the previous one
       answerOver({ id, msg: m, open: id === currentChatId });
     }
   }
@@ -307,6 +324,6 @@ async function catchUpAll() {
 // Safety net: a message still marked as streaming must never stay stuck if its final event was lost.
 // Only when nothing arrived for a while: while the answer flows, a full check would redraw the chat.
 setInterval(() => {
-  const quiet = (m) => m.isStreaming && !m.picture && Date.now() - (m.heardAt || m.startedAt || 0) > 8000;
+  const quiet = (m) => m.isStreaming && !m.picture && !m.remote && Date.now() - (m.heardAt || m.startedAt || 0) > 8000;
   if (!document.hidden && [currentChatId, ...aside.keys()].some((id) => messagesOf(id).some(quiet))) resyncAfterResume();
 }, 4000);

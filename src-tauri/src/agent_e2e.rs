@@ -59,6 +59,8 @@ pub(crate) struct Seen {
     pub dropped: AtomicUsize,
     /// The most requests ever at work together
     pub together: AtomicUsize,
+    /// It is FreeToken: the levels of its model
+    pub gears: Mutex<Value>,
 }
 
 impl Seen {
@@ -116,6 +118,12 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let reply = |code: &str, j: Value| { let t = j.to_string(); format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len()) };
+    let gears = seen.gears.lock().unwrap().clone();
+    if !gears.is_null() && !path.ends_with("/completions") {
+        let r = if path.ends_with("/v1/cache/status") { reply("200 OK", json!({ "geometry": { "reasoning": { "gears": gears } } })) } else { reply("404 Not Found", json!({ "detail": "Not Found" })) };
+        let _ = s.write_all(r.as_bytes()).await;
+        return;
+    }
     if path.ends_with("/props") {
         let _ = s.write_all(reply("200 OK", json!({ "default_generation_settings": { "n_ctx": match (seen.ctx.load(Ordering::SeqCst), seen.pool.load(Ordering::SeqCst)) { (0, 0) => 100_000, (0, n) | (n, _) => n } }, "total_slots": seen.slots.load(Ordering::SeqCst) })).as_bytes()).await;
         return;
@@ -260,6 +268,14 @@ impl Rig {
 
 pub(crate) fn m(role: &str, text: &str, id: &str) -> WireMessage {
     WireMessage { role: role.into(), content: json!(text), id: Some(id.into()), sent: (role == "user").then(|| "2026-12-22 10:00".into()), steps: None, short: vec![] }
+}
+
+/// The API has too much to do: asked again, without the user seeing an error.
+#[tokio::test]
+async fn an_api_with_too_much_to_do_is_asked_again() {
+    let r = rig(vec![Turn::Refuse(429, "temporarily rate-limited upstream. Please retry shortly"), Turn::Refuse(429, "retry in 2s"), Turn::Say("eccomi")], false).await;
+    assert_eq!(r.send(vec![m("user", "ciao", "u1")], "e2e-busy").await, "eccomi");
+    assert_eq!(r.seen.bodies.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -750,4 +766,61 @@ async fn a_restarted_model_is_asked_again_what_it_can_do() {
     assert_eq!(slots_of(&r.url, "m"), Some(2));
     forget_server(&format!("{}/", r.url));
     assert_eq!((fetch_ctx_size(&http, &r.url, "m").await, slots_of(&r.url, "m")), (128_000, Some(4)));
+}
+
+/// An API that refuses a level: what the model takes is learned from its words, used at once and remembered. The provider is
+/// one that nobody knows, so at first the three usual levels are tried.
+#[tokio::test]
+async fn a_refused_level_teaches_the_ones_of_the_model() {
+    let dir = std::env::temp_dir().join(format!("daemon-providers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::providers::init(&dir);
+    for (n, (why, wanted, sent, menu)) in [
+        ("Unsupported value: 'low' is not supported with the 'm' model. Supported values are: 'medium', 'high', and 'xhigh'.", "low", [Some("low"), Some("medium"), Some("medium")], "medium high xhigh"),
+        ("`reasoning_effort` must be one of `low`, `medium`, or `high`", "off", [Some("none"), Some("low"), Some("low")], "low medium high"),
+        ("Unrecognized request argument supplied: reasoning_effort", "high", [Some("high"), None, None], ""),
+    ].into_iter().enumerate() {
+        let mut r = rig(vec![Turn::Refuse(400, why), Turn::Say("uno"), Turn::Say("due")], false).await;
+        r.level = wanted;
+        let id = format!("p{n}");
+        crate::providers::providers_put(json!({ "id": id, "name": "prova", "base": r.url, "key": "k", "models": ["m"] })).await.unwrap();
+        assert_eq!(r.ask(vec![m("user", "ciao", "u1")], "e2e-l1", false).await, "uno");
+        assert_eq!(r.ask(vec![m("user", "ciao", "u1")], "e2e-l2", false).await, "due");
+        assert_eq!([0, 1, 2].map(|i| r.body(i)["reasoning_effort"].as_str().map(String::from)), sent.map(|s| s.map(String::from)), "{why}");
+        assert!(r.body(0).get("chat_template_kwargs").is_none() && r.body(0).get("reasoning_budget_tokens").is_none());
+        // and the menu of the chat shows them
+        let seen = crate::providers::providers_get().await.unwrap();
+        let p = seen["providers"].as_array().unwrap().iter().find(|p| p["id"] == id.as_str()).unwrap().clone();
+        assert_eq!((p["think"]["m"].as_str(), p.get("learned"), p.get("key")), (Some(menu), None, None));
+    }
+}
+
+/// FreeToken obeys the level only when nothing else about thinking is in the request.
+#[tokio::test]
+async fn freetoken_gets_the_level_alone() {
+    for (wanted, sent) in [("medium", "high"), ("max", "max"), ("off", "none")] {
+        let mut r = rig(vec![Turn::Say("ok")], false).await;
+        *r.seen.gears.lock().unwrap() = json!(["off", "low", "high", "max"]);
+        r.level = wanted;
+        assert_eq!(r.ask(vec![m("user", "ciao", "u1")], "e2e-ft", false).await, "ok");
+        let b = r.body(0);
+        assert_eq!(b["reasoning_effort"], sent);
+        assert!(["chat_template_kwargs", "reasoning_budget_tokens", "reasoning_budget_message", "reasoning_control"].iter().all(|k| b.get(k).is_none()), "{b}");
+        let (t, limits) = r.client.choices(&r.url, "m").await.unwrap();
+        assert_eq!((t.text().as_str(), limits), ("low high max none", false));
+    }
+}
+
+/// Two helpers without credit at the same time: their work does not go from one to the other, it goes to the one that leads.
+#[tokio::test]
+async fn the_work_of_two_that_cannot_goes_to_the_leader() {
+    use crate::chat::team::Helper;
+    let jobs = json!({ "tasks": [{ "role": "uno", "task": "scrivi", "helper": "Alfa" }, { "role": "due", "task": "leggi", "helper": "Beta" }] }).to_string();
+    let r = rig(vec![Turn::Call("run_subagents", jobs), Turn::Refuse(401, "no key"), Turn::Refuse(401, "no key"), Turn::Say("fatto dal capo"), Turn::Say("fatto dal capo"), Turn::Say("Tutto pronto.")], true).await;
+    let team = ["Alfa", "Beta"].map(|n| Helper { name: n.into(), url: r.url.clone(), alias: n.to_lowercase(), about: "x".into(), places: 1 }).to_vec();
+    r.client.set_options(ChatOptions { team, data_dir: Some(r.root.join("data")), ..Default::default() });
+    assert_eq!(r.send(vec![m("user", "dividi il lavoro", "u1")], "e2e-squadra").await, "Tutto pronto.");
+    let mut models: Vec<String> = r.seen.bodies.lock().unwrap().iter().map(|b| b["model"].as_str().unwrap().to_string()).collect();
+    models[1..3].sort();
+    assert_eq!(models, ["m", "alfa", "beta", "m", "m", "m"]);
 }

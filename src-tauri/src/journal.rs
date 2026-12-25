@@ -4,16 +4,18 @@
 //!
 //! - A file too big to be copied is marked so: undoing it says so instead of touching the file.
 //! - Undoing never loses anything either: the version being replaced is kept as an entry of its own.
-//! - Commands (`run_shell`) can change any file: small working folders get a shadow copy before the command,
-//!   and what changed afterwards goes in the journal like any other edit. In big folders the changed files are
-//!   only listed as "not restorable".
+//! - Commands (`run_shell`) can change any file: before one runs the working folder gets a shadow copy, and what
+//!   changed afterwards goes in the journal like any other edit. On a disk that shares equal blocks (btrfs, XFS)
+//!   the copy costs nothing; elsewhere the smallest files come first, up to a limit: a bigger one that a command
+//!   has changed is listed as "not restorable".
 //!
 //! Only on this device: the files are here, not in the synced chats.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
 const MAX_FILE: u64 = 256 << 20;
@@ -22,10 +24,14 @@ const MAX_FILE: u64 = 64 << 20;
 const MAX_TOTAL: u64 = MAX_FILE * 4;
 const MAX_ENTRIES: usize = 3000;
 const MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
-/// Working folders up to this size get a shadow copy before a command runs.
+/// How much is copied before a command where a copy is a real one.
 const SHADOW_FILES: usize = 4000;
 const SHADOW_BYTES: u64 = 80 << 20;
-const SCAN_FILES: usize = 20_000;
+/// And how long it may take: what is missing is copied before the next command.
+const SHADOW_TIME: Duration = Duration::from_millis(1500);
+/// A folder with more files than this, or that takes longer to look at, is not followed.
+const SCAN_FILES: usize = 150_000;
+const SCAN_TIME: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "file", rename_all = "lowercase")]
@@ -43,12 +49,24 @@ struct Entry {
     seq: u64,
     msg: String,
     path: PathBuf,
+    /// Where it really was, links included: one that appears there later does not lead the old text elsewhere
+    #[serde(default)]
+    real: Option<PathBuf>,
     action: String,
     before: Before,
     at: i64,
     /// (size, modified) right after the agent's change: different now = somebody else changed it later
     #[serde(default)]
     after: Option<(u64, u64)>,
+    /// Folders made for it, the inner ones first: they go away with it, when nothing else is inside
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<PathBuf>,
+}
+impl Entry {
+    /// The same file, whatever way it was called ("a.txt", "sub/../a.txt").
+    fn file(&self) -> PathBuf {
+        self.real.clone().unwrap_or_else(|| self.path.clone())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -142,13 +160,14 @@ impl State {
             _ if lost => Before::Lost,
             None => Before::Missing,
             Some(src) => {
-                let small = std::fs::metadata(src).map(|m| m.len() <= MAX_FILE).unwrap_or(false);
+                // a link to a key is not a text to keep
+                let small = std::fs::metadata(src).map(|m| m.len() <= MAX_FILE).unwrap_or(false) && !crate::permissions::secret_place(&crate::permissions::real(src).to_string_lossy());
                 let name = format!("{seq}.bak");
                 let _ = std::fs::create_dir_all(&self.dir);
                 if small && std::fs::copy(src, self.dir.join(&name)).is_ok() { Before::Saved(name) } else { Before::Lost }
             }
         };
-        self.list.push(Entry { seq, msg: msg.to_string(), path: path.to_path_buf(), action: action.to_string(), before, at: now(), after: None });
+        self.list.push(Entry { seq, msg: msg.to_string(), path: path.to_path_buf(), real: Some(crate::permissions::real(path)), action: action.to_string(), before, at: now(), after: None, folders: vec![] });
         seq
     }
 
@@ -166,25 +185,38 @@ impl State {
             }
             Before::Missing => None,
         };
-        let there = e.path.is_file();
+        // a link that was not there before goes away; what it leads to stays
+        if e.real.as_deref() != Some(crate::permissions::real(&e.path).as_path()) && e.path.is_symlink() { let _ = std::fs::remove_file(&e.path); }
+        let at = crate::permissions::real(&e.path);
+        if e.real.as_ref().is_some_and(|r| *r != at) {
+            return Err(format!("{name} ora porta in un altro posto ({}): non lo tocco.", at.display()));
+        }
+        let there = at.is_file();
         if there || saved.is_some() {
-            let seq = self.push(&e.path, action, "undo", there.then_some(e.path.as_path()), false);
+            let seq = self.push(&e.path, action, "undo", there.then_some(at.as_path()), false);
             // no copy of the present version = do not overwrite it
             if self.list.last().map(|x| x.before == Before::Lost).unwrap_or(false) {
                 self.list.retain(|x| x.seq != seq);
                 return Err(format!("Non riesco a mettere da parte la versione attuale di {name}: non la tocco."));
             }
         }
+        // inside its folder, whatever the programs of the agent still running do there
+        let folder = at.ancestors().skip(1).find(|d| d.is_dir()).unwrap_or(Path::new("/")).to_path_buf();
+        let write = crate::fence::Reach::Fence { write: vec![at.clone()] };
         match saved {
             Some(p) => {
-                if let Some(d) = e.path.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                std::fs::copy(&p, &e.path).map_err(|x| format!("Impossibile ripristinare {name}: {x}"))?;
+                let (text, may) = (std::fs::read(&p).map_err(|x| format!("Impossibile ripristinare {name}: {x}"))?, std::fs::metadata(&p).map(|m| m.permissions()).ok());
+                crate::fence::within(&write, &folder, &[], || {
+                    if let Some(d) = at.parent() { let _ = std::fs::create_dir_all(d); }
+                    std::fs::write(&at, &text).inspect(|_| { if let Some(m) = may { let _ = std::fs::set_permissions(&at, m); } })
+                })?.map_err(|x| format!("Impossibile ripristinare {name}: {x}"))?;
                 let _ = std::fs::remove_file(p);
             }
-            None if there => std::fs::remove_file(&e.path).map_err(|x| format!("Impossibile rimuovere {name}: {x}"))?,
+            None if there => crate::fence::within(&write, &folder, &[], || std::fs::remove_file(&at))?.map_err(|x| format!("Impossibile rimuovere {name}: {x}"))?,
             None => {}
+        }
+        if e.before == Before::Missing {
+            for d in &e.folders { if std::fs::remove_dir(d).is_err() { break; } }
         }
         let after = stamp(&e.path);
         if let Some(last) = self.list.last_mut().filter(|x| x.path == e.path && x.msg == "undo") {
@@ -212,7 +244,11 @@ impl Journal {
     pub fn record(&self, paths: &[PathBuf], action: &str) -> Vec<u64> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let msg = answer();
-        let out = paths.iter().map(|p| s.push(p, action, &msg, p.is_file().then_some(p.as_path()), p.exists() && !p.is_file())).collect();
+        let out = paths.iter().map(|p| {
+            let seq = s.push(p, action, &msg, p.is_file().then_some(p.as_path()), p.exists() && !p.is_file());
+            if let Some(e) = s.list.last_mut() { e.folders = p.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect(); }
+            seq
+        }).collect();
         s.save();
         out
     }
@@ -266,7 +302,7 @@ impl Journal {
     fn firsts(s: &State, msgs: &[String]) -> Vec<(Entry, Entry)> {
         let mut m: BTreeMap<PathBuf, (Entry, Entry)> = BTreeMap::new();
         for e in s.list.iter().filter(|e| msgs.contains(&e.msg)) {
-            m.entry(e.path.clone()).and_modify(|x| x.1 = e.clone()).or_insert_with(|| (e.clone(), e.clone()));
+            m.entry(e.file()).and_modify(|x| x.1 = e.clone()).or_insert_with(|| (e.clone(), e.clone()));
         }
         m.into_values().collect()
     }
@@ -291,15 +327,18 @@ impl Journal {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (mut ok, mut bad) = (0, Vec::new());
         let mut done: Vec<PathBuf> = Vec::new();
+        let made: std::collections::BTreeSet<PathBuf> = s.list.iter().filter(|e| msgs.contains(&e.msg)).flat_map(|e| e.folders.clone()).collect();
         for (first, _) in Self::firsts(&s, msgs) {
             match s.restore(&first, "riavvolgi") {
-                Ok(_) => { ok += 1; done.push(first.path); }
+                Ok(_) => { ok += 1; done.push(first.file()); }
                 Err(e) => bad.push(e),
             }
         }
+        // a folder that held more than one of them is empty only now (the inner ones come last in this order)
+        for d in made.iter().rev() { let _ = std::fs::remove_dir(d); }
         let dir = s.dir.clone();
         s.list.retain(|e| {
-            let gone = msgs.contains(&e.msg) && done.contains(&e.path);
+            let gone = msgs.contains(&e.msg) && done.contains(&e.file());
             if let (true, Before::Saved(f)) = (gone, &e.before) {
                 let _ = std::fs::remove_file(dir.join(f));
             }
@@ -309,81 +348,136 @@ impl Journal {
         (ok, bad)
     }
 
+    /// The messages were deleted, and their files stay as they are: the copies of how they were before go.
+    pub fn forget(&self, msgs: &[String]) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = s.dir.clone();
+        s.list.retain(|e| {
+            let gone = msgs.contains(&e.msg);
+            if let (true, Before::Saved(f)) = (gone, &e.before) {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            !gone
+        });
+        s.save();
+    }
+
     /// Before a command of the answer `msg`: a shadow copy of the working folder (only the files changed since the
-    /// last one are copied again), or just the list of its files when it is too big.
-    pub fn watch(&self, ws: &Path, msg: String) -> Option<Watch> {
+    /// last one are copied again).
+    pub fn watch(&self, ws: &Path, msg: String) -> Watch {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _copying = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let files = scan(ws, SCAN_FILES)?;
-        let small = files.len() <= SHADOW_FILES && files.values().map(|x| x.0).sum::<u64>() <= SHADOW_BYTES;
+        let Some(seen) = scan(ws) else { return Watch { ws: ws.to_path_buf(), seen: None, shadow: None, msg } };
         let (dir, shadow, in_use) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.in_use.retain(|w| w.strong_count() > 0);
             let in_use: Vec<Arc<PathBuf>> = s.in_use.iter().filter_map(Weak::upgrade).collect();
-            let shadow = small.then(|| Arc::new(s.dir.join("shadow").join(hex(ws))));
-            s.in_use.extend(shadow.as_ref().map(Arc::downgrade));
+            let shadow = Arc::new(s.dir.join("shadow").join(hex(ws)));
+            s.in_use.push(Arc::downgrade(&shadow));
             (s.dir.clone(), shadow, in_use)
         };
-        if let Some(sh) = &shadow {
-            // what the previous command left is not needed any more, unless another chat has one still running
-            let idle = |d: &Path| !in_use.iter().any(|u| u.as_path() == d);
-            for d in std::fs::read_dir(dir.join("shadow")).into_iter().flatten().flatten() {
-                if d.path() != sh.as_path() && idle(&d.path()) { let _ = std::fs::remove_dir_all(d.path()); }
-            }
-            let _ = std::fs::create_dir_all(sh.as_path());
-            let want: HashMap<String, &PathBuf> = files.iter().map(|(p, st)| (shadow_name(p, *st), p)).collect();
-            for d in std::fs::read_dir(sh.as_path()).into_iter().flatten().flatten().filter(|_| idle(sh)) {
-                if !want.contains_key(&*d.file_name().to_string_lossy()) { let _ = std::fs::remove_file(d.path()); }
-            }
-            for (n, p) in &want {
-                let to = sh.join(n);
-                if !to.exists() { let _ = std::fs::copy(p, to); }
-            }
+        let sh = shadow.as_path();
+        // what the previous command left is not needed any more, unless another chat has one still running
+        let idle = |d: &Path| !in_use.iter().any(|u| u.as_path() == d);
+        for d in std::fs::read_dir(dir.join("shadow")).into_iter().flatten().flatten() {
+            if d.path() != sh && idle(&d.path()) { let _ = std::fs::remove_dir_all(d.path()); }
         }
-        Some(Watch { ws: ws.to_path_buf(), files, shadow, msg })
+        let _ = std::fs::create_dir_all(sh);
+        let want: HashSet<String> = seen.files.iter().map(|(p, st)| shadow_name(p, *st)).collect();
+        let mut there: HashSet<String> = HashSet::new();
+        for d in std::fs::read_dir(sh).into_iter().flatten().flatten() {
+            let n = d.file_name().to_string_lossy().to_string();
+            if want.contains(&n) { there.insert(n); } else if idle(sh) { let _ = std::fs::remove_file(d.path()); }
+        }
+        // the small ones first: the text the agent works on, before films and archives
+        let mut l: Vec<(&PathBuf, &(u64, u64))> = seen.files.iter().filter(|(_, st)| st.0 <= MAX_FILE).collect();
+        l.sort_by_key(|(_, st)| st.0);
+        let (until, mut shares, mut files, mut bytes) = (Instant::now() + SHADOW_TIME, true, 0, 0);
+        for (p, st) in l {
+            files += 1;
+            bytes += st.0;
+            let full = files > SHADOW_FILES || bytes > SHADOW_BYTES;
+            let n = shadow_name(p, *st);
+            if there.contains(&n) { continue; }
+            if Instant::now() > until { break; }
+            let to = sh.join(n);
+            if shares && share(p, &to) { continue; }
+            shares = false;
+            if full { break; }
+            let _ = std::fs::copy(p, to);
+        }
+        Watch { ws: ws.to_path_buf(), seen: Some(seen), shadow: Some(shadow), msg }
     }
 
     /// After the command: every file it changed, created or deleted goes in the journal.
     pub fn changed_since(&self, w: Watch, cmd: &str) -> usize {
-        let Some(after) = scan(&w.ws, SCAN_FILES) else { return 0 };
         let action = format!("comando `{}`", cmd.chars().take(60).collect::<String>());
+        let (Some(was), Some(after)) = (&w.seen, scan(&w.ws)) else {
+            // too big to be followed: whoever goes back must know it
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.push(&w.ws, &action, &w.msg, None, true);
+            s.save();
+            return 0;
+        };
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         // what write_file / edit_file recorded in the meantime is already there
         let own: HashMap<PathBuf, Option<(u64, u64)>> = s.list.iter().map(|e| (e.path.clone(), e.after)).collect();
-        for (p, st) in &after {
-            let old = w.files.get(p);
+        // where the files were before the command: it may have put a link in their place
+        let base = crate::permissions::real(&w.ws);
+        let real = |p: &Path| p.strip_prefix(&w.ws).ok().map(|r| base.join(r));
+        let made = |p: &Path| p.ancestors().skip(1).take_while(|d| d.starts_with(&w.ws) && !was.folders.contains(*d) && *d != w.ws).map(Path::to_path_buf).collect::<Vec<_>>();
+        let copy_of = |p: &Path, st: (u64, u64)| w.shadow.as_ref().map(|sh| sh.join(shadow_name(p, st))).filter(|c| c.is_file());
+        for (p, st) in &after.files {
+            let old = was.files.get(p);
             if old == Some(st) || own.get(p) == Some(&Some(*st)) { continue; }
-            let copy = match (old, &w.shadow) {
-                (None, _) => None,
-                (Some(o), Some(sh)) => Some(sh.join(shadow_name(p, *o))),
-                (Some(_), None) => None,
-            };
-            let lost = old.is_some() && !copy.as_ref().map(|c| c.is_file()).unwrap_or(false);
-            let seq = s.push(p, &action, &w.msg, copy.as_deref(), lost);
-            if let Some(e) = s.list.iter_mut().find(|e| e.seq == seq) { e.after = Some(*st); }
+            let copy = old.and_then(|o| copy_of(p, *o));
+            s.push(p, &action, &w.msg, copy.as_deref(), old.is_some() && copy.is_none());
+            if let Some(e) = s.list.last_mut() { e.real = real(p); e.after = Some(*st); e.folders = made(p); }
             n += 1;
         }
-        for (p, o) in w.files.iter().filter(|(p, _)| !after.contains_key(*p)) {
-            let copy = w.shadow.as_ref().map(|sh| sh.join(shadow_name(p, *o))).filter(|c| c.is_file());
-            let lost = copy.is_none();
-            s.push(p, &action, &w.msg, copy.as_deref(), lost);
+        for (p, o) in was.files.iter().filter(|(p, _)| !after.files.contains_key(*p)) {
+            let copy = copy_of(p, *o);
+            s.push(p, &action, &w.msg, copy.as_deref(), copy.is_none());
+            if let Some(e) = s.list.last_mut() { e.real = real(p); }
             n += 1;
         }
-        if n > 0 { s.save(); }
+        // folders made with nothing inside
+        for d in after.folders.iter().filter(|d| !was.folders.contains(*d) && !after.files.keys().any(|p| p.starts_with(d)) && !after.folders.iter().any(|x| x != *d && x.starts_with(d))) {
+            s.push(d, &action, &w.msg, None, false);
+            if let Some(e) = s.list.last_mut() { e.folders = [vec![d.clone()], made(d)].concat(); }
+        }
+        s.save();
         n
     }
 }
 
-/// The working folder as it was before a command.
+/// The working folder as it was before a command (`seen`: none = too big to be followed).
 pub struct Watch {
     ws: PathBuf,
-    files: BTreeMap<PathBuf, (u64, u64)>,
+    seen: Option<Seen>,
     shadow: Option<Arc<PathBuf>>,
     msg: String,
 }
 
-fn hex(p: &Path) -> String {
+/// A copy that shares its blocks with the original, where the disk can: no time and no space.
+fn share(from: &Path, to: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const FICLONE: u64 = 0x4004_9409;
+        let (Ok(a), Ok(b)) = (std::fs::File::open(from), std::fs::OpenOptions::new().write(true).create_new(true).open(to)) else { return false };
+        if unsafe { libc::ioctl(b.as_raw_fd(), FICLONE as _, a.as_raw_fd()) } == 0 {
+            if let Ok(m) = a.metadata() { let _ = b.set_permissions(m.permissions()); }
+            return true;
+        }
+        let _ = std::fs::remove_file(to);
+    }
+    let _ = (from, to);
+    false
+}
+
+pub(crate) fn hex(p: &Path) -> String {
     Sha256::digest(p.to_string_lossy().as_bytes()).iter().take(10).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -391,21 +485,29 @@ fn shadow_name(p: &Path, st: (u64, u64)) -> String {
     format!("{}-{}-{}", hex(p), st.0, st.1)
 }
 
-/// Files of the folder with size and date, without what tools generate. None = more than `max` files.
-fn scan(ws: &Path, max: usize) -> Option<BTreeMap<PathBuf, (u64, u64)>> {
-    let mut out = BTreeMap::new();
+/// What is in the folder, without what tools generate: files with size and date, folders.
+#[derive(Default)]
+struct Seen {
+    files: BTreeMap<PathBuf, (u64, u64)>,
+    folders: HashSet<PathBuf>,
+}
+
+/// None = too many files, or too slow a disk.
+fn scan(ws: &Path) -> Option<Seen> {
+    let until = Instant::now() + SCAN_TIME;
+    let mut out = Seen::default();
     let mut dirs = vec![ws.to_path_buf()];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let Ok(t) = e.file_type() else { continue };
             let name = e.file_name().to_string_lossy().to_string();
             if t.is_dir() {
-                if !crate::harness::SKIP_DIRS.contains(&name.as_str()) && name != ".daemon" { dirs.push(e.path()); }
+                if !crate::harness::SKIP_DIRS.contains(&name.as_str()) && name != ".daemon" { out.folders.insert(e.path()); dirs.push(e.path()); }
             } else if t.is_file() {
-                if let Some(st) = stamp(&e.path()) { out.insert(e.path(), st); }
-                if out.len() > max { return None; }
+                if let Some(st) = stamp(&e.path()) { out.files.insert(e.path(), st); }
             }
         }
+        if out.files.len() > SCAN_FILES || Instant::now() > until { return None; }
     }
     Some(out)
 }
@@ -429,6 +531,24 @@ mod tests {
     }
     fn ids(l: &[&str]) -> Vec<String> { l.iter().map(|x| x.to_string()).collect() }
     fn read(p: &Path) -> String { std::fs::read_to_string(p).unwrap() }
+
+    /// Messages deleted with "Solo i messaggi": the files stay, only the copies of the app go.
+    #[test]
+    fn forgotten_answers_leave_no_copies() {
+        let (j, ws) = setup("forget");
+        let (a, b) = (ws.join("a.txt"), ws.join("b.txt"));
+        std::fs::write(&a, "utente").unwrap();
+        std::fs::write(&b, "utente").unwrap();
+        write(&j, "m1", &a, "uno");
+        write(&j, "m2", &b, "due");
+        let copies = || std::fs::read_dir(ws.parent().unwrap().join("undo")).unwrap().flatten().filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t == "utente")).count();
+        assert_eq!(copies(), 2);
+        j.forget(&ids(&["m1"]));
+        assert_eq!((copies(), j.count(&ids(&["m1"])), j.count(&ids(&["m2"]))), (1, 0, 1));
+        assert_eq!((read(&a), read(&b)), ("uno".to_string(), "due".to_string()));
+        assert_eq!(j.rewind(&ids(&["m1", "m2"])).0, 1);
+        assert_eq!((read(&a), read(&b)), ("uno".to_string(), "utente".to_string()));
+    }
 
     #[test]
     fn a_file_without_a_copy_is_never_deleted() {
@@ -492,9 +612,9 @@ mod tests {
             let (a, b) = (ws.join("a.txt"), other.join("b.txt"));
             std::fs::write(&a, "a prima").unwrap();
             std::fs::write(&b, "b prima").unwrap();
-            let one = j.watch(&ws, "m1".into()).unwrap();
+            let one = j.watch(&ws, "m1".into());
             std::fs::write(&a, "a dopo il comando").unwrap();
-            let two = j.watch(&other, "m2".into()).unwrap(); // here the copy of "a prima" was thrown away
+            let two = j.watch(&other, "m2".into()); // here the copy of "a prima" was thrown away
             assert_eq!(j.changed_since(one, "make"), 1);
             std::fs::write(&b, "b dopo il comando").unwrap();
             assert_eq!(j.changed_since(two, "make"), 1);
@@ -541,7 +661,7 @@ mod tests {
         let (a, b, c) = (ws.join("a.txt"), ws.join("via.txt"), ws.join("sub/nuovo.txt"));
         std::fs::write(&a, "prima").unwrap();
         std::fs::write(&b, "cancellato").unwrap();
-        let w = j.watch(&ws, "m1".into()).unwrap();
+        let w = j.watch(&ws, "m1".into());
         std::fs::write(&a, "dopo il comando").unwrap();
         std::fs::remove_file(&b).unwrap();
         std::fs::create_dir_all(ws.join("sub")).unwrap();
@@ -551,6 +671,54 @@ mod tests {
         assert_eq!(read(&a), "prima");
         assert_eq!(read(&b), "cancellato");
         assert!(!c.exists());
+    }
+
+    #[test]
+    fn a_link_does_not_lead_the_old_text_elsewhere() {
+        #[cfg(unix)]
+        {
+            let (j, ws) = setup("link");
+            let (a, out) = (ws.join("a.txt"), ws.with_file_name("fuori"));
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("a.txt"), "mio").unwrap();
+            std::fs::write(&a, "vecchio").unwrap();
+            write(&j, "m1", &a, "nuovo");
+            // the file becomes a link to one of the user: the link goes, the file comes back, the other is not touched
+            std::fs::remove_file(&a).unwrap();
+            std::os::unix::fs::symlink(out.join("a.txt"), &a).unwrap();
+            assert_eq!(j.rewind(&["m1".into()]), (1, vec![]));
+            assert_eq!((read(&a).as_str(), read(&out.join("a.txt")).as_str(), a.is_symlink()), ("vecchio", "mio", false));
+            // the same with its folder
+            let b = ws.join("d/a.txt");
+            std::fs::create_dir_all(ws.join("d")).unwrap();
+            std::fs::write(&b, "vecchio").unwrap();
+            write(&j, "m2", &b, "nuovo");
+            std::fs::remove_dir_all(ws.join("d")).unwrap();
+            std::os::unix::fs::symlink(&out, ws.join("d")).unwrap();
+            let (n, why) = j.rewind(&["m2".into()]);
+            // a command that leaves a link in the place of a file
+            let c = ws.join("c.txt");
+            std::fs::write(&c, "vecchio").unwrap();
+            let w = j.watch(&ws, "m3".into());
+            std::fs::remove_file(&c).unwrap();
+            std::os::unix::fs::symlink(out.join("a.txt"), &c).unwrap();
+            assert_eq!(j.changed_since(w, "ln"), 1);
+            assert_eq!(j.rewind(&["m3".into()]), (1, vec![]));
+            assert_eq!((read(&c).as_str(), read(&out.join("a.txt")).as_str(), c.is_symlink()), ("vecchio", "mio", false));
+            assert!(n == 0 && why[0].contains("altro posto"), "{why:?}");
+            assert_eq!(read(&out.join("a.txt")), "mio");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_followed_is_said() {
+        let (j, ws) = setup("grande");
+        let w = Watch { ws: ws.clone(), seen: None, shadow: None, msg: "m1".into() };
+        assert_eq!(j.changed_since(w, "make"), 0);
+        let l = j.preview(&["m1".into()]);
+        assert_eq!((l.len(), l[0].what.as_str()), (1, "lost"));
+        assert_eq!(j.rewind(&["m1".into()]).1.len(), 1);
+        assert!(ws.is_dir());
     }
 
     #[test]

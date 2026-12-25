@@ -40,6 +40,11 @@ pub struct ColabAuth {
 }
 
 impl ColabAuth {
+    /// Where the data of the app is.
+    pub fn dir(&self) -> PathBuf {
+        self.store_path.parent().map(PathBuf::from).unwrap_or_default()
+    }
+
     pub fn new(data_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let store_path = data_dir.join("auth_store.json");
@@ -74,6 +79,7 @@ impl ColabAuth {
     }
 
     pub async fn is_signed_in(&self) -> bool {
+        if crate::sync::pretend_drive().is_some() { return true; }
         let st = self.state.lock().await;
         !st.refresh_token.is_empty() || !st.access_token.is_empty()
     }
@@ -234,6 +240,7 @@ impl ColabAuth {
     }
 
     async fn get_access_token_inner(&self, force_refresh: bool) -> Result<String, String> {
+        if crate::sync::pretend_drive().is_some() { return Ok("test".into()); }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (access, refresh, expires_at) = {
             let st = self.state.lock().await;

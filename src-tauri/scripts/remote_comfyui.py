@@ -14,12 +14,12 @@ if len(API_KEY) < 24:
 COMFY_PORT = 8188
 UI_PORT = 7860
 
-# The web UI lives in gradio_ui.py: the desktop/Android app injects it as GRADIO_UI_CODE
-# before this script (see SCRIPT_REMOTE_COMFYUI in lib.rs); local runs read the file.
+# The server of images and videos lives in media_caps.py, media_tools.py and gradio_ui.py: the app injects them, one after the
+# other, as GRADIO_UI_CODE before this script (see SCRIPT_REMOTE_COMFYUI in lib.rs); local runs read the files.
 try:
     GRADIO_UI_CODE  # noqa: B018 - injected by the app
 except NameError:
-    GRADIO_UI_CODE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gradio_ui.py"), encoding="utf-8").read()
+    GRADIO_UI_CODE = "".join(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), encoding="utf-8").read() for f in ("media_caps.py", "media_tools.py", "gradio_ui.py"))
 # Our small ComfyUI node pack (colab_nodes.py), injected the same way
 try:
     COLAB_NODES_CODE  # noqa: B018 - injected by the app
@@ -1035,7 +1035,8 @@ wait
     os.makedirs(f"{models_dir}/vae", exist_ok=True)
     os.makedirs(f"{models_dir}/loras", exist_ok=True)
     os.makedirs(f"{models_dir}/clip_vision", exist_ok=True)
-    os.makedirs(f"{models_dir}/latent_upscale_models", exist_ok=True)
+    for d in ("latent_upscale_models", "upscale_models", "frame_interpolation"):  # files fetched only when they are needed
+        os.makedirs(f"{models_dir}/{d}", exist_ok=True)
 
     has_aria2 = shutil.which("aria2c") is not None
 
@@ -1300,6 +1301,8 @@ wait
         "clip_3_name": custom_clip3_name,
         "vae_tiling": vae_tiling,
         "defaults": custom_spec.get("defaults") or {},
+        "repo": custom_spec.get("repo") or "",
+        "side_repos": sorted({str(c.get("repo") or "") for c in (custom_spec.get("companions") or []) if isinstance(c, dict)} - {""}),
         "user_defaults": user_settings,
         "display_name": (custom_spec.get("name") or "") if model_family == "custom_media" else ckpt_spec.get("name", ""),
         "custom_id": (custom_spec.get("id") or "") if model_family == "custom_media" else ckpt_spec.get("id", ""),

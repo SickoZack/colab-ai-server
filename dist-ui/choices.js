@@ -8,6 +8,8 @@ const CHOICES = {
   autoCompact: (v) => { autoCompactOn = v !== "false"; updateContextMeter(); },
   soundEnabled: (v) => { soundEnabled = v !== "false"; updateSoundButton(); },
   smoothText: () => {},
+  reasoningEffort: () => tellEffort(),
+  recentModels: () => {},
 };
 /** Changed here by the user: saved, and sent to the other devices. */
 function setChoice(name, value) {

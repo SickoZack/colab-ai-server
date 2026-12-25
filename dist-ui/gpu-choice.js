@@ -145,7 +145,7 @@ function tickGpuSearch() {
   const s = snap?.isStarting ? snap.gpuSearch : null, el = $("gpuSearchClock");
   if (!s) return;
   const t = Date.now();
-  if (el) el.textContent = s.arrived ? `scegli entro ${clock(s.until - t)}` : s.again > t ? `giro ${s.round} · riprovo tra ${Math.ceil((s.again - t) / 1000)} s` : `giro ${Math.max(1, s.round)}`;
+  if (el) el.textContent = s.arrived ? `scegli entro ${clock(s.until - t)}` : s.again > t ? `giro ${s.round} · riprovo tra ${s.again - t < 90000 ? `${Math.ceil((s.again - t) / 1000)} s` : clock(s.again - t)}` : `giro ${Math.max(1, s.round)}`;
   // in the other tabs: a notice that stays until the user has decided
   let bar = $("gpuArrived");
   const away = !!s.arrived && document.querySelector(".tab-panel.active")?.id !== "tab-server";

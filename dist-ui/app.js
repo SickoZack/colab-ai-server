@@ -56,6 +56,8 @@ function applyTheme(theme) {
   appTheme = valid;
   root.classList.add("theme-now"); // every colour at once: no element fades by itself
   root.dataset.theme = valid;
+  const scheme = document.querySelector('meta[name="color-scheme"]'); // fields, bars and the page before it is drawn
+  if (scheme) scheme.content = valid;
   void root.offsetWidth;
   requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-now")));
   try { localStorage.setItem("appTheme", valid); } catch (_) {}
@@ -263,7 +265,7 @@ function askConfirm(message, okLabel = "Conferma", danger = true) {
     back.innerHTML = `<div class="confirm-card" role="alertdialog" aria-modal="true"><div class="confirm-msg"></div><div class="confirm-actions"><button class="btn-chip" data-r="0">Annulla</button><button class="btn-chip ${danger ? "st-danger" : "accent"}" data-r="1"></button></div></div>`;
     back.querySelector(".confirm-msg").textContent = message;
     back.querySelector('[data-r="1"]').textContent = okLabel;
-    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); Motion.leave(back); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } else if (e.key === "Enter") { e.stopPropagation(); done(true); } };
     back.addEventListener("click", (e) => { if (e.target === back) done(false); });
     back.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => done(b.dataset.r === "1")));
@@ -283,7 +285,7 @@ function askText(message, value = "", okLabel = "Salva", max = 80) {
     back.querySelector('[type="submit"]').textContent = okLabel;
     const input = back.querySelector("input");
     input.value = value;
-    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); Motion.leave(back); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
     back.addEventListener("click", (e) => { if (e.target === back || e.target.closest('[data-r="0"]')) done(null); });
     back.querySelector("form").addEventListener("submit", (e) => { e.preventDefault(); done(input.value.trim() || null); });
@@ -319,7 +321,7 @@ function askChoice(title, hint, options) {
       b.addEventListener("click", () => done(i));
       list.appendChild(b);
     });
-    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); Motion.leave(back); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(-1); } };
     back.addEventListener("click", (e) => { if (e.target === back) done(-1); });
     back.querySelector('[data-r="x"]').addEventListener("click", () => done(-1));
@@ -339,6 +341,7 @@ function syncPermUi() {
   $("permBtn")?.classList.toggle("perm-plan", p === "plan");
   document.querySelectorAll("#permMenu .dd-item[data-perm]").forEach((c) => c.classList.toggle("selected", c.dataset.perm === p));
   invoke("permission_set", { mode: p }).catch(() => {});
+  invoke("agent_sites", { all: agentSitesAll() }).catch(() => {});
 }
 function syncSearchModeUi() {
   // searchFocus may hold several modes: "coding,social,news" ("all" stands alone)
@@ -371,10 +374,27 @@ async function refreshUndoBtn() {
     if (n > 0) b.textContent = n > 1 ? `↶ Annulla (${n})` : "↶ Annulla edit";
   } catch (_) {}
 }
+// one tap would open everything, on every device: it is said first
+async function pickPerm(p) {
+  if (p === "full" && currentPerm() !== "full") {
+    await window.ChatStatus?.readSafety?.();
+    const what = window.ChatStatus?.safety?.()?.system === "android" ? "Con «Accesso completo» l'agente usa tutti i file che l'app può vedere e agisce nelle pagine senza chiederti nulla." : "Con «Accesso completo» l'agente può leggere e cambiare tutto quello che puoi tu su questo computer, documenti e chiavi comprese, senza recinto e senza chiedere.";
+    if (!(await askConfirm(`${what}\nVale per tutti i tuoi dispositivi. Per quasi tutto basta «Auto».`, "Attiva lo stesso"))) return;
+  }
+  setPerm(p);
+  document.dispatchEvent(new Event("permchange"));
+}
 function setPerm(p, save = true) {
   localStorage.setItem("agentPermission", p);
   syncPermUi();
   if (save) invoke("prefs_put", { entry: { id: "permission", mode: p } }).then(() => { if (typeof scheduleSync === "function") scheduleSync(800); }).catch(() => {});
+}
+// may the programs of the agent connect to a new site without asking? One choice for all devices
+function agentSitesAll() { return localStorage.getItem("agentSitesAll") === "1"; }
+function setAgentSites(all, save = true) {
+  localStorage.setItem("agentSitesAll", all ? "1" : "0");
+  invoke("agent_sites", { all: !!all }).catch(() => {});
+  if (save) invoke("prefs_put", { entry: { id: "agentsites", all: !!all } }).then(() => { if (typeof scheduleSync === "function") scheduleSync(800); }).catch(() => {});
 }
 function setModelHidden(id, hide) {
   const h = hiddenModels();
@@ -401,11 +421,13 @@ async function applySyncedPrefs() {
     if (prefs?.length) localStorage.setItem("hiddenModels", JSON.stringify([...h]));
     const perm = (prefs || []).find((p) => p.id === "permission");
     if (perm && PERM_LABELS[perm.mode] && perm.mode !== currentPerm()) { localStorage.setItem("agentPermission", perm.mode); syncPermUi(); }
+    const sites = (prefs || []).find((p) => p.id === "agentsites");
+    if (sites && !!sites.all !== agentSitesAll()) setAgentSites(sites.all, false);
     applyChoices(prefs);
     const ts = (prefs || []).find((p) => p.id === "tailscale");
     if (ts) { tsPref = tsFrom(ts); renderTsUi(); }
     const lp = (prefs || []).find((p) => p.id === "lang");
-    if (lp?.lang && window.I18N && lp.lang !== I18N.lang) { I18N.setLang(lp.lang); renderLangUi(); }
+    if (lp?.lang && window.I18N && lp.lang !== I18N.lang) { I18N.setLang(lp.lang); window.Settings?.sync(); }
     const idle = (prefs || []).find((p) => p.id === "idle_shutdown");
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
@@ -689,11 +711,6 @@ function syncCustomSelects() {
     if ($("ddModelTag")) { $("ddModelTag").textContent = tag || "—"; $("ddModelTag").style.display = tag ? "" : "none"; }
     document.querySelectorAll("#ddModelMenu .dd-item").forEach((it) => it.classList.toggle("selected", it.dataset.value === sm.value));
   }
-  const sp = $("selectProfile");
-  if (sp && sp.selectedIndex >= 0) {
-    if ($("ddProfileTxt")) $("ddProfileTxt").textContent = sp.options[sp.selectedIndex].textContent;
-    document.querySelectorAll("#ddProfileMenu .dd-item").forEach((it) => it.classList.toggle("selected", it.dataset.value === sp.value));
-  }
   const sg = $("selectGpu");
   if (sg && sg.selectedIndex >= 0) {
     if ($("ddGpuTxt")) $("ddGpuTxt").textContent = sg.options[sg.selectedIndex].textContent;
@@ -702,55 +719,61 @@ function syncCustomSelects() {
   }
 }
 
-const EFFORT_LABELS = { off: "Spento", minimal: "Minimo", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Molto alto", max: "Massimo" };
+// ---- how much the model thinks: the menu has only what the one in use really takes
+const EFFORT_LABELS = { off: "Spento", on: "Acceso", minimal: "Minimo", low: "Basso", medium: "Medio", high: "Alto", xhigh: "Molto alto", max: "Massimo" };
+const EFFORT_HINTS = { off: "risponde subito", on: "quanto, lo decide lui", minimal: "velocissimo", low: "veloce", medium: "bilanciato", high: "più accurato", xhigh: "lento", max: "il più lento" };
+const EFFORT_LIMITS = { off: "risponde subito", low: "fino a 1.000 token", medium: "fino a 3.000 token", high: "fino a 8.000 token", max: "senza limite" };
 const EFFORT_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
-const EFFORT_DEFAULT = ["off", "low", "medium", "high", "xhigh"];
-// How the chat model reasons: { levels, off, reasons }, from its chat template (GPU) or its provider's list (API).
-// null = not known yet → classic menu.
+// { levels, off, reasons, limits }: what the server or the provider says of the chat model (Thinking in providers.rs).
+// null = not known yet → the usual levels.
 let effortInfo = null;
 let effortInfoKey = "";
-// Nearest level the model supports (ties go to the stronger one); "off" stays when the model allows it.
-function nearestEffort(effort, info) {
-  const levels = info.levels.length ? info.levels : EFFORT_DEFAULT.slice(1);
-  if (levels.includes(effort) || (effort === "off" && info.off)) return effort;
-  const want = effort === "off" ? -1 : EFFORT_RANK[effort] ?? 2;
-  let best = null;
-  for (const l of levels) {
-    const r = EFFORT_RANK[l];
-    if (r == null) continue;
-    if (!best || Math.abs(r - want) < Math.abs(best.r - want) || (Math.abs(r - want) === Math.abs(best.r - want) && r > best.r)) best = { l, r };
-  }
-  return best ? best.l : levels[0];
+/** The level the user wants, the same for every model and on every device. */
+const effortChosen = () => localStorage.getItem("reasoningEffort") || "medium";
+/** What can be chosen for this model, weakest first. */
+function effortChoices() {
+  const i = effortInfo;
+  if (!i) return ["off", "low", "medium", "high", "xhigh"];
+  if (!i.reasons) return [];
+  return [...(i.off ? ["off"] : []), ...(i.levels.length ? i.levels : i.off ? ["on"] : [])];
+}
+/** The choice as this model takes it: the nearest level, the stronger of two. The request does the same (Thinking::fit). */
+function effortHere() {
+  const want = effortChosen(), has = effortChoices(), levels = has.filter((l) => l !== "off");
+  if (has.includes(want) || want === "off") return has.includes(want) ? want : levels[0] || "";
+  const far = (l) => Math.abs(EFFORT_RANK[l] - (EFFORT_RANK[want] ?? 2));
+  return levels.reduce((a, l) => (far(l) <= far(a) ? l : a), levels[0]) || "";
 }
 function renderEffortMenu() {
-  const info = effortInfo || { levels: [], off: true, reasons: true };
-  const shown = info.levels.length ? info.levels : EFFORT_DEFAULT;
-  document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => {
-    const e = c.dataset.effort;
-    c.hidden = !(e === "off" ? info.off : shown.includes(e));
-  });
-  const btn = $("effortBtn");
-  if (btn) {
-    btn.disabled = !info.reasons;
-    btn.title = info.reasons ? "Livello di ragionamento" : "Questo modello risponde senza ragionare: non ha livelli da scegliere";
-  }
-  if (!snap) return;
-  const cur = snap.reasoningEffort || "medium";
-  const fit = effortInfo && info.reasons ? nearestEffort(cur, info) : cur;
-  if (fit !== cur) {
-    snap.reasoningEffort = fit;
-    invoke("set_reasoning_effort", { effort: fit }).catch(() => {});
-  }
-  syncEffort(fit);
+  const i = effortInfo, has = effortChoices(), cur = effortHere();
+  const note = !i ? "" : !i.reasons ? "Questo modello risponde senza ragionare: non ha livelli." : !has.length ? "Questo modello ragiona sempre e decide da solo quanto: non ha livelli."
+    : i.limits ? "Non ha livelli suoi: sono limiti a quanto può pensare." : has.includes("on") ? "Ha solo acceso e spento." : "";
+  const name = chatModelName();
+  paint($("effortMenu"), `<div class="dd-title">Ragionamento</div>${name ? `<div class="effort-for" data-no-i18n>${escapeHtml(name)}</div>` : ""}` +
+    has.map((l) => `<button class="dd-item${l === cur ? " selected" : ""}" data-effort="${l}" role="option" aria-selected="${l === cur}"><span>${EFFORT_LABELS[l]}</span><small>${(i?.limits ? EFFORT_LIMITS : EFFORT_HINTS)[l] || ""}</small></button>`).join("") +
+    (note ? `<div class="effort-note">${note}</div>` : ""));
+  paint($("effortTxt"), has.length ? EFFORT_LABELS[cur] : i.reasons ? "Sempre" : "Non ragiona");
+  $("effortBtn").classList.toggle("fixed", !has.length);
 }
-// Asks which reasoning levels the chat model supports, once per model (again when its provider's list changes).
+/** After a restart the app has forgotten the level: it is told again. */
+function tellEffort() {
+  const effort = effortChosen();
+  renderEffortMenu();
+  if (!snap || snap.reasoningEffort === effort) return;
+  snap.reasoningEffort = effort;
+  invoke("set_reasoning_effort", { effort }).catch((e) => notify(`Ragionamento non impostato: ${errText(e)}`));
+}
+function chooseEffort(effort) {
+  if (effort === "on") effort = localStorage.getItem("effortOn") || "medium"; // the level it had, for the models that have levels
+  if (effort !== "off") localStorage.setItem("effortOn", effort);
+  setChoice("reasoningEffort", effort);
+  tellEffort();
+}
+/** Asks what the chat model takes, once per model (again when something new is known of it). */
 function refreshEffortLevels(cs, llmReady) {
   const at = window.apiTarget;
   const key = at ? `api|${at.pid}|${at.model}|${at.think ?? "?"}` : llmReady ? `${cs.activeUrl}|${cs.activeModelId}` : "";
-  if (key === effortInfoKey) {
-    if (effortInfo) renderEffortMenu(); // a fresh snapshot may carry a level this model rejects
-    return;
-  }
+  if (key === effortInfoKey) return;
   effortInfoKey = key;
   effortInfo = null;
   renderEffortMenu();
@@ -761,13 +784,15 @@ function refreshEffortLevels(cs, llmReady) {
     renderEffortMenu();
   }).catch(() => { effortInfoKey = ""; });
 }
-function syncEffort(effort) {
-  if ($("effortTxt")) $("effortTxt").textContent = effortInfo?.reasons === false ? "Non ragiona" : EFFORT_LABELS[effort] || "Medio";
-  document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => c.classList.toggle("selected", c.dataset.effort === effort));
-}
 
 // ---- name of the model that answers, kept with each answer
-const shortModel = (id) => String(id || "").split("/").pop().replace(/:free$/i, "");
+// "anthropic/claude-opus-5.6" → "Claude Opus 5.6"
+const SPELT = Object.fromEntries("GPT GLM LFM OSS VL AI TTS IT HY QwQ DeepSeek MiniMax OpenAI MiMo ERNIE".split(" ").map((w) => [w.toLowerCase(), w]));
+function shortModel(id) {
+  const [name, kind] = String(id || "").replace(/^~/, "").split("/").pop().replace(/:free$/i, "").split(":");
+  const word = (w) => SPELT[w.toLowerCase()] || (/^(\d[\d.]*[bkm]|[ae]\d+b|v\d[\d.]*)$/i.test(w) ? w.toUpperCase() : /^o\d/.test(w) ? w : w[0].toUpperCase() + w.slice(1));
+  return (/^openrouter\//.test(id) ? "OpenRouter " : "") + name.split(/[-_\s]+/).filter(Boolean).map(word).join(" ") + (kind ? ` (${kind})` : "");
+}
 function chatModelName() {
   const at = window.apiTarget;
   if (at) return `${shortModel(at.model)} · ${at.provider}`;
@@ -932,7 +957,7 @@ function contextBreakdown() {
 function chatSnap() {
   const m = typeof mediaSnap !== "undefined" ? mediaSnap : null;
   const isLlm = (x) => x && x.isRunning && x.activeUrl && catalog.models.find((mm) => mm.id === x.activeModelId)?.category === "llm";
-  if (!isLlm(snap) && isLlm(m)) return { ...m, isSignedIn: snap?.isSignedIn };
+  if ((!isLlm(snap) || window.Providers?.target() === "gpu2") && isLlm(m)) return { ...m, isSignedIn: snap?.isSignedIn };
   return snap;
 }
 
@@ -977,11 +1002,11 @@ function updateContextMeter(hintText = null) {
       ["att", "Allegati", b.att * scale],
       ["free", "Libero", Math.max(0, maxCtx - used)],
     ];
-    $("ctxSeg").innerHTML = rows.slice(0, 3).map(([k, , v]) => `<i class="seg-${k}" style="width:${(v / maxCtx) * 100}%"></i>`).join("") +
-      `<b class="seg-mark" style="left:${AUTO_COMPACT_PCT}%" title="Compattazione automatica"></b>`;
-    bd.innerHTML = rows.map(([k, name, v]) => `<div class="ctx-row"><i class="dot seg-${k}"></i><span>${name}</span><span class="ctx-num">${fmtTok(Math.round(v))} · ${((v / maxCtx) * 100).toFixed(1)}%</span></div>`).join("") +
-      `<label class="ctx-auto"><input type="checkbox" id="ctxAutoChk" ${autoCompactOn ? "checked" : ""}/> Compatta da sola al ${AUTO_COMPACT_PCT}%</label>`;
-    $("ctxAutoChk")?.addEventListener("change", (e) => { autoCompactOn = e.target.checked; setChoice("autoCompact", autoCompactOn); });
+    paint($("ctxSeg"), rows.slice(0, 3).map(([k, , v]) => `<i class="seg-${k}" style="width:${(v / maxCtx) * 100}%"></i>`).join("") +
+      `<b class="seg-mark" style="left:${AUTO_COMPACT_PCT}%" title="Compattazione automatica"></b>`);
+    const fresh = paint(bd, rows.map(([k, name, v]) => `<div class="ctx-row"><i class="dot seg-${k}"></i><span>${name}</span><span class="ctx-num">${fmtTok(Math.round(v))} · ${((v / maxCtx) * 100).toFixed(1)}%</span></div>`).join("") +
+      `<label class="ctx-auto"><input type="checkbox" id="ctxAutoChk" ${autoCompactOn ? "checked" : ""}/> Compatta da sola al ${AUTO_COMPACT_PCT}%</label>`);
+    if (fresh) $("ctxAutoChk").addEventListener("change", (e) => { autoCompactOn = e.target.checked; setChoice("autoCompact", autoCompactOn); });
   }
   const ring = $("ctxRingFg");
   if (ring) {
@@ -1123,6 +1148,7 @@ function placeToastHost() {
 }
 window.addEventListener("resize", () => placeToastHost());
 
+/** `act`: what a tap on it does, or { label, run } for a button of its own. */
 function notify(message, level = "error", ms = null, act = null) {
   const icon = { error: "⚠", warn: "⚠", info: "ℹ", ok: "✓" }[level] || "ℹ";
   appendLogLine(`${icon} ${message}`);
@@ -1133,26 +1159,30 @@ function notify(message, level = "error", ms = null, act = null) {
     host = document.createElement("div");
     host.id = "toastHost";
     host.className = "toast-host";
+    // read aloud by the screen readers, without taking the focus
+    host.setAttribute("role", "region"); host.setAttribute("aria-label", "Avvisi"); host.setAttribute("aria-live", "polite");
     document.body.appendChild(host);
   }
   placeToastHost();
   // the same message twice in a row only refreshes the existing toast
   const last = host.lastElementChild;
-  if (last && last.dataset.msg === message) {
+  if (last && last.dataset.msg === message && act?.run) last.remove(); // it would take back the one before
+  else if (last && last.dataset.msg === message) {
     clearTimeout(Number(last.dataset.timer));
-    last.dataset.timer = String(setTimeout(() => last.remove(), ms ?? 7000));
+    last.dataset.timer = String(setTimeout(() => Motion.leave(last), ms ?? 7000));
     return;
   }
   const el = document.createElement("div");
   el.className = `toast toast-${level}`;
   el.dataset.msg = message;
   el.setAttribute("role", level === "error" ? "alert" : "status");
-  el.innerHTML = `<span class="toast-icon">${icon}</span><span class="toast-text"></span><button class="toast-x" aria-label="Chiudi">×</button>`;
+  el.innerHTML = `<span class="toast-icon">${icon}</span><span class="toast-text"></span>${act?.run ? '<button class="toast-do"></button>' : ""}<button class="toast-x" aria-label="Chiudi">×</button>`;
   el.querySelector(".toast-text").textContent = message;
-  el.addEventListener("click", (e) => { el.remove(); if (!e.target.closest(".toast-x")) act?.(); });
+  if (act?.run) el.querySelector(".toast-do").textContent = act.label;
+  el.addEventListener("click", (e) => { Motion.leave(el); if (e.target.closest(".toast-x")) return; if (!act?.run) act?.(); else if (e.target.closest(".toast-do")) act.run(); });
   host.appendChild(el);
   while (host.children.length > 4) host.firstElementChild.remove();
-  el.dataset.timer = String(setTimeout(() => el.remove(), ms ?? (level === "error" ? 9000 : 6000)));
+  el.dataset.timer = String(setTimeout(() => Motion.leave(el), ms ?? (level === "error" ? 9000 : 6000)));
   if (level === "error" && typeof SoundFX !== "undefined") SoundFX.error();
 }
 
@@ -1173,6 +1203,7 @@ function updateKeepAlive(s) {
   else if (s.isStarting) label = "Avvio del modello sulla GPU in corso";
   else if (s.chatRuns?.length > 1) label = `${s.chatRuns.length} chat al lavoro`;
   else if (s.chatRuns?.some((r) => r.message)) label = "Risposta della chat in corso";
+  else if (window.Bot?.waiting()) label = "Il bot lavora su un altro dispositivo";
   else if (compactions.size) label = "Compatto la conversazione";
   else if (gen) label = `Generazione in corso · ${s.metrics.genPct || 0}%`;
   const key = label ? label.replace(/ · \d+%$/, "") : "";
@@ -1328,13 +1359,13 @@ function renderSnapshot(s) {
   const gpuReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
   const api = window.apiTarget; // a model from an API provider chosen in the chat (providers.js)
   const llmReady = gpuReady || !!api;
-  const infoTxt = api ? `${String(api.model).split("/").pop().replace(/:free$/i, "")}${window.innerWidth > 600 ? ` · ${api.provider}` : ""}`
+  const infoTxt = api ? `${shortModel(api.model)}${window.innerWidth > 600 ? ` · ${api.provider}` : ""}`
     : gpuReady ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
     : "Nessun LLM attivo (avvialo in Server GPU o scegli un modello API)";
   if ($("chatModelTxt")) $("chatModelTxt").textContent = infoTxt; else $("chatModelInfo").textContent = infoTxt;
   updateSendButton(llmReady);
 
-  syncEffort(s.reasoningEffort);
+  tellEffort();
   refreshEffortLevels(cs, llmReady);
   updateContextMeter();
 }
@@ -1342,13 +1373,13 @@ function renderSnapshot(s) {
 function updateSendButton(llmReadyArg) {
   const s = chatSnap() || {};
   const am = modelById(s.activeModelId);
-  const llmReady = llmReadyArg ?? ((s.isRunning && am && am.category === "llm" && !!s.activeUrl) || !!window.apiTarget);
+  const llmReady = window.Bot?.here() || (llmReadyArg ?? ((s.isRunning && am && am.category === "llm" && !!s.activeUrl) || !!window.apiTarget));
   const sendBtn = $("btnSendChat");
   if (!sendBtn) return;
   const typed = !!($("chatInput")?.value || "").trim();
   const ci = $("chatInput");
   const atWork = answering();
-  if (ci) ci.placeholder = !atWork ? "Scrivi un messaggio…" : openQuestion() ? "Rispondi alla domanda…" : "Aggiungi istruzioni mentre lavora… (invio vuoto = ferma)";
+  if (ci) window.ChatTools?.hint();
   const wantStop = atWork && !typed;
   if (sendBtn.dataset.mode !== (wantStop ? "stop" : "send")) {
     sendBtn.dataset.mode = wantStop ? "stop" : "send";
@@ -1570,7 +1601,7 @@ function resizeDataUrl(dataUrl, maxDim = 1280) {
 async function setWorkspace(path) {
   try {
     activeWorkspaceDir = await invoke("set_workspace_dir", { path });
-    if ($("workspaceDirInput")) $("workspaceDirInput").value = activeWorkspaceDir;
+    window.Settings?.sync();
     if (path) window.ChatStatus?.remember(activeWorkspaceDir);
     window.ChatStatus?.sync();
     notify("Cartella di lavoro dell'agente cambiata.", "ok", 3000);
@@ -1914,6 +1945,14 @@ async function handleSelectedFiles(fileList) {
   await Promise.all(jobs);
 }
 
+/** Draws only what is not there already: an open menu drawn again at every reading of the GPU (one a second) flickers, and a
+ *  tap on something being replaced is lost. True = it was drawn. */
+function paint(el, html) {
+  if (!el || el.drawnHtml === html) return false;
+  el.innerHTML = el.drawnHtml = html;
+  return true;
+}
+
 function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -1938,16 +1977,44 @@ let chatLastScrollTop = 0;
 let chatLastMax = 0;
 let chatExpectedTop = -1; // scrollTop we set ourselves: a scroll event landing there is not the user
 let chatSettleUntil = 0; // just taken to the end: the messages around it are still changing height
+let chatGlide = 0; // on its way to the end (glideToEnd): the frame that will move it next
 
 function chatStickToBottom(scroller, force = false) {
   if (!scroller) return;
   if (force) chatAutoStick = true;
-  if (!chatAutoStick || chatTouching) return;
-  scroller.scrollTop = scroller.scrollHeight;
-  chatExpectedTop = scroller.scrollTop;
-  chatLastScrollTop = scroller.scrollTop;
-  chatLastMax = scroller.scrollHeight - scroller.clientHeight;
+  if (!chatAutoStick || chatTouching || chatGlide) return;
+  chatMoveTo(scroller, scroller.scrollHeight);
   chatSettleUntil = performance.now() + 500;
+}
+/** Moved by the app, not by the user. */
+function chatMoveTo(scroller, top) {
+  scroller.scrollTop = top;
+  chatExpectedTop = chatLastScrollTop = scroller.scrollTop;
+  chatLastMax = scroller.scrollHeight - scroller.clientHeight;
+}
+
+/** The arrow: down to the end of the chat, seen scrolling, in about half a second whatever the distance. The end is looked for
+ *  at every frame (an answer being written moves it, and messages take their height when they come near). Of a long way only
+ *  the first and the last screens are gone through: in between it goes too fast to be read. A finger stops it. */
+function glideToEnd(scroller) {
+  chatAutoStick = true;
+  updateJumpButton();
+  const start = scroller.scrollTop, screen = scroller.clientHeight, end = () => scroller.scrollHeight - screen;
+  const far = end() - start;
+  if (far < 2 || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return chatStickToBottom(scroller, true);
+  const head = 3 * screen, seen = 8 * screen, long = far > seen;
+  const time = Math.min(620, 280 + 110 * Math.log2(1 + far / screen));
+  const ease = (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2);
+  let since = 0;
+  const step = (now) => {
+    since ||= now;
+    const t = Math.min(1, (now - since) / time), way = ease(t) * (long ? seen : end() - start);
+    if (chatTouching || !chatAutoStick) { chatGlide = 0; chatAutoStick = false; drawWhatWaits(); updateJumpButton(); return; }
+    if (t === 1) { chatGlide = 0; drawWhatWaits(); chatStickToBottom(scroller, true); updateJumpButton(); return; }
+    chatMoveTo(scroller, long && way > head ? end() - (seen - way) : start + way);
+    chatGlide = requestAnimationFrame(step);
+  };
+  chatGlide = requestAnimationFrame(step);
 }
 
 function updateJumpButton() {
@@ -1970,7 +2037,11 @@ function setupChatScrollTracking() {
   scroller.addEventListener("pointerdown", (e) => { holding = e.pointerType === "mouse"; });
   for (const ev of ["pointerup", "pointercancel"]) window.addEventListener(ev, () => { holding = false; });
   window.addEventListener("pointermove", (e) => { if (holding && !e.buttons) holding = false; }, { passive: true });
-  scroller.addEventListener("touchstart", () => { chatTouching = true; }, { passive: true });
+  scroller.addEventListener("touchstart", (e) => {
+    chatTouching = true;
+    // what is under the finger may be drawn again while the answer arrives: the end of the touch is told to it, and to nobody else
+    for (const ev of ["touchend", "touchcancel"]) e.target.addEventListener(ev, () => { if (!e.target.isConnected) { chatTouching = false; releaseIfAtBottom(); } }, { passive: true, once: true });
+  }, { passive: true });
   scroller.addEventListener("touchmove", () => { chatHandAt = performance.now(); }, { passive: true });
   scroller.addEventListener("touchend", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
   scroller.addEventListener("touchcancel", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
@@ -2006,12 +2077,15 @@ function setupChatScrollTracking() {
       if (performance.now() < chatSettleUntil || (h !== seen && atEnd)) chatStickToBottom(scroller);
       seen = h;
       updateJumpButton();
+      // the message box stays in line with the messages, that leave room for the scrollbar
+      const bar = `${scroller.offsetWidth - scroller.clientWidth}px`, wrap = document.querySelector(".composer-wrap");
+      if (wrap.style.getPropertyValue("--chat-bar") !== bar) wrap.style.setProperty("--chat-bar", bar);
     });
     ro.observe(scroller);
     ro.observe($("chatMessages"));
   }
   const jump = $("btnChatJump");
-  if (jump) jump.addEventListener("click", () => { chatStickToBottom(scroller, true); updateJumpButton(); });
+  if (jump) jump.addEventListener("click", () => glideToEnd(scroller));
 }
 
 function cancelPendingStreamFrame() {
@@ -2027,6 +2101,9 @@ function cancelPendingStreamFrame() {
 }
 
 const TOOL_ICONS = {
+  bot: '<rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 8V4M9 13v2M15 13v2"/>',
+  switch: '<path d="M4 8h13l-3-3M20 16H7l3 3"/>',
+  less: '<path d="M12 8v5M12 16.5v.01"/><circle cx="12" cy="12" r="9"/>',
   fetch: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   fs: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -2067,6 +2144,7 @@ function renderDiffLinesHtml(text) {
 function isPrefillStep(st) {
   return !!st && st.kind === "read" && (String(st.id || "").startsWith("prefill") || /^(Prompt letto|Lettura del prompt|Il modello sta ancora leggendo)/.test(st.label || ""));
 }
+/** As HTML: the number and its word are pieces of their own, each word is translated by itself (i18n.js). */
 function activitySummary(msg) {
   const steps = (msg.toolSteps || []).filter((st) => !isPrefillStep(st) && st.kind !== "todo");
   const secs = msg.workMs ? Math.max(1, Math.round(msg.workMs / 1000)) : null;
@@ -2074,16 +2152,17 @@ function activitySummary(msg) {
   if (!steps.length) return `Ha ragionato${dur}`;
   const n = (kinds) => steps.filter((st) => kinds.includes(st.kind)).length;
   const parts = [];
-  const plural = (k, one, many) => (k === 1 ? `1 ${one}` : `${k} ${many}`);
+  const plural = (k, one, many) => `${k} <span>${k === 1 ? one : many}</span>`;
   if (n(["search"])) parts.push(plural(n(["search"]), "ricerca", "ricerche"));
   if (n(["fetch"])) parts.push(plural(n(["fetch"]), "pagina aperta", "pagine aperte"));
   if (n(["read", "fs", "zip"])) parts.push(plural(n(["read", "fs", "zip"]), "file letto", "file letti"));
   if (n(["write", "edit"])) parts.push(plural(n(["write", "edit"]), "file scritto", "file scritti"));
   if (n(["shell"])) parts.push(plural(n(["shell"]), "comando", "comandi"));
-  if (n(["agent"])) parts.push(plural(n(["agent"]), "sotto-agente", "sotto-agenti"));
+  const crew = steps.filter((st) => st.kind === "agent").reduce((k, st) => k + (Team.crewOf(st)?.length || 1), 0);
+  if (crew) parts.push(plural(crew, "aiutante", "aiutanti"));
   if (n(["image", "video"])) parts.push(plural(n(["image", "video"]), "immagine", "immagini"));
-  if (n(["verify"]) && n(["read", "fs", "shell"])) parts.push("controllato");
-  return `Ha lavorato${dur}${parts.length ? " · " + parts.join(" · ") : ""}`;
+  if (n(["verify"]) && n(["read", "fs", "shell"])) parts.push("<span>controllato</span>");
+  return [`<span>Ha lavorato${dur}</span>`, ...parts].join(" · ");
 }
 
 // The last block element of the rendered answer (paragraph, list item, ...), to put the streaming dot after the text.
@@ -2199,6 +2278,34 @@ function morphChildren(oldEl, newEl) {
 }
 
 const liveText = new Map(); // answers being written → what of their text is drawn for good
+
+/** The end of what the model is thinking, for the few lines shown while it thinks. It starts at the beginning of a line, so what
+ *  is already there keeps its place while the rest arrives. */
+function lastThoughts(text) {
+  const t = String(text || "").replace(/\*\*|__|^#+ +/gm, "").replace(/\n\s*\n+/g, "\n").trimEnd(), keep = 400;
+  if (t.length <= keep) return t;
+  const line = t.lastIndexOf("\n", t.length - keep) + 1;
+  return t.length - line < 2400 ? t.slice(line) : t.slice(t.indexOf(" ", Math.floor((t.length - keep) / 2000) * 2000) + 1);
+}
+/** How long it has been going on. The seconds go by themselves (below): nothing else is drawn again for them. */
+const secsSince = (at) => { const n = Math.floor((Date.now() - at) / 1000); return n < 3 ? "" : n < 60 ? `${n} s` : `${Math.floor(n / 60)} min ${n % 60} s`; };
+const liveClock = (at) => (at ? `<span class="live-secs" data-since="${at}" data-no-i18n>${secsSince(at)}</span>` : "");
+setInterval(() => { if (!document.hidden) for (const c of document.querySelectorAll(".live-secs")) { const t = secsSince(+c.dataset.since); if (c.textContent !== t) c.textContent = t; } }, 1000);
+
+/** A step that only says it had to try again: all the same ones are one line, with how many they were. */
+function mergeRetries(list, stepOf = (x) => x) {
+  const first = new Map();
+  return list.filter((x) => {
+    const st = stepOf(x);
+    if (!st || st.kind !== "net" || !st.done) return true;
+    const seen = first.get(st.label);
+    if (seen) { seen.times++; return false; }
+    first.set(st.label, x);
+    x.times = 1;
+    return true;
+  });
+}
+const timesHtml = (x) => (x.times > 1 ? `<span class="step-times" data-no-i18n>×${x.times}</span>` : "");
 function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
@@ -2214,7 +2321,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   if (tl.length && !working && steps.length) {
     const sum = document.createElement("button");
     sum.className = "activity-summary" + (collapsed ? " collapsed" : "");
-    sum.innerHTML = `<span>${escapeHtml(activitySummary(msg))}</span><span class="activity-chev">›</span>`;
+    sum.innerHTML = `<span>${activitySummary(msg)}</span><span class="activity-chev">›</span>`;
     sum.addEventListener("click", () => {
       msg.timelineCollapsed = !collapsed;
       patchOrRender(msg, host, idx);
@@ -2237,10 +2344,11 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     const stepOf = (item) => item.t === "step" ? steps.find((x) => x.id === item.id) : null;
     let shown = tl.map((item, i) => ({ item, i })).filter(({ item }) => {
       const st = stepOf(item);
-      if (item.t === "step" && (!st || isPrefillStep(st))) return false;
+      if (item.t === "step" && (!st || isPrefillStep(st) || Team.isHelpers(st, steps))) return false;
       if (item.t === "step" && st.kind === "todo" && working) return false; // pinned above the composer instead
       return true;
     });
+    shown = mergeRetries(shown, (x) => stepOf(x.item));
     if (working) {
       const lastThink = shown.map((x) => x.item.t).lastIndexOf("think");
       shown = shown.filter((x, k) => x.item.t !== "think" || k === lastThink);
@@ -2281,7 +2389,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       keepOpen(det, "g:" + g.items[0].item.id);
       flat.push({ node: det });
     }
-    flat.forEach(({ item, i, node }) => {
+    flat.forEach(({ item, i, node, times }) => {
       if (node) { wrap.appendChild(node); return; }
       const isLast = i === tl.length - 1;
       if (item.t === "think") {
@@ -2289,11 +2397,12 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         const live = working && isLast && !msg.content;
         det.className = "think-block" + (live ? " live" : "");
         keepOpen(det, "t:" + i, !!msg.openThinks[i]);
-        const first = (item.text || "").trim().split("\n").find((x) => x.trim()) || "";
-        det.innerHTML = `<summary><span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span><span class="think-preview">${escapeHtml(first.slice(0, 110))}</span>${live ? `<button type="button" class="answer-now" data-action="answer-now"${msg.answerAsked ? " disabled" : ""}>${msg.answerAsked ? "Un attimo…" : "Rispondi subito"}</button>` : ""}<span class="activity-chev">›</span></summary>`;
+        const first = live ? "" : lastThoughts((item.text || "").trim().split("\n").find((x) => x.trim()));
+        // the peek is first here and last on the screen (theme.css): so it stays the same while the rest changes, and it can fold
+        det.innerHTML = `<summary>${working ? `<div class="think-peek${live ? "" : " gone"}" data-no-i18n><div>${escapeHtml(live ? lastThoughts(item.text) : "")}</div></div>` : ""}<span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span>${live ? liveClock(item.at) : ""}<span class="think-preview">${escapeHtml(first.slice(0, 110))}</span>${+item.n ? `<span class="think-n">${Number(item.n).toLocaleString("it-IT")} token</span>` : ""}${live ? `<button type="button" class="answer-now" data-action="answer-now"${msg.answerAsked ? " disabled" : ""}>${msg.answerAsked ? "Un attimo…" : "Rispondi subito"}</button>` : ""}<span class="activity-chev">›</span></summary>`;
         const body = document.createElement("div");
         body.className = "thinking-body";
-        body.textContent = item.text;
+        growingText(body, item.text);
         det.appendChild(body);
         wrap.appendChild(det);
       } else if (item.t === "step") {
@@ -2306,6 +2415,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
           card.innerHTML = todoHtml(parseTodo(st), !!msg.todoOpen);
           card.classList.toggle("collapsed", !msg.todoOpen);
           wrap.appendChild(card);
+          return;
+        }
+        if (Team.crewOf(st)) {
+          wrap.appendChild(Team.card(st, steps, keepOpen));
           return;
         }
         if (st.kind === "question") {
@@ -2323,7 +2436,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
           card.querySelectorAll("button[data-allow]").forEach((b) => b.addEventListener("click", () => {
             card.querySelectorAll("button").forEach((x) => (x.disabled = true));
             SoundFX.click();
-            invoke("tool_approval_answer", { id: askId, allow: b.dataset.allow === "1" }).catch(() => {});
+            answerStep(askId, { allow: b.dataset.allow === "1" });
           }));
           wrap.appendChild(card);
           return;
@@ -2339,7 +2452,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
             ? `<div class="tool-detail-wrap"><pre class="tool-detail-pre diff-pre">${renderDiffLinesHtml(detClipped)}</pre></div>`
             : `<div class="tool-detail-wrap"><pre class="tool-detail-pre">${escapeHtml(detClipped)}</pre></div>`)
           : "";
-        row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
+        row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${timesHtml({ times })}${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         if ((st.kind === "write" || st.kind === "edit") && st.done) refreshUndoBtn();
         const isMedia = (st.kind === "image" || st.kind === "video") && st.done;
         if (detHtml || isMedia) keepOpen(row, "s:" + st.id, isMedia);
@@ -2376,8 +2489,9 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       const items = todo ? parseTodo(todo) : [];
       const prog = items.length ? ` · ${items.filter((x) => x.status === "completed").length}/${items.length}` : "";
       const live = document.createElement("div");
-      live.className = "activity-live live-line";
-      live.textContent = (running ? `${String(running.label).replace(/…$/, "")}…` : "Sto pensando…") + prog;
+      live.className = "live-line";
+      const since = msg.heardStep || msg.startedAt;
+      live.innerHTML = `<span class="activity-live">${escapeHtml((running ? `${String(running.label).replace(/…$/, "")}…` : "Sto pensando…") + prog)}</span>${liveClock(since)}`;
       el.appendChild(live);
     }
   }
@@ -2442,8 +2556,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       grp.className = "file-chip-group";
       const pv = document.createElement("button");
       pv.className = "file-preview-btn";
-      pv.textContent = "Anteprima";
-      pv.addEventListener("click", () => showFilePreview(f));
+      const page = canTry(f.name); // a page is tried for real, in the browser of the app
+      pv.textContent = page ? "Prova" : "Anteprima";
+      if (page) pv.title = "Prova la pagina nel browser dell'app";
+      pv.addEventListener("click", () => (page ? tryApp({ path: f.path }) : showFilePreview(f)));
       const chip = document.createElement("button");
       chip.className = "file-action-chip";
       chip.title = f.path;
@@ -2482,16 +2598,14 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     const actions = document.createElement("div");
     actions.className = "msg-actions";
     if (msg.content) {
-      const copyBtn = document.createElement("button");
-      copyBtn.className = "msg-action-btn";
-      copyBtn.textContent = "Copia";
-      copyBtn.addEventListener("click", () => {
+      actions.appendChild(toolButton("copy", "Copia la risposta", (b) => {
         navigator.clipboard?.writeText(msg.content);
-        copyBtn.textContent = "Copiato";
-        setTimeout(() => { copyBtn.textContent = "Copia"; }, 1400);
-      });
-      actions.appendChild(copyBtn);
+        b.classList.add("done");
+        setTimeout(() => b.classList.remove("done"), 1400);
+      }, "Copia"));
     }
+    const ofBot = window.Bot?.here(); // it has one version of what it says, and is not asked again
+    if (ofBot && !msg.isStreaming) actions.appendChild(Bot.bin(msg));
     if (!msg.isStreaming && Array.isArray(msg.versions) && msg.versions.length > 1) {
       const curV = typeof msg.versionIdx === "number" ? msg.versionIdx : msg.versions.length - 1;
       const nav = document.createElement("span");
@@ -2537,20 +2651,17 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       more.addEventListener("click", continueAnswer);
       actions.appendChild(more);
     }
-    if (!msg.isStreaming && idx === chatHistory.length - 1) {
-      const regenBtn = document.createElement("button");
-      regenBtn.className = "msg-action-btn";
-      regenBtn.textContent = "↻ Rigenera";
-      regenBtn.addEventListener("click", regenerateLast);
-      actions.appendChild(regenBtn);
+    if (!msg.isStreaming && !ofBot && idx === chatHistory.length - 1) {
+      actions.appendChild(toolButton("again", "Rigenera la risposta", regenerateLast, "Rigenera"));
     }
+    if (!msg.isStreaming && !ofBot) actions.appendChild(toolButton("trash", "Elimina da qui in giù", () => deleteFrom(chatHistory.indexOf(msg))));
     footer.appendChild(actions);
 
     if (msg.tps != null || msg.totalTokens != null) {
       const meta = document.createElement("div");
       meta.className = "msg-meta";
       const parts = [];
-      if (msg.tps != null) parts.push(`${msg.tps.toFixed(1)} token/s`);
+      if (msg.tps != null) parts.push(`${msg.tps < 20 ? msg.tps.toFixed(1) : Math.round(msg.tps)} token/s`);
       if (msg.totalTokens != null) parts.push(`${msg.totalTokens} token`);
       meta.innerHTML = parts.join(" · ");
       footer.appendChild(meta);
@@ -2694,9 +2805,10 @@ function smoothText(msg) {
   smoothRaf = requestAnimationFrame(tick);
 }
 
+const drawWhatWaits = () => { if (pendingStreamMsgId) scheduleStreamingRender(pendingStreamMsgId); };
 function scheduleStreamingRender(msgId) {
   pendingStreamMsgId = msgId;
-  if (streamRafId != null || streamTimer != null) return;
+  if (streamRafId != null || streamTimer != null || chatGlide) return;
   const gap = lastPatchCost > 8 ? Math.min(250, lastPatchCost * 3) : 0;
   const wait = Math.max(0, gap - (performance.now() - lastStreamPatch));
   streamTimer = setTimeout(() => {
@@ -2736,7 +2848,10 @@ function renderChat(preserveScroll = false) {
   const scroller = $("chatScroll");
   setupChatScrollTracking();
   if (!preserveScroll) chatAutoStick = true; // opening / switching a chat starts at its end
+  syncReading();
+  const bot = window.Bot?.here() ? Bot : null; // the chat of the bot: who made it write, the days, the tasks it has made
   if (chatHistory.length === 0) {
+    if (bot) return bot.welcome(container);
     const activeModel = snap ? modelById(snap.activeModelId) : null;
     const subtitle = window.apiTarget
       ? `Connesso a ${chatModelName()}. Ricerca web multi-sito e lettura pagine attive.`
@@ -2774,6 +2889,7 @@ function renderChat(preserveScroll = false) {
   wireChatFolds();
 
   chatHistory.forEach((msg, idx) => {
+    bot?.above(container, msg, idx);
     const el = document.createElement("div");
     el.className = `msg ${msg.role}`;
     if (!msg.id && msg.role === "assistant") msg.id = `old-${idx}-${Date.now().toString(36)}`; // chats saved before ids existed
@@ -2812,11 +2928,13 @@ function renderChat(preserveScroll = false) {
       textNode.textContent = msg.content || "";
       el.appendChild(textNode);
       container.appendChild(el);
-      container.appendChild(userTools(msg, idx, el));
+      container.appendChild(bot ? bot.tools(msg) : userTools(msg, idx, el));
+      bot?.below(container, msg, idx);
       return;
     }
 
     container.appendChild(el);
+    bot?.below(container, msg, idx);
   });
   showCompacting();
   chatStickToBottom(scroller);
@@ -2866,7 +2984,8 @@ let pendingPrevVersions = null;
 async function regenerateLast() {
   if (chatBusy()) return;
   while (chatHistory[chatHistory.length - 1]?.role === "compacted") chatHistory.pop(); // its memory tells the answer being redone
-  if (chatHistory.length < 2) return;
+  const at = chatHistory.length - 1;
+  if (!chatHistory.some((m) => m.role === "user") || (chatHistory[at].role === "assistant" && !(await filesBefore(at)))) return;
   pendingPrevVersions = null;
   if (chatHistory[chatHistory.length - 1].role === "assistant") {
     const prev = chatHistory.pop();
@@ -2882,13 +3001,25 @@ async function regenerateLast() {
   await triggerAssistantTurn();
 }
 
+/** On a phone a chat with something to read keeps only its own bar on top. */
+function syncReading() {
+  const at = document.querySelector(".tab-panel.active")?.id;
+  document.querySelector(".app-shell").classList.toggle("reading", at === "tab-bot" || (at === "tab-chat" && (chatHistory.length > 0 || !!window.Bot?.here())));
+}
 function switchToTab(tabName) {
-  document.querySelectorAll(".nav-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tabName);
-  });
-  document.querySelectorAll(".tab-panel").forEach((p) => {
-    p.classList.toggle("active", p.id === `tab-${tabName}`);
-  });
+  // the bot is its chat, in the panel of the chats, or its own page (bot.js)
+  const inChats = tabName === "bot" && window.Bot?.view() === "chat", to = $(`tab-${inChats ? "chat" : tabName}`);
+  const tabs = [...document.querySelectorAll(".nav-btn")], at = (f) => tabs.findIndex(f);
+  const was = document.querySelector(".tab-panel.active"), from = at((b) => b.classList.contains("active")), way = at((b) => b.dataset.tab === tabName) < from || (tabName === "bot" && inChats && was?.id === "tab-bot") ? -1 : 1;
+  const moved = tabs[from]?.dataset.tab !== tabName;
+  Motion.pages(was, to, way, () => {
+    tabs.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p === to));
+    if (inChats || tabName === "chat") window.Bot?.mode(inChats);
+    syncReading();
+  }, moved);
+  window.AndroidPowerBridge?.pageIs?.(inChats ? "bot" : tabName);
+  if (tabName === "bot") window.Bot?.load();
   if (tabName === "dsh") {
     const curLlmUrl = (snap?.isRunning && snap?.activeUrl) ? snap.activeUrl : "";
     if (!dshLoaded || (curLlmUrl && dshSyncedUrl && curLlmUrl !== dshSyncedUrl)) {
@@ -2929,6 +3060,7 @@ async function runEmbeddedDsh(forceRestart) {
 
 /** Saves the open chat (a new one gets its id here), or the one at work aside with this id. */
 async function persistChats(id = currentChatId) {
+  if (remote.has(id) || window.Bot?.isChat(id)) return; // its device saves it, or the app (bot/talk.rs)
   if (id !== currentChatId && !aside.get(id)?.messages) return;
   if (!currentChatId && id === currentChatId) {
     if (chatHistory.length === 0) return;
@@ -3028,6 +3160,7 @@ async function triggerAssistantTurn(id = currentChatId) {
 }
 
 async function sendChat() {
+  if (window.Bot?.here()) return Bot.send();
   const snap = chatSnap();
   chatAutoStick = true; // a new message always follows its reply
   if (answering()) {
@@ -3044,9 +3177,10 @@ async function sendChat() {
       updateSendButton();
       return;
     }
+    SoundFX.send();
+    if (remoteOpen()) { remoteAsk("say", { text: t }); notify(`Inviato al ${remoteName(remoteOpen().os)}: l'agente lo legge al prossimo passo.`, "ok", 3000); updateSendButton(); return; }
     steerQueue.push({ text: t });
     renderSteerQueue();
-    SoundFX.send();
     const read = await invoke("queue_chat_message", { chatId: currentChatId, text: t }).catch(() => false);
     if (read === false && !answering() && steerQueue.length) sendUnread(currentChatId); // the answer ended just before
     updateSendButton();
@@ -3105,7 +3239,9 @@ async function sendChat() {
     isStreaming: false,
   }));
 
-  await triggerAssistantTurn();
+  const sent = chatHistory.at(-1).id, answer = triggerAssistantTurn();
+  Motion.rise(document.querySelector(`#chatMessages [data-msg-id="${sent}"]`));
+  await answer;
 }
 
 // One picture made by the API picture model chosen as chat model (image_api.rs), shown like the GPU ones
@@ -3202,7 +3338,7 @@ async function init() {
   setupDropdown("ddGpuBtn", "ddGpuMenu");
   setupDropdown("effortBtn", "effortMenu");
   setupDropdown("permBtn", "permMenu");
-  document.querySelectorAll("#permMenu .dd-item[data-perm]").forEach((c) => c.addEventListener("click", () => { setPerm(c.dataset.perm); closeDropdown(); SoundFX.click(); }));
+  document.querySelectorAll("#permMenu .dd-item[data-perm]").forEach((c) => c.addEventListener("click", () => { closeDropdown(); SoundFX.click(); pickPerm(c.dataset.perm); }));
   syncPermUi();
   setupDropdown("focusBtn", "focusMenu");
   document.querySelectorAll("#focusMenu .dd-item[data-focus]").forEach((c) => c.addEventListener("click", () => {
@@ -3237,8 +3373,6 @@ async function init() {
   for (const id of ["btnRefresh", "btnCivitai", "btnHf", "btnSearchKey"]) $(id)?.addEventListener("click", () => closeDropdown());
   buildSelectMenu("selectModel", "ddModelMenu", true);
   buildSelectMenu("selectGpu", "ddGpuMenu", false);
-  setupDropdown("ddProfileBtn", "ddProfileMenu");
-  buildSelectMenu("selectProfile", "ddProfileMenu", false);
   $("btnSoundToggle")?.addEventListener("click", () => {
     soundEnabled = !soundEnabled;
     setChoice("soundEnabled", soundEnabled);
@@ -3247,14 +3381,17 @@ async function init() {
   });
   $("btnCompactChat")?.addEventListener("click", () => { closeDropdown(); compactChat(); });
   $("chatInput")?.addEventListener("input", () => { updateContextMeter(); updateSendButton(); fitChatInput(); });
-  // the message box starts at one line and grows with the text (up to a third of the screen), then scrolls
+  // The message box is one line, buttons included. Words that do not fit there get the whole width, on a row of their own that
+  // grows up to a third of the screen; the single line comes back with the empty box.
   window.fitChatInput = () => {
-    const ta = $("chatInput");
+    const ta = $("chatInput"), card = ta?.closest(".composer-card");
     if (!ta) return;
+    if (!ta.value) { card.classList.remove("tall"); ta.style.height = ta.style.overflowY = ""; return; }
     // hidden (app opened on another tab): measuring now would give 0 and squash the box until the next key
     if (!ta.clientWidth) { ta.style.height = ""; return; }
     const chat = $("chatScroll"), top = chat?.scrollTop;
     ta.style.height = "auto";
+    if (ta.scrollHeight > ta.clientHeight + 8) card.classList.add("tall");
     const max = Math.round(window.innerHeight * 0.33);
     ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
     ta.style.overflowY = ta.scrollHeight > max ? "auto" : "hidden";
@@ -3561,22 +3698,7 @@ async function init() {
     startNewChat();
   });
 
-  // Profile & Settings modal
-  $("btnChatSettings").addEventListener("click", async () => {
-    $("selectProfile").value = chatProfile;
-    syncCustomSelects();
-    $("systemPromptInput").value = customSystemPrompt;
-    $("tempRange").value = String(chatTemperature || 0);
-    showTemperature();
-    try {
-      activeWorkspaceDir = await invoke("get_workspace_dir");
-      if ($("workspaceDirInput")) $("workspaceDirInput").value = activeWorkspaceDir;
-    } catch (_) {}
-    $("modalChatSettings").style.display = "flex";
-  });
   if (typeof window.AndroidFileBridge?.pickFolder === "function") {
-    $("phoneFolderRow").hidden = false;
-    $("btnOpenWorkspace").hidden = true;
     $("btnPickFolder").addEventListener("click", pickPhoneFolder);
     $("btnAppFolder").addEventListener("click", () => setWorkspace(""));
     window.onFolderPicked = (path, error) => { if (path) setWorkspace(path); else if (error) notify(error, "warn"); };
@@ -3584,7 +3706,7 @@ async function init() {
     takeShared();
   }
   $("btnOpenWorkspace")?.addEventListener("click", async () => {
-    const p = $("workspaceDirInput")?.value.trim() || activeWorkspaceDir;
+    const p = activeWorkspaceDir;
     if (p) {
       try {
         await openLocalPath(p);
@@ -3593,51 +3715,20 @@ async function init() {
       }
     }
   });
-  $("selectProfile").addEventListener("change", () => {
-    chatProfile = $("selectProfile").value;
-    if (chatProfile !== "custom" && PROFILE_PRESETS[chatProfile]) {
-      $("systemPromptInput").value = PROFILE_PRESETS[chatProfile];
-    }
-  });
-  const showTemperature = () => { const t = parseFloat($("tempRange").value); $("tempValue").textContent = t > 0 ? t.toFixed(1) : "automatica"; };
-  $("tempRange").addEventListener("input", showTemperature);
-  $("btnSaveChatSettings").addEventListener("click", async () => {
-    chatProfile = $("selectProfile").value;
-    customSystemPrompt = $("systemPromptInput").value.trim();
-    chatTemperature = parseFloat($("tempRange").value) || null;
-    setChoice("chatProfile", chatProfile);
-    setChoice("customSystemPrompt", customSystemPrompt);
-    setChoice("chatTemperature", chatTemperature ? chatTemperature.toFixed(2) : "auto");
-    const wsVal = $("workspaceDirInput")?.value.trim();
-    if (wsVal) {
-      try {
-        activeWorkspaceDir = await invoke("set_workspace_dir", { path: wsVal });
-        window.ChatStatus?.remember(activeWorkspaceDir);
-        window.ChatStatus?.sync();
-      } catch (e) {
-        notify(`Cartella di lavoro non valida: ${errText(e)}`);
-      }
-    }
-    $("modalChatSettings").style.display = "none";
-  });
   $("btnExportChat").addEventListener("click", () => {
     const md = chatHistory
       .filter((m, i) => m.role !== "compacted" || i === 0) // the messages it covers are there
       .map((m) => `### ${m.role === "user" ? "Utente" : "Assistente"}\n\n${m.content}`)
       .join("\n\n---\n\n");
     navigator.clipboard?.writeText(md || "(chat vuota)");
-    $("btnExportChat").textContent = "Copiato negli appunti";
-    setTimeout(() => { $("btnExportChat").textContent = "Esporta chat (.md)"; }, 1600);
+    notify("Chat copiata negli appunti, in Markdown.", "ok", 2500);
   });
-  document.querySelectorAll("#effortMenu .dd-item[data-effort]").forEach((c) => {
-    c.addEventListener("click", () => {
-      const effort = c.dataset.effort;
-      syncEffort(effort);
-      closeDropdown();
-      SoundFX.click();
-      if (snap) snap.reasoningEffort = effort;
-      invoke("set_reasoning_effort", { effort }).catch((e) => notify(`Ragionamento non impostato: ${errText(e)}`));
-    });
+  $("effortMenu").addEventListener("click", (e) => {
+    const effort = e.target.closest("[data-effort]")?.dataset.effort;
+    if (!effort) return;
+    chooseEffort(effort);
+    closeDropdown();
+    SoundFX.click();
   });
 
   // Load initial state, saved chats & refresh Colab status
@@ -3649,11 +3740,12 @@ async function init() {
   try {
     const rawChats = await invoke("load_chats");
     const parsed = JSON.parse(rawChats);
-    if (Array.isArray(parsed)) savedChats = parsed;
+    if (Array.isArray(parsed)) savedChats = parsed.filter((c) => !window.Bot?.isChat(c.id));
   } catch (_) {}
   await window.ChatFolders?.load();
   renderChatDrawer();
   renderChat();
+  window.Bot?.start();
   invoke("refresh_status").catch(() => {});
   resyncAfterResume();
 }
@@ -3707,36 +3799,13 @@ async function showFilePreview(f) {
 }
 
 // ---------------------------------------------------------------- interface language (synced via prefs, id "lang")
-function renderLangUi() {
-  if (!window.I18N) return;
-  const cur = $("langLabel");
-  if (cur) cur.textContent = I18N.LANGS[I18N.lang] || "";
-  const list = $("langList");
-  if (!list) return;
-  list.innerHTML = "";
-  for (const [code, name] of Object.entries(I18N.LANGS)) {
-    const b = document.createElement("button");
-    b.className = "btn-chip full-w lang-opt" + (code === I18N.lang ? " on" : "");
-    b.textContent = name;
-    b.addEventListener("click", async () => {
-      I18N.setLang(code);
-      renderLangUi();
-      $("modalLang").style.display = "none";
-      try {
-        await invoke("prefs_put", { entry: { id: "lang", lang: code } });
-        if (typeof scheduleSync === "function") scheduleSync(800);
-      } catch (_) {}
-    });
-    list.appendChild(b);
-  }
+async function chooseLang(code) {
+  I18N.setLang(code);
+  try {
+    await invoke("prefs_put", { entry: { id: "lang", lang: code } });
+    if (typeof scheduleSync === "function") scheduleSync(800);
+  } catch (_) {}
 }
-$("btnLang")?.addEventListener("click", () => {
-  renderLangUi();
-  $("modalLang").style.display = "flex";
-});
-$("btnLangClose")?.addEventListener("click", () => { $("modalLang").style.display = "none"; });
-$("modalLang")?.addEventListener("click", (e) => { if (e.target.id === "modalLang") $("modalLang").style.display = "none"; });
-renderLangUi();
 
 // The model answers in the interface language (unless the user writes in another one)
 const REPLY_LANG = { en: "English", es: "Spanish", ru: "Russian", zh: "Simplified Chinese", ja: "Japanese" };

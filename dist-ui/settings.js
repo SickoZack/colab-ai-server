@@ -1,21 +1,15 @@
-// Settings page: one place for everything that was spread around the app (theme, interface size,
-// language, sounds, Google account, keys, API providers, Tailscale, chat, browser, GPU, info).
-// It reuses the app's own dialogs and controls (it clicks / mirrors them), so no logic is duplicated.
+// Settings: tiles that say how things are, and a short page behind each one; on a wide screen both side by side. A search
+// finds any of them by its name or by another word for it. What is changed is saved at once, there is no "Save".
+// The page is written in index.html: here it is opened, kept in line with the app, and its controls do their work, through
+// the functions the rest of the app uses for the same things.
 // The interface size is per device (each phone is different): stored in localStorage, not synced.
 (() => {
   const el = (id) => document.getElementById(id);
-  const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const all = (q, from = document) => [...from.querySelectorAll(q)];
+  const t = (s) => (window.I18N ? I18N.t(s) : s);
   const isAndroid = () => !!(window.AndroidFileBridge || window.AndroidAgentBrowser);
   const SCALES = [80, 90, 100, 110, 120, 130];
-  const ic = (d) => `<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
-  const ICONS = {
-    look: '<circle cx="12" cy="12" r="9"/><path d="M12 3v18M12 3a9 9 0 0 1 0 18"/>',
-    key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3M16 7l3 3M14 9l2 2"/>',
-    chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"/>',
-    gpu: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4v4H7zM15 10h2M15 14h2"/>',
-    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
-    chev: '<path d="m9 6 6 6-6 6"/>',
-  };
+  const GITHUB = "https://github.com/SickoZack/colab-ai-server";
 
   // ------------------------------------------------------------------ interface size
   // Linux/desktop: the webview's own zoom (everything scales, measures stay consistent).
@@ -81,204 +75,322 @@
     });
   }
 
-  // ------------------------------------------------------------------ helpers to reuse the app's controls
-  const click = (id) => { const b = el(id); if (b) { close(); setTimeout(() => b.click(), 60); } };
-  const txt = (id, fallback = "") => (el(id)?.textContent || fallback).trim();
-  const after = (s) => (s.includes("·") ? s.split("·").slice(1).join("·").trim() : s);
+  // ------------------------------------------------------------------ how things are
+  const on = (id, v) => { const c = el(id); if (c && c.checked !== !!v) c.checked = !!v; };
+  const say = (id, s) => { const x = el(id); if (x && x.textContent !== s) x.textContent = s; };
+  const choose = (id, v) => all("button", el(id)).forEach((b) => { const yes = b.dataset.v === String(v); b.classList.toggle("selected", yes); b.setAttribute("aria-checked", String(yes)); });
+  /** The entries of a list: [value, text]. Written again only when they change, or the list would close while it is open. */
+  const fill = (id, list, v) => {
+    const s = el(id), mark = JSON.stringify(list);
+    if (s.dataset.list !== mark) { s.replaceChildren(...list.map(([value, text]) => new Option(text, value))); s.dataset.list = mark; }
+    if (s.value !== String(v)) s.value = String(v);
+  };
+  const editing = (id) => document.activeElement === el(id);
+  const chosen = (name, v) => all(`input[name="${name}"]`).forEach((r) => { r.checked = r.value === v; });
+  // "Hugging Face · aggiungi token": what comes after the point, in the button of the menu that has the logic
+  const stateOf = (id) => { const x = (el(id)?.textContent || "").trim(); return x.includes("·") ? x.split("·").slice(1).join("·").trim() : ""; };
+  const count = (n, one, many) => t(n === 1 ? one : many.replace("{0}", n));
 
-  function row({ icon, title, sub, action, value, id, chevron = true }) {
-    return `<button type="button" class="set-row" ${id ? `data-act="${id}"` : ""}>
-      <span class="set-row-main"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>
-      ${value ? `<span class="set-row-val">${esc(value)}</span>` : ""}${action || ""}${chevron ? `<span class="set-chev">${ic(ICONS.chev)}</span>` : ""}
-    </button>`;
+  let guard = [];
+  function defences() {
+    const s = window.ChatStatus?.safety?.();
+    if (!s) return [];
+    const free = currentPerm() === "full", phone = s.system === "android";
+    return [
+      s.fence ? ["Recinto", "I programmi che avvia scrivono solo nella sua cartella. Non vedono chiavi, password, browser e documenti: lo fa rispettare il sistema, non il modello.", !free]
+        : phone ? ["Niente comandi", "Sul telefono non avvia programmi, e Android lo tiene separato dalle altre app.", true]
+          : ["Comandi conosciuti", "Avvia da solo solo i comandi che l'app riconosce. Prima di un programma del progetto chiede.", !free],
+      s.fence && ["Stanza separata", s.room ? "File temporanei, memoria e terminali sono solo suoi, come in un contenitore." : "Questo sistema non la permette: restano le altre difese.", !free && s.room],
+      s.fence && ["Rete controllata", "I suoi programmi non arrivano agli altri programmi del PC né agli apparecchi di casa.", !free],
+      !phone && ["Cartelle sconosciute", "Se una cartella ha istruzioni per l'agente te le mostra, e le segue solo con il tuo sì.", !free],
+      ["Domande prima di agire", "Pagare, inviare, pubblicare, cancellare, scrivere password, uscire dalla sua cartella.", !free],
+      ["Ordini nascosti", "Se una pagina prova a dargli ordini non li segue, e da lì in poi chiede per tutto.", !free],
+    ].filter(Boolean);
   }
-  const toggle = (on) => `<span class="set-switch${on ? " on" : ""}" aria-hidden="true"><i></i></span>`;
 
-  function sectionHtml(icon, title, body) {
-    return `<section class="set-sec"><div class="set-sec-head">${ic(ICONS[icon])}<span>${esc(title)}</span></div><div class="set-sec-body">${body}</div></section>`;
-  }
-
-  function render() {
+  function sync() {
     const s = typeof snap !== "undefined" && snap ? snap : {};
-    const dark = document.documentElement.dataset.theme !== "light";
-    const scale = uiScale();
-    const refresh = localStorage.getItem("refreshMode") === "60" ? "60" : "auto";
-    const soundOn = !/disattiv|spent|off/i.test(txt("soundLabel"));
-    const autoC = typeof autoCompactOn !== "undefined" ? !!autoCompactOn : localStorage.getItem("autoCompact") !== "false";
-    const adb = el("chkAdblock") ? !!el("chkAdblock").checked : true;
-    const idleSel = el("selectIdleShutdown");
-    const idleOpts = idleSel ? [...idleSel.options].map((o) => `<option value="${esc(o.value)}"${o.value === idleSel.value ? " selected" : ""}>${esc(o.textContent)}</option>`).join("") : "";
-    const provN = (() => { try { return (window.Providers?.count?.() ?? null); } catch (_) { return null; } })();
-    const version = (document.querySelector(".brand-sub")?.textContent || "").trim();
-
-    const look =
-      `<div class="set-row set-static"><span class="set-row-main"><b>Tema</b><small>Chiaro o scuro, su questo dispositivo</small></span>
-        <span class="set-seg" role="radiogroup" aria-label="Tema"><button type="button" data-theme-pick="light" class="${dark ? "" : "selected"}" aria-pressed="${!dark}">Chiaro</button><button type="button" data-theme-pick="dark" class="${dark ? "selected" : ""}" aria-pressed="${dark}">Scuro</button></span></div>` +
-      `<div class="set-row set-static set-scale"><span class="set-row-main"><b>Dimensione interfaccia</b><small>Ingrandisce o rimpicciolisce testo, pulsanti e riquadri. Vale solo per questo dispositivo.</small></span>
-        <span class="set-seg set-seg-wide" role="radiogroup" aria-label="Dimensione interfaccia">${SCALES.map((v) => `<button type="button" data-scale="${v}" class="${v === scale ? "selected" : ""}" aria-pressed="${v === scale}">${v}%</button>`).join("")}</span></div>` +
-      `<div class="set-row set-static"><span class="set-row-main"><b>Frequenza di aggiornamento</b><small>Automatica segue lo schermo (60, 90, 120, 144 Hz…); 60 Hz fissi consuma meno batteria. Ora: <span id="setHz">misuro…</span></small></span>
-        <span class="set-seg" role="radiogroup" aria-label="Frequenza di aggiornamento"><button type="button" data-refresh="auto" class="${refresh === "auto" ? "selected" : ""}" aria-pressed="${refresh === "auto"}">Automatica</button><button type="button" data-refresh="60" class="${refresh === "60" ? "selected" : ""}" aria-pressed="${refresh === "60"}">60 Hz</button></span></div>` +
-      row({ id: "smooth", title: "Testo fluido", sub: "Le risposte compaiono lettera per lettera, alla frequenza dello schermo, invece che a scatti", action: toggle(localStorage.getItem("smoothText") !== "0"), chevron: false }) +
-      row({ id: "lang", title: "Lingua", sub: "Lingua dell'interfaccia", value: txt("langLabel") }) +
-      row({ id: "sound", title: "Suoni", sub: "Effetti sonori dell'interfaccia", action: toggle(soundOn), chevron: false }) +
-      (window.Haptic?.available() ? row({ id: "haptic", title: "Vibrazione", sub: "Piccoli tocchi quando premi un pulsante e mentre arriva la risposta, al ritmo dei token", action: toggle(localStorage.getItem("haptics") !== "0"), chevron: false }) : "");
-
-    const keys =
-      row({ id: "google", title: "Account Google", sub: s.isSignedIn ? "Collegato: serve per le GPU Colab e per sincronizzare i dati" : "Non collegato: accedi per usare le GPU Colab", value: s.isSignedIn ? "Esci" : "Accedi" }) +
-      row({ id: "providers", title: "Provider API", sub: "OpenRouter, Google AI Studio, DeepSeek, Groq…: chat anche con la GPU spenta", value: provN ? (provN === 1 ? "1 collegato" : `${provN} collegati`) : "nessuno" }) +
-      row({ id: "hf", title: "Hugging Face", sub: "Token per avviare gli LLM più in fretta su T4 e A100", value: after(txt("btnHf")) }) +
-      row({ id: "civitai", title: "CivitAI", sub: "Token per scaricare modelli e LoRA", value: after(txt("btnCivitai")) }) +
-      row({ id: "search", title: "Ricerca web", sub: "Chiave Brave Search per una ricerca completa (facoltativa)" }) +
-      row({ id: "tailscale", title: "Tailscale", sub: "Rete privata tra la GPU e i tuoi dispositivi (nella scheda Server)" });
-
-    // where the chat makes pictures: the Colab GPU, or a picture model of an API provider (also chosen in the chat menu)
-    const imgModels = window.Providers?.imageModels?.() || [];
-    const imgCur = window.Providers?.imageTarget?.() || "";
-    const imgRow = `<label class="set-row set-static"><span class="set-row-main"><b>Immagini in chat</b><small>${imgModels.length
-        ? "Chi crea le immagini quando le chiedi in chat: la GPU Colab o un modello di un provider API. Si sceglie anche dal menu del modello in chat. Finiscono nella Galleria."
-        : "Nessun modello immagini nei tuoi provider: aggiungi OpenRouter, Google AI Studio o OpenAI in «Provider API» e aggiorna i modelli."}</small></span>
-        ${imgModels.length ? `<select class="set-select" id="setImgModel" aria-label="Modello immagini"><option value="">GPU Colab</option>${imgModels.map((m) => `<option value="${esc(m.target)}"${m.target === imgCur ? " selected" : ""}>${esc(m.model.split("/").pop())} · ${esc(m.provider)}</option>`).join("")}</select>` : ""}</label>`;
-
-    const chat =
-      imgRow +
-      row({ id: "profile", title: "Profilo e istruzioni", sub: "System prompt, temperatura e memoria della chat" }) +
-      row({ id: "addons", title: "Skill e plugin", sub: "Guide per il modello e strumenti esterni per l'agente" }) +
-      row({ id: "autocompact", title: "Compattazione automatica", sub: "Riassume la conversazione quando il contesto si riempie, senza perdere i tuoi messaggi", action: toggle(autoC), chevron: false }) +
-      row({ id: "adblock", title: "Blocca pubblicità nel browser", sub: "Pagine più veloci per l'agente", action: toggle(adb), chevron: false });
-
-    const gpu = idleSel
-      ? `<label class="set-row set-static"><span class="set-row-main"><b>Spegnimento per inattività</b><small>Spegne la GPU Colab dopo questo tempo senza richieste, per non consumare crediti</small></span>
-          <select class="set-select" id="setIdle" aria-label="Spegnimento per inattività">${idleOpts}</select></label>`
-      : "";
-
-    const info =
-      row({ id: "refresh", title: "Aggiorna stato", sub: "Ricontrolla GPU, account e crediti" }) +
-      row({ id: "github", title: "Daemon su GitHub", sub: "Codice, novità e segnalazioni", value: version });
-
-    el("setBody").innerHTML =
-      sectionHtml("look", "Aspetto", look) +
-      sectionHtml("key", "Account e chiavi", keys) +
-      sectionHtml("chat", "Chat e agente", chat) +
-      (gpu ? sectionHtml("gpu", "GPU Colab", gpu) : "") +
-      sectionHtml("info", "Informazioni", info);
-    wire();
+    const dark = document.documentElement.dataset.theme !== "light", scale = uiScale();
+    const perm = currentPerm(), free = perm === "full";
+    // look
+    choose("setTheme", dark ? "dark" : "light");
+    choose("setScale", scale);
+    choose("setRefresh", localStorage.getItem("refreshMode") === "60" ? "60" : "auto");
+    fill("setLang", Object.entries(window.I18N?.LANGS || {}), window.I18N?.lang || "it");
+    on("setSound", soundEnabled);
+    on("setSmooth", localStorage.getItem("smoothText") !== "0");
+    el("setHapticRow").hidden = !window.Haptic?.available();
+    on("setHaptic", localStorage.getItem("haptics") !== "0");
+    // accounts
+    const provN = window.Providers?.count?.() || 0;
+    say("setGoogle", t(s.isSignedIn ? "Esci" : "Accedi"));
+    el("setGoogle").classList.toggle("accent", !s.isSignedIn);
+    say("setGoogleSub", t(s.isSignedIn ? "Collegato: GPU Colab e sincronizzazione" : "Serve per le GPU Colab e per sincronizzare"));
+    say("setProvVal", provN ? count(provN, "1 collegato", "{0} collegati") : t("nessuno"));
+    say("setHfVal", t(stateOf("btnHf")));
+    say("setCivitaiVal", t(stateOf("btnCivitai")));
+    // chat
+    chosen("setProfile", chatProfile);
+    if (!editing("systemPromptInput")) el("systemPromptInput").value = customSystemPrompt;
+    if (!editing("tempRange")) el("tempRange").value = String(chatTemperature || 0);
+    showTemperature();
+    on("setCompact", autoCompactOn);
+    const pics = window.Providers?.imageModels?.() || [];
+    fill("setImgModel", [["", t("GPU Colab")], ...pics.map((m) => [m.target, `${m.model.split("/").pop()} · ${m.provider}`])], window.Providers?.imageTarget?.() || "");
+    el("setImgModel").disabled = !pics.length;
+    say("setImgSub", t(pics.length ? "Chi le crea quando le chiedi" : "Con un provider API può farle anche un altro modello"));
+    // agent
+    const folder = activeWorkspaceDir || "", name = folder.split(/[\\/]/).filter(Boolean).pop() || "";
+    say("setFolder", folder);
+    const c = window.Addons?.counts?.() || {};
+    say("setAddVal", c.skills || c.plugins ? [c.skills && count(c.skills, "1 skill", "{0} skill"), c.plugins && count(c.plugins, "1 plugin", "{0} plugin")].filter(Boolean).join(" · ") : "");
+    say("setTeamVal", t(Team.state().on ? "Attiva" : ""));
+    // safety
+    chosen("setPerm", perm);
+    const where = window.ChatStatus?.safety?.();
+    say("setFullSub", t(where?.system === "android" ? "Fa tutto da solo, senza chiedere" : "Legge e cambia tutto quello che puoi tu, senza chiedere"));
+    el("setSitesRow").hidden = !where?.fence;
+    on("setSites", !free && !agentSitesAll());
+    el("setSites").disabled = free;
+    const d = defences();
+    if (JSON.stringify(d) !== JSON.stringify(guard)) {
+      guard = d;
+      el("setGuardList").replaceChildren(...d.map(([title, text, ok]) => {
+        const li = document.createElement("li");
+        li.className = ok ? "on" : "";
+        const b = document.createElement("b"), small = document.createElement("small");
+        b.textContent = title; small.textContent = text;
+        li.append(b, small);
+        return li;
+      }));
+    }
+    const up = d.filter((x) => x[2]).length;
+    say("setGuardSub", !up ? t("Spente: con «Accesso completo» fa tutto da solo") : count(up, "1 difesa attiva", "{0} difese attive"));
+    // GPU
+    const idle = el("selectIdleShutdown");
+    if (idle) fill("setIdle", [...idle.options].map((o) => [o.value, t(o.textContent)]), idle.value);
+    const ts = (el("tsState")?.textContent || "").trim();
+    say("setTsVal", ts);
+    say("setVersion", (document.querySelector(".brand-sub")?.textContent || "").trim());
+    // the tiles
+    say("setSum_look", [t(dark ? "Scuro" : "Chiaro"), window.I18N?.LANGS?.[I18N.lang], `${scale}%`].filter(Boolean).join(" · "));
+    say("setSum_keys", [s.isSignedIn ? "Google" : t("Google non collegato"), provN && s.isSignedIn && count(provN, "1 provider", "{0} provider")].filter(Boolean).join(" · "));
+    say("setSum_chat", t({ assistant: "Assistente", coder: "Coder", researcher: "Ricercatore", creative: "Creativo" }[chatProfile] || "Il mio stile"));
+    say("setSum_agent", name);
+    say("setSum_safe", [t({ plan: "Solo lettura", ask: "Chiedi", auto: "Auto", full: "Accesso completo" }[perm]), up && count(up, "1 difesa", "{0} difese")].filter(Boolean).join(" · "));
+    say("setSum_gpu", idle ? t(idle.value === "0" ? "Non si spegne da sola" : `Si spegne dopo ${idle.options[idle.selectedIndex]?.textContent}`) : "");
+    say("setSum_info", (document.querySelector(".brand-sub")?.textContent || "").trim());
   }
+  const showTemperature = () => { const v = parseFloat(el("tempRange").value); say("tempValue", t(v > 0 ? `Temperatura ${v.toFixed(1)}` : "Automatica: quella consigliata dal modello")); };
+  function showHz() {
+    say("setHzSub", t("Misuro…"));
+    setTimeout(() => measureHz().then((hz) => say("setHzSub", t(`Ora ${hz} Hz. A 60 consuma meno batteria.`))), 400);
+  }
+
+  // ------------------------------------------------------------------ what the controls do
+  const later = (f, ms) => { let n; return (...a) => { clearTimeout(n); n = setTimeout(() => f(...a), ms); }; };
+  function saveStyle() {
+    setChoice("chatProfile", chatProfile);
+    setChoice("customSystemPrompt", customSystemPrompt);
+    sync();
+  }
+  const typed = later(() => saveStyle(), 500);
 
   function wire() {
-    const body = el("setBody");
-    body.querySelectorAll("[data-theme-pick]").forEach((b) => b.addEventListener("click", async () => {
-      const want = b.dataset.themePick;
-      const now = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-      if (want !== now) { SoundFX.click(); await switchTheme(want); }
-      render();
-    }));
-    body.querySelectorAll("[data-refresh]").forEach((b) => b.addEventListener("click", () => {
-      localStorage.setItem("refreshMode", b.dataset.refresh);
-      applyRefresh();
-      render();
-      const v = el("setHz"); if (v) v.textContent = "misuro…";
-      setTimeout(() => measureHz().then((hz) => { const x = el("setHz"); if (x) x.textContent = `${hz} Hz`; }), 500);
-    }));
-    body.querySelectorAll("[data-scale]").forEach((b) => b.addEventListener("click", async () => {
-      localStorage.setItem("uiScale", b.dataset.scale);
-      await applyScale(+b.dataset.scale);
-      try { SoundFX.click(); } catch (_) {}
-      render();
-    }));
-    el("setImgModel")?.addEventListener("change", (e) => { window.Providers?.setImageTarget?.(e.target.value); });
-    el("setIdle")?.addEventListener("change", (e) => {
-      const sel = el("selectIdleShutdown");
-      if (!sel) return;
-      sel.value = e.target.value;
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    const change = (id, f) => el(id)?.addEventListener("change", (e) => { f(e.target); sync(); });
+    const pick = (id, f) => el(id).addEventListener("click", async (e) => {
+      const b = e.target.closest("button");
+      if (!b || b.classList.contains("selected")) return;
+      SoundFX.click();
+      await f(b.dataset.v);
+      sync();
     });
-    body.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => act(b.dataset.act)));
+    pick("setTheme", (v) => switchTheme(v));
+    pick("setScale", async (v) => { localStorage.setItem("uiScale", v); await applyScale(+v); });
+    pick("setRefresh", (v) => { localStorage.setItem("refreshMode", v); applyRefresh(); showHz(); });
+    change("setLang", (x) => chooseLang(x.value));
+    change("setSound", () => el("btnSoundToggle")?.click());
+    change("setHaptic", (x) => { localStorage.setItem("haptics", x.checked ? "1" : "0"); if (x.checked) window.Haptic?.fire("done"); }); // feel it right away
+    change("setSmooth", (x) => setChoice("smoothText", x.checked ? "1" : "0"));
+    all('input[name="setProfile"]').forEach((r) => r.addEventListener("change", () => {
+      chatProfile = r.value;
+      if (PROFILE_PRESETS[chatProfile]) { customSystemPrompt = PROFILE_PRESETS[chatProfile]; el("systemPromptInput").value = customSystemPrompt; } else el("systemPromptInput").focus();
+      saveStyle();
+    }));
+    // the text of a style, changed, is a style of the user's own
+    el("systemPromptInput").addEventListener("input", (e) => {
+      customSystemPrompt = e.target.value.trim();
+      if (chatProfile !== "custom" && customSystemPrompt !== PROFILE_PRESETS[chatProfile]) { chatProfile = "custom"; chosen("setProfile", "custom"); }
+      typed();
+    });
+    el("tempRange").addEventListener("input", showTemperature);
+    change("tempRange", (x) => { chatTemperature = parseFloat(x.value) || null; setChoice("chatTemperature", chatTemperature ? chatTemperature.toFixed(2) : "auto"); });
+    change("setCompact", (x) => {
+      autoCompactOn = x.checked;
+      setChoice("autoCompact", autoCompactOn);
+      if (el("ctxAutoChk")) el("ctxAutoChk").checked = autoCompactOn;
+    });
+    change("setImgModel", (x) => window.Providers?.setImageTarget?.(x.value));
+    all('input[name="setPerm"]').forEach((r) => r.addEventListener("change", async () => { await pickPerm(r.value); sync(); }));
+    change("setSites", (x) => setAgentSites(!x.checked));
+    change("setIdle", (x) => { const s = el("selectIdleShutdown"); s.value = x.value; s.dispatchEvent(new Event("change", { bubbles: true })); });
+    el("setFolderPick").addEventListener("click", (e) => window.ChatStatus?.openMenu(e.currentTarget));
+    if (typeof window.AndroidFileBridge?.pickFolder === "function") {
+      for (const [id, there] of [["btnPickFolder", true], ["btnAppFolder", true], ["btnOpenWorkspace", false], ["setFolderPick", false]]) el(id).hidden = !there;
+    }
+    all("[data-act]", el("setSheet")).forEach((b) => b.addEventListener("click", () => act(b.dataset.act)));
+    document.addEventListener("permchange", sync);
   }
 
+  // the windows of the app open in front of this page, which is still there when they close
   function act(a) {
+    const press = (id) => el(id)?.click();
     switch (a) {
-      case "lang": return click("btnLang");
-      case "sound": el("btnSoundToggle")?.click(); return setTimeout(render, 30);
-      case "haptic": {
-        const nowOn = localStorage.getItem("haptics") === "0";
-        localStorage.setItem("haptics", nowOn ? "1" : "0");
-        if (nowOn) window.Haptic?.fire("done"); // feel it right away
-        return render();
-      }
-      case "smooth": setChoice("smoothText", localStorage.getItem("smoothText") === "0" ? "1" : "0"); return render();
-      case "google": return click("btnAuth");
-      case "addons": close(); return setTimeout(() => window.Addons?.open(), 60);
-      case "providers": close(); return setTimeout(() => window.Providers?.openSheet(), 60);
-      case "hf": return click("btnHf");
-      case "civitai": return click("btnCivitai");
-      case "search": return click("btnSearchKey");
-      case "profile": return click("btnChatSettings");
-      case "refresh": return click("btnRefresh");
+      case "google": return press("btnAuth");
+      case "providers": return window.Providers?.openSheet();
+      case "hf": return press("btnHf");
+      case "civitai": return press("btnCivitai");
+      case "search": return press("btnSearchKey");
+      case "addons": return window.Addons?.open();
+      case "team": return Team.open();
+      case "refresh": return press("btnRefresh");
+      case "github": return openExternal(GITHUB);
+      case "issue": return openExternal(`${GITHUB}/issues/new`);
+      case "third": return showThird();
+      // it has a card of its own, next to the GPU
       case "tailscale": {
         close();
-        document.querySelector(".nav-btn")?.click(); // the Server tab
-        setTimeout(() => { const i = el("tsKeyInput"); (i?.closest(".card") || i)?.scrollIntoView({ behavior: "smooth", block: "center" }); }, 250);
-        return;
-      }
-      case "autocompact": {
-        const on = !(typeof autoCompactOn !== "undefined" ? autoCompactOn : true);
-        try { autoCompactOn = on; } catch (_) {}
-        localStorage.setItem("autoCompact", String(on));
-        if (el("ctxAutoChk")) el("ctxAutoChk").checked = on;
-        return render();
-      }
-      case "adblock": {
-        const c = el("chkAdblock");
-        if (c) { c.checked = !c.checked; c.dispatchEvent(new Event("change", { bubbles: true })); }
-        return render();
-      }
-      case "github": {
-        const url = "https://github.com/SickoZack/colab-ai-server";
-        if (typeof openExternal === "function") openExternal(url); else window.open(url, "_blank");
-        return;
+        switchToTab("server");
+        setTimeout(() => el("tsCard")?.scrollIntoView({ behavior: "smooth", block: "center" }), 250);
       }
     }
   }
 
-  // ------------------------------------------------------------------ the page
-  function open() {
+  // ------------------------------------------------------------------ search
+  const plain = (s) => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  function find(text) {
+    const words = plain(text).split(/\s+/).filter(Boolean);
+    const box = el("setFound");
+    el("setTiles").hidden = !!words.length;
+    box.hidden = !words.length;
+    if (!words.length) return box.replaceChildren();
+    const hits = [];
+    for (const page of all(".set-page")) {
+      const where = page.querySelector(".set-title").textContent;
+      for (const r of all("[data-k]", page)) {
+        if (r.hidden) continue;
+        const name = r.querySelector("b").textContent, sub = r.querySelector("small")?.textContent || "";
+        const inName = plain(`${name} ${r.dataset.k}`), rest = plain(`${sub} ${where}`);
+        if (words.every((w) => inName.includes(w) || rest.includes(w))) hits.push([words.every((w) => plain(name).includes(w)) ? 0 : words.every((w) => inName.includes(w)) ? 1 : 2, name, where, page.dataset.page, r]);
+      }
+    }
+    hits.sort((a, b) => a[0] - b[0]);
+    box.replaceChildren(...hits.slice(0, 12).map(([, name, where, page, r]) => {
+      const b = document.createElement("button"), title = document.createElement("b"), small = document.createElement("small");
+      b.type = "button"; b.className = "set-row";
+      title.textContent = name; small.textContent = where;
+      const main = document.createElement("span"); main.className = "set-row-main"; main.append(title, small);
+      b.append(main);
+      b.addEventListener("click", () => { go(page); show(r); });
+      return b;
+    }));
+    if (!hits.length) { const no = document.createElement("p"); no.className = "set-none"; no.textContent = t("Nessuna impostazione con questo nome."); box.append(no); }
+  }
+  function show(r) {
+    r.scrollIntoView({ block: "center" });
+    r.classList.remove("set-here");
+    void r.offsetWidth; // the same one twice lights up twice
+    r.classList.add("set-here");
+  }
+
+  // ------------------------------------------------------------------ the pages
+  const wide = matchMedia("(min-width: 860px)");
+  let timer = 0, last = "look", from = null;
+  const at = () => el("setWin").dataset.at;
+  function go(page) {
+    const home = !page, narrow = !wide.matches;
+    if (home && !narrow) page = last;
+    if (page) last = page;
+    el("setWin").dataset.at = page;
+    all(".set-page").forEach((s) => { s.hidden = s.dataset.page !== page; });
+    all(".set-tile").forEach((b) => (b.dataset.go === page ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+    if (page === "chat") refreshMemoryList();
+    if (page === "look") showHz();
+    if (narrow) (page ? el(`setPg_${page}`) : home && from?.isConnected ? from : el("setTitle")).focus({ preventScroll: !page });
+    sync();
+  }
+
+  /** The licences of the projects whose code is in the app: their text is with it (third-party.txt), also without a network. */
+  async function showThird() {
+    if (!el("thirdSheet")) {
+      document.body.insertAdjacentHTML("beforeend", `<div class="hub-sheet" id="thirdSheet" hidden><div class="card hub-sheet-card" role="dialog" aria-modal="true" aria-labelledby="thirdTitle"><div class="hub-sheet-head"><div class="hub-sheet-name" id="thirdTitle">Progetti usati</div><button type="button" class="btn-mini" data-close>Chiudi</button></div><pre class="third-text" tabindex="0" data-no-i18n></pre></div></div>`);
+      const sh = el("thirdSheet");
+      sh.addEventListener("click", (e) => { if (e.target === sh || e.target.closest("[data-close]")) sh.hidden = true; });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !sh.hidden) { e.preventDefault(); e.stopImmediatePropagation(); sh.hidden = true; } }, true);
+    }
+    const text = el("thirdSheet").querySelector("pre");
+    if (!text.textContent) text.textContent = await fetch("third-party.txt").then((r) => r.text()).catch(() => `${GITHUB}/blob/main/dist-ui/third-party.txt`);
+    el("thirdSheet").hidden = false;
+  }
+
+  function open(page = "") {
     if (typeof closeDropdown === "function") closeDropdown();
-    render();
-    el("setSheet").hidden = false;
-    setTimeout(() => measureHz().then((hz) => { const v = el("setHz"); if (v) v.textContent = `${hz} Hz`; }), 300);
-    requestAnimationFrame(() => el("setSheet").classList.add("open"));
-    el("setClose").focus();
+    const sh = el("setSheet");
+    if (sh.hidden) {
+      sh.hidden = false;
+      const x = document.createElement("div");
+      x.style.cssText = "position:absolute;visibility:hidden;width:60px;height:60px;overflow-y:scroll";
+      el("setWin").append(x);
+      el("setWin").style.setProperty("--bar", `${Math.min(16, x.offsetWidth - x.clientWidth)}px`);
+      x.remove();
+      el("setFind").value = "";
+      find("");
+      requestAnimationFrame(() => sh.classList.add("open"));
+      clearInterval(timer);
+      timer = setInterval(sync, 1500); // a sign-in, a key, another device: what changes meanwhile is seen
+      window.ChatStatus?.readSafety?.().then(sync);
+      invoke("get_workspace_dir").then((p) => { activeWorkspaceDir = p; sync(); }).catch(() => {});
+    }
+    go(typeof page === "string" ? page : "");
+    if (wide.matches) el("setTitle").focus({ preventScroll: true });
   }
   function close() {
     const sh = el("setSheet");
     if (!sh || sh.hidden) return;
+    clearInterval(timer);
     sh.classList.remove("open");
-    setTimeout(() => { if (!sh.classList.contains("open")) sh.hidden = true; }, 180);
+    setTimeout(() => { if (!sh.classList.contains("open")) sh.hidden = true; }, 200);
   }
+  /** Another window of the app is in front of this one. */
+  const covered = () => { const x = document.elementFromPoint(innerWidth / 2, innerHeight / 2); return x && !el("setSheet").contains(x); };
 
-  function inject() {
-    if (el("setSheet")) return;
-    const wrap = document.createElement("div");
-    wrap.innerHTML = `
-      <div class="set-sheet" id="setSheet" hidden role="dialog" aria-modal="true" aria-labelledby="setTitle">
-        <div class="set-panel">
-          <div class="set-head"><div><div class="set-title" id="setTitle">Impostazioni</div></div><button class="btn-mini" id="setClose">Chiudi</button></div>
-          <div class="set-body" id="setBody"></div>
-        </div>
-      </div>`;
-    document.body.append(...wrap.children);
-    el("setClose").addEventListener("click", close);
-    el("setSheet").addEventListener("click", (e) => { if (e.target === el("setSheet")) close(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("setSheet").hidden) close(); });
-    // the ⋯ button of the top bar becomes the gear that opens this page
+  function wireSheet() {
+    const sh = el("setSheet");
+    all("[data-set-close]", sh).forEach((b) => b.addEventListener("click", close));
+    all("[data-set-back]", sh).forEach((b) => b.addEventListener("click", () => go("")));
+    el("setTiles").addEventListener("click", (e) => { const b = e.target.closest("[data-go]"); if (b) { from = b; SoundFX.click(); go(b.dataset.go); } });
+    el("setFind").addEventListener("input", (e) => find(e.target.value));
+    let down = null; // a text selected with the mouse and let go outside is not a click outside
+    sh.addEventListener("pointerdown", (e) => { down = e.target; });
+    sh.addEventListener("click", (e) => { if (e.target === sh && down === sh) close(); });
+    // before the others hear it: a window in front of this one closes by itself, and this one must not follow it
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || sh.hidden || covered()) return;
+      e.preventDefault(); // the Back key of the phone comes here too: one step at a time
+      e.stopImmediatePropagation();
+      if (el("setFind").value) { el("setFind").value = ""; find(""); } else if (at() && !wide.matches) go(""); else close();
+    }, true);
+    wide.addEventListener("change", () => { if (!sh.hidden) go(at()); });
+    // the ⋯ button of the top bar is the gear that opens this page
     const more = el("btnMoreMenu");
     if (more) {
-      more.innerHTML = ic('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>').replace('width="18" height="18"', 'width="20" height="20"');
+      more.innerHTML = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>';
       more.setAttribute("aria-label", "Impostazioni");
       more.title = "Impostazioni";
       more.removeAttribute("aria-haspopup");
       more.addEventListener("click", (e) => { e.stopImmediatePropagation(); e.stopPropagation(); open(); }, true);
     }
+    el("btnChatSettings")?.addEventListener("click", () => open("chat"));
   }
 
   // Android: the window asks the display for its fastest mode, or 60 Hz (MainActivity.kt)
@@ -287,11 +399,12 @@
   }
 
   function wireAll() {
-    inject();
+    wireSheet();
+    wire();
     applyScale(uiScale());
     applyRefresh();
   }
-  window.Settings = { open, close, applyScale };
+  window.Settings = { open, close, applyScale, sync: () => { if (!el("setSheet").hidden) sync(); } };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wireAll);
   else wireAll();
 })();

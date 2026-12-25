@@ -51,7 +51,8 @@
     return entry.out.replace(/\{(\d+)\}/g, (_, n) => {
       const idx = entry.order.indexOf(Number(n));
       const v = idx >= 0 ? m[idx + 1] : "";
-      return translateLine(v, 1);
+      // more reasons in the same sentence: each has its own words
+      return v.split("; ").map((x) => translateLine(x, 1)).join("; ");
     });
   }
 
@@ -168,7 +169,8 @@
   const textOrig = new WeakMap(); // text node -> { orig, out }
   const attrOrig = new WeakMap(); // element -> { attr: { orig, out } }
 
-  const skipped = (el) => !el || (el.closest && el.closest(SKIP));
+  // the answers are never touched, the buttons the app puts on their code blocks are ("Copia")
+  const skipped = (el) => !el || (el.closest && el.closest(SKIP) && !el.closest(".code-block button"));
 
   function doText(node) {
     if (lang === "it" && !textOrig.has(node)) return; // already Italian (the source language)
@@ -200,19 +202,21 @@
     if (recs) attrOrig.set(el, recs);
   }
 
+  const appButtons = (el) => el.querySelectorAll?.(".code-block button").forEach((b) => b.childNodes.forEach(doText));
+
   function walk(root) {
     if (!root) return;
     if (root.nodeType === 3) { doText(root); return; }
     if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return;
     if (root.nodeType === 1) {
-      if (skipped(root)) { root.querySelectorAll && root.matches("textarea, input") && doAttrs(root); return; }
+      if (skipped(root)) { root.querySelectorAll && root.matches("textarea, input") && doAttrs(root); appButtons(root); return; }
       doAttrs(root);
       if (doHtml(root)) return;
     }
     const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => {
         if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
-        if (n.matches(SKIP)) { if (n.matches("textarea, input")) doAttrs(n); return NodeFilter.FILTER_REJECT; }
+        if (n.matches(SKIP)) { if (n.matches("textarea, input")) doAttrs(n); else appButtons(n); return NodeFilter.FILTER_REJECT; }
         doAttrs(n);
         return doHtml(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
       },

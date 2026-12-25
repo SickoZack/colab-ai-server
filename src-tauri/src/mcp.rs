@@ -30,6 +30,8 @@ pub struct Plugin {
     pub enabled: bool,
     /// Use its tools without asking.
     pub trust: bool,
+    /// Its program goes everywhere, like one the user starts. Missing = added before there was a choice, and it does.
+    pub free: Option<bool>,
 }
 
 impl Plugin {
@@ -38,7 +40,9 @@ impl Plugin {
     }
     fn print(&self) -> String {
         use sha2::{Digest, Sha256};
-        Sha256::digest(format!("{}\n{}\n{}", self.url, self.command, self.secret)).iter().map(|b| format!("{b:02x}")).collect()
+        // out of the fence by the choice of another device: this one is asked again
+        let out = if self.free == Some(true) { "\nfree" } else { "" };
+        Sha256::digest(format!("{}\n{}\n{}{out}", self.url, self.command, self.secret)).iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -112,7 +116,7 @@ impl Conn {
         let link = if plugin.local() {
             #[cfg(any(target_os = "linux", windows))]
             {
-                Link::Program(program::Program::start(&plugin.command, &plugin.secret)?)
+                Link::Program(program::Program::start(&plugin.command, &plugin.secret, (plugin.free == Some(false)).then_some(plugin.id.as_str()))?)
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             return Err("Questo plugin è un programma: funziona solo su PC.".into());
@@ -496,14 +500,16 @@ mod program {
         errors: Arc<Mutex<String>>,
         ended: Arc<AtomicBool>,
         group: crate::shell::Owned,
+        inside: bool,
     }
 
     impl Program {
-        pub fn start(command: &str, env: &str) -> Result<Program, String> {
+        /// `inside`: in the fence, with a folder of its own under this name.
+        pub fn start(command: &str, env: &str, inside: Option<&str>) -> Result<Program, String> {
             let vars: Vec<(String, String)> = env.lines().filter_map(|l| l.trim().split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
-            let (mut child, group) = crate::shell::spawn_owned(command, &vars)?;
+            let (mut child, group) = crate::shell::spawn_owned(command, &vars, inside)?;
             let (input, output, err) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-            let p = Program { input: Arc::new(tokio::sync::Mutex::new(input)), waiting: Waiting::default(), errors: Arc::default(), ended: Arc::default(), group };
+            let p = Program { input: Arc::new(tokio::sync::Mutex::new(input)), waiting: Waiting::default(), errors: Arc::default(), ended: Arc::default(), group, inside: inside.is_some() && crate::fence::available() };
             let (waiting, ended, reply) = (p.waiting.clone(), p.ended.clone(), p.input.clone());
             tokio::spawn(async move {
                 let mut lines = BufReader::new(output).lines();
@@ -567,7 +573,8 @@ mod program {
             let e = self.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let n = e.chars().count();
             let tail: String = e.chars().skip(n.saturating_sub(500)).collect();
-            if tail.trim().is_empty() { "Il programma del plugin si è chiuso.".into() } else { format!("Il programma del plugin si è chiuso: {}", tail.trim()) }
+            let why = if tail.trim().is_empty() { "Il programma del plugin si è chiuso.".to_string() } else { format!("Il programma del plugin si è chiuso: {}", tail.trim()) };
+            if self.inside { format!("{why}\nSe ha bisogno di file o programmi tuoi, spegni «Tienilo nel recinto» e riprova.") } else { why }
         }
 
         pub fn dead(&self) -> bool {
@@ -584,7 +591,7 @@ mod program {
 fn view(p: &Plugin) -> Value {
     let c = current(p);
     json!({
-        "id": p.id, "name": p.name, "url": p.url, "command": p.command, "hasSecret": !p.secret.is_empty(), "enabled": p.enabled, "trust": p.trust,
+        "id": p.id, "name": p.name, "url": p.url, "command": p.command, "hasSecret": !p.secret.is_empty(), "enabled": p.enabled, "trust": p.trust, "free": p.free != Some(false),
         "blocked": blocked(p),
         "tools": c.as_ref().map(|c| c.tools.iter().map(|t| json!({ "name": t.name, "description": clip(&t.description, 160), "readOnly": t.read_only })).collect::<Vec<_>>()),
         "error": if c.is_some() { None } else { FAILED.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).filter(|f| f.2 == p.print()).map(|f| f.0.clone()) },
@@ -598,7 +605,7 @@ pub async fn plugins_list() -> Vec<Value> {
 
 /// Saves a plugin added or changed by the user on this device (so its program is allowed here). `secret` missing = unchanged.
 #[tauri::command]
-pub async fn plugin_put(id: Option<String>, name: String, target: String, secret: Option<String>, enabled: bool, trust: bool) -> Result<String, String> {
+pub async fn plugin_put(id: Option<String>, name: String, target: String, secret: Option<String>, enabled: bool, trust: bool, free: Option<bool>) -> Result<String, String> {
     let old = id.as_ref().and_then(|i| plugins().into_iter().find(|p| p.id == *i));
     let t = target.trim().to_string();
     let web = t.starts_with("http://") || t.starts_with("https://");
@@ -612,6 +619,7 @@ pub async fn plugin_put(id: Option<String>, name: String, target: String, secret
         check_url(&t)?;
         headers_from(secret.as_deref().unwrap_or(""))?;
     }
+    let old_free = old.as_ref().and_then(|o| o.free);
     let p = Plugin {
         id: old.as_ref().map(|o| o.id.clone()).unwrap_or_else(|| format!("plugin:{}", uuid::Uuid::new_v4().simple())),
         name: name.trim().chars().take(40).collect(),
@@ -620,6 +628,7 @@ pub async fn plugin_put(id: Option<String>, name: String, target: String, secret
         secret: secret.unwrap_or_else(|| old.map(|o| o.secret).unwrap_or_default()),
         enabled,
         trust,
+        free: free.or(old_free),
     };
     store(&p)?;
     if p.local() && !cfg!(target_os = "android") {
@@ -807,21 +816,25 @@ mod tests {
     #[tokio::test]
     async fn program_plugin_answers_and_closes() {
         let script = r#"echo avvio >&2; while read -r l; do id=$(echo "$l" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); case "$l" in *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";; *tools/list*) echo 'riga non json'; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"v\"},{\"name\":\"esci\"}]}}";; *'"esci"'*) echo "guasto grave" >&2; exit 3;; *tools/call*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$CHIAVE\"}]}}";; esac; done"#;
-        let p = Plugin { id: "plugin:prova-pc".into(), name: "PC".into(), command: script.into(), secret: "CHIAVE=valore=1".into(), enabled: true, ..Default::default() };
-        let c = ensure(&p).await.unwrap();
-        assert!(call(std::slice::from_ref(&c), "pc__v", json!({})).await.unwrap().unwrap().contains("valore=1"));
-        let e = call(std::slice::from_ref(&c), "pc__esci", json!({})).await.unwrap().unwrap_err();
-        assert!(e.contains("guasto grave"), "{e}");
-        assert!(c.dead());
-        // the next call starts it again
-        assert!(call(&[c], "pc__v", json!({})).await.unwrap().is_ok());
-        let c = current(&p).unwrap();
-        forget(&p.id);
-        for _ in 0..30 {
-            if c.dead() { return; }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+// free, and inside the fence
+        for (id, free) in [("plugin:prova-pc", None), ("plugin:prova-recinto", Some(false))] {
+            let p = Plugin { id: id.into(), name: "PC".into(), command: script.into(), secret: "CHIAVE=valore=1".into(), enabled: true, free, ..Default::default() };
+            let c = ensure(&p).await.unwrap();
+            assert!(call(std::slice::from_ref(&c), "pc__v", json!({})).await.unwrap().unwrap().contains("valore=1"));
+            let e = call(std::slice::from_ref(&c), "pc__esci", json!({})).await.unwrap().unwrap_err();
+            assert!(e.contains("guasto grave"), "{e}");
+            assert_eq!(e.contains("recinto"), free.is_some() && crate::fence::available(), "{e}");
+            assert!(c.dead());
+            // the next call starts it again
+            assert!(call(&[c], "pc__v", json!({})).await.unwrap().is_ok());
+            let c = current(&p).unwrap();
+            forget(&p.id);
+            for _ in 0..30 {
+                if c.dead() { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(c.dead(), "the program is still running");
         }
-        panic!("the program is still running");
     }
 
     /// The two public plugins suggested in the app: `cargo test --lib live_plugins -- --ignored --nocapture`

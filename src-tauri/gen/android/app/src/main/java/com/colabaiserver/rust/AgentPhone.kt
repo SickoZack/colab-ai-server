@@ -29,8 +29,9 @@ object PermissionNotice {
   private const val CHANNEL = "daemon_permission"
   private const val ID = 4720
 
-  /** `choices`: the answers suggested for a question; null = it is a permission. */
-  fun show(ctx: Context, askId: String, label: String, choices: List<String>? = null) {
+  /** `choices`: the answers suggested for a question; null = it is a permission. `bot`: the one who asks is the bot, maybe on
+   *  another device, and there may be no page to give the answer to. */
+  fun show(ctx: Context, askId: String, label: String, choices: List<String>? = null, bot: JSONObject? = null) {
     val title = if (choices == null) "Daemon aspetta un permesso" else "Daemon ha una domanda"
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= 26) {
@@ -39,13 +40,14 @@ object PermissionNotice {
     fun answer(allow: Boolean): PendingIntent = PendingIntent.getBroadcast(
       ctx, if (allow) 1 else 2,
       // the address tells the questions apart: extras alone do not, and the last one would answer for all
-      Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId).putExtra("allow", allow),
+      Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId).putExtra("allow", allow)
+        .putExtra("device", bot?.optString("device")).putExtra("chat", bot?.optString("chat")),
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     // on the lock screen the phone must be unlocked first (Android 12+)
     fun action(title: String, allow: Boolean) = NotificationCompat.Action.Builder(0, title, answer(allow)).setAuthenticationRequired(true).build()
     val open = PendingIntent.getActivity(
-      ctx, 3, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+      ctx, if (bot == null) 3 else 5, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).apply { if (bot != null) putExtra("open", "bot") },
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val b = NotificationCompat.Builder(ctx, CHANNEL)
@@ -90,13 +92,25 @@ class PermissionReceiver : BroadcastReceiver() {
       Page.run("window.onQuestionAnswer&&window.onQuestionAnswer(${JSONObject.quote(id)},${JSONObject.quote(it.toString().take(4000))})")
       return
     }
-    Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},${intent.getBooleanExtra("allow", false)})")
+    val allow = intent.getBooleanExtra("allow", false)
+    val chat = intent.getStringExtra("chat") ?: return Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},$allow)")
+    // of the bot: also with no page, and to the device where it lives
+    val ctx = context.applicationContext
+    val wait = goAsync()
+    Thread {
+      try { Bot.ask(ctx, JSONObject().put("do", "yes").put("id", id).put("yes", allow).put("chat", chat).put("device", intent.getStringExtra("device") ?: "")) } finally { wait.finish() }
+    }.start()
   }
 }
 
 /** The app's page, for what happens outside it (a notification, a shared file, a chosen folder). */
 object Page {
   @Volatile var web: java.lang.ref.WeakReference<android.webkit.WebView>? = null
+  /** What a notification wants to see first */
+  @Volatile var openAt = ""
+  /** Is the app in front, and which page of it */
+  @Volatile var front = false
+  @Volatile var at = ""
   fun run(js: String) {
     val w = web?.get() ?: return
     w.post { w.evaluateJavascript(js, null) }

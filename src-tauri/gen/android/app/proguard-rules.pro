@@ -19,3 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# The bridges to the page are called by name, and found by their annotation (Door in MainActivity.kt)
+-keepattributes RuntimeVisibleAnnotations
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+# The engine calls it by name, and looks for its own functions in it (src/bot/phone.rs)
+-keep class com.colabaiserver.rust.Bot { *; }

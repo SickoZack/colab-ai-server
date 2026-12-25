@@ -2,7 +2,16 @@
 // command) instead of loading the Gradio web page. The server's caps decide which fields are shown.
 // Results are copied into a local gallery that stays on the device after the GPU is released.
 const Studio = (() => {
-  const PHASES = [["queue", "Coda"], ["load", "Modelli"], ["encode", "Prompt"], ["sample", "Generazione"], ["decode", "Decodifica"], ["save", "Salvataggio"]];
+  const PHASES = [["queue", "Coda"], ["load", "Modelli"], ["encode", "Prompt"], ["sample", "Generazione"], ["decode", "Decodifica"], ["finish", "Rifinitura"], ["save", "Salvataggio"]];
+  // what a model can do, in plain words: the server says which of these it has
+  const MODES = {
+    t2i: ["Crea", "Un'immagine nuova dalla tua descrizione."],
+    edit: ["Modifica", "Scrivi cosa cambiare nella foto: il resto rimane com'è."],
+    inpaint: ["Ritocca", "Colora una parte della foto: cambia solo quella."],
+    i2i: ["Varia", "Un'altra versione della tua immagine, più o meno simile."],
+    t2v: ["Da testo", "Il video nasce dalla tua descrizione."],
+    i2v: ["Da immagine", "La tua immagine diventa il primo fotogramma: descrivi cosa succede dopo."],
+  };
   const SAMPLER_NAMES = {
     euler: "Euler", euler_ancestral: "Euler Ancestral", heun: "Heun", dpmpp_2m: "DPM++ 2M", dpmpp_2m_sde: "DPM++ 2M SDE",
     dpmpp_3m_sde: "DPM++ 3M SDE", res_multistep: "Res Multistep", uni_pc: "UniPC", deis: "DEIS", ddim: "DDIM", lcm: "LCM",
@@ -27,18 +36,13 @@ const Studio = (() => {
 
   const el = (id) => document.getElementById(id);
   const vid = () => !!info?.caps?.video;
-  const supportsTextMode = () => (info?.caps?.modes || []).some((m) => /^(t2i|t2v)$/.test(m));
-  const supportsImageMode = () => (info?.caps?.modes || []).some((m) => /^(i2i|i2v|edit)$/.test(m));
+  const modes = () => info?.caps?.modes || [];
+  const has = (m) => modes().includes(m);
+  const withPhoto = () => !/^t2/.test(S.mode);
   function clampMode() {
-    if (!S || !info) return;
-    const canTxt = supportsTextMode();
-    const canImg = supportsImageMode();
-    if (canTxt && !canImg) {
-      S.mode = "t2i";
-      S.start = null;
-    } else if (canImg && !canTxt) {
-      S.mode = "i2i";
-    }
+    if (!S || !info || has(S.mode)) return;
+    const like = { t2i: "t2v", t2v: "t2i", i2i: has("edit") ? "edit" : "i2v", i2v: "i2i", edit: "i2i", inpaint: "edit" }[S.mode];
+    S.mode = has(like) ? like : modes()[0] || "t2i";
   }
   const isVidName = (n) => /\.(mp4|webm|mov)$/i.test(n || "");
   const blobUrls = new Set();
@@ -48,19 +52,14 @@ const Studio = (() => {
   function defaults() {
     const c = info?.caps || {};
     const ds = c.default_size || [1024, 1024];
-    const onlyImg = supportsImageMode() && !supportsTextMode();
     return {
-      mode: onlyImg ? "i2i" : "t2i", prompt: "",
-      negative: c.negative_default ?? (info?.family === "chroma" ? "low quality, blurry, worst quality, artifacts, deformed" : ""),
-      seconds: c.seconds ? c.seconds[2] : 5, preset: c.preset_default || "",
-      img_strength: c.img_strength ? c.img_strength[2] : 0.7,
-      ...Object.fromEntries((c.toggles || []).map((t) => [t.key, t.default !== false])),
+      mode: modes()[0] || "t2i", prompt: "", negative: c.negative_default ?? "",
+      pics: [], end: null, cont: null, mask: null, like: true, join: true,
+      seconds: c.seconds ? c.seconds[2] : 5, fps: c.fps || 24, enlarge: 1, smooth: 1,
       w: ds[0], h: ds[1], batch: 1, steps: c.steps ? c.steps[2] : 8, cfg: c.cfg ? c.cfg[2] : 1,
-      sampler: c.sampler_default || "euler",
-      scheduler: c.scheduler_default || "beta",
-      shift: c.shift ? c.shift[2] : 1, denoise: c.denoise ? c.denoise[2] : 0.65, seed: "",
-      lora: "", lora_strength: 1, hires: 1, hires_denoise: 0.35, start: null,
-      defaults_sig: c.defaults_sig || "",
+      sampler: c.sampler_default || "euler", scheduler: c.scheduler_default || "simple",
+      shift: c.shift ? c.shift[2] : 1, denoise: c.denoise ? c.denoise[2] : 0.65, repaint: c.repaint ? c.repaint[2] : 1, seed: "",
+      lora: "", lora_strength: 1, defaults_sig: c.defaults_sig || "",
     };
   }
   function loadSettings() {
@@ -72,7 +71,10 @@ const Studio = (() => {
       for (const k of ["steps", "cfg", "sampler", "scheduler", "shift"]) delete saved[k];
       saved.defaults_sig = def.defaults_sig;
     }
+    if (saved.start && !saved.pics) saved.pics = [saved.start]; // until 1.0.99: one picture only
+    delete saved.start;
     S = { ...def, ...saved };
+    if (!info.caps?.batch || S.batch > info.caps.batch) S.batch = 1;
     clampMode();
   }
   function saveSettings() {
@@ -184,101 +186,40 @@ const Studio = (() => {
   });
 
   // ---------- form ----------
+  const range01 = (id, spec) => { if (spec) { el(id).min = spec[0]; el(id).max = spec[1]; } };
+  /** A row of choices: [[value, label, small line]…]; `get` says which is on. */
+  function choices(id, list, get, set) {
+    const box = el(id), sig = JSON.stringify(list);
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig; box.innerHTML = "";
+      for (const [v, name, small] of list) {
+        const b = document.createElement("button");
+        b.type = "button"; b.dataset.v = v;
+        const t = document.createElement("span"); t.textContent = name; b.appendChild(t);
+        if (small) { const m = document.createElement("small"); m.textContent = small; b.appendChild(m); }
+        b.addEventListener("click", () => { set(v); syncForm(); saveSettings(); SoundFX.click(); });
+        box.appendChild(b);
+      }
+    }
+    for (const b of box.children) { const on = b.dataset.v === String(get()); b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+  }
   function buildForm() {
     const c = info.caps;
     el("mediaStatus").textContent = `${info.name} · ${info.gpu} ${Math.round((info.vram_mb || 0) / 1024)} GB`;
-    const canTxt = supportsTextMode();
-    const canImg = supportsImageMode();
     clampMode();
-    el("stMode").hidden = !(canTxt && canImg);
-    const btnT2i = el("stMode").querySelector('[data-mode="t2i"]');
-    const btnI2i = el("stModeI2i");
-    if (btnT2i) { btnT2i.hidden = !canTxt; btnT2i.textContent = vid() ? "Da testo" : "Crea"; }
-    if (btnI2i) { btnI2i.hidden = !canImg; btnI2i.textContent = "Da immagine"; }
-    el("stPrompt").placeholder = vid()
-      ? (c.audio ? "Scena, azione, movimento di camera, e anche suoni o parole (il video ha l'audio)… anche in italiano"
-                 : "Cosa succede nel video: soggetto, azione, movimento di camera… anche in italiano")
-      : "Descrivi l'immagine: soggetto, luce, stile, inquadratura… (anche in italiano)";
-    el("stPromptLabel").textContent = "Prompt";
-
-    // formats: aspect ratio + size tier (built around the model's native size), or a custom size
     buildSizes();
     el("stW").max = el("stH").max = info.max_side;
-    el("stCustomHint").textContent = `Multipli di 16, da 256 a ${info.max_side} px.`;
+    el("stW").step = el("stH").step = info.size_step || 16;
+    el("stCustomHint").textContent = `Multipli di ${info.size_step || 16}, da 256 a ${info.max_side} px.`;
 
-    // video length and speed preset
-    el("stDurWrap").hidden = !c.seconds;
-    if (c.seconds) {
-      el("stDur").min = c.seconds[0]; el("stDur").max = c.seconds[1];
-      el("stDurHint").textContent = `${c.fps || 24} fps${c.audio ? " · con audio" : ""}`;
-    }
-    const pb = el("stPreset");
-    pb.innerHTML = "";
-    el("stPresetWrap").hidden = !(c.presets && c.presets.length > 1);
-    for (const pr of c.presets || []) {
-      const b = document.createElement("button");
-      b.textContent = pr.label;
-      b.dataset.id = pr.id;
-      b.addEventListener("click", () => { S.preset = pr.id; syncForm(); saveSettings(); SoundFX.click(); });
-      pb.appendChild(b);
-    }
-    el("stBatchWrap").hidden = !(c.batch > 1);
-    const tg = el("stToggles");
-    tg.innerHTML = "";
-    for (const t of c.toggles || []) {
-      const f = document.createElement("div");
-      f.className = "field st-toggle-row";
-      f.innerHTML = `<span class="field-label" data-tip="${t.key}"></span><div class="seg small"><button data-v="1"></button><button data-v="0"></button></div>`;
-      f.querySelector(".field-label").textContent = t.label;
-      const [on, off] = f.querySelectorAll("button");
-      on.textContent = t.on; off.textContent = t.off;
-      for (const b of [on, off]) b.addEventListener("click", () => { S[t.key] = b.dataset.v === "1"; syncForm(); saveSettings(); SoundFX.click(); });
-      f.dataset.key = t.key;
-      tg.appendChild(f);
-    }
-    if (c.img_strength) { el("stImgStr").min = c.img_strength[0]; el("stImgStr").max = c.img_strength[1]; }
-    addTips(el("imgStudio"));
-
-    // batch
-    const bb = el("stBatch");
-    bb.innerHTML = "";
-    for (let n = 1; n <= (c.batch || 1); n++) {
-      const b = document.createElement("button");
-      b.textContent = String(n);
-      b.dataset.n = n;
-      b.addEventListener("click", () => { S.batch = n; syncForm(); saveSettings(); SoundFX.click(); });
-      bb.appendChild(b);
-    }
-
-    // sliders
-    const setRange = (id, spec, fallback) => {
-      const r = el(id);
-      const [lo, hi] = spec || fallback;
-      r.min = lo; r.max = hi;
-    };
-    el("stStepsWrap").hidden = !c.steps;
-    if (c.steps) { setRange("stSteps", c.steps); el("stSteps").step = 1; }
-    setRange("stCfg", c.cfg, [1, 10]);
-    el("stCfgWrap").hidden = !c.cfg;
-    el("stShiftWrap").hidden = !c.shift;
-    if (c.shift) setRange("stShift", c.shift);
-    if (c.denoise) setRange("stDenoise", c.denoise);
+    range01("stSteps", c.steps); range01("stCfg", c.cfg); range01("stShift", c.shift);
+    el("stCfgName").textContent = c.cfg_name || "CFG";
     el("stSchedWrap").hidden = !c.scheduler;
     el("stSamplerWrap").hidden = !c.sampler;
+    el("stSamplerWrap").parentElement.hidden = !c.scheduler && !c.sampler;
     el("stLoraWrap").hidden = !c.lora;
     el("stNegWrap").hidden = !c.negative;
-
-    // hires
-    const hb = el("stHires");
-    hb.innerHTML = "";
-    el("stHiresWrap").hidden = !c.hires;
-    for (const f of c.hires || []) {
-      const b = document.createElement("button");
-      b.textContent = f === 1 ? "No" : `${String(f).replace(".", ",")}×`;
-      b.dataset.f = f;
-      b.addEventListener("click", () => { S.hires = f; syncForm(); saveSettings(); SoundFX.click(); });
-      hb.appendChild(b);
-    }
+    addTips(el("imgStudio"));
 
     fillMenu("stSamplerMenu", info.samplers || [], SAMPLER_NAMES, () => S.sampler, (v) => { S.sampler = v; });
     fillMenu("stSchedMenu", info.schedulers || [], SCHED_NAMES, () => S.scheduler, (v) => { S.scheduler = v; });
@@ -290,57 +231,58 @@ const Studio = (() => {
 
   // ------------------------------------------------------------------ formats
   const IMG_ASPECTS = [["1:1", 1, 1], ["4:5", 4, 5], ["3:4", 3, 4], ["2:3", 2, 3], ["9:16", 9, 16], ["5:4", 5, 4], ["4:3", 4, 3], ["3:2", 3, 2], ["16:9", 16, 9], ["21:9", 21, 9]];
-  const IMG_TIERS = [["Bozza", 0.45], ["Standard", 1], ["Grande", 1.5], ["Massima", 2.25]];
-  let sizeTable = []; // [{aspect, tier, w, h}]
+  const LIKE = "Come la foto"; // the shape of the picture you gave
+  let sizeTable = []; // [{aspect, tier, w, h, native, over, slow}]
   function ratioName(w, h) {
     const r = w / h;
     let best = IMG_ASPECTS[0], d = 9;
     for (const a of IMG_ASPECTS) { const x = Math.abs(Math.log(r / (a[1] / a[2]))); if (x < d) { d = x; best = a; } }
     return d < 0.04 ? best[0] : `${w}:${h}`;
   }
-  function imgSizes() {
-    const c = info.caps || {};
-    const ds = c.default_size || [1024, 1024];
-    const px = info.native_px || ds[0] * ds[1];
-    const st = info.size_step || 16;
-    const maxSide = info.max_side || 2048;
-    const out = [];
-    for (const [an, a, b] of IMG_ASPECTS) {
-      let last = "";
-      for (const [tn, k] of IMG_TIERS) {
-        let w = Math.sqrt(px * k * a / b), h = w * b / a;
-        const big = Math.max(w, h);
-        if (big > maxSide) { w *= maxSide / big; h *= maxSide / big; }
-        w = Math.max(256, Math.floor(w / st) * st); h = Math.max(256, Math.floor(h / st) * st);
-        const key = `${w}x${h}`;
-        if (key === last) continue; // the GPU limit made two tiers identical
-        last = key;
-        out.push({ aspect: an, tier: tn, w, h });
-      }
-    }
-    return out;
-  }
-  function vidSizes() {
+  function allSizes() { // the server lists what the model makes by itself on this GPU ("16:9 · 720p" for videos)
     return (info.sizes || []).map((z) => {
       const m = String(z.label || "").match(/^(\d+:\d+)\s*·\s*(\S+)/);
-      return { aspect: m ? m[1] : ratioName(z.w, z.h), tier: m ? m[2] : `${Math.min(z.w, z.h)}p`, w: z.w, h: z.h, slow: !!z.slow };
+      return { ...z, aspect: z.aspect || (m ? m[1] : ratioName(z.w, z.h)), tier: z.tier || (m ? { "1440p": "2K", "2160p": "4K" }[m[2]] || m[2] : `${Math.min(z.w, z.h)}`) };
     });
   }
+  /** Sides of a picture shaped a:b with about px pixels, on the grid of the model (as media_caps.py does). */
+  function fitted(a, b, px) {
+    const st = info.size_step || 16, r = Math.max(0.25, Math.min(4, a / b)), w = Math.max(st, Math.round(Math.sqrt(px * r) / st) * st);
+    return [w, Math.max(st, Math.round(w / r / st) * st)];
+  }
+  const likePhoto = () => !vid() && withPhoto() && S.like && S.mode !== "inpaint";
+  /** What the model will really make: with "Come la foto", the pixels of the size chosen in the shape of the photo. */
+  function madeSize() {
+    const p = S.pics[0];
+    if (!likePhoto() || !p?.w) return [S.w, S.h];
+    return fitted(p.w, p.h, S.w * S.h);
+  }
+  /** After the enlargement: 4096 px a side at most (as media_caps.py does). */
+  function finalSize(w, h, k) {
+    const most = info.caps?.enlarge_side || 4096, f = Math.min(k, Math.max(w, h) * k > most ? most / Math.max(w, h) : k);
+    return [Math.round(w * f / 2) * 2, Math.round(h * f / 2) * 2];
+  }
+  /** The largest size the model makes by itself here, in the shape everybody has in mind. */
+  const biggest = () => sizeTable.filter((z) => z.aspect === (vid() ? "16:9" : "1:1")).reduce((a, z) => (z.w * z.h > a.w * a.h ? z : a), { w: 0, h: 0 });
+  const kName = (w, h) => { const s = Math.max(w, h) >= 3800 ? "4K" : Math.sqrt(w * h) >= 1900 || Math.max(w, h) >= 2500 ? "2K" : ""; return s; };
   function buildSizes() {
-    sizeTable = vid() ? vidSizes() : imgSizes();
+    sizeTable = allSizes();
     const box = el("stAspects");
     box.innerHTML = "";
-    const aspects = [...new Set(sizeTable.map((z) => z.aspect))];
+    const aspects = [LIKE, ...new Set(sizeTable.map((z) => z.aspect))];
     for (const an of aspects) {
-      const [a, b] = an.split(":").map(Number);
+      const [a, b] = an === LIKE ? [1, 1] : an.split(":").map(Number);
       const r = a / b;
       const iw = r >= 1 ? 18 : Math.round(18 * r), ih = r >= 1 ? Math.round(18 / r) : 18;
       const bt = document.createElement("button");
       bt.className = "st-aspect";
       bt.dataset.aspect = an;
       bt.setAttribute("role", "radio");
-      bt.innerHTML = `<span class="st-asp-box"><i style="width:${iw}px;height:${ih}px"></i></span><span>${an}</span>`;
-      bt.addEventListener("click", () => pickSize(an, null));
+      bt.innerHTML = an === LIKE
+        ? `<span class="st-asp-box"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Foto</span>`
+        : `<span class="st-asp-box"><i style="width:${iw}px;height:${ih}px"></i></span><span>${an}</span>`;
+      if (an === LIKE) bt.title = "Le stesse proporzioni della foto";
+      bt.addEventListener("click", () => { if (an === LIKE) { S.like = true; S.custom = false; syncForm(); saveSettings(); SoundFX.click(); } else { S.like = false; pickSize(an, null); } });
       box.appendChild(bt);
     }
     el("stRatioCustom").hidden = (info.caps || {}).custom_size === false;
@@ -350,8 +292,6 @@ const Studio = (() => {
       const z = nearestSize(sizeTable.some((x) => x.aspect === ratioName(S.w, S.h)) ? ratioName(S.w, S.h) : "16:9", S.w * S.h);
       if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; }
     }
-    // on the phone: rows of equal length (10 → 2 × 5, 6 → 1 × 6)
-    box.style.setProperty("--cols", String(aspects.length <= 6 ? aspects.length : Math.ceil(aspects.length / 2)));
   }
   function nearestSize(aspect, px) {
     const off = (z) => Math.abs(Math.log((z.w * z.h) / px));
@@ -363,7 +303,7 @@ const Studio = (() => {
   }
   function currentTier() {
     const exact = sizeTable.find((z) => z.w === S.w && z.h === S.h);
-    return exact ? exact.tier : (S.tier || "Standard");
+    return exact ? exact.tier : S.tier || sizeTable.find((z) => z.native)?.tier || sizeTable[0]?.tier || "";
   }
   function pickSize(aspect, tier) {
     const list = sizeTable.filter((z) => z.aspect === aspect);
@@ -374,46 +314,58 @@ const Studio = (() => {
     syncForm(); saveSettings(); SoundFX.click();
   }
   function syncSizes() {
+    const like = likePhoto();
     const exact = !S.custom && sizeTable.find((z) => z.w === S.w && z.h === S.h);
     const an = currentAspect();
-    el("stAspects").querySelectorAll(".st-aspect").forEach((b) => {
-      const on = !!exact && b.dataset.aspect === an;
+    const shown = [...el("stAspects").children].filter((b) => { b.hidden = b.dataset.aspect === LIKE && (vid() || !withPhoto()); return !b.hidden; });
+    // on the phone: rows of equal length (10 → 2 × 5, 6 → 1 × 6)
+    el("stAspects").style.setProperty("--cols", String(shown.length <= 6 ? shown.length : Math.ceil(shown.length / 2)));
+    for (const b of shown) {
+      const on = like ? b.dataset.aspect === LIKE : !!exact && b.dataset.aspect === an;
       b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
-    });
-    // tiers of the chosen aspect
+    }
+    // sizes of the chosen aspect
     const tb = el("stTier");
-    const tiers = sizeTable.filter((z) => z.aspect === (exact ? an : (sizeTable.some((x) => x.aspect === an) ? an : sizeTable[0]?.aspect)));
-    const sig = tiers.map((z) => `${z.tier}${z.w}x${z.h}`).join("|");
+    const of = like ? (exact ? an : "1:1") : exact ? an : sizeTable.some((x) => x.aspect === an) ? an : sizeTable[0]?.aspect;
+    const tiers = sizeTable.filter((z) => z.aspect === of);
+    const photo = S.pics[0];
+    const label = (z) => { const [w, h] = like && photo?.w ? fitted(photo.w, photo.h, z.w * z.h) : [z.w, z.h]; return `${w}×${h}`; };
+    const sig = tiers.map((z) => `${z.tier}${label(z)}`).join("|");
     if (tb.dataset.sig !== sig) {
       tb.dataset.sig = sig;
       tb.innerHTML = "";
       for (const z of tiers) {
         const b = document.createElement("button");
         b.dataset.tier = z.tier;
-        b.innerHTML = `<span>${z.tier}</span><small>${z.w}×${z.h}</small>`;
+        b.innerHTML = `<span data-no-i18n>${z.tier}</span><small data-no-i18n>${label(z)}</small>`;
         b.addEventListener("click", () => pickSize(z.aspect, z.tier));
         tb.appendChild(b);
       }
     }
-    tb.querySelectorAll("button").forEach((b) => b.classList.toggle("on", !!exact && b.dataset.tier === exact.tier));
-    el("stRatioCustom").classList.toggle("on", !exact);
+    tb.querySelectorAll("button").forEach((b) => { const on = !!exact && b.dataset.tier === exact.tier; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+    el("stRatioCustom").classList.toggle("on", !exact && !like);
+    el("stRatioCustom").hidden = (info.caps || {}).custom_size === false || like;
     const flipped = sizeTable.find((z) => z.w === S.h && z.h === S.w);
+    el("stSwap").hidden = vid() || like; // the upright formats of videos are in the row above
     el("stSwap").disabled = S.w === S.h || (vid() && !flipped);
-    const mp = (S.w * S.h) / 1e6;
-    const native = info.native_px ? (S.w * S.h) / info.native_px : null;
+    const box = el("stSizeInfo");
+    box.textContent = "";
+    const line = (text, cls) => { const x = document.createElement("span"); if (cls) x.className = cls; x.textContent = text; box.appendChild(x); };
     if (vid()) {
-      const fps = info.caps?.fps || 24, sec = +S.seconds || 4;
-      const time = estimate();
-      el("stSizeInfo").textContent = `${S.w} × ${S.h} px · ${sec} s · ${sec * fps} fotogrammi${time ? ` · circa ${fmt(time)}` : ""}`;
-      if (exact?.slow) {
-        const b = document.createElement("span");
-        b.className = "st-slow"; b.textContent = "Lento su questa GPU: prova prima più piccolo o più corto.";
-        el("stSizeInfo").append(b);
-      }
-      return exact;
+      const fps = S.fps, sec = +S.seconds || 4, time = estimate();
+      line(`${S.w} × ${S.h} px · ${sec} s · ${sec * fps} fotogrammi${time ? ` · circa ${fmt(time)}` : ""}`);
+      if (exact?.slow) line("Lento su questa GPU: prova prima più piccolo o più corto.", "st-slow");
+    } else {
+      const [w, h] = madeSize();
+      line(`${w} × ${h} px · ${((w * h) / 1e6).toFixed(2).replace(".", ",")} MP`);
+      if (info.made_px && w * h > info.made_px * 1.35) line("Più grande della misura per cui è nato: a volte ripete le cose. Meglio più piccolo e poi ingrandito.", "st-slow");
     }
-    const note = native == null ? "" : native > 1.6 ? " · sopra la risoluzione nativa: più lento, a volte doppioni" : native < 0.6 ? " · bozza veloce" : " · vicino alla risoluzione nativa";
-    el("stSizeInfo").textContent = `${S.w} × ${S.h} px · ${mp.toFixed(2).replace(".", ",")} MP${note}`;
+    const top = biggest();
+    if (top.w) {
+      const big = info.caps.enlarge ? finalSize(top.w, top.h, 4) : [0, 0], name = kName(top.w, top.h);
+      const size = `${top.w}×${top.h}${name ? ` (${name})` : ""}`;
+      line(kName(...big) === "4K" && name !== "4K" ? `Da solo questo modello arriva a ${size} su questa GPU, ingrandito fino a 4K.` : `Da solo questo modello arriva a ${size} su questa GPU.`, "st-max");
+    }
     return exact;
   }
 
@@ -421,38 +373,56 @@ const Studio = (() => {
   function estimate() {
     const last = gallery.find((g) => g.took > 5 && g.model === info.name && g.gpu === info.gpu && isVidName(g.name) && g.width && g.opts?.seconds);
     if (!last) return 0;
-    const work = (w, h, s, st) => w * h * s * (info.caps?.steps ? st || 1 : 1);
-    return last.took * work(S.w, S.h, +S.seconds || 4, S.steps) / work(last.width, last.height, last.opts.seconds, last.steps);
+    const work = (w, h, s, f, st) => w * h * s * f * (info.caps?.steps ? st || 1 : 1), [bw, bh] = last.opts.base || [last.width, last.height];
+    return last.took * work(S.w, S.h, +S.seconds || 4, S.fps, S.steps) / work(bw, bh, last.opts.seconds, last.opts.fps || info.caps.fps || 24, last.steps);
   }
 
   // ------------------------------------------------------------------ model guide
+  const FAST = "È la versione rapida: pochi step bastano, di più non migliora.";
+  const WORDS = "Scrivi frasi descrittive, anche lunghe: capisce bene i dettagli.";
   const GUIDE = {
-    sd15: ["Stable Diffusion 1.5", ["Nato a 512 px: per più dettaglio usa la Rifinitura HD invece di alzare tanto la risoluzione.", "Prompt a parole chiave separate da virgole; il prompt negativo conta molto."]],
-    sdxl: ["SDXL / Pony / Illustrious", ["Nativo a circa 1 megapixel (1024×1024, 1216×832…).", "Pony e Illustrious capiscono i tag in stile booru (1girl, masterpiece…); CFG tra 5 e 7."]],
+    sd15: ["Stable Diffusion 1.5", ["Nato a 512 px: per più dettaglio usa Ingrandisci invece di alzare la misura.", "Prompt a parole chiave separate da virgole; il prompt negativo conta molto."]],
+    sd20: ["Stable Diffusion 2", ["Nato a 768 px: per più dettaglio usa Ingrandisci."]],
+    sdxl: ["SDXL / Pony / Illustrious", ["Nato a circa 1 megapixel (1024×1024, 1216×832…).", "Pony e Illustrious capiscono i tag in stile booru (1girl, masterpiece…); CFG tra 5 e 7."]],
     sdxl_vpred: ["SDXL v-prediction", ["CFG basso (3–5) e scheduler Normal o Simple: con valori alti i colori si bruciano."]],
-    flux_dev: ["Flux.1 Dev", ["Scrivi frasi descrittive, anche lunghe; il CFG resta a 1 (la guida è già nel modello).", "Regge bene fino a 2 megapixel e qualsiasi proporzione."]],
-    flux_schnell: ["Flux.1 Schnell", ["Modello rapido: 4 step bastano, oltre non migliora.", "CFG a 1 e niente prompt negativo."]],
+    flux_dev: ["Flux.1 Dev", [WORDS, "La Guida (circa 3,5) dice quanto seguire il prompt: non serve un prompt negativo."]],
+    kontext: ["Flux Kontext", ["Scrivi solo cosa cambiare: «metti un cappello rosso», «fallo di notte».", "Con due foto: le guarda insieme, una accanto all'altra."]],
+    flux_schnell: ["Flux.1 Schnell", [FAST]],
     chroma: ["Chroma", ["Basato su Flux ma con CFG vero (3–5) e prompt negativo che funziona.", "Più step dei modelli Flux: 24–30 per i dettagli fini."]],
+    chroma_radiance: ["Chroma Radiance", ["Lavora direttamente sui pixel: pelle e materiali molto naturali.", "Vuole circa 30 step."]],
     sd3: ["Stable Diffusion 3 / 3.5", ["Buono con il testo nelle immagini e con prompt lunghi.", "CFG tra 4 e 5,5."]],
-    qwen_image: ["Qwen-Image", ["Ottimo per scritte e grafiche: metti il testo tra virgolette nel prompt.", "Nativo a 1328×1328; capisce bene anche l'italiano."]],
-    qwen_image21: ["Qwen-Image 2.1", ["Ottimo per scritte e grafiche: metti il testo tra virgolette nel prompt.", "CFG a 1: la guida è già nel modello."]],
-    z_image: ["Z-Image", ["Le versioni Turbo vogliono pochi step e CFG basso; le normali 20–30 step."]],
-    flux2_klein4b: ["Flux.2 Klein 4B", ["Modello rapido: 4 step bastano, oltre non migliora.", "CFG a 1 e niente prompt negativo."]],
-    flux2_klein9b: ["Flux.2 Klein 9B", ["Modello rapido: 4 step bastano, oltre non migliora.", "CFG a 1 e niente prompt negativo."]],
-    flux2_dev: ["Flux.2 Dev", ["Scrivi frasi descrittive, anche lunghe."]],
-    krea2: ["Krea 2", ["Scrivi frasi descrittive, anche lunghe."]],
-    minimax_h3_image: ["MiniMax H3 Image", ["Nativo a circa 4 megapixel (2048×2048): bastano 6 step."]],
-    wan22_5b: ["Wan 2.2 5B", ["Nato per il 720p: a formati più piccoli perde qualità.", "24 fotogrammi al secondo, da testo o da un'immagine di partenza.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
-    hunyuan_video15: ["HunyuanVideo 1.5", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
-    lumina2: ["Lumina 2", ["Le versioni Turbo vogliono pochi step e CFG basso; le normali 20–30 step."]],
+    qwen_image: ["Qwen-Image", ["Ottimo per scritte e grafiche: metti il testo tra virgolette nel prompt.", "Nato a 1328×1328; capisce bene anche l'italiano."]],
+    qwen_edit: ["Qwen-Image-Edit", ["Scrivi solo cosa cambiare, anche i testi: «cambia la scritta in \"APERTO\"».", "Con più foto chiamale per numero: «metti la giacca della foto 2 alla persona della foto 1»."]],
+    qwen_image21: ["Qwen-Image 2.1", ["Ottimo per scritte e grafiche: metti il testo tra virgolette nel prompt.", "Fa da solo immagini 2K e sa anche modificare le tue foto."]],
+    z_image: ["Z-Image", ["Da 0,5 a 4 megapixel in qualsiasi proporzione.", WORDS]],
+    flux2_klein4b: ["Flux.2 Klein 4B", ["Crea e modifica: fino a 4 foto insieme, chiamale «foto 1», «foto 2»."]],
+    flux2_klein9b: ["Flux.2 Klein 9B", ["Crea e modifica: fino a 4 foto insieme, chiamale «foto 1», «foto 2»."]],
+    flux2_dev: ["Flux.2 Dev", [WORDS, "Fino a 4 megapixel; con più foto mantiene persone, oggetti e materiali."]],
+    flux3: ["Flux.3 Klein", [WORDS, "Con più foto chiamale per numero: «la persona della foto 1»."]],
+    krea2: ["Krea 2", [WORDS, "La versione Turbo lavora tra 1K e 2K, la Raw fino a 1K."]],
+    ideogram46: ["Ideogram 4.6", ["Il migliore per scritte, manifesti e loghi: metti il testo tra virgolette.", "Nato a 2 megapixel; a 4 le scritte restano nitide."]],
+    moss_image: ["MOSS-Image", ["Dà il meglio tra 1 e 2 megapixel: oltre, ingrandisci alla fine."]],
+    minimax_h3_image: ["MiniMax H3 Image", ["Bastano 6 step. Sulle GPU grandi fa da solo immagini 4K (16 megapixel).", "Con più foto chiamale per numero: «la persona della foto 1»."]],
+    anima: ["Anima", ["Fatto per anime e illustrazioni; le scritte lunghe non gli riescono bene."]],
+    ernie_image: ["ERNIE-Image", [WORDS]],
+    longcat_image: ["LongCat-Image", [WORDS]],
+    lumina2: ["Lumina 2", ["Dà il meglio a 1024×1024, regge anche 1024×1536."]],
     diffusers_image: ["Diffusers", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
-    wan_t2v: ["Wan Video (da testo)", ["16 fotogrammi al secondo; 480p è il formato più stabile.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
-    wan_i2v: ["Wan Video (da immagine)", ["Parte dalla tua immagine: scegli un formato con le stesse proporzioni.", "Nel prompt descrivi solo il movimento, non di nuovo la scena."]],
-    ltxv: ["LTX-Video", ["Veloce, 24 fps; prompt lunghi e dettagliati danno i risultati migliori.", "I lati sono multipli di 32."]],
-    ltx2: ["LTX-2 (video + audio)", ["Descrivi anche suoni, musica e parole: il video esce con l'audio.", "Prova l'idea a 540p, poi rifalla uguale a 720p o 1080p con lo stesso seed."]],
-    minimax_h3: ["MiniMax H3 (video + audio)", ["24 fps con audio: puoi scrivere dialoghi e rumori nel prompt."]],
+    wan22_5b: ["Wan 2.2 5B", ["Nato per il 720p: a formati più piccoli perde qualità.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
+    wan_t2v: ["Wan Video (da testo)", ["480p è il formato più stabile; 5 secondi sono la sua misura.", "Descrivi soggetto, azione e movimento di camera in una o due frasi."]],
+    wan_i2v: ["Wan Video (da immagine)", ["Nel prompt descrivi solo il movimento, non di nuovo la scena."]],
+    ltxv: ["LTX-Video", ["Veloce; prompt lunghi e dettagliati danno i risultati migliori."]],
+    ltx2: ["LTX-2 (video + audio)", ["Descrivi anche suoni, musica e parole: il video esce con l'audio.", "Prova l'idea a 540p, poi rifalla uguale più grande con lo stesso seed."]],
+    minimax_h3: ["MiniMax H3 (video + audio)", ["Puoi scrivere dialoghi e rumori nel prompt: escono nell'audio.", "Il suo formato è 768p: più grande non aggiunge dettagli, meglio ingrandire alla fine."]],
     hunyuan_video: ["HunyuanVideo", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
+    hunyuan_video15: ["HunyuanVideo 1.5", ["Molto dettagliato ma lento: prova prima a 480p e pochi secondi."]],
     diffusers_video: ["Diffusers (video)", ["Impostazioni prese dal repository del modello: parti da quelle consigliate."]],
+  };
+  const guideOf = () => {
+    const only = !has("t2i") && has("edit"); // made only to edit
+    const [name, tips] = GUIDE[only ? { flux_dev: "kontext", qwen_image: "qwen_edit" }[info.arch] || info.arch : info.arch] || [info.name, []];
+    const fast = info.caps?.steps && info.caps.steps[2] <= 12 && !tips.includes(FAST) && !/^(minimax|ideogram)/.test(info.arch);
+    return [name, fast ? [FAST, ...tips] : tips];
   };
   function qualitySteps() {
     const c = info.caps || {};
@@ -464,24 +434,22 @@ const Studio = (() => {
     return [["Veloce", fast], ["Bilanciata", d], ["Qualità", best]];
   }
   function buildGuide() {
-    const g = GUIDE[info.arch] || null;
-    const box = el("stGuide");
+    const [name, tips] = guideOf();
     const q = qualitySteps();
-    box.hidden = !g && !q;
-    if (box.hidden) return;
-    el("stGuideName").textContent = g ? g[0] : info.name;
     const c = info.caps || {};
+    el("stGuide").hidden = !tips.length && !q;
+    el("stGuideName").textContent = name;
     const sub = [];
-    if (c.default_size && !vid()) sub.push(`nativo ${info.native_px ? Math.round(Math.sqrt(info.native_px)) + "²" : c.default_size.join("×")}`);
+    if (info.made_px && !vid()) sub.push(`nato a ${Math.round(Math.sqrt(info.made_px))}×${Math.round(Math.sqrt(info.made_px))}`);
     if (c.steps) sub.push(`${c.steps[2]} step`);
-    if (c.cfg) sub.push(`CFG ${String(c.cfg[2]).replace(".", ",")}`);
+    if (c.cfg) sub.push(`${c.cfg_name || "CFG"} ${String(c.cfg[2]).replace(".", ",")}`);
     if (c.fps) sub.push(`${c.fps} fps`);
     if (c.sampler && c.sampler_default) sub.push(SAMPLER_NAMES[c.sampler_default] || c.sampler_default);
     el("stGuideSub").textContent = sub.length ? `consigliate: ${sub.join(" · ")}` : "";
-    el("stGuideTips").innerHTML = (g ? g[1] : []).map((t) => `<li>${t.replace(/[&<>]/g, (x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[x]))}</li>`).join("");
+    el("stGuideTips").innerHTML = tips.map((t) => `<li>${esc(t)}</li>`).join("");
     const qb = el("stQuality");
     qb.innerHTML = "";
-    el("stQualityWrap").hidden = !q || !!(c.presets && c.presets.length > 1);
+    el("stQualityWrap").hidden = !q;
     for (const [name, n] of q || []) {
       const b = document.createElement("button");
       b.dataset.steps = n;
@@ -491,18 +459,18 @@ const Studio = (() => {
     }
   }
   function syncGuide() {
-    el("stQuality").querySelectorAll("button").forEach((b) => b.classList.toggle("on", +b.dataset.steps === +S.steps));
+    el("stQuality").querySelectorAll("button").forEach((b) => { const on = +b.dataset.steps === +S.steps; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
   }
   function resetRecommended() {
     const d = defaults();
-    for (const k of ["steps", "cfg", "sampler", "scheduler", "shift", "denoise", "negative", "hires", "hires_denoise", "img_strength", "seconds", "preset"]) S[k] = d[k];
-    const z = sizeTable.find((x) => x.w === d.w && x.h === d.h) || sizeTable.find((x) => x.aspect === "1:1" && x.tier === "Standard") || nearestSize("16:9", d.w * d.h);
+    for (const k of ["steps", "cfg", "sampler", "scheduler", "shift", "denoise", "repaint", "negative", "seconds", "fps", "enlarge", "smooth", "like"]) S[k] = d[k];
+    const z = sizeTable.find((x) => x.w === d.w && x.h === d.h) || nearestSize(vid() ? "16:9" : "1:1", d.w * d.h);
     if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; } else { S.w = d.w; S.h = d.h; }
     syncForm(); saveSettings(); SoundFX.done?.();
     if (typeof notify === "function") notify("Impostazioni consigliate ripristinate per questo modello.", "ok", 2200);
   }
 
-  function fillMenu(menuId, values, names, get, set) {
+  function fillMenu(menuId, values, names, _get, set) {
     const menu = el(menuId);
     menu.innerHTML = "";
     for (const v of values) {
@@ -595,43 +563,64 @@ const Studio = (() => {
 
   function syncForm() {
     if (!info) return;
-    const c = info.caps;
-    clampMode();
-    const isI2i = supportsImageMode() && (S.mode !== "t2i" || !supportsTextMode());
-    document.querySelectorAll("#stMode button[data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === (isI2i ? "i2i" : "t2i")));
-    el("stStart").hidden = !isI2i;
-    el("stDenoiseWrap").hidden = !(isI2i && c.denoise);
-    el("stPromptLabel").textContent = "Prompt";
+    const c = info.caps, m = (clampMode(), S.mode);
+    choices("stMode", modes().map((k) => [k, (MODES[k] || [k])[0]]), () => m, (v) => { S.mode = v; if (v !== "i2v") S.cont = null; });
+    el("stMode").hidden = modes().length < 2;
+    el("stModeHint").textContent = S.cont && m === "i2v" ? "Il nuovo video parte da dove finisce questo: descrivi cosa succede dopo." : (MODES[m] || ["", ""])[1];
+    el("stPrompt").placeholder = vid()
+      ? (c.audio ? "Scena, azione, movimento di camera, e anche suoni o parole (il video ha l'audio)… anche in italiano"
+                 : "Cosa succede nel video: soggetto, azione, movimento di camera… anche in italiano")
+      : m === "edit" ? (c.refs > 1 ? "Cosa cambiare: «metti la giacca della foto 2 alla persona della foto 1»… anche in italiano" : "Cosa cambiare nella foto: «fallo di notte», «togli la macchina»… anche in italiano")
+      : m === "inpaint" ? "Cosa deve esserci nella zona colorata: «un gatto nero che dorme»… anche in italiano"
+      : "Descrivi l'immagine: soggetto, luce, stile, inquadratura… (anche in italiano)";
     if (document.activeElement !== el("stPrompt")) el("stPrompt").value = S.prompt || "";
     if (document.activeElement !== el("stNeg")) el("stNeg").value = S.negative || "";
+    renderPics();
 
-    const preset = syncSizes();
-    el("stCustom").hidden = !!preset;
+    // size: the painted part keeps the photo as it is
+    el("stSizeWrap").hidden = m === "inpaint";
+    const exact = syncSizes();
+    el("stCustom").hidden = !!exact || likePhoto() || c.custom_size === false;
     if (document.activeElement !== el("stW")) el("stW").value = S.w;
     if (document.activeElement !== el("stH")) el("stH").value = S.h;
-    if (S.batch > (c.batch || 1)) S.batch = c.batch || 1;
-    el("stBatch").querySelectorAll("button").forEach((b) => b.classList.toggle("on", +b.dataset.n === S.batch));
 
-    const out = (id, v, d = 1) => { el(id).value = v; el(`${id}V`).textContent = Number(v).toFixed(d).replace(".", ","); };
-    if (c.steps) out("stSteps", S.steps, 0);
+    // out of the model: bigger, smoother
+    const [w, h] = madeSize();
+    const sizes = (c.enlarge || []).map((k) => [k, ...finalSize(w, h, k)]).filter(([k, a, b], i, l) => !i || a * b > l[i - 1][1] * l[i - 1][2] * 1.15);
+    if (!sizes.some(([k]) => k === +S.enlarge)) S.enlarge = sizes.length > 1 && S.enlarge > 1 ? sizes[sizes.length - 1][0] : 1;
+    el("stEnlargeWrap").hidden = m === "inpaint" || sizes.length < 2;
+    choices("stEnlarge", sizes.map(([k, a, b]) => [k, k === 1 ? "No" : `${k}×${kName(a, b) ? ` · ${kName(a, b)}` : ""}`, k === 1 ? "" : `${a}×${b}`]), () => S.enlarge, (v) => { S.enlarge = +v; });
+
+    // time
+    el("stDurWrap").hidden = !c.seconds;
     if (c.seconds) {
-      S.seconds = Math.max(c.seconds[0], Math.min(c.seconds[1], +S.seconds || c.seconds[2]));
+      const paces = c.fps_choices || [c.fps || 24];
+      if (!paces.includes(+S.fps)) S.fps = c.fps || paces[0];
+      const [lo, hi, usual] = c.seconds_at?.[S.fps] || c.seconds;
+      el("stDur").min = lo; el("stDur").max = hi;
+      S.seconds = Math.max(lo, Math.min(hi, +S.seconds || usual));
       el("stDur").value = S.seconds;
+      el("stDur").setAttribute("aria-valuetext", `${S.seconds} s`);
       el("stDurV").textContent = `${S.seconds} s`;
-    }
-    // an empty preset list (server without presets) must not break the form
-    if (c.presets?.length && !c.presets.some((x) => x.id === S.preset)) S.preset = c.preset_default || c.presets[0].id;
-    el("stPreset").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.id === S.preset));
-    el("stToggles").querySelectorAll(".st-toggle-row").forEach((f) => {
-      const v = S[f.dataset.key] !== false;
-      f.querySelectorAll("button").forEach((b) => b.classList.toggle("on", (b.dataset.v === "1") === v));
-    });
-    el("stImgStrWrap").hidden = !(isI2i && c.img_strength);
-    if (c.img_strength) out("stImgStr", S.img_strength, 2);
-    out("stCfg", S.cfg, 1);
+      el("stDurHint").textContent = `fino a ${hi} s${c.audio ? " · con audio" : ""}`;
+      el("stFpsWrap").hidden = paces.length < 2;
+      choices("stFps", paces.map((f) => [f, String(f)]), () => S.fps, (v) => { S.fps = +v; });
+      el("stSmoothWrap").hidden = !c.smooth;
+      choices("stSmooth", (c.smooth || [1]).map((k) => [k, k === 1 ? "No" : `${S.fps * k} fps`]), () => S.smooth, (v) => { S.smooth = +v; });
+    } else el("stFpsWrap").hidden = el("stSmoothWrap").hidden = true;
+
+    el("stBatchWrap").hidden = !(c.batch > 1);
+    if (S.batch > (c.batch || 1)) S.batch = c.batch || 1;
+    choices("stBatch", Array.from({ length: c.batch || 1 }, (_, i) => [i + 1, String(i + 1)]), () => S.batch, (v) => { S.batch = +v; });
+
+    const out = (id, v, d = 1) => { el(id).value = v; const t = Number(v).toFixed(d).replace(".", ","); el(`${id}V`).textContent = t; el(id).setAttribute("aria-valuetext", t); };
+    el("stStepsWrap").hidden = !c.steps; el("stCfgWrap").hidden = !c.cfg; el("stShiftWrap").hidden = !c.shift;
+    if (c.steps) out("stSteps", S.steps, 0);
+    if (c.cfg) out("stCfg", S.cfg, 1);
     if (c.shift) out("stShift", S.shift, 1);
-    if (c.denoise) out("stDenoise", S.denoise, 2);
-    out("stHiresDen", S.hires_denoise, 2);
+    const force = m === "inpaint" ? c.repaint : m === "i2i" ? c.denoise : null;
+    el("stDenoiseWrap").hidden = !force;
+    if (force) { range01("stDenoise", force); out("stDenoise", m === "inpaint" ? S.repaint : S.denoise, 2); }
     out("stLoraStr", S.lora_strength, 2);
     el("stSamplerTxt").textContent = SAMPLER_NAMES[S.sampler] || S.sampler;
     el("stSchedTxt").textContent = SCHED_NAMES[S.scheduler] || S.scheduler;
@@ -641,77 +630,123 @@ const Studio = (() => {
     el("stLoraTxt").textContent = S.lora ? S.lora.replace(/\.(safetensors|pt)$/i, "") : "Nessuno";
     el("stLoraMenu").querySelectorAll(".dd-item").forEach((i) => i.classList.toggle("selected", i.dataset.value === (S.lora || "")));
     el("stLoraStrWrap").hidden = !S.lora;
-    el("stHires").querySelectorAll("button").forEach((b) => b.classList.toggle("on", +b.dataset.f === +S.hires));
-    el("stHiresDenWrap").hidden = !(S.hires > 1);
     if (document.activeElement !== el("stSeed")) el("stSeed").value = S.seed === "" || S.seed == null ? "" : S.seed;
 
     const bits = [];
     if (c.steps) bits.push(`${S.steps} step`);
-    if (c.cfg) bits.push(`CFG ${String(S.cfg).replace(".", ",")}`);
-    if (isI2i && c.img_strength) bits.push(`fedeltà ${String(S.img_strength).replace(".", ",")}`);
-    if (c.sampler && S.sampler !== "euler") bits.push(SAMPLER_NAMES[S.sampler] || S.sampler);
+    if (c.cfg) bits.push(`${c.cfg_name || "CFG"} ${String(S.cfg).replace(".", ",")}`);
+    if (c.sampler && S.sampler !== c.sampler_default) bits.push(SAMPLER_NAMES[S.sampler] || S.sampler);
     if (S.lora) bits.push("LoRA");
-    if (S.hires > 1) bits.push(`HD ${String(S.hires).replace(".", ",")}×`);
     if (S.seed !== "" && S.seed != null) bits.push(`seed ${S.seed}`);
     el("stAdvSummary").textContent = bits.join(" · ");
     syncGuide();
-    renderStart();
   }
 
-  function renderStart() {
-    const box = el("stStartImg");
-    if (S.start?.preview) {
-      box.innerHTML = "";
-      const img = document.createElement("img");
-      img.src = S.start.preview;
-      img.alt = "Immagine di partenza";
-      box.appendChild(img);
-    } else if (!box.querySelector(".st-start-empty")) {
-      box.innerHTML = `<span class="st-start-empty">Trascina qui un'immagine o sceglila</span>`;
+  // ---------- the pictures: one tile each ----------
+  let aim = null; // the tile the next picture goes to (null = the first empty one)
+  function slots() {
+    const c = info.caps, m = S.mode;
+    if (!withPhoto()) return [];
+    if (m === "edit" && c.refs > 1) return Array.from({ length: Math.min(c.refs, S.pics.length + 1) }, (_, i) => ({ key: i, name: `Foto ${i + 1}`, it: S.pics[i], empty: i ? "Aggiungi una foto da usare insieme" : "La foto da cambiare" }));
+    const first = m === "i2v" && S.cont ? { key: "cont", name: "Continua da qui", it: S.cont } : { key: 0, name: m === "i2v" ? "Inizio" : "Foto", it: S.pics[0], empty: m === "i2v" ? "Il primo fotogramma" : "Trascina qui la foto o sceglila" };
+    return m === "i2v" && c.last_frame ? [first, { key: "end", name: "Fine", it: S.end, empty: "Come deve finire (se vuoi)" }] : [first];
+  }
+  function put(key, it) {
+    if (key === "end") S.end = it;
+    else if (key === "cont") S.cont = it;
+    else if (it) S.pics[key] = it;
+    else S.pics.splice(key, 1);
+    if (key === 0) S.mask = null; // it was painted on another photo
+  }
+  function renderPics() {
+    const list = slots(), box = el("stPics");
+    el("stStart").hidden = !list.length;
+    const painting = S.mode === "inpaint" && !!S.pics[0];
+    el("stPaint").hidden = !painting;
+    el("stPaint").textContent = S.mask ? "Ricolora la zona" : "Colora la zona";
+    el("stJoinWrap").hidden = !(S.cont && S.mode === "i2v");
+    choices("stJoin", [["1", "Unisci"], ["0", "Tieni separato"]], () => (S.join === false ? "0" : "1"), (v) => { S.join = v === "1"; });
+    const sig = JSON.stringify([S.mode, painting && S.mask?.veil?.length, list.map((x) => [x.key, x.name, x.it?.name, x.it?.preview?.length])]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig; box.innerHTML = "";
+    box.dataset.n = list.length;
+    for (const x of list) {
+      const t = document.createElement("div");
+      t.className = `st-pic${x.it ? "" : " empty"}`; t.dataset.key = x.key;
+      const pick = document.createElement("button");
+      pick.type = "button"; pick.className = "st-pic-open"; pick.setAttribute("aria-label", x.it ? "Cambia immagine" : x.empty);
+      if (x.it) {
+        const im = document.createElement("img"); im.src = x.it.preview; im.alt = ""; pick.appendChild(im);
+        if (painting && S.mask?.veil) { const v = document.createElement("img"); v.className = "st-veil"; v.src = S.mask.veil; v.alt = ""; pick.appendChild(v); }
+      } else {
+        pick.innerHTML = `<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
+        const e = document.createElement("span"); e.textContent = x.empty; pick.appendChild(e);
+      }
+      pick.addEventListener("click", () => { if (painting) return paintZone(); aim = x.key === "cont" ? null : x.key; el("stFile").click(); });
+      t.appendChild(pick);
+      if (x.it) {
+        const n = document.createElement("span"); n.className = "st-pic-name"; n.textContent = x.name; t.appendChild(n);
+        const off = document.createElement("button");
+        off.type = "button"; off.className = "st-pic-x"; off.textContent = "×"; off.setAttribute("aria-label", "Togli");
+        off.addEventListener("click", () => { put(x.key, null); saveSettings(); syncForm(); SoundFX.click(); });
+        t.appendChild(off);
+      }
+      for (const [ev, on] of [["dragover", true], ["dragleave", false]]) t.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); t.classList.toggle("drag", on); });
+      t.addEventListener("drop", async (e) => {
+        e.preventDefault(); e.stopPropagation(); t.classList.remove("drag");
+        aim = x.key === "cont" ? null : x.key;
+        for (const f of [...(e.dataTransfer?.files || [])].slice(0, 4)) await usePictureFile(f);
+      });
+      box.appendChild(t);
     }
   }
 
-  // ---------- start image ----------
-  async function useStartFromBase64(name, b64, previewUrl) {
-    if (!supportsImageMode()) {
-      notify("Questo modello genera solo da testo e non accetta immagini di partenza.", "warn");
-      return;
-    }
-    const box = el("stStartImg");
-    const busy = document.createElement("div");
-    busy.className = "st-busy";
-    busy.textContent = "Caricamento sulla GPU…";
-    box.appendChild(busy);
+  const large = new Map(); // name on the GPU → the picture as it is, to paint on it
+  async function usePicture(name, b64, url, from) {
+    if (!info || !modes().some((m) => !/^t2/.test(m))) { notify("Questo modello genera solo da testo e non accetta immagini di partenza.", "warn"); return; }
+    if (!withPhoto()) S.mode = modes().find((m) => !/^t2/.test(m));
+    if (S.cont && aim === null) S.cont = null;
+    const list = slots(), key = aim ?? (list.find((x) => !x.it && x.key !== "end") || list[0]).key;
+    aim = null;
+    renderPics();
+    const tile = el("stPics").querySelector(`[data-key="${key}"]`), busy = document.createElement("div");
+    busy.className = "st-busy"; busy.textContent = "La mando alla GPU…";
+    tile?.appendChild(busy);
     try {
+      const size = await sizeOf(url);
       const r = await api("upload", { name, data_base64: b64 });
-      // small preview kept in settings (the full image stays on the VM library)
-      S.start = { name: r.name, preview: await shrinkDataUrl(previewUrl, 512) };
-      S.mode = "i2i";
-      if (vid()) await matchAspect(S.start.preview);
-      saveSettings();
-      syncForm();
+      large.set(r.name, url);
+      if (large.size > 6) large.delete(large.keys().next().value);
+      put(key, { name: r.name, preview: await shrinkDataUrl(url, 384), w: size[0], h: size[1], from });
+      if (vid() && key === 0) matchAspect(size);
     } catch (e) {
       notify(`Immagine non caricata: ${errText(e)}`);
     } finally {
       busy.remove();
+      saveSettings(); syncForm();
     }
+  }
+  const sizeOf = (src) => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok([im.naturalWidth, im.naturalHeight]); im.onerror = () => no(new Error("il file non è un'immagine leggibile")); im.src = src; });
+  async function paintZone() {
+    const p = S.pics[0];
+    if (!p) return;
+    let url = large.get(p.name);
+    if (!url && p.from) try { url = b64url(await invoke("media_local_read", { name: p.from, thumb: false }), mimeOf(p.from)); } catch (_) {}
+    const got = await MaskEditor.open(url || p.preview, S.mask?.veil);
+    if (!got) return;
+    try {
+      const r = await api("upload", { name: "mask.png", data_base64: got.mask.split(",")[1], mask: true });
+      S.mask = { name: r.name, veil: got.veil };
+    } catch (e) { notify(`Zona non salvata: ${errText(e)}`); }
+    saveSettings(); syncForm();
   }
 
   // the video takes the shape of its first picture: nothing gets cropped away
-  function matchAspect(src) {
-    return new Promise((resolve) => {
-      const im = new Image();
-      im.onload = () => {
-        const r = im.width / im.height;
-        const off = (an) => { const [a, b] = an.split(":").map(Number); return Math.abs(Math.log(r / (a / b))); };
-        const an = [...new Set(sizeTable.map((z) => z.aspect))].sort((a, b) => off(a) - off(b))[0];
-        const z = an && (sizeTable.find((x) => x.aspect === an && x.tier === currentTier()) || nearestSize(an, S.w * S.h));
-        if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; }
-        resolve();
-      };
-      im.onerror = () => resolve();
-      im.src = src;
-    });
+  function matchAspect([w, h]) {
+    const off = (an) => { const [a, b] = an.split(":").map(Number); return Math.abs(Math.log(w / h / (a / b))); };
+    const an = [...new Set(sizeTable.map((z) => z.aspect))].sort((a, b) => off(a) - off(b))[0];
+    const z = an && (sizeTable.find((x) => x.aspect === an && x.tier === currentTier()) || nearestSize(an, S.w * S.h));
+    if (z) { S.w = z.w; S.h = z.h; S.tier = z.tier; S.custom = false; }
   }
 
   function shrinkDataUrl(src, max) {
@@ -729,29 +764,17 @@ const Studio = (() => {
     });
   }
 
-  async function useStartFile(file) {
-    if (!supportsImageMode()) {
-      notify("Questo modello genera solo da testo e non accetta immagini di partenza.", "warn");
-      return;
-    }
-    if (!file || !/^image\/(png|jpeg|webp)$/.test(file.type)) {
-      notify("Usa un'immagine PNG, JPG o WebP.", "warn");
-      return;
-    }
+  async function usePictureFile(file) {
+    if (!file || !/^image\/(png|jpeg|webp)$/.test(file.type)) { notify("Usa un'immagine PNG, JPG o WebP.", "warn"); return; }
     if (file.size > 40 * 1024 * 1024) { notify("Immagine troppo grande (massimo 40 MB).", "warn"); return; }
-    const buf = await file.arrayBuffer();
-    const b64 = arrayBufferToBase64(buf);
-    await useStartFromBase64(file.name, b64, b64url(b64, file.type));
+    const b64 = arrayBufferToBase64(await file.arrayBuffer());
+    await usePicture(file.name, b64, b64url(b64, file.type));
   }
 
-  async function useStartFromGallery(item) {
-    if (!supportsImageMode()) {
-      notify("Questo modello genera solo da testo e non accetta immagini di partenza.", "warn");
-      return;
-    }
+  async function usePictureOf(item) { // from the gallery
     try {
       const b64 = await invoke("media_local_read", { name: item.name, thumb: false });
-      await useStartFromBase64(item.name, b64, b64url(b64, mimeOf(item.name)));
+      await usePicture(item.name, b64, b64url(b64, mimeOf(item.name)), item.name);
     } catch (e) {
       notify(`Immagine non disponibile: ${errText(e)}`);
     }
@@ -765,66 +788,82 @@ const Studio = (() => {
     S.negative = el("stNeg").value;
     saveSettings();
     if (!S.prompt) { notify("Scrivi prima un prompt.", "warn"); el("stPrompt").focus(); return; }
-    if (S.mode !== "t2i" && !S.start?.name) { notify("Scegli prima l'immagine di partenza.", "warn"); return; }
-    const c = info.caps;
+    const c = info.caps, m = S.mode, first = S.pics[0];
+    if (withPhoto() && !first && !(S.cont && m === "i2v")) { notify(m === "i2v" ? "Scegli prima l'immagine di partenza." : "Scegli prima la foto.", "warn"); return; }
+    if (m === "inpaint" && !S.mask) { notify("Colora prima la zona da cambiare.", "warn"); return paintZone(); }
     if (S.lora && c.lora && !onVm(S.lora) && !(await ensureLora(S.lora))) return;
-    if (vid()) return generateVideo(c);
-    const body = {
-      mode: S.mode === "t2i" ? "t2i" : "i2i",
-      prompt: S.prompt, negative: S.negative || "", width: S.w, height: S.h, batch: S.batch,
-      cfg: S.cfg, sampler: S.sampler, seed: S.seed === "" || S.seed == null ? -1 : Number(S.seed),
-      lora: S.lora || "", lora_strength: S.lora_strength,
-    };
-    if (c.steps) body.steps = S.steps;
-    if (c.scheduler) body.scheduler = S.scheduler;
-    if (c.shift) body.shift = S.shift;
-    if (S.mode !== "t2i") { body.image = S.start.name; body.denoise = S.denoise; }
-    if (c.hires && S.hires > 1) { body.hires_scale = S.hires; body.hires_denoise = S.hires_denoise; }
-    await send(body);
+    await send(request());
   }
 
-  async function send(body) {
+  function request() {
+    const c = info.caps, m = S.mode, first = S.pics[0];
+    const body = {
+      mode: m, prompt: S.prompt, negative: c.negative ? S.negative || "" : "", width: S.w, height: S.h,
+      seed: S.seed === "" || S.seed == null ? -1 : Number(S.seed), lora: c.lora ? S.lora || "" : "", lora_strength: S.lora_strength,
+    };
+    if (c.steps) body.steps = S.steps;
+    if (c.cfg) body.cfg = S.cfg;
+    if (c.sampler) body.sampler = S.sampler;
+    if (c.scheduler) body.scheduler = S.scheduler;
+    if (c.shift) body.shift = S.shift;
+    if (S.enlarge > 1 && m !== "inpaint") body.enlarge = S.enlarge;
+    if (first && withPhoto()) body.image = first.name;
+    if (vid()) {
+      body.seconds = S.seconds; body.fps = S.fps;
+      if (S.smooth > 1) body.smooth = S.smooth;
+      if (m === "i2v" && S.end && c.last_frame) body.last_image = S.end.name;
+      if (m === "i2v" && S.cont) { body.continue_from = S.cont.name; body.join = S.join !== false; }
+    } else {
+      body.batch = S.batch;
+      if (likePhoto()) body.like_photo = true;
+      if (m === "edit") body.images = S.pics.slice(0, c.refs || 1).map((p) => p.name);
+      if (m === "i2i") body.denoise = S.denoise;
+      if (m === "inpaint") { body.denoise = S.repaint; body.mask = S.mask.name; }
+    }
+    return body;
+  }
+
+  /** Another GPU has none of the pictures: the ones of the gallery go up again by themselves. */
+  async function sendAgain() {
+    const all = [...(S.cont ? [S.cont] : S.pics), S.end].filter(Boolean);
+    if (S.mode === "inpaint" || !all.length || all.some((p) => !p.from)) return false;
+    for (const p of all) p.name = await toGpu(p.from);
+    saveSettings();
+    return true;
+  }
+  /** A file of the gallery up to the GPU → its name there. */
+  async function toGpu(name) {
+    const b64 = await invoke("media_local_read", { name, thumb: false });
+    return (await api("upload", { name, data_base64: b64 })).name;
+  }
+
+  async function send(body, path = "generate", again = false) {
     busyStart = true;
     el("stGo").classList.add("busy");
     try {
-      const r = await api("generate", body);
+      const r = await api(path, body);
       myJob = r.job_id;
       SoundFX.send();
       renderProgress({ running: true, info: { state: "busy", title: "Invio richiesta…", pct: 1, phase: "queue" } });
       poll(true);
+      return true;
     } catch (e) {
       const t = errText(e);
       if (/già una generazione/.test(t)) {
         notify("C'è già una generazione in corso: la seguo.", "info");
         poll(true);
-      } else if (/immagine di partenza/.test(t)) {
-        S.start = null; saveSettings(); syncForm();
-        notify("L'immagine di partenza non è più sulla GPU (VM nuova?): sceglila di nuovo.", "warn");
-      } else {
+      } else if (path === "generate" && /immagine di partenza|sulla GPU: sceglil|Colora prima/.test(t)) {
+        if (!again && await sendAgain().catch(() => false)) return await send(request(), path, true);
+        S.pics = []; S.end = S.cont = S.mask = null; saveSettings(); syncForm();
+        notify("Le immagini non sono più sulla GPU (è una macchina nuova): sceglile di nuovo.", "warn");
+      } else if (path === "generate") {
         notify(t);
-      }
+      } else throw e;
+      return false;
     } finally {
       busyStart = false;
       el("stGo").classList.remove("busy");
     }
-  }
-
-  async function generateVideo(c) {
-    const body = {
-      mode: S.mode === "t2i" ? "t2v" : "i2v",
-      prompt: S.prompt, negative: S.negative || "", width: S.w, height: S.h, seconds: S.seconds,
-      seed: S.seed === "" || S.seed == null ? -1 : Number(S.seed),
-      lora: c.lora ? (S.lora || "") : "", lora_strength: S.lora_strength,
-    };
-    if (c.presets?.length && S.preset) body.preset = S.preset;
-    if (c.cfg) body.cfg = S.cfg;
-    if (c.steps) body.steps = S.steps;
-    if (c.sampler) body.sampler = S.sampler;
-    if (c.scheduler) body.scheduler = S.scheduler;
-    if (c.shift) body.shift = S.shift;
-    for (const t of c.toggles || []) body[t.key] = S[t.key] !== false;
-    if (S.mode !== "t2i") { body.image = S.start.name; if (c.img_strength) body.img_strength = S.img_strength; }
-    await send(body);
   }
 
   async function cancel() {
@@ -902,14 +941,17 @@ const Studio = (() => {
     card.classList.toggle("error", st === "error");
     card.classList.toggle("done", st === "done");
     const running = !!p.running;
+    // "Rifinitura" only when the work has it
+    if (i.phase === "finish") card.dataset.finish = "1"; else if (!running || i.phase === "queue") delete card.dataset.finish;
+    const phases = PHASES.filter(([k]) => k !== "finish" || card.dataset.finish || (running && (S?.enlarge > 1 || S?.smooth > 1)));
     el("stGo").hidden = running;
     el("stStop").hidden = !running;
     el("stProgTitle").textContent = st === "idle" ? "Pronto · scrivi un prompt e premi Genera" : (i.title || "");
     el("stProgPct").textContent = running || st === "done" ? `${Math.round(i.pct || 0)}%` : "";
     el("stBarFill").style.width = `${running || st === "done" ? Math.max(2, i.pct || 0) : 0}%`;
-    const cur = PHASES.findIndex(([k]) => k === i.phase);
+    const cur = phases.findIndex(([k]) => k === i.phase);
     el("stPhases").innerHTML = running || st === "done"
-      ? PHASES.map(([k, l], n) => `<span class="${st === "done" || (cur >= 0 && n < cur) ? "done" : n === cur ? "cur" : ""}">${l}</span>`).join("")
+      ? phases.map(([k, l], n) => `<span class="${st === "done" || (cur >= 0 && n < cur) ? "done" : n === cur ? "cur" : ""}">${l}</span>`).join("")
       : "";
     const meta = [];
     if (i.elapsed != null && st !== "idle") meta.push(`Tempo ${fmt(i.elapsed)}`);
@@ -1003,28 +1045,28 @@ const Studio = (() => {
     if (it.prompt) rows.push(`<b>Prompt:</b> ${esc(it.prompt)}`);
     if (it.neg) rows.push(`<b>Negativo:</b> ${esc(it.neg)}`);
     const tech = [`${it.width}×${it.height}`];
-    if (o.seconds) tech.push(`${o.seconds} s`);
-    tech.push(`seed ${it.seed}`);
-    if (o.preset) tech.push((info?.caps?.presets || []).find((x) => x.id === o.preset)?.label || o.preset);
-    if (o.audio === false) tech.push("muto");
-    if (it.steps && it.family === "chroma") tech.push(`${it.steps} step`);
-    if (it.cfg != null) tech.push(`CFG ${it.cfg}`);
+    if (it.length || o.seconds) tech.push(`${String(it.length || o.seconds).replace(".", ",")} s`);
+    if (it.fps) tech.push(`${Math.round(it.fps)} fps`);
+    if (o.mode && MODES[o.mode] && !/^t2/.test(o.mode)) tech.push(MODES[o.mode][0]);
+    if (o.enlarge > 1) tech.push(`ingrandita ${o.enlarge}×`);
+    if (it.seed != null) tech.push(`seed ${it.seed}`);
+    if (it.steps > 1) tech.push(`${it.steps} step`);
+    if (it.cfg > 1) tech.push(`CFG ${it.cfg}`);
     if (o.sampler) tech.push(SAMPLER_NAMES[o.sampler] || o.sampler);
-    if (o.scheduler && it.family === "chroma") tech.push(SCHED_NAMES[o.scheduler] || o.scheduler);
     if (o.lora) tech.push(`LoRA ${o.lora}`);
-    if (o.hires_scale > 1) tech.push(`HD ${o.hires_scale}×`);
     if (o.batch > 1) tech.push(`immagine ${(it.batch_index || 0) + 1} di ${o.batch}`);
     if (it.model) tech.push(it.model);
     rows.push(esc(tech.join(" · ")));
     el("stViewerInfo").innerHTML = rows.join("<br>");
-    const sameFam = info && it.family === info.family;
-    el("stVReuse").disabled = !info;
-    el("stVVariant").disabled = !sameFam || mode !== "native";
-    const canStart = mode === "native" && !isV && supportsImageMode();
-    el("stVStart").hidden = !canStart;
+    const here = mode === "native" && !!info, c = info?.caps || {}, show = (id, on) => { el(id).hidden = !on; };
+    show("stVSizes", false);
+    show("stVReuse", here && !!it.prompt); show("stVVariant", here && !!it.prompt && it.family === info.family);
+    show("stVEdit", here && !isV && has("edit")); show("stVPaint", here && !isV && has("inpaint"));
+    show("stVStart", here && !isV && (has("i2v") || has("i2i")));
+    show("stVCont", here && isV && c.continue); show("stVBigger", here && (c.enlarge || c.smooth));
+    show("stVTools", [...el("stVTools").children].some((b) => !b.hidden));
     el("stVChat").hidden = isV; // the chat takes pictures as attachments
     el("stVShare").hidden = !(window.AndroidFileBridge && typeof window.AndroidFileBridge.shareFile === "function");
-    el("stVStart").disabled = !canStart;
     try {
       const b64 = await invoke("media_local_read", { name: it.name, thumb: false });
       if (viewing !== it) return;
@@ -1043,62 +1085,115 @@ const Studio = (() => {
   const esc = (t) => String(t).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
   function reuse(it, randomSeed) {
-    const o = it.opts || {};
+    const o = it.opts || {}, [w, h] = o.base || [it.width, it.height]; // the size the model made, before the enlargement
     S.prompt = it.prompt || "";
     S.negative = it.neg || "";
-    S.w = it.width || S.w; S.h = it.height || S.h;
-    S.custom = false;
     if (it.family === info.family) {
+      if (w && h && !sizeTable.some((z) => z.w === w && z.h === h) && vid()) matchAspect([w, h]);
+      else if (w && h) { S.w = w; S.h = h; S.like = false; S.custom = !sizeTable.some((z) => z.w === w && z.h === h); }
       if (it.steps) S.steps = it.steps;
       if (it.cfg != null) S.cfg = it.cfg;
-      for (const k of ["sampler", "scheduler", "shift", "denoise", "lora_strength", "hires_denoise", "seconds", "preset", "img_strength", "audio", "teacache"]) if (o[k] != null) S[k] = o[k];
+      for (const k of ["sampler", "scheduler", "shift", "lora_strength", "seconds", "fps"]) if (o[k] != null) S[k] = o[k];
+      if (o.denoise != null) S[o.mode === "inpaint" ? "repaint" : "denoise"] = o.denoise;
       S.lora = o.lora || "";
-      S.hires = o.hires_scale || 1;
-      S.batch = o.batch || 1;
+      S.batch = o.batch || 1; S.enlarge = o.enlarge || 1; S.smooth = o.smooth || 1;
+      if (o.mode && /^t2/.test(o.mode) && has(o.mode)) S.mode = o.mode;
     }
     S.seed = randomSeed ? "" : (it.seed ?? "");
     saveSettings();
     syncForm();
   }
 
+  /** The file open in the viewer becomes the photo to work on, in the way chosen. */
+  async function workOn(way) {
+    const it = viewing;
+    if (!it) return;
+    closeViewer();
+    S.mode = way; S.cont = null; S.pics = []; S.mask = null; aim = 0;
+    syncForm();
+    await usePictureOf(it);
+    if (way === "inpaint") await paintZone(); else el("stPrompt").focus();
+  }
+  async function goOn() { // a clip that starts where this one ends
+    const it = viewing;
+    if (!it) return;
+    closeViewer();
+    notify("Mando il video alla GPU…", "info", 2500);
+    try {
+      S.cont = { name: await toGpu(it.name), from: it.name, preview: thumbs.get(it.name) || await thumbUrl(it.name) };
+      S.mode = "i2v"; S.end = null; S.enlarge = S.smooth = 1;
+      matchAspect(it.opts?.base || [it.width || 16, it.height || 9]);
+      if (it.family === info.family) S.prompt = it.prompt || S.prompt;
+      saveSettings(); syncForm(); el("stPrompt").focus();
+    } catch (e) { notify(`Video non caricato: ${errText(e)}`); }
+  }
+  /** Bigger or smoother, from the file as it is. */
+  function showSizes() {
+    const it = viewing, c = info.caps, box = el("stVSizes"), isV = isVidName(it.name);
+    box.innerHTML = "";
+    const add = (name, small, ask) => {
+      const b = document.createElement("button"); b.className = "btn-chip";
+      const t = document.createElement("span"); t.textContent = name; b.appendChild(t);
+      if (small) { const x = document.createElement("small"); x.textContent = small; b.appendChild(x); }
+      b.addEventListener("click", () => ask ? finishFile(it, ask) : (box.hidden = true, el("stVTools").hidden = false));
+      box.appendChild(b);
+    };
+    let last = it.width * it.height;
+    for (const k of (c.enlarge || []).filter((x) => x > 1)) {
+      const [w, h] = finalSize(it.width, it.height, k);
+      if (w * h > last * 1.15) add(`${k}×${kName(w, h) ? ` · ${kName(w, h)}` : ""}`, `${w}×${h}`, { enlarge: k });
+      last = Math.max(last, w * h);
+    }
+    if (isV && c.smooth && (it.fps || 24) <= 60) add("Più fluido", `${Math.round((it.fps || it.opts?.fps || 24) * 2)} fps`, { smooth: 2 });
+    if (!box.children.length) return notify("È già alla misura più grande (4K).", "info");
+    add("Indietro");
+    el("stVTools").hidden = true; box.hidden = false;
+  }
+  async function finishFile(it, what) {
+    closeViewer();
+    const meta = { prompt: it.prompt, neg: it.neg, seed: it.seed, cfg: it.cfg, steps: it.steps, family: it.family };
+    try {
+      try { await send({ name: it.name, ...what, meta }, "finish"); } catch (e) {
+        if (!/sulla GPU/.test(errText(e))) throw e;
+        notify("Mando il file alla GPU…", "info", 2500);
+        await send({ name: await toGpu(it.name), ...what, meta }, "finish");
+      }
+      el("stProg").scrollIntoView({ block: "center", behavior: "smooth" });
+    } catch (e) { notify(errText(e)); }
+  }
+
   // ---------- setting help ("?" next to each label: hover on desktop, tap on the phone) ----------
   const num = (v) => String(v).replace(".", ",");
   function tipText(key) {
     const c = info?.caps || {};
-    const fam = info?.family || "";
     const rec = (t) => `<br><b>Consigliato:</b> ${t}`;
-    const sizeDef = c.default_size ? `${c.default_size[0]}×${c.default_size[1]}` : "";
+    const top = biggest();
     const T = {
-      mode: vid()
-        ? "<b>Da testo</b>: il video nasce solo dalla descrizione. <b>Da immagine</b>: la tua immagine diventa il primo fotogramma e il prompt descrive cosa succede dopo."
-        : "<b>Crea</b>: immagine nuova dal prompt. <b>" + "Da immagine" + "</b>: parte da una tua immagine e la cambia secondo il prompt.",
       prompt: (vid()
-        ? "Descrivi la scena e soprattutto l'<b>azione</b>: chi fa cosa, come si muove la camera" + (c.audio ? ", e anche i suoni o le parole: l'audio viene generato insieme al video." : ".")
+        ? (c.audio ? "Descrivi la scena e soprattutto l'azione: chi fa cosa, come si muove la camera, e anche i suoni o le parole: l'audio viene generato insieme al video." : "Descrivi la scena e soprattutto l'azione: chi fa cosa, come si muove la camera.")
+        : S.mode === "edit" ? (c.refs > 1 ? "Scrivi solo cosa cambiare: il modello guarda le foto e lascia stare il resto. Chiamale per numero: «foto 1», «foto 2»." : "Scrivi solo cosa cambiare: il modello guarda la foto e lascia stare il resto.")
+        : S.mode === "inpaint" ? "Scrivi cosa deve esserci nella zona colorata, non cosa togliere."
         : "Descrivi soggetto, ambiente, luce, stile e inquadratura.")
-        + " Puoi scrivere in italiano: viene tradotto in inglese prima dell'invio." + rec("frasi concrete e visive, 1–3 righe."),
+        + "<br>Puoi scrivere in italiano: viene tradotto in inglese prima dell'invio." + rec("frasi concrete e visive, 1–3 righe."),
       quality: "Sceglie gli step in base a quelli consigliati per questo modello: <b>Veloce</b> per provare le idee, <b>Bilanciata</b> per l'uso normale, <b>Qualità</b> per il risultato finale (circa il doppio del tempo).",
-      format: "Prima le proporzioni, poi la dimensione: <b>Standard</b> è la risoluzione nativa del modello, la migliore per composizione e tempi. <b>Bozza</b> è più rapida, <b>Grande</b> e <b>Massima</b> danno più dettaglio ma usano più memoria e tempo. <b>Ruota</b> scambia orizzontale e verticale."
-        + rec(sizeDef),
+      format: "Prima le proporzioni, poi la misura. Ci sono solo quelle che questo modello sa fare da solo su questa GPU: più grande vuol dire più dettaglio, ma anche più tempo." + (withPhoto() && !vid() ? "<br>«Foto» tiene le proporzioni della tua immagine." : "") + rec(c.default_size ? `${c.default_size[0]}×${c.default_size[1]}, al massimo ${top.w}×${top.h}` : ""),
+      enlarge: "Alla fine il risultato viene ingrandito con Real-ESRGAN, che ricostruisce i dettagli fini invece di sfocare. Funziona con ogni modello, fino a 4K." + rec(vid() ? "No per provare, 2× per il video finale." : "No per provare, 2× o 4× per stampare."),
       seconds: "Lunghezza del video. Il tempo di generazione cresce più o meno in proporzione." + rec(c.seconds ? `${c.seconds[2]} s` : "5 s"),
-      preset: "<b>20 step</b>: segue molto meglio il prompt, ma è 3–4× più lento. <b>4 step</b>: distillato LightX2V, veloce ma meno preciso." + rec("Qualità per il risultato finale, Veloce per provare."),
-      audio: "Genera anche la traccia audio (rumori ambientali, voci, musica) sincronizzata con il video. Con <b>Muto</b> il video esce senza audio." + rec("Con audio."),
-      teacache: "Salta i calcoli quasi uguali tra uno step e l'altro: circa 2× più veloce con qualità quasi identica." + rec("Attivo."),
+      fps: "Quanti fotogrammi al secondo fa il modello: 24 è il passo del cinema, 48 e 50 danno movimenti molto fluidi ma il doppio del lavoro." + rec(String(c.fps || 24)),
+      smooth: "Alla fine aggiunge un fotogramma tra uno e l'altro (RIFE): movimento più fluido senza rifare il video. Costa pochi secondi." + rec("2× se il video va a scatti."),
+      join: "«Unisci»: alla fine hai un video solo, con quello di prima e la continuazione. «Tieni separato»: solo la parte nuova." + rec("Unisci"),
       batch: "Quante immagini generare in una volta, con seed diversi: utile per scegliere la migliore. Il tempo cresce quasi in proporzione." + rec("1 per provare, 2–4 per scegliere."),
-      negative: "Cose da evitare nel risultato (es. sfocato, deformato, testo). Ha effetto pieno solo con CFG sopra 1." + rec("lascia il testo predefinito."),
+      negative: "Cose da evitare nel risultato (es. sfocato, deformato, testo)." + rec("lascia il testo predefinito."),
       steps: "Quante volte il modello ripassa il risultato. Più step = più dettaglio e pulizia, ma più tempo; oltre un certo punto non migliora."
         + rec(c.steps ? `${c.steps[2]}` : "il valore predefinito"),
-      cfg: (c.cfg && c.cfg[2] <= 1
-        ? "Quanto seguire il prompt alla lettera. Questo modello è <b>distillato</b>: è già tarato per CFG 1, valori più alti raddoppiano il tempo e possono bruciare i colori."
-        : "Quanto seguire il prompt alla lettera. Basso = più libero e naturale, alto = più fedele ma con colori saturi e artefatti.")
-        + rec(c.cfg ? num(c.cfg[2]) : "1"),
-      denoise: "Quanto cambiare l'immagine di partenza: 0,3 = ritocchi leggeri, 0,65 = cambia molto mantenendo la composizione, 1 = quasi ignora l'originale." + rec(c.denoise ? num(c.denoise[2]) : "0,65"),
-      img_strength: "Quanto il video resta legato alla tua immagine nei primi fotogrammi. Alto = identico all'immagine ma con meno movimento; basso = più movimento, ma il soggetto può cambiare un po'." + rec(c.img_strength ? num(c.img_strength[2]) : "0,7"),
-      sampler: "L'algoritmo che toglie il rumore a ogni step. <b>Euler</b> è stabile e prevedibile; <b>DPM++ 2M</b> dà più dettaglio con 20+ step; le versioni <b>SDE/Ancestral</b> sono più varie ma meno ripetibili." + rec("Euler."),
-      scheduler: "Come vengono distribuiti gli step tra forme grandi e dettagli fini." + rec(fam === "chroma" ? "Beta (tarato per Chroma)." : "il valore predefinito."),
+      cfg: "Quanto seguire il prompt alla lettera. Basso = più libero e naturale, alto = più fedele ma con colori saturi e artefatti." + rec(c.cfg ? num(c.cfg[2]) : "1"),
+      denoise: S.mode === "inpaint"
+        ? "Quanto rifare la zona colorata: 1 = da zero, meno = resta qualcosa di quello che c'era." + rec(c.repaint ? num(c.repaint[2]) : "1")
+        : "Quanto cambiare l'immagine di partenza: 0,3 = ritocchi leggeri, 0,65 = cambia molto mantenendo la composizione, 1 = quasi ignora l'originale." + rec(c.denoise ? num(c.denoise[2]) : "0,65"),
+      sampler: "L'algoritmo che toglie il rumore a ogni step. <b>Euler</b> è stabile e prevedibile; <b>DPM++ 2M</b> dà più dettaglio con 20+ step; le versioni <b>SDE/Ancestral</b> sono più varie ma meno ripetibili." + rec(SAMPLER_NAMES[c.sampler_default] || c.sampler_default || "Euler"),
+      scheduler: "Come vengono distribuiti gli step tra forme grandi e dettagli fini." + rec(SCHED_NAMES[c.scheduler_default] || c.scheduler_default || "il valore predefinito"),
       shift: "Sposta il lavoro del modello: valori alti curano di più composizione e forme, valori bassi i dettagli fini e la texture." + rec(c.shift ? num(c.shift[2]) : "1"),
       seed: "Il numero che decide la casualità. Stesso seed + stesse impostazioni = stesso risultato. Vuoto = casuale. Usa <b>Ultimo</b> per ritoccare il prompt mantenendo la stessa composizione." + rec("casuale; fissalo quando trovi un risultato che ti piace."),
-      hires: "Ingrandisce l'immagine e ripassa i dettagli una seconda volta: più nitida, utile per stampa o zoom. Circa raddoppia il tempo." + rec("No per provare, 1,5× per il risultato finale."),
-      hires_denoise: "Quanto la rifinitura HD può cambiare l'immagine: bassa = solo più nitida, alta = aggiunge dettagli nuovi ma può alterare volti e forme." + rec("0,35."),
       lora: "Piccolo modello aggiuntivo che insegna uno stile, un personaggio o un concetto. Si scarica da CivitAI o Hugging Face incollando il link." + rec("Nessuno, se non ti serve uno stile preciso."),
       lora_strength: "Quanto applicare il LoRA: 0 = niente, 1 = pieno, oltre 1 = esagerato (spesso artefatti); valori negativi lo invertono." + rec("0,8–1."),
     };
@@ -1186,18 +1281,17 @@ const Studio = (() => {
       if (forceWeb) { loadedMediaUrl = ""; } else { el("mediaFrame").src = "about:blank"; loadedMediaUrl = ""; }
       if (snap) renderSnapshot(snap);
     });
-    document.querySelectorAll("#stMode button[data-mode]").forEach((b) => b.addEventListener("click", () => {
-      if (b.dataset.mode === "i2i" && !supportsImageMode()) return;
-      if (b.dataset.mode === "t2i" && !supportsTextMode()) return;
-      S.mode = b.dataset.mode; syncForm(); saveSettings(); SoundFX.click();
-    }));
     el("stPrompt").addEventListener("input", () => { S.prompt = el("stPrompt").value; saveSettings(); });
     el("stNeg").addEventListener("input", () => { S.negative = el("stNeg").value; saveSettings(); });
     el("stPrompt").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); } });
     const dim = (id, key) => el(id).addEventListener("change", () => {
-      let v = Math.round((parseInt(el(id).value, 10) || 1024) / 16) * 16;
+      const st = info?.size_step || 16;
+      let v = Math.round((parseInt(el(id).value, 10) || 1024) / st) * st;
       v = Math.max(256, Math.min(info?.max_side || 2048, v));
-      S[key] = v; S.custom = true; saveSettings(); syncForm();
+      S[key] = v; S.custom = true; S.like = false;
+      const most = info?.max_px || 0; // the other side makes room: what counts is how many pixels there are
+      if (most && S.w * S.h > most) { const o = key === "w" ? "h" : "w"; S[o] = Math.max(256, Math.floor(most / v / st) * st); }
+      saveSettings(); syncForm();
     });
     dim("stW", "w"); dim("stH", "h");
     el("stSwap").addEventListener("click", () => {
@@ -1212,10 +1306,9 @@ const Studio = (() => {
     el("stGuideReset").addEventListener("click", resetRecommended);
     const range = (id, key, num = parseFloat) => el(id).addEventListener("input", () => { S[key] = num(el(id).value); syncForm(); saveSettings(); });
     range("stSteps", "steps", (v) => parseInt(v, 10));
-    range("stCfg", "cfg"); range("stShift", "shift"); range("stDenoise", "denoise");
+    range("stCfg", "cfg"); range("stShift", "shift"); range("stLoraStr", "lora_strength");
     range("stDur", "seconds", (v) => parseInt(v, 10));
-    range("stImgStr", "img_strength");
-    range("stHiresDen", "hires_denoise"); range("stLoraStr", "lora_strength");
+    el("stDenoise").addEventListener("input", () => { S[S.mode === "inpaint" ? "repaint" : "denoise"] = parseFloat(el("stDenoise").value); syncForm(); saveSettings(); });
     el("stSeed").addEventListener("change", () => {
       const v = el("stSeed").value.trim();
       S.seed = v === "" || Number(v) < 0 ? "" : Math.floor(Number(v));
@@ -1234,7 +1327,7 @@ const Studio = (() => {
       SoundFX.click();
     });
     el("stReset").addEventListener("click", () => {
-      const keep = { prompt: S.prompt, negative: S.negative, start: S.start, mode: S.mode };
+      const keep = { prompt: S.prompt, negative: S.negative, pics: S.pics, end: S.end, cont: S.cont, mask: S.mask, mode: S.mode };
       S = { ...defaults(), ...keep };
       saveSettings(); syncForm(); notify("Valori consigliati ripristinati.", "ok", 3000);
     });
@@ -1281,26 +1374,18 @@ const Studio = (() => {
     });
     el("stGo").addEventListener("click", generate);
     el("stStop").addEventListener("click", cancel);
-    el("stPickFile").addEventListener("click", () => el("stFile").click());
-    el("stStartImg").addEventListener("click", () => { if (!S.start) el("stFile").click(); });
+    el("stPickFile").addEventListener("click", () => { aim = null; el("stFile").click(); });
+    el("stPaint").addEventListener("click", paintZone);
     el("stFile").addEventListener("change", async () => {
       const f = el("stFile").files?.[0];
       el("stFile").value = "";
-      if (f) await useStartFile(f);
-    });
-    const drop = el("stStartImg");
-    drop.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.add("drag"); });
-    drop.addEventListener("dragleave", () => drop.classList.remove("drag"));
-    drop.addEventListener("drop", async (e) => {
-      e.preventDefault(); e.stopPropagation();
-      drop.classList.remove("drag");
-      const f = e.dataTransfer?.files?.[0];
-      if (f) await useStartFile(f);
+      if (f) await usePictureFile(f); else aim = null;
     });
     el("stPickGallery").addEventListener("click", () => {
+      aim = null;
       const pics = gallery.filter((g) => !isVidName(g.name));
       if (!pics.length) { notify("Non ci sono immagini in galleria: generane una o sceglila dal dispositivo.", "info"); return; }
-      renderGrid(el("stPickerGrid"), pics, async (it) => { el("stPicker").hidden = true; await useStartFromGallery(it); });
+      renderGrid(el("stPickerGrid"), pics, async (it) => { el("stPicker").hidden = true; await usePictureOf(it); });
       el("stPicker").hidden = false;
     });
     el("stPickerClose").addEventListener("click", () => { el("stPicker").hidden = true; });
@@ -1313,7 +1398,11 @@ const Studio = (() => {
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("stViewer").hidden) closeViewer(); });
     el("stVReuse").addEventListener("click", () => { if (viewing) { reuse(viewing, false); closeViewer(); notify("Impostazioni caricate: modifica e premi Genera.", "ok", 3500); } });
     el("stVVariant").addEventListener("click", () => { if (viewing) { reuse(viewing, true); closeViewer(); generate(); } });
-    el("stVStart").addEventListener("click", async () => { const it = viewing; if (!it) return; closeViewer(); await useStartFromGallery(it); });
+    el("stVStart").addEventListener("click", () => workOn(has("i2v") ? "i2v" : "i2i"));
+    el("stVEdit").addEventListener("click", () => workOn("edit"));
+    el("stVPaint").addEventListener("click", () => workOn("inpaint"));
+    el("stVCont").addEventListener("click", goOn);
+    el("stVBigger").addEventListener("click", showSizes);
     // the picture goes to the chat as an attachment (downloaded from Drive first when it was made elsewhere)
     el("stVChat").addEventListener("click", async () => {
       const it = viewing;

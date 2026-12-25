@@ -207,7 +207,7 @@ pub fn notify_desktop(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let t = title.to_string();
-        let b = body.to_string();
+        let b = body.replace('&', "&amp;").replace('<', "&lt;"); // the desktop reads marks in it
         // the app icon: the one installed by hand on this PC, else the .deb's theme icon
         let icon = std::env::var("HOME")
             .ok()

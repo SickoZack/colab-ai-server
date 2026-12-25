@@ -229,7 +229,8 @@ async fn main() {
         }
         "assign" => {
             let gpu = args.get(1).cloned().unwrap_or_else(|| "L4".into());
-            match api.assign_gpu(&gpu, true).await {
+            println!("public API: {}", api.open_public(true).await);
+            match api.assign_gpu(&gpu, true, std::future::pending()).await {
                 Ok(a) => println!("ASSIGNED {} {} {}", a.accelerator, a.shape, a.endpoint),
                 Err(e) => println!("ASSIGN FAIL [{}]: {e}", e.code),
             }
@@ -249,6 +250,115 @@ async fn main() {
                 println!("released {} {:?}", b.accelerator, api.unassign(&b.endpoint).await.is_ok());
             }
             tokio::time::sleep(std::time::Duration::from_secs(40)).await; // what comes late is released too
+            println!("STILL ON: {}", api.list_assignments().await.map(|l| l.len().to_string()).unwrap_or_else(|e| e.to_string()));
+        }
+        // the public API of Colab, only reading: publicapi · with "enable" it is switched on for the project used for Drive
+        "publicapi" => {
+            let tok = auth.get_valid_access_token().await.expect("token");
+            let project = std::fs::read_to_string(data_dir().join("drive_quota_project.txt")).unwrap_or_default().trim().to_string();
+            println!("project: {}", if project.is_empty() { "none".into() } else { format!("{}…", project.chars().take(4).collect::<String>()) });
+            let http = reqwest::Client::new();
+            let hide = |t: String| if project.is_empty() { t } else { t.replace(&project, "PROJECT") };
+            if args.get(1).is_some_and(|a| a == "enable") {
+                let u = format!("https://serviceusage.googleapis.com/v1/projects/{project}/services/colaboratory.googleapis.com:enable");
+                let r = http.post(u).bearer_auth(&tok).header("x-goog-user-project", &project).header("content-length", "0").body("").send().await.expect("req");
+                println!("enable: {} {}", r.status(), hide(r.text().await.unwrap_or_default()).chars().take(400).collect::<String>().replace('\n', " "));
+            }
+            for path in ["runtimes", "runtimespecs", "subscription"] {
+                let r = http.get(format!("https://colaboratory.googleapis.com/v1beta/{path}")).bearer_auth(&tok).header("x-goog-user-project", &project).send().await.expect("req");
+                let (code, text) = (r.status(), hide(r.text().await.unwrap_or_default()));
+                println!("{path}: {code} {}", text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1500).collect::<String>());
+            }
+        }
+        // the bot of a phone with the app closed, with a real model, in a folder of its own (PROBE_BOT_DIR, with a prefs.json that has
+        // the services): bot <service|model> <job> · PROBE_REPLY = then this is answered on the notification
+        "bot" => {
+            use colab_ai_server_lib::bot::{self, phone::order};
+            use serde_json::json;
+            let dir = std::path::PathBuf::from(std::env::var("PROBE_BOT_DIR").expect("PROBE_BOT_DIR"));
+            bot::save_settings(&dir, &bot::Settings { on: true, brain: args[1].clone(), quiet: false, ..Default::default() }).expect("settings");
+            let at = chrono::Utc::now().timestamp_millis() + 1200;
+            bot::save(&dir, bot::Task { title: "Prova".into(), what: args[2..].join(" "), on: true, when: bot::When { at: Some(at), ..Default::default() }, ..Default::default() }).expect("task");
+            tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+            let show = |what: &str, t: std::time::Instant, r: &serde_json::Value| println!("=== {what} in {:.0}s · on {} · next {}\n{}", t.elapsed().as_secs_f32(), r["on"], r["next"], r["said"].as_array().into_iter().flatten().map(|s| format!("[{}] {}\n--\n{}", s["title"].as_str().unwrap_or(""), s["line"].as_str().unwrap_or(""), s["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"));
+            let t = std::time::Instant::now();
+            let r = order(&dir, &json!({ "do": "due", "battery": 80, "charging": true, "page": false })).await;
+            show("job", t, &r);
+            if let Ok(words) = std::env::var("PROBE_REPLY") {
+                let t = std::time::Instant::now();
+                let r = order(&dir, &json!({ "do": "reply", "text": words, "page": false })).await;
+                show("reply", t, &r);
+            }
+            for m in bot::talk::read(&dir).messages {
+                for s in m.pointer("/toolSteps").and_then(|v| v.as_array()).into_iter().flatten() { println!("  · {} | {}", s["kind"].as_str().unwrap_or(""), s["label"].as_str().unwrap_or("").chars().take(150).collect::<String>()); }
+                println!("  = {} tokens of context", m.pointer("/promptTokens").cloned().unwrap_or_default());
+            }
+            for t in bot::tasks(&dir) { println!("task: {} on={} remind={} {:?}", t.title, t.on, t.remind, t.when); }
+            println!("next: {:?} · {:?}", bot::next_at(&dir), bot::plan(&dir, chrono::Local::now()).1.tasks.values().map(|p| p.trouble.clone()).collect::<Vec<_>>());
+        }
+        // the computer of the bot (no GPU): some commands, its files, and off
+        "machine" => {
+            use colab_ai_server_lib::bot::machine;
+            let dir = std::env::temp_dir().join("daemon-prova-macchina");
+            let ws = dir.join("ws");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&ws).expect("folder");
+            std::fs::write(ws.join("prezzi.csv"), "giorno,prezzo\nlun,329\nmar,319\nmer,299\n").expect("file");
+            println!("on before: {}", api.list_machines().await.map(|l| l.iter().map(|a| a.accelerator.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|e| e.to_string()));
+            let t0 = std::time::Instant::now();
+            for cmd in [
+                "echo $(nproc) CPU, $(free -g | awk 'NR==2{print $2}') GB; python3 --version; node --version; git --version; ffmpeg -version | head -1",
+                "python3 - <<'P'\nimport csv, matplotlib; matplotlib.use('Agg')\nimport matplotlib.pyplot as p\nr = list(csv.DictReader(open('prezzi.csv')))\np.plot([x['giorno'] for x in r], [int(x['prezzo']) for x in r]); p.savefig('grafico.png'); print('minimo', min(int(x['prezzo']) for x in r))\nP\nls -la",
+            ] {
+                let t = std::time::Instant::now();
+                let r = machine::run(&dir, &api_arc, &ws, cmd, 120, &mut |l| println!("  [{:>5.1}s] {l}", t0.elapsed().as_secs_f32())).await;
+                println!("[{:>5.1}s] command in {:.1}s: {}", t0.elapsed().as_secs_f32(), t.elapsed().as_secs_f32(), if r.is_ok() { "ok".into() } else { format!("{r:?}") });
+            }
+            println!("picture here: {:?} bytes", std::fs::metadata(ws.join("grafico.png")).map(|m| m.len()).ok());
+            let t = std::time::Instant::now();
+            machine::off(&dir, &api).await;
+            println!("off in {:.1}s, still on: {:?}", t.elapsed().as_secs_f32(), api.list_machines().await.map(|l| l.len()).ok());
+            println!("USAGE: {}", api.get_usage().await.map(|u| format!("{u:?}")).unwrap_or_default().chars().take(160).collect::<String>());
+        }
+        // one GPU with the public API, released at once: publicask L4 [seconds to wait]
+        "publicask" => {
+            let (gpu, secs) = (args.get(1).cloned().unwrap_or_else(|| "L4".into()), args.get(2).and_then(|a| a.parse::<u64>().ok()).unwrap_or(150));
+            if !api.list_assignments().await.unwrap_or_default().is_empty() {
+                println!("a GPU is already on: not asking for others");
+                return;
+            }
+            let tok = auth.get_valid_access_token().await.expect("token");
+            let project = std::fs::read_to_string(data_dir().join("drive_quota_project.txt")).unwrap_or_default().trim().to_string();
+            let http = reqwest::Client::new();
+            let host = "https://colaboratory.googleapis.com";
+            let id = format!("r-{}", uuid::Uuid::new_v4());
+            let show = |v: &serde_json::Value| {
+                let mut v = v.clone();
+                if let Some(c) = v.pointer_mut("/response/connectionInfo/token") { *c = "…".into(); }
+                v.to_string().replace(&project, "PROJECT").chars().take(1400).collect::<String>()
+            };
+            let t0 = std::time::Instant::now();
+            let body = serde_json::json!({ "runtimeSpec": { "variant": "VARIANT_GPU", "accelerator": gpu, "shape": "SHAPE_STANDARD" } });
+            let r = http.post(format!("{host}/v1beta/runtimes")).query(&[("runtimeId", id.as_str()), ("requestId", &uuid::Uuid::new_v4().to_string())])
+                .bearer_auth(&tok).header("x-goog-user-project", &project).json(&body).send().await.expect("req");
+            let code = r.status();
+            let mut op: serde_json::Value = r.json().await.unwrap_or_default();
+            println!("[{:>5.1}s] create {gpu}: {code} {}", t0.elapsed().as_secs_f32(), show(&op));
+            while code.is_success() && op["done"] != true && t0.elapsed().as_secs() < secs {
+                let name = op["name"].as_str().unwrap_or("").to_string();
+                let r = http.get(format!("{host}/v1/{name}:wait")).query(&[("timeout", "25s")]).bearer_auth(&tok).header("x-goog-user-project", &project).send().await;
+                let Ok(r) = r else { println!("[{:>5.1}s] wait: {:?}", t0.elapsed().as_secs_f32(), r.err()); continue };
+                let code = r.status();
+                op = r.json().await.unwrap_or_default();
+                println!("[{:>5.1}s] wait: {code} {}", t0.elapsed().as_secs_f32(), show(&op));
+                if !code.is_success() { break; }
+            }
+            if let Ok(l) = api.list_assignments().await {
+                for a in &l { println!("[{:>5.1}s] in the old list: {} {} {} · same address: {}", t0.elapsed().as_secs_f32(), a.accelerator, a.shape, a.endpoint, op.pointer("/response/connectionInfo/url").and_then(|u| u.as_str()) == Some(a.proxy_url.as_str())); }
+            }
+            let r = http.delete(format!("{host}/v1beta/runtimes/{id}")).query(&[("allowMissing", "true")]).bearer_auth(&tok).header("x-goog-user-project", &project).send().await.expect("delete");
+            println!("[{:>5.1}s] delete: {} {}", t0.elapsed().as_secs_f32(), r.status(), r.text().await.unwrap_or_default().split_whitespace().collect::<String>().chars().take(200).collect::<String>());
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             println!("STILL ON: {}", api.list_assignments().await.map(|l| l.len().to_string()).unwrap_or_else(|e| e.to_string()));
         }
         "unassign" => {
@@ -273,6 +383,21 @@ async fn main() {
                         println!("  {g}");
                     }
                 }
+                Err(e) => println!("ERR {e}"),
+            }
+        }
+        // mediaadd <repo> [file]: an image or video model, read and added as the app does
+        "mediaadd" => {
+            let hf = std::env::var("HOME")
+                .ok()
+                .and_then(|h| std::fs::read_to_string(format!("{h}/.cache/huggingface/token")).ok())
+                .unwrap_or_default();
+            let mut spec = colab_ai_server_lib::hub::inspect_hf_media(args.get(1).expect("repo"), None, hf.trim()).await.expect("inspect");
+            if let Some(f) = args.get(2) {
+                spec["file"] = serde_json::json!(f);
+            }
+            match colab_ai_server_lib::hub::add_media(spec, hf.trim()).await {
+                Ok(m) => println!("ADDED {} {} {} {}\n{}", m.id, m.kind, m.arch, m.file, serde_json::to_string(&m.media_spec).unwrap_or_default().chars().take(1500).collect::<String>()),
                 Err(e) => println!("ERR {e}"),
             }
         }
@@ -406,7 +531,7 @@ async fn main() {
         // levels <url> <alias>: the thinking levels the chat offers for that server
         "levels" => {
             let c = colab_ai_server_lib::chat::LlmChatClient::new();
-            println!("LEVELS {:?}", c.reasoning_levels(args.get(1).expect("url"), args.get(2).expect("alias")).await);
+            println!("LEVELS {:?}", c.choices(args.get(1).expect("url"), args.get(2).expect("alias")).await);
         }
         "precheck" => {
             for acc in ["T4", "L4", "A100"] {
@@ -429,7 +554,7 @@ struct Account {
 impl colab_ai_server_lib::gpu_pick::Colab for Account {
     async fn ask(&self, gpu: String, high_mem: bool) -> Result<colab_ai_server_lib::catalog::ColabAssignment, colab_ai_server_lib::colab_api::ColabError> {
         let from = self.t0.elapsed().as_secs_f64();
-        let r = self.api.assign_gpu(&gpu, high_mem).await;
+        let r = self.api.assign_gpu(&gpu, high_mem, std::future::pending()).await;
         let said = r.as_ref().map(|x| format!("GIVEN {} {}", x.accelerator, x.endpoint)).unwrap_or_else(|e| e.to_string());
         println!("[{from:>4.1}s → {:>5.1}s] {gpu}{}: {said}", self.t0.elapsed().as_secs_f64(), if high_mem { " (high-RAM)" } else { "" });
         r

@@ -71,6 +71,17 @@ pub async fn reachable(url: &str, is_llm: bool) -> bool {
     matches!(client.get(&probe).send().await, Ok(r) if r.status().as_u16() < 500)
 }
 
+/// This device is not in the private network now: its way to a Tailscale address does not start from one. Nothing is sent, the
+/// system only says which of its addresses it would use. (On some mobile networks every address looks like one of Tailscale:
+/// there nothing can be said.)
+pub fn surely_off() -> bool {
+    let from = |to: &str| std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| { s.connect(to)?; s.local_addr() }).ok().map(|a| a.ip());
+    match from("100.100.100.100:53") {
+        Some(std::net::IpAddr::V4(a)) => !(a.octets()[0] == 100 && (64..128).contains(&a.octets()[1])),
+        _ => true,
+    }
+}
+
 /// Right after the start: the first contact between two devices takes seconds (it begins through a relay, on the
 /// other side of the world for some GPUs), so one missed answer is not a "no".
 pub async fn reachable_at_start(url: &str, is_llm: bool) -> bool {

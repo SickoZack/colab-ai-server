@@ -1,8 +1,10 @@
 pub mod auth;
+pub mod bot;
 pub mod catalog;
 pub mod chat;
 pub mod chat_runs;
 pub mod colab_api;
+pub mod colab_public;
 pub mod desktop_hooks;
 pub mod harness;
 pub mod journal;
@@ -18,16 +20,21 @@ mod fuzz;
 pub mod gguf;
 pub mod hub;
 pub mod sync;
+pub mod live;
 pub mod agent_tools;
 pub mod jupyter;
 pub mod media;
 pub mod media_family;
 pub mod media_meta;
 pub mod permissions;
+pub mod preview;
+pub mod fence;
+pub mod gitguard;
+pub mod guard;
+pub mod trust;
 pub mod web_guidance;
 pub mod tailscale;
 pub mod storage;
-#[cfg(desktop)]
 pub mod visuals;
 pub mod providers;
 pub mod adblock;
@@ -54,11 +61,13 @@ use tokio::sync::{watch, Mutex};
 
 // remote_tailscale.py (optional Tailscale link) is injected in front of every VM script.
 const SCRIPT_REMOTE_START: &str = concat!(include_str!("../scripts/remote_tailscale.py"), include_str!("../scripts/remote_start.py"));
-// The Gradio web UI is kept in its own file and injected in front of the launcher script
-// (gradio_ui.py must never contain a triple single quote).
+// The server of images and videos is kept in its own files (what each model can do, the pieces of the graphs, the server) and
+// injected in front of the launcher script: none of them may contain a triple single quote.
 const SCRIPT_REMOTE_COMFYUI: &str = concat!(
     include_str!("../scripts/remote_tailscale.py"),
     "GRADIO_UI_CODE = r\'\'\'",
+    include_str!("../scripts/media_caps.py"),
+    include_str!("../scripts/media_tools.py"),
     include_str!("../scripts/gradio_ui.py"),
     "\'\'\'\n",
     "COLAB_NODES_CODE = r\'\'\'",
@@ -307,14 +316,22 @@ struct AccountColab {
 
 impl gpu_pick::Colab for AccountColab {
     async fn ask(&self, gpu: String, high_mem: bool) -> Result<ColabAssignment, colab_api::ColabError> {
-        let _flying = InFlight::new();
-        let r = self.ctrl.api.assign_gpu(&gpu, high_mem).await;
-        match &r {
-            Ok(_) => gpu_pick::note_answer(&self.ctrl.data_dir, &gpu, true),
-            Err(e) if e.code == 503 => gpu_pick::note_answer(&self.ctrl.data_dir, &gpu, false),
-            Err(_) => {}
-        }
-        r
+        let (mut tell, answer) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        // on its own: if nobody waits for it any more, what arrives all the same is switched off
+        tokio::spawn(async move {
+            let _flying = InFlight::new();
+            let r = me.ctrl.api.assign_gpu(&gpu, high_mem, tell.closed()).await;
+            match &r {
+                Ok(_) => gpu_pick::note_answer(&me.ctrl.data_dir, &gpu, true),
+                Err(e) if e.code == 503 => gpu_pick::note_answer(&me.ctrl.data_dir, &gpu, false),
+                Err(_) => {}
+            }
+            if let Err(Ok(late)) = tell.send(r) {
+                me.release(late).await;
+            }
+        });
+        answer.await.unwrap_or_else(|_| Err(colab_api::ColabError { code: 0, message: INTERNAL_ERROR.into() }))
     }
 
     async fn release(&self, gpu: ColabAssignment) {
@@ -382,6 +399,42 @@ pub fn compute_session_spent(
     measured.max(estimated)
 }
 
+/// Where the agent works until the user chooses. Who starts now: a folder of its own inside Documents, so that their
+/// documents are not under its hands. Who was already working in Documents stays there.
+fn first_workspace(data_dir: &std::path::Path, main: bool) -> std::path::PathBuf {
+    if data_dir.starts_with(std::env::temp_dir()) {
+        // the self-test never has a folder of the user, not even at the beginning
+        let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
+        let _ = std::fs::create_dir_all(&ws);
+        return ws;
+    }
+    let docs = harness::default_workspace_dir(data_dir);
+    let known = data_dir.join("chats_store.json").exists();
+    if cfg!(target_os = "android") || !main || known {
+        return docs;
+    }
+    let own = harness::own_folder(&docs);
+    if std::fs::create_dir_all(&own).is_err() || std::fs::write(data_dir.join("workspace_path.txt"), own.to_string_lossy().as_bytes()).is_err() {
+        return docs;
+    }
+    own
+}
+
+/// What holds the agent on this device, for the Settings and the menu of its folder. `wide`: it works in a folder full of
+/// other things of the user (the home, Documents, the desktop); `own`: the one it could have for itself.
+#[tauri::command]
+async fn agent_safety(ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+    let ws = ctrl.workspace_dir.lock().await.clone();
+    let docs = harness::default_workspace_dir(&ctrl.data_dir);
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let wide = !cfg!(target_os = "android") && (ws == docs && ws != harness::own_folder(&docs) || home.starts_with(&ws) || ws.parent() == Some(&home) && ["Desktop", "Scrivania", "Downloads", "Download", "Scaricati", "Pictures", "Immagini"].iter().any(|n| ws.ends_with(n)));
+    #[cfg(target_os = "linux")]
+    let room = fence::room();
+    #[cfg(not(target_os = "linux"))]
+    let room = false;
+    Ok(serde_json::json!({ "fence": fence::available(), "room": room, "system": std::env::consts::OS, "wide": wide, "own": harness::own_folder(&docs).to_string_lossy() }))
+}
+
 impl AppController {
     pub fn new(data_dir: std::path::PathBuf) -> Self {
         storage::init_logging(&data_dir);
@@ -399,7 +452,7 @@ impl AppController {
             .ok()
             .map(|s| std::path::PathBuf::from(s.trim()))
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| harness::default_workspace_dir(&data_dir));
+            .unwrap_or_else(|| first_workspace(&data_dir, shared.is_none()));
         let (auth, api, chat, runs) = match shared {
             Some(m) => (Arc::clone(&m.auth), Arc::clone(&m.api), Arc::clone(&m.chat), Arc::clone(&m.runs)),
             None => {
@@ -428,6 +481,11 @@ impl AppController {
             peer: std::sync::OnceLock::new(),
             media: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Where the model answers, for the bot of a phone with the app closed.
+    fn server_is(&self, url: &str, model: &AiModelOption) {
+        if model.is_llm() { bot::server_ready(&self.data_dir, url, &model.id); }
     }
 
     /// The controller for a UI slot ("media" = second session)
@@ -599,29 +657,7 @@ impl AppController {
     /// Runs the lightweight discovery script on the GPU VM and returns its DISCOVER_JSON payload
     /// (also stores fresh hardware metrics in the snapshot).
     async fn discover_once(&self, asg: &ColabAssignment) -> Option<Value> {
-        let mut env = HashMap::new();
-        env.insert("COLAB_API_KEY".into(), api_key());
-        let found: Arc<std::sync::Mutex<(Option<Value>, Option<Value>)>> =
-            Arc::new(std::sync::Mutex::new((None, None)));
-        let found_cb = Arc::clone(&found);
-        let _ = self
-            .jupyter
-            .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_DISCOVER, &env, 20, move |line| {
-                for (marker, slot) in [("METRICS_JSON=", 0usize), ("DISCOVER_JSON=", 1usize)] {
-                    if let Some(pos) = line.find(marker) {
-                        if let Ok(j) = serde_json::from_str::<Value>(line[pos + marker.len()..].trim()) {
-                            let mut g = found_cb.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot == 0 {
-                                g.0 = Some(j);
-                            } else {
-                                g.1 = Some(j);
-                            }
-                        }
-                    }
-                }
-            })
-            .await;
-        let (metrics, disc) = found.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (metrics, disc) = ask_machine(&self.jupyter, asg).await;
         if let Some(m) = metrics {
             let mut st = self.inner.lock().await;
             st.snapshot.metrics = parse_metrics_json(&m);
@@ -775,6 +811,7 @@ impl AppController {
             {
                 let mut st = self.inner.lock().await;
                 st.snapshot.active_url = u.clone();
+                self.server_is(&u, model);
                 // keep the badge in step with the link in use
                 let base = st.snapshot.badge_text.trim_end_matches(" · Tailscale").to_string();
                 if base.contains(" ATTIVO · ") {
@@ -1046,6 +1083,7 @@ impl AppController {
                                     st.snapshot.active_model_id = model.id.clone();
                                     st.snapshot.selected_model_id = model.id.clone();
                                     st.snapshot.active_url = url.clone();
+                                    self.server_is(&url, &model);
                                     st.snapshot.active_ctx = ctx;
                                     if st.session_start_ms.is_none() {
                                         st.session_start_ms = Some(chrono::Utc::now().timestamp_millis());
@@ -1500,12 +1538,8 @@ async fn model_reasoning_levels(ctrl: State<'_, Arc<AppController>>) -> Result<s
     let Some(ChatModel { url, alias, .. }) = chat_endpoint(&ctrl).await else {
         return Ok(serde_json::Value::Null);
     };
-    let t = if providers::is_external(&url) {
-        providers::thinking_for(&url, &alias)
-    } else {
-        providers::Thinking { no: false, off: true, levels: ctrl.chat.reasoning_levels(&url, &alias).await }
-    };
-    Ok(serde_json::json!({ "levels": t.levels, "off": t.off, "reasons": !t.no }))
+    let known = if providers::is_external(&url) { Some((providers::thinking_for(&url, &alias), false)) } else { ctrl.chat.choices(&url, &alias).await };
+    Ok(known.map_or(serde_json::Value::Null, |(t, limits)| serde_json::json!({ "levels": t.levels, "off": t.off, "reasons": !t.no, "limits": limits })))
 }
 
 #[tauri::command]
@@ -1630,6 +1664,7 @@ pub const RELEASE_CHANNEL: &str = "alpha";
 /// Not an error: the start ends because the user asked so.
 const START_CANCELLED: &str = "Avvio annullato dall'utente.";
 /// Colab answers HTTP 412 to /assign when the account already has as many GPUs on as it may.
+const GPU_BLOCKED_MSG: &str = "Google ha fermato le richieste di GPU da questo account, di solito per troppi tentativi ravvicinati. Daemon non riprova: aspetta qualche ora, poi prova dalla pagina di Colab. Se resta bloccato, scrivi a Google da lì (Guida → Invia feedback).";
 const GPU_LIMIT_MSG: &str = "Il tuo account Colab tiene accesa una sola GPU alla volta e ne hai già una accesa. Spegni l'altra sessione, oppure genera le immagini via API (Impostazioni → Immagini via API).";
 
 #[tauri::command]
@@ -1730,6 +1765,20 @@ pub fn heartbeat_env(model: &AiModelOption) -> HashMap<String, String> {
     );
     env.insert("FORCE_CF_RESTART".into(), "0".into());
     env
+}
+
+/// What a machine of Colab says of itself: how it is doing, and the server that runs on it.
+async fn ask_machine(jupyter: &ColabJupyterClient, asg: &ColabAssignment) -> (Option<Value>, Option<Value>) {
+    let env = HashMap::from([("COLAB_API_KEY".to_string(), api_key())]);
+    let (mut metrics, mut disc) = (None, None);
+    let _ = jupyter
+        .execute_python_side(&asg.proxy_url, &asg.proxy_token, SCRIPT_REMOTE_DISCOVER, &env, 20, |line| {
+            for (marker, slot) in [("METRICS_JSON=", &mut metrics), ("DISCOVER_JSON=", &mut disc)] {
+                if let Some(j) = line.find(marker).and_then(|p| serde_json::from_str::<Value>(line[p + marker.len()..].trim()).ok()) { *slot = Some(j); }
+            }
+        })
+        .await;
+    (metrics, disc)
 }
 
 /// Parses the `DISCOVER_JSON=` payload printed by SCRIPT_REMOTE_DISCOVER.
@@ -1847,28 +1896,21 @@ async fn start_or_switch_server(
         let start = async {
             // 1. Obtain or reuse GPU assignment (always refreshing proxy_token from Colab!)
             let mut reused_existing_gpu = false;
-            let assignment = if let Some(asg) = existing_asg {
-                // Refresh from list_assignments so proxy_token is NEVER stale/expired
-                let refreshed = ctrl
-                    .api
-                    .list_assignments()
-                    .await
-                    .ok()
-                    .and_then(|list| {
-                        list.into_iter()
-                            .find(|a| a.endpoint == asg.endpoint)
-                    });
-                let active_asg = match refreshed {
-                    Some(fresh) => fresh,
-                    None => {
-                        ctrl.append_log(
-                            &app,
-                            "La sessione GPU precedente non risulta più attiva su Colab: uso quella esistente o ne richiedo una nuova...",
-                        )
-                        .await;
-                        asg
+            let existing_asg = match existing_asg {
+                None => None,
+                Some(asg) => match ctrl.api.list_assignments().await {
+                    // fresh from the list: its key is never an old one
+                    Ok(list) => {
+                        let fresh = list.into_iter().find(|a| a.endpoint == asg.endpoint);
+                        if fresh.is_none() {
+                            ctrl.append_log(&app, "La GPU di prima non è più accesa: ne chiedo una nuova...").await;
+                        }
+                        fresh
                     }
-                };
+                    Err(_) => Some(asg), // no network for a moment: it says nothing on the GPU
+                },
+            };
+            let assignment = if let Some(active_asg) = existing_asg {
                 if model.gpu_incompatible(&active_asg.accelerator) {
                     return Err(format!(
                         "{} non entra nella GPU {} attuale. Spegni il server e richiedi una GPU più grande.",
@@ -1958,12 +2000,21 @@ async fn start_or_switch_server(
                         .collect();
                     let mut attempt: u32 = 0;
                     let colab = AccountColab { ctrl: Arc::clone(&ctrl), app: app.clone() };
+                    if !ctrl.api.public_ready() {
+                        ctrl.append_log(&app, "Preparo la nuova interfaccia di Colab (solo la prima volta)...").await;
+                        let ready = tokio::select! {
+                            _ = gpu_pick::cancelled(&mut cancel_rx) => return Err(START_CANCELLED.into()),
+                            r = ctrl.api.open_public(true) => r,
+                        };
+                        ctrl.append_log(&app, if ready { "Nuova interfaccia di Colab attiva: le GPU più forti ora hanno il tempo di arrivare." } else { "Uso la vecchia interfaccia di Colab, che spesso non fa in tempo a dare le GPU più forti. Per quella nuova serve un progetto Google Cloud (gratis, senza carta): si crea da console.cloud.google.com." }).await;
+                    }
 
                     let (assignment, used_parallel) = if gpu_opt.choose && !ctrl.is_media {
                         match ctrl.let_the_user_choose(&app, &candidates, &colab, &cancel_rx, seq).await {
                             gpu_pick::Chosen::Gpu(g) => (g, false),
                             gpu_pick::Chosen::Cancelled => return Err(START_CANCELLED.into()),
                             gpu_pick::Chosen::Full => return Err(GPU_LIMIT_MSG.into()),
+                            gpu_pick::Chosen::Blocked => return Err(GPU_BLOCKED_MSG.into()),
                         }
                     } else { loop {
                         if *cancel_rx.borrow() {
@@ -2004,6 +2055,7 @@ async fn start_or_switch_server(
                         // HTTP 412 on /assign = too many GPUs on at once for this account (as in Google's own client)
                         let mut only_412 = true;
                         let mut any_fail = false;
+                        let mut blocked = false;
 
                         if is_parallel {
                             ctrl.append_log(
@@ -2023,6 +2075,7 @@ async fn start_or_switch_server(
                             }
                             any_fail |= !asked.refused.is_empty();
                             only_412 &= asked.refused.iter().all(|(_, e)| e.code == 412);
+                            blocked |= asked.refused.iter().any(|(_, e)| e.code == colab_api::BLOCKED);
                             if acquired.is_none() {
                                 // one given while the connection broke, or that needed longer than the answer
                                 let mut on = if ctrl.is_media {
@@ -2058,16 +2111,19 @@ async fn start_or_switch_server(
                                     None => "",
                                 };
                                 ctrl.append_log(&app, format!("Richiesta GPU {gpu}{shape_hint}...")).await;
-                                match gpu_pick::Colab::ask(&colab, gpu.clone(), req_hm).await {
+                                let answer = tokio::select! {
+                                    biased;
+                                    _ = gpu_pick::cancelled(&mut cancel_rx) => return Err(START_CANCELLED.into()),
+                                    r = gpu_pick::Colab::ask(&colab, gpu.clone(), req_hm) => r,
+                                };
+                                match answer {
                                     Ok(asg) => {
                                         acquired = Some(asg);
                                         break;
                                     }
-                                    // cancelled while Colab was answering: the GPU that is on now belongs to a newer
-                                    // start, it must not be taken for ours below and released
-                                    Err(_) if *cancel_rx.borrow() => return Err(START_CANCELLED.into()),
                                     Err(e) => {
                                         any_fail = true;
+                                        blocked |= e.code == colab_api::BLOCKED;
                                         if e.code != 412 {
                                             only_412 = false;
                                         }
@@ -2093,8 +2149,13 @@ async fn start_or_switch_server(
                                             }
                                         }
                                         // Fallback to Standard RAM only when high_mem was not explicitly forced
-                                        if allow_std_fallback && colab_api::should_send_high_mem_param(gpu, true) && e.code != 412 {
-                                            match gpu_pick::Colab::ask(&colab, gpu.clone(), false).await {
+                                        if allow_std_fallback && colab_api::should_send_high_mem_param(gpu, true) && !matches!(e.code, 412 | colab_api::BLOCKED) {
+                                            let answer = tokio::select! {
+                                                biased;
+                                                _ = gpu_pick::cancelled(&mut cancel_rx) => return Err(START_CANCELLED.into()),
+                                                r = gpu_pick::Colab::ask(&colab, gpu.clone(), false) => r,
+                                            };
+                                            match answer {
                                                 Ok(asg) => {
                                                     acquired = Some(asg);
                                                     break;
@@ -2118,12 +2179,16 @@ async fn start_or_switch_server(
                             return Err(START_CANCELLED.into());
                         }
 
+                        if blocked {
+                            return Err(GPU_BLOCKED_MSG.into());
+                        }
                         // Waiting is pointless while another GPU of the account is on: say so at once
                         if any_fail && only_412 && !ctrl.api.list_assignments().await.unwrap_or_default().is_empty() {
                             return Err(GPU_LIMIT_MSG.into());
                         }
 
-                        // Always queue & retry every 15s (Auto, Auto veloce, Auto parallelo, or single GPU)
+                        // In line, with longer and longer rests (Auto, Auto veloce, Auto parallelo, or a single GPU)
+                        let pause = gpu_pick::rest(attempt);
                         let label = if is_parallel {
                             "AUTO PARALLELO".to_string()
                         } else if candidates.len() == 1 {
@@ -2133,7 +2198,7 @@ async fn start_or_switch_server(
                         };
                         ctrl.append_log(
                             &app,
-                            format!("In coda per {label} (tentativo #{attempt}): riprovo tra 15s..."),
+                            format!("In coda per {label} (tentativo #{attempt}): riprovo tra {}...", if pause.as_secs() < 120 { format!("{} s", pause.as_secs()) } else { format!("{} min", pause.as_secs() / 60) }),
                         )
                         .await;
                         {
@@ -2148,7 +2213,7 @@ async fn start_or_switch_server(
                                     return Err("Coda GPU annullata dall'utente.".into());
                                 }
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                            _ = tokio::time::sleep(pause) => {}
                         }
                     } };
                     // Parallel requests that were aborted client-side may still complete on Colab's side a few
@@ -2367,7 +2432,9 @@ async fn start_or_switch_server(
 
             let (mut final_url, mut final_ctx, ready_ts) = ready.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if !ready_ts.is_empty() {
-                if tailscale::reachable_at_start(&ready_ts, model.is_llm()).await {
+                if !final_url.is_empty() && tailscale::surely_off() {
+                    ctrl.append_log(&app, "Su questo dispositivo Tailscale è spento: uso Cloudflare.").await;
+                } else if tailscale::reachable_at_start(&ready_ts, model.is_llm()).await {
                     ctrl.append_log(&app, format!("Collegamento via Tailscale: {ready_ts}")).await;
                     final_url = ready_ts.clone();
                 } else if final_url.is_empty() {
@@ -2387,19 +2454,29 @@ async fn start_or_switch_server(
                 .await;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(model.timeout_sec.max(600));
                 let mut idle_checks = 0u32;
+                let mut missing = 0;
                 while tokio::time::Instant::now() < deadline {
                     if *cancel_rx.borrow() {
                         return Err("Avvio annullato.".into());
                     }
-                    let fresh = ctrl
-                        .api
-                        .list_assignments()
-                        .await
-                        .ok()
-                        .and_then(|l| l.into_iter().find(|a| a.endpoint == assignment.endpoint));
-                    let Some(fresh) = fresh else {
-                        return Err("La GPU Colab non risulta più assegnata.".into());
+                    // a phone changes network while one walks: no answer says nothing on the GPU, and it is off only when Colab
+                    // has said so twice
+                    let fresh = match ctrl.api.list_assignments().await {
+                        Ok(l) => l.into_iter().find(|a| a.endpoint == assignment.endpoint),
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            continue;
+                        }
                     };
+                    let Some(fresh) = fresh else {
+                        missing += 1;
+                        if missing > 1 {
+                            return Err("La GPU è stata spenta da Colab o da un altro dispositivo durante l'avvio.".into());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        continue;
+                    };
+                    missing = 0;
                     if let Some(j) = ctrl.discover_once(&fresh).await {
                         ctrl.emit_snapshot(&app).await;
                         let (alive, starting, url, mode, ctx) = parse_discover(&j);
@@ -2532,6 +2609,7 @@ async fn start_or_switch_server(
                 st.snapshot.is_running = true;
                 st.snapshot.active_model_id = model.id.clone();
                 st.snapshot.active_url = final_url.clone();
+                ctrl.server_is(&final_url, &model);
                 st.snapshot.active_ctx = final_ctx;
                 let ctx_str = if final_ctx > 0 {
                     format!(" · {}k ctx", final_ctx / 1024)
@@ -2643,6 +2721,8 @@ struct ChatModel {
     alias: String,
     /// The Colab GPU it runs on; None = an API model
     gpu: Option<String>,
+    /// The choice of the user it comes from (`model_of`)
+    target: String,
 }
 
 impl ChatModel {
@@ -2659,38 +2739,77 @@ impl ChatModel {
     }
 }
 
-/// The LLM on the Colab GPU: on the main session, else on the second one.
-async fn gpu_chat_endpoint(ctrl: &AppController) -> Option<ChatModel> {
-    let mut slots: Vec<&AppController> = vec![ctrl];
-    let ms = ctrl.media_slot();
-    if let Some(m) = ms.as_deref() {
-        slots.push(m);
+/// The LLM running on a Colab session.
+async fn llm_on(c: &AppController, target: &str) -> Option<ChatModel> {
+    let st = c.inner.lock().await;
+    let model = model_by_id(&st.snapshot.active_model_id);
+    if !st.snapshot.is_running || st.snapshot.active_url.is_empty() || !model.is_llm() {
+        return None;
     }
-    for c in slots {
-        let st = c.inner.lock().await;
-        let model = model_by_id(&st.snapshot.active_model_id);
-        if st.snapshot.is_running && !st.snapshot.active_url.is_empty() && model.is_llm() {
-            let gpu = st.active_assignment.as_ref().map(|a| a.accelerator.clone()).unwrap_or_default();
-            return Some(ChatModel { url: st.snapshot.active_url.clone(), alias: model.alias, gpu: Some(gpu) });
-        }
+    let gpu = st.active_assignment.as_ref().map(|a| a.accelerator.clone()).unwrap_or_default();
+    Some(ChatModel { url: st.snapshot.active_url.clone(), alias: model.alias, gpu: Some(gpu), target: target.to_string() })
+}
+
+/// The model behind a choice of the user: "" = the LLM on the GPU (the main session, else the second one), "gpu" and
+/// "gpu2" = that session, "<provider id>|<model>" = an API model. None = it is not on.
+async fn model_of(ctrl: &AppController, target: &str) -> Option<ChatModel> {
+    if let Some((url, alias)) = providers::api_of(target) {
+        return Some(ChatModel { url, alias, gpu: None, target: target.to_string() });
     }
-    None
+    if target != "gpu2" {
+        if let Some(m) = llm_on(ctrl, target).await { return Some(m); }
+        if target == "gpu" { return None; }
+    }
+    llm_on(&*ctrl.media_slot()?, target).await
 }
 
 impl ChatModel {
     /// The same choice when the turn of a chat comes: while it was in line the GPU may have got another address, or
     /// another model.
     async fn now(self, ctrl: &AppController) -> Option<ChatModel> {
-        if self.gpu.is_some() { gpu_chat_endpoint(ctrl).await } else { Some(self) }
+        if self.gpu.is_some() { model_of(ctrl, &self.target).await } else { Some(self) }
+    }
+    /// The name people know it by.
+    fn name(&self) -> String {
+        if self.gpu.is_some() { catalog::model_name(&self.alias) } else { self.alias.rsplit('/').next().unwrap_or(&self.alias).trim_end_matches(":free").to_string() }
     }
 }
 
-/// Where the chat sends its messages: an API model chosen in the chat wins, else the LLM running on the Colab GPU.
+/// The model chosen for the chats.
 async fn chat_endpoint(ctrl: &AppController) -> Option<ChatModel> {
-    match providers::chat_target() {
-        Some((url, alias)) => Some(ChatModel { url, alias, gpu: None }),
-        None => gpu_chat_endpoint(ctrl).await,
+    model_of(ctrl, &providers::target()).await
+}
+
+/// Who answers in a chat: the model chosen for all of them, an API or the GPU. (The one of the bot has its own: bot.rs.)
+async fn chat_model(ctrl: &Arc<AppController>) -> Result<ChatModel, String> {
+    chat_endpoint(ctrl).await.ok_or_else(|| NO_CHAT_MODEL.into())
+}
+
+/// The model of reserve, when it is another one and can answer now.
+async fn spare(ctrl: &AppController, url: &str, alias: &str) -> Option<crate::chat::Spare> {
+    let t = Some(providers::backup()).filter(|t| !t.is_empty())?;
+    let m = model_of(ctrl, &t).await.filter(|m| m.url != url || m.alias != alias)?;
+    Some(crate::chat::Spare { name: m.name(), url: m.url, alias: m.alias })
+}
+
+/// The models that work for the one of the chat, and the names of the ones that are off now.
+async fn team_of(ctrl: &AppController) -> (Vec<crate::chat::team::Helper>, Vec<String>) {
+    let (mut team, mut off): (Vec<crate::chat::team::Helper>, Vec<String>) = Default::default();
+    for t in providers::team() {
+        let Some(m) = model_of(ctrl, &t).await else {
+            off.push(match t.as_str() { "gpu2" => "la seconda sessione GPU".into(), "gpu" => "la GPU Colab".into(), _ => t.rsplit(['|', '/']).next().unwrap_or(&t).to_string() });
+            continue;
+        };
+        let same = team.iter().filter(|h| h.name == m.name() || h.name.starts_with(&format!("{} #", m.name()))).count();
+        let ctx = providers::ctx_for(&m.url, &m.alias).map(|n| format!(", context {}k", n / 1000)).unwrap_or_default();
+        let places = if m.gpu.is_some() { m.places() } else { 3 };
+        let about = match &m.gpu {
+            Some(_) => format!("on the user's own GPU, {places} job{} at a time", if places == 1 { "" } else { "s" }),
+            None => format!("API{}{ctx}", if m.alias.ends_with(":free") { ", free, with limits" } else { "" }),
+        };
+        team.push(crate::chat::team::Helper { name: if same == 0 { m.name() } else { format!("{} #{}", m.name(), same + 1) }, url: m.url, alias: m.alias, about, places });
     }
+    (team, off)
 }
 
 /// The conversation and the choices of the page. The same for an answer and for a compaction, whose request must
@@ -2718,19 +2837,29 @@ impl ChatRequest {
         self.agent_mode.unwrap_or(true)
     }
     /// Gives the client of this answer the tools and the options of the request. Returns the work folder.
-    async fn ready(&self, app: &AppHandle, ctrl: &Arc<AppController>, run: &chat_runs::Run, alias: &str) -> std::path::PathBuf {
+    async fn ready(&mut self, app: &AppHandle, ctrl: &Arc<AppController>, run: &chat_runs::Run, url: &str, alias: &str) -> std::path::PathBuf {
         let ws_dir = ctrl.workspace_dir.lock().await.clone();
         run.client.set_search_key(&ctrl.auth.get_search_api_key().await);
-        let host = agent_tools::build_host(app, ctrl, &run.chat, ws_dir.clone(), self.agent(), self.web()).await;
+        let mut host = agent_tools::build_host(app.into(), ctrl, &run.chat, ws_dir.clone(), self.agent(), self.web()).await;
+        // "remind me at six" works in every chat, once the bot is on
+        if self.agent() && bot::settings(&ctrl.data_dir).on {
+            host = Some(Arc::new(bot::Tools { computer: bot::Computer::Here, dir: ctrl.data_dir.clone(), inner: host, makes: true, less: Default::default() }));
+        }
         run.client.set_options(crate::chat::ChatOptions {
+            said: String::new(),
             chat: run.chat.clone(),
             subagents: self.subagents.unwrap_or(false),
+            team: if self.agent() { team_of(ctrl).await.0 } else { vec![] },
+            hurry: false,
             goal: self.goal.clone().unwrap_or_default(),
             deep_research: self.deep_research.unwrap_or(false),
             search_focus: self.search_focus.clone().unwrap_or_else(|| "all".into()),
             data_dir: Some(ctrl.data_dir.clone()),
             host,
             model_name: catalog::model_name(alias),
+            alone: false,
+            wait: None,
+            spare: spare(ctrl, url, alias).await,
         });
         ws_dir
     }
@@ -2752,14 +2881,14 @@ fn queue_label(places: usize, ahead: usize) -> String {
 async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: String, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<(), String> {
     let ctrl = Arc::clone(&ctrl_state);
     let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
-    let model = chat_endpoint(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
+    let model = chat_model(&ctrl).await?;
     finish_previous_answer(&app, &ctrl, &chat_id).await;
     let run = ctrl.runs.add(&chat_id, &message_id, ctrl.chat.for_answer(), &model.line(), model.places());
     ctrl.emit_snapshot(&app).await;
     let mine = Arc::clone(&run);
     let task = tokio::spawn(async move {
         let unreachable = guarded(answer_chat(&app, &ctrl, &mine, request, &effort, model)).await.unwrap_or(false);
-        agent_tools::browser_free(&mine.chat);
+        agent_tools::browser_free(&app, &mine.chat);
         ctrl.runs.end(&mine);
         ctrl.emit_snapshot(&app).await;
         if unreachable {
@@ -2771,7 +2900,7 @@ async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: St
 }
 
 /// Waits for the turn of this chat, then writes its answer. True = the GPU could not be reached.
-async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_runs::Run>, request: ChatRequest, effort: &str, model: ChatModel) -> bool {
+async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_runs::Run>, mut request: ChatRequest, effort: &str, model: ChatModel) -> bool {
     let send = {
         let (app, run) = (app.clone(), Arc::clone(run));
         move |ev: ChatDeltaEvent| {
@@ -2801,17 +2930,25 @@ async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_
         send(ChatDeltaEvent::end(&run.message, None)); // stopped while it waited
         return false;
     }
-    let Some(ChatModel { url, alias, gpu }) = model.now(ctrl).await else {
+    let Some(ChatModel { url, alias, gpu, .. }) = model.now(ctrl).await else {
         send(ChatDeltaEvent::end(&run.message, Some(NO_CHAT_MODEL.into())));
         return false;
     };
     run.set_url(&url);
     let work = async {
-        let ws_dir = request.ready(app, ctrl, run, &alias).await;
+        let ws_dir = request.ready(app, ctrl, run, &url, &alias).await;
         let (web, agent, temperature) = (request.web(), request.agent(), request.temperature);
+        if agent {
+            let (_, off) = team_of(ctrl).await;
+            if !off.is_empty() {
+                send(crate::chat::step_event(&run.message, "team_off", "wait", format!("Squadra: manca {}", off.join(", ")), Some("Non è acceso, quindi il suo lavoro passa agli altri. Accendilo dalla pagina Server, oppure cambia la squadra dal menu del modello.".into()), true, None));
+            }
+        }
         run.client
             .stream_chat(&url, &alias, request.history, effort, web, agent, ws_dir, request.system_prompt, temperature, run.message.clone(), send.clone())
             .await;
+        #[cfg(any(target_os = "linux", windows))]
+        shell::answer_ends(&run.chat).await;
     };
     if guarded(journal::for_answer(&run.message, work)).await.is_none() {
         // the text written so far stays; the chat says why it stopped
@@ -2849,10 +2986,10 @@ async fn get_chat_states(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<crat
 }
 
 #[tauri::command]
-async fn compact_chat_context(request: ChatRequest, chat_id: String, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
+async fn compact_chat_context(mut request: ChatRequest, chat_id: String, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
     let ctrl = Arc::clone(&ctrl_state);
     let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
-    let model = chat_endpoint(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
+    let model = chat_model(&ctrl).await?;
     finish_previous_answer(&app, &ctrl, &chat_id).await;
     let run = ctrl.runs.add(&chat_id, "", ctrl.chat.for_answer(), &model.line(), model.places());
     ctrl.emit_snapshot(&app).await;
@@ -2863,7 +3000,7 @@ async fn compact_chat_context(request: ChatRequest, chat_id: String, used: Optio
         }
         let ChatModel { url, alias, .. } = model.now(&ctrl).await.ok_or(NO_CHAT_MODEL)?;
         run.set_url(&url);
-        let ws_dir = request.ready(&app, &ctrl, &run, &alias).await;
+        let ws_dir = request.ready(&app, &ctrl, &run, &url, &alias).await;
         let (web, agent, temperature) = (request.web(), request.agent(), request.temperature);
         run.client.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on).await
     };
@@ -3133,9 +3270,8 @@ async fn extract_zip_attachment(
         .and_then(|n| n.to_str())
         .unwrap_or("allegato.bin");
     let allegati_dir = ws.join("allegati");
-    let _ = std::fs::create_dir_all(&allegati_dir);
     let saved = allegati_dir.join(safe_name);
-    let _ = tokio::fs::write(&saved, &bytes).await;
+    let _ = fence::put(&ws, &saved, &bytes);
     Ok(ExtractedDocResponse {
         text_content,
         saved_path: saved.to_string_lossy().to_string(),
@@ -3163,11 +3299,8 @@ async fn save_attachment_copy(
         .unwrap_or("allegato.bin")
         .to_string();
     let dir = ws.join("allegati");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Cartella allegati non creabile: {e}"))?;
     let saved = dir.join(safe_name);
-    tokio::fs::write(&saved, &bytes)
-        .await
-        .map_err(|e| format!("Copia dell'allegato non salvata: {e}"))?;
+    fence::put(&ws, &saved, &bytes).map_err(|e| format!("Copia dell'allegato non salvata: {e}"))?;
     Ok(saved.to_string_lossy().to_string())
 }
 
@@ -3281,6 +3414,12 @@ fn permission_set(mode: String) {
     permissions::set_mode(&mode);
 }
 
+/// May the programs of the agent connect to a new site without asking? (never to the other programs of this computer)
+#[tauri::command]
+fn agent_sites(all: bool) {
+    fence::sites::set_all(all);
+}
+
 #[tauri::command]
 fn tool_approval_answer(id: String, allow: bool) {
     permissions::answer(&id, allow);
@@ -3314,6 +3453,16 @@ async fn rewind_files(chat_id: String, message_ids: Vec<String>, ctrl: State<'_,
     }
     let (ok, problems) = tauri::async_runtime::spawn_blocking(move || journal::global().rewind(&message_ids)).await.map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "restored": ok, "problems": problems }))
+}
+
+/// Messages deleted for good: what the app kept of those answers (their steps, the copies of the files) goes from the disk.
+#[tauri::command]
+async fn forget_answers(message_ids: Vec<String>, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let dir = ctrl.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        steplog::forget(&dir, &message_ids);
+        journal::global().forget(&message_ids);
+    }).await.map_err(|e| e.to_string())
 }
 
 /// Commands of the agent still running in the background.
@@ -3358,7 +3507,7 @@ async fn guarded<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
 /// One answer at a time in a chat: an older one still winding down (Stop was just pressed) is over before the next.
 async fn finish_previous_answer(app: &AppHandle, ctrl: &Arc<AppController>, chat: &str) {
     if let Some(dropped) = ctrl.runs.finish(chat, std::time::Duration::from_secs(15)).await {
-        agent_tools::browser_free(chat);
+        agent_tools::browser_free(app, chat);
         let _ = app.emit("chat-delta", ChatDeltaEvent::end(&dropped.message, None)); // so no bubble stays spinning
     }
 }
@@ -3376,6 +3525,23 @@ async fn stop_chat_stream(chat_id: String, app: AppHandle, ctrl: State<'_, Arc<A
     Ok(())
 }
 
+/// Before the app starts: its version, for one that is open already; and one that has just made place for this gets the time to
+/// go. False = this desktop has no bus to look for the other one with.
+#[cfg(not(target_os = "android"))]
+fn one_app() -> bool {
+    let id = "com.colabaiserver.rust";
+    #[cfg(windows)]
+    let dir = dirs::data_dir().map(|d| d.join(id));
+    #[cfg(not(windows))]
+    let dir = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))).map(|d| d.join(id));
+    if let Some(d) = dir.filter(|d| d.is_dir()) { let _ = std::fs::write(d.join(bot::hands::OPENED), env!("CARGO_PKG_VERSION")); }
+    if std::env::var_os("DAEMON_AFTER").is_some() {
+        std::env::remove_var("DAEMON_AFTER");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+    cfg!(windows) || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Windows calls it USERPROFILE: one name everywhere (Hugging Face token, "~" in paths…)
@@ -3385,10 +3551,25 @@ pub fn run() {
             std::env::set_var("HOME", h);
         }
     }
-    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
-    #[cfg(desktop)]
-    let builder = builder.register_uri_scheme_protocol("visual", |_, req| visuals::serve(&req));
+    // The self-test: what its window remembers (theme, buttons, the permission of the agent) stays with it as well. Without
+    // this it is the memory of the app the user is working with.
+    if std::env::var_os("COLAB_AB_SELFTEST").is_some() {
+        let own = std::env::temp_dir().join("colab-ai-selftest").join("window");
+        std::env::set_var(if cfg!(windows) { "WEBVIEW2_USER_DATA_FOLDER" } else { "XDG_DATA_HOME" }, own);
+    }
+    // the bot on a computer without a screen: no window, nothing of the interface
+    #[cfg(not(target_os = "android"))]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--server") { std::process::exit(bot::server::run(&args)); }
+    }
+    let builder = tauri::Builder::default();
+    // one app at a time: the second one shows the window of the first, that may be at work without it (bot/hands.rs)
+    #[cfg(not(target_os = "android"))]
+    let builder = if std::env::var_os("COLAB_AB_SELFTEST").is_none() && one_app() { builder.plugin(tauri_plugin_single_instance::init(|app, args, _| bot::hands::opened_again(app, &args))) } else { builder };
     builder
+        .plugin(tauri_plugin_opener::init())
+        .register_uri_scheme_protocol("visual", |_, req| visuals::serve(&req))
         .setup(|app| {
             let selftest = std::env::var("COLAB_AB_SELFTEST").ok().map(std::path::PathBuf::from);
             let data_dir = if selftest.is_some() {
@@ -3408,9 +3589,15 @@ pub fn run() {
             let _ = controller.media.set(Arc::clone(&media));
             if let Some(out) = selftest {
                 agent_tools::spawn_selftest(app.handle().clone(), Arc::clone(&controller), out);
-            } else {
+            } else if sync::pretend_drive().is_none() {
                 controller.spawn_idle_sync_watcher(app.handle().clone());
                 media.spawn_idle_sync_watcher(app.handle().clone());
+            }
+            live::start(Arc::clone(&controller), Some(app.handle().clone()));
+            bot::hands::start(Arc::clone(&controller), app.handle().clone());
+            // started by the system with the computer: the bot is at work, its window waits to be asked for
+            if bot::autostart::hidden(std::env::args()) && bot::hands::goes_on(&controller.data_dir) {
+                if let Some(w) = app.get_window("main") { let _ = w.hide(); }
             }
             app.manage(controller);
             Ok(())
@@ -3430,6 +3617,14 @@ pub fn run() {
                 {
                     api.prevent_close();
                     let _ = window.emit("confirm-close", ());
+                } else if bot::hands::goes_on(&ctrl.data_dir) {
+                    api.prevent_close();
+                    ctrl.allow_close_flag.store(false, Ordering::SeqCst); // asked again next time
+                    let _ = window.hide();
+                    static TOLD: AtomicBool = AtomicBool::new(false);
+                    if !TOLD.swap(true, Ordering::SeqCst) {
+                        storage::notify_desktop("Daemon resta attivo", "Il bot continua a lavorare. Apri di nuovo Daemon per rivedere la finestra o per uscire del tutto.");
+                    }
                 }
             }
             tauri::WindowEvent::DragDrop(drop_ev) => match drop_ev {
@@ -3462,7 +3657,6 @@ pub fn run() {
             set_reasoning_effort,
             model_reasoning_levels,
             chat::answer_model,
-            #[cfg(desktop)]
             visuals::visual_page,
             agent_tools::selftest_report,
             set_civitai_token,
@@ -3492,6 +3686,7 @@ pub fn run() {
             answer_now,
             rewind_preview,
             rewind_files,
+            forget_answers,
             shell_jobs,
             shell_job_stop,
             read_diagnostic_logs,
@@ -3502,6 +3697,7 @@ pub fn run() {
             sync::model_settings_get,
             sync::model_settings_put,
             permission_set,
+            agent_sites,
             tool_approval_answer,
             agent_question_answer,
             hub::hub_inspect_media,
@@ -3515,6 +3711,7 @@ pub fn run() {
             providers::providers_put,
             providers::providers_delete,
             providers::providers_set_target,
+            providers::providers_set_team,
             providers::providers_set_image_target,
             image_api::api_image_generate,
             providers::providers_models,
@@ -3525,6 +3722,12 @@ pub fn run() {
             agent_tools::open_agent_browser,
             agent_tools::agent_browser_bounds,
             agent_tools::agent_browser_dock,
+            agent_tools::agent_browser_view,
+            agent_tools::agent_browser_go,
+            agent_tools::agent_browser_console,
+            agent_tools::agent_page_hook,
+            agent_tools::agent_browser_seen,
+            agent_tools::try_page,
             get_chat_states,
             compact_chat_context,
             load_chats,
@@ -3533,6 +3736,24 @@ pub fn run() {
             extract_zip_attachment,
             get_workspace_dir,
             set_workspace_dir,
+            agent_safety,
+            live::live_share,
+            bot::hands::bot_state,
+            bot::hands::bot_set,
+            bot::hands::bot_put,
+            bot::hands::bot_remove,
+            bot::hands::bot_try,
+            bot::hands::bot_chat,
+            bot::hands::bot_say,
+            bot::hands::bot_again,
+            bot::hands::bot_unsay,
+            bot::hands::bot_read,
+            bot::hands::bot_forget,
+            bot::hands::bot_quit,
+            bot::hands::bot_starts,
+            providers::providers_set_backup,
+            live::sync_look,
+            live::live_ask,
             list_folders,
             skills::skills_list,
             skills::skill_put,
@@ -3715,8 +3936,8 @@ mod tests {
     #[test]
     fn test_colab_nodes_cover_the_loaders_the_ui_uses() {
         // every custom node class the generated workflows use must be in the node pack sent to the VM
-        for cls in ["CLIPLoaderGGUFAny", "UnetLoaderGGUFAny"] {
-            assert!(include_str!("../scripts/gradio_ui.py").contains(&format!("\"{cls}\"")));
+        for cls in ["CLIPLoaderGGUFAny", "UnetLoaderGGUFAny", "DaemonFinish"] {
+            assert!(concat!(include_str!("../scripts/gradio_ui.py"), include_str!("../scripts/media_tools.py")).contains(&format!("\"{cls}\"")));
             assert!(SCRIPT_REMOTE_COMFYUI.contains(&format!("class {cls}:")), "{cls} missing from colab_nodes.py");
             assert!(SCRIPT_REMOTE_COMFYUI.contains(&format!("\"{cls}\": {cls}")), "{cls} not registered");
         }
@@ -3928,7 +4149,7 @@ mod tests {
                     }
                 }
                 let body_str = String::from_utf8_lossy(&buf[..total]);
-                if body_str.starts_with("GET /props") {
+                if body_str.starts_with("GET /props") || body_str.starts_with("GET /v1/cache/status") {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     continue;
                 }
@@ -4265,7 +4486,7 @@ mod tests {
         let p = |t: &str, l: serde_json::Value| crate::chat::parse_reasoning(&serde_json::json!({ "chat_template": t, "chat_template_caps": { "reasoning_effort_levels": l } }));
         assert_eq!(p("x", serde_json::json!(["low"])), lv(&["low"]));
         assert_eq!(p("{% if enable_thinking %}", serde_json::json!([])), Reasoning::OnOff);
-        assert_eq!(p("x", serde_json::Value::Null), Reasoning::Fixed);
+        assert_eq!([p("<think>", serde_json::Value::Null), p("x", serde_json::Value::Null)], [Reasoning::Fixed, Reasoning::Never]);
         assert_eq!(crate::chat::parse_reasoning(&serde_json::json!({})), Reasoning::Unknown);
         // Strata lists no levels: its template says which model it is
         let s = |t: &str| crate::chat::parse_reasoning(&serde_json::json!({ "build_info": "Strata 0.1.84", "chat_template": t, "chat_template_caps": { "supports_tools": true } }));

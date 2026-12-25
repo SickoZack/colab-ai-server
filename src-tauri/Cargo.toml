@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.0.99"
+version = "1.0.104"
 description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
 authors = ["Colab AI Server contributors"]
 edition = "2021"
@@ -63,5 +63,12 @@ dirs = "7"
 tauri-winrt-notification = "0.7"
 
 # the text of PDF files, where there is no `pdftotext`
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21" # the bot with the app closed: the one tauri uses
+libc = "0.2"
+
 [target.'cfg(any(windows, target_os = "android"))'.dependencies]
 lopdf = { version = "0.38", default-features = false }

@@ -7,7 +7,7 @@ const openQuestion = (id = currentChatId) => messagesOf(id).filter((m) => m.isSt
 
 function answerQuestion(id, text) {
   SoundFX.send();
-  return invoke("agent_question_answer", { id, text }).catch(() => {});
+  return answerStep(id, { text });
 }
 
 function askCard(st) {

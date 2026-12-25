@@ -113,6 +113,22 @@
     }
     chip.title = forms[0];
     chip.classList.toggle("active", parts.length > 0);
+    el("btnTools").title = `Strumenti: ${forms[0]}`;
+    hint();
+  }
+  /** The empty box says who will answer, or what it is for while an answer is being written; in short where there is no room. */
+  let pen = null;
+  function hint() {
+    const box = el("chatInput"), css = getComputedStyle(box);
+    const [t, brief = "Scrivi…"] = window.Bot?.here() ? ["Scrivi al bot…"] : answering() ? (openQuestion() ? ["Rispondi alla domanda…", "Rispondi…"] : ["Aggiungi istruzioni…", "Aggiungi…"])
+      : on("btnDeepResearch") ? ["Cosa devo approfondire?…"]
+      : on("btnAgentMode") ? [(localStorage.getItem("agentPermission") || "auto") === "plan" ? "Cosa devo progettare?…" : "Chiedi all'agente…"]
+      : [on("btnWebSearch") ? "Chiedi o cerca…" : "Scrivi un messaggio…"];
+    pen ||= document.createElement("canvas").getContext("2d");
+    pen.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+    const room = box.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+    const said = room <= 0 || pen.measureText(window.I18N ? I18N.t(t) : t).width <= room ? t : brief;
+    if (box.placeholder !== said) box.placeholder = said;
   }
 
   function wire() {
@@ -136,10 +152,14 @@
     if (el("permTxt")) mo.observe(el("permTxt"), { childList: true, characterData: true, subtree: true });
     window.addEventListener("storage", sync);
     // width changes (rotation, chat tab shown, effort label changed): fit the label again
-    if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(sync)).observe(document.querySelector(".composer-card") || el("modeChip"));
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => requestAnimationFrame(sync));
+      for (const e of [document.querySelector(".composer-card"), el("chatInput")]) ro.observe(e);
+    }
     sync();
   }
-  window.ChatTools = { sync, close };
+  document.addEventListener("permchange", () => { if (open) render(); });
+  window.ChatTools = { sync, close, hint };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

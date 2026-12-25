@@ -2,12 +2,15 @@ use crate::auth::ColabAuth;
 use crate::catalog::{ColabAssignment, HardwareMetrics, UsageInfo, api_key};
 use reqwest::Client;
 use serde_json::Value;
+use std::future::Future;
 use std::sync::Arc;
 use url::Url;
 use uuid::Uuid;
 
 const COLAB_DOMAIN: &str = "https://colab.research.google.com";
 const XSSI_PREFIX: &str = ")]}'\n";
+/// Colab gives nothing more to this account: too many requests in a row (December 2026). Asking again makes it worse.
+pub const BLOCKED: u16 = 423;
 
 #[derive(Debug, Clone)]
 pub struct ColabError {
@@ -94,7 +97,7 @@ pub fn explain_assign_failure(post_json: &Value) -> String {
             1 => "Quota/crediti Colab insufficienti per questa GPU (outcome=1)".into(),
             2 => "GPU momentaneamente esaurita su Colab (outcome=2)".into(),
             4 => "Limite sessioni attive raggiunto sul tuo account (outcome=4)".into(),
-            5 => "GPU non abilitata per il tuo piano Colab (outcome=5)".into(),
+            5 => "Google ha bloccato l'account per troppe richieste (outcome=5)".into(),
             other => format!("GPU non assegnata da Colab (outcome={other})"),
         };
     }
@@ -105,12 +108,15 @@ pub fn explain_assign_failure(post_json: &Value) -> String {
 pub struct ColabApiClient {
     auth: Arc<ColabAuth>,
     http: Client,
+    /// Asked first; the addresses in this file are the ones of before
+    public: crate::colab_public::PublicApi,
 }
 
 /// What went wrong, in one line: Google answers with a whole web page, which says nothing to the user.
 /// The "HTTP code" stays in the text: the search for a GPU looks for it.
 fn http_error_text(code: u16, assign: bool, body: &str) -> String {
     match code {
+        BLOCKED => return "Google ha bloccato l'account per troppe richieste".into(),
         503 if assign => return "nessuna GPU di questo tipo libera su Colab in questo momento, HTTP 503".into(),
         412 if assign => return "l'account ha già il massimo di GPU accese, HTTP 412".into(),
         _ => {}
@@ -129,7 +135,26 @@ impl ColabApiClient {
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("reqwest client");
-        Self { auth, http }
+        let public = crate::colab_public::PublicApi::new(http.clone(), auth.dir());
+        Self { auth, http, public }
+    }
+
+    /// Makes Colab's public API ready for this account. `turn_on`: when it is off everywhere, it is switched on in a project of
+    /// the user. False = only the address of before can be used.
+    pub fn auth(&self) -> &ColabAuth {
+        &self.auth
+    }
+
+    pub async fn open_public(&self, turn_on: bool) -> bool {
+        if crate::sync::pretend_drive().is_some() { return false; }
+        match self.auth.get_valid_access_token().await {
+            Ok(token) => self.public.open(&token, turn_on).await,
+            Err(_) => false,
+        }
+    }
+
+    pub fn public_ready(&self) -> bool {
+        self.public.is_open()
     }
 
     async fn authorized_request(
@@ -138,6 +163,9 @@ impl ColabApiClient {
         is_post: bool,
         xsrf_token: Option<&str>,
     ) -> Result<String, ColabError> {
+        if crate::sync::pretend_drive().is_some() {
+            return Err(ColabError { code: 401, message: "Prova: nessuna richiesta a Colab.".into() });
+        }
         let mut token = self.auth.get_valid_access_token().await.map_err(|e| ColabError {
             code: 401,
             message: e,
@@ -175,10 +203,10 @@ impl ColabApiClient {
             }
             let body = resp.text().await.unwrap_or_default();
             if !status.is_success() {
-                return Err(ColabError {
-                    code: status.as_u16(),
-                    message: http_error_text(status.as_u16(), url.contains("/tun/m/assign"), &body),
-                });
+                // a blocked account gets the 503 of who finds no GPU, with this written inside
+                let blocked = url.contains("/tun/m/assign") && serde_json::from_str::<Value>(strip_xssi(&body)).is_ok_and(|v| v["outcome"] == 5);
+                let code = if blocked { BLOCKED } else { status.as_u16() };
+                return Err(ColabError { code, message: http_error_text(code, url.contains("/tun/m/assign"), &body) });
             }
             return Ok(strip_xssi(&body).to_string());
         }
@@ -222,9 +250,26 @@ impl ColabApiClient {
         })
     }
 
+    /// The GPUs of the account that are on. A machine without a GPU is another matter: a notebook of the user, or the computer
+    /// of the bot.
     pub async fn list_assignments(&self) -> Result<Vec<ColabAssignment>, ColabError> {
+        let mut l = self.list_machines().await?;
+        l.retain(|a| !a.accelerator.eq_ignore_ascii_case(crate::colab_public::NO_GPU));
+        Ok(l)
+    }
+
+    /// Everything that is on.
+    pub async fn list_machines(&self) -> Result<Vec<ColabAssignment>, ColabError> {
         let url = format!("{COLAB_DOMAIN}/tun/m/assignments?authuser=0");
-        let body = self.authorized_request(&url, false, None).await?;
+        let body = match self.authorized_request(&url, false, None).await {
+            Ok(b) => b,
+            // the address of before has been closed
+            Err(e) if matches!(e.code, 403 | 404 | 410) && self.public.is_open() => {
+                let token = self.auth.get_valid_access_token().await.map_err(|m| ColabError { code: 401, message: m })?;
+                return self.public.list(&token).await.map_err(|_| e);
+            }
+            Err(e) => return Err(e),
+        };
         if body.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -288,11 +333,35 @@ impl ColabApiClient {
         Ok(format!("token XSRF: {} · altri campi: {:?}", v.get("token").map(|_| "sì").unwrap_or("no"), keys))
     }
 
-    pub async fn assign_gpu(
-        &self,
-        accelerator: &str,
-        high_mem: bool,
-    ) -> Result<ColabAssignment, ColabError> {
+    /// Asks for a GPU. `gone` ends when nobody waits for it any more: a request that can be withdrawn is withdrawn; for the
+    /// others the answer still comes, and who called must release the GPU.
+    pub async fn assign_gpu(&self, accelerator: &str, high_mem: bool, gone: impl Future<Output = ()>) -> Result<ColabAssignment, ColabError> {
+        use crate::colab_public::Asked;
+        if self.public.is_open() && crate::sync::pretend_drive().is_none() {
+            let token = self.auth.get_valid_access_token().await.map_err(|m| ColabError { code: 401, message: m })?;
+            match self.public.ask(&token, accelerator, should_send_high_mem_param(accelerator, high_mem), gone).await {
+                Asked::Given(a) => return Ok(a),
+                Asked::Refused(e) => return Err(e),
+                Asked::NotHere => {}
+            }
+        }
+        self.assign_by_tunnel(accelerator, high_mem).await
+    }
+
+    /// A small Linux machine without a GPU (bot/machine.rs).
+    pub async fn assign_cpu(&self) -> Result<ColabAssignment, ColabError> {
+        use crate::colab_public::{Asked, NO_GPU};
+        let no = |code: u16, m: &str| ColabError { code, message: m.into() };
+        if crate::sync::pretend_drive().is_some() || !self.open_public(true).await { return Err(no(0, "l'interfaccia di Colab non è disponibile per questo account")); }
+        let token = self.auth.get_valid_access_token().await.map_err(|m| ColabError { code: 401, message: m })?;
+        match self.public.ask(&token, NO_GPU, false, std::future::pending()).await {
+            Asked::Given(a) => Ok(a),
+            Asked::Refused(e) => Err(e),
+            Asked::NotHere => Err(no(0, "l'interfaccia di Colab non è disponibile per questo account")),
+        }
+    }
+
+    async fn assign_by_tunnel(&self, accelerator: &str, high_mem: bool) -> Result<ColabAssignment, ColabError> {
         let send_hm = should_send_high_mem_param(accelerator, high_mem);
         let nbh = uuid_to_web_safe_base64(Uuid::new_v4());
         let mut url = Url::parse(&format!("{COLAB_DOMAIN}/tun/m/assign")).unwrap();
@@ -427,7 +496,14 @@ impl ColabApiClient {
 
     pub async fn unassign(&self, endpoint: &str) -> Result<(), ColabError> {
         let url = format!("{COLAB_DOMAIN}/tun/m/unassign/{endpoint}?authuser=0");
-        let get_body = self.authorized_request(&url, false, None).await?;
+        let get_body = match self.authorized_request(&url, false, None).await {
+            Ok(b) => b,
+            Err(e) if matches!(e.code, 403 | 404 | 410) && self.public.is_open() => {
+                let token = self.auth.get_valid_access_token().await.map_err(|m| ColabError { code: 401, message: m })?;
+                return if self.public.release(&token, endpoint).await { Ok(()) } else { Err(e) };
+            }
+            Err(e) => return Err(e),
+        };
         let j: Value = serde_json::from_str(&get_body).unwrap_or(Value::Null);
         let xsrf = j.get("token").and_then(|v| v.as_str()).unwrap_or("");
         if !xsrf.is_empty() {
@@ -504,5 +580,6 @@ mod tests {
         assert_eq!(http_error_text(500, false, page), "HTTP 500 Internal Server Error");
         assert!(http_error_text(412, true, page).contains("HTTP 412") && !http_error_text(503, true, page).contains('<'));
         assert_eq!(http_error_text(400, false, "{\"e\":1}"), "HTTP 400 Bad Request: {\"e\":1}");
+        assert!(http_error_text(BLOCKED, true, "").contains("bloccato") && explain_assign_failure(&serde_json::json!({ "outcome": 5 })).contains("bloccato"));
     }
 }

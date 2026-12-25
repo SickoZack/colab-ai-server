@@ -285,6 +285,35 @@ function inlineHtml(text) {
   return s;
 }
 
+// ---------------------------------------------------------------- long texts
+// A long text that grows (a code being written, thoughts) is drawn in pieces: the ones before the last do not change, and only
+// what changes is laid out again. In one piece, every letter of a code of a thousand lines cost a phone a tenth of a second.
+const PIECE = 40;
+/** `rows`: its lines do not turn at the edge, so how tall a piece is is known also when it is not laid out (theme.css). */
+function growingText(box, text, rows) {
+  const lines = String(text || "").split("\n");
+  for (let i = 0; i < lines.length; i += PIECE) {
+    const d = document.createElement("div"), whole = rows && i + PIECE < lines.length;
+    d.className = whole ? "piece asleep" : "piece";
+    if (whole) d.style.setProperty("--n", PIECE);
+    d.textContent = lines.slice(i, i + PIECE).join("\n");
+    box.append(d);
+  }
+}
+/** A code with its colours, in pieces too: the ones out of sight are not laid out at all. A colour that goes over the end of a
+ *  piece starts again in the next one. */
+function colouredPieces(html) {
+  const lines = html.split("\n");
+  if (lines.length < 3 * PIECE) return html;
+  let out = "", open = "";
+  for (let i = 0; i < lines.length; i += PIECE) {
+    const part = lines.slice(i, i + PIECE), t = part.join("\n"), before = open, a = t.lastIndexOf("<span"), b = t.lastIndexOf("</span>");
+    if (a >= 0 || b >= 0) open = a > b ? t.slice(a, t.indexOf(">", a) + 1) : "";
+    out += `<div class="piece asleep" style="--n:${part.length}">${before}${t}${open ? "</span>" : ""}</div>`;
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- a block of code
 /** `open`: still being written. */
 function codeBlock(code, lang, open) {
@@ -294,8 +323,8 @@ function codeBlock(code, lang, open) {
   const low = lang.toLowerCase();
   wrap.innerHTML = `<div class="code-head"><span>${escapeHtml(lang === "visual" ? "Spiegazione interattiva" : lang || "codice")}</span><div class="code-head-actions"></div></div><pre></pre>`;
   const pre = wrap.lastChild, actions = wrap.querySelector(".code-head-actions");
-  // while it arrives a single text: thousands of coloured pieces compared at every frame would slow the phone down
-  if (low === "diff" || low === "patch") { pre.className = "diff-pre"; pre.innerHTML = renderDiffLinesHtml(code); } else if (open) pre.textContent = code; else pre.innerHTML = colourCode(code, low);
+  // while it arrives without colours: thousands of coloured words compared at every frame would slow the phone down
+  if (low === "diff" || low === "patch") { pre.className = "diff-pre"; pre.innerHTML = renderDiffLinesHtml(code); } else if (open) growingText(pre, code, true); else pre.innerHTML = colouredPieces(colourCode(code, low));
   const button = (label, run) => { const b = document.createElement("button"); b.className = "btn-mini"; b.textContent = label; b.addEventListener("click", () => run(b)); actions.appendChild(b); };
   if (!open && (low === "html" || low === "svg" || low === "xml" && code.trim().startsWith("<svg"))) {
     let frame = null;
@@ -303,10 +332,9 @@ function codeBlock(code, lang, open) {
       if (!frame) {
         frame = document.createElement("iframe");
         frame.className = "code-preview-frame";
-        const sizer = `<script>(function(){function s(){var b=document.body;if(b)parent.postMessage({__visualH:Math.ceil(b.getBoundingClientRect().height)+20},"*")}new ResizeObserver(s).observe(document.documentElement);addEventListener("load",s)})()<\/script>`;
         fillFrame(frame, /<!doctype|<html/i.test(code)
-          ? /<\/body>/i.test(code) ? code.replace(/<\/body>/i, () => sizer + "</body>") : code + sizer
-          : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:10px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}svg{max-width:100%;height:auto}</style></head><body>${code}${sizer}</body></html>`);
+          ? /<\/body>/i.test(code) ? code.replace(/<\/body>/i, () => PAGE_SIZE + "</body>") : code + PAGE_SIZE
+          : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:10px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}svg{max-width:100%;height:auto}</style></head><body>${code}${PAGE_SIZE}</body></html>`);
         wrap.appendChild(frame);
         frame.hidden = true;
       }
@@ -468,8 +496,9 @@ function renderMarkdownInto(container, rawText, live = null) {
   if (!box.childNodes.length) return;
   box.querySelectorAll("a[data-ext-url]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openExternal(a.dataset.extUrl); }));
   if (live) {
-    // all but the last two: the one before the last still has the dot that follows the writing
+    // all but the last two: the one before the last still has the dot that follows the writing (never in a code or a table)
     let k = starts.length - 2;
+    if (k >= 0 && box.childNodes[k].matches?.(".code-block, .table-wrap")) k++;
     while (k > 0 && starts[k] === starts[k - 1]) k--;
     const done = Math.max(0, k), before = same || { text: "", n: 0 };
     live.memo.drawn = { text: done ? before.text + lines.slice(0, starts[done]).join("\n") + "\n" : before.text, n: before.n + done };

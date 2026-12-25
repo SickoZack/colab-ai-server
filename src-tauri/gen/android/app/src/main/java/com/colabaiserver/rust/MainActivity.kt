@@ -21,6 +21,7 @@ import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,7 +34,11 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.webkit.WebChromeClient
 import android.webkit.WebViewClient
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.webkit.WebSettings
 import org.json.JSONObject
 import org.json.JSONArray
@@ -54,6 +59,16 @@ import android.webkit.URLUtil
 import java.io.ByteArrayOutputStream
 
 class MainActivity : TauriActivity() {
+  // "choose a file" of a page open in the browser of the agent
+  private var chosen: ((Int, Intent?) -> Unit)? = null
+  private val chooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> chosen?.invoke(r.resultCode, r.data); chosen = null }
+  fun chooseFile(intent: Intent, done: (Int, Intent?) -> Unit): Boolean = try {
+    chosen?.invoke(Activity.RESULT_CANCELED, null)
+    chosen = done
+    chooser.launch(intent)
+    true
+  } catch (_: Exception) { chosen = null; false }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.parseColor("#1d1a19")),
@@ -63,50 +78,82 @@ class MainActivity : TauriActivity() {
 
     val root: View = findViewById(android.R.id.content)
     root.setBackgroundColor(Color.parseColor("#1d1a19"))
-    // The keyboard slides the page (and the message box) up and down with it, frame by frame, instead of a jump:
-    // while the IME animation runs its progress sets the bottom padding; the final insets apply when it ends.
+    // The keyboard. A new size of the page at every frame of its animation made the page lay out the whole chat each time, and
+    // it went up in jerks. Now the size changes once: when the keyboard goes away at once, when it comes up at the end, if the
+    // page can slide its message box up by itself meanwhile (dist-ui/keyboard.js).
     val barTypes = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
     val imeType = WindowInsetsCompat.Type.ime()
-    var imeAnimating = false
-    fun applyInsets(v: View, insets: WindowInsetsCompat) {
-      val bars = insets.getInsets(barTypes)
-      val ime = insets.getInsets(imeType)
-      v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+    var moving = 0 // animations of the keyboard still running
+    var end: WindowInsetsCompat? = null // how it will be when it has stopped
+    var shown = false // what the page was told
+    fun below(i: WindowInsetsCompat) = maxOf(i.getInsets(barTypes).bottom, i.getInsets(imeType).bottom)
+    fun fit() {
+      val i = end ?: return
+      val bars = i.getInsets(barTypes)
+      root.setPadding(bars.left, bars.top, bars.right, below(i))
+      if (shown != below(i) > bars.bottom) {
+        shown = !shown
+        Page.run("window.__keyboardIs && window.__keyboardIs($shown)")
+      }
     }
-    ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-      if (!imeAnimating) applyInsets(v, insets)
-      insets
+    ViewCompat.setOnApplyWindowInsetsListener(root) { _, i ->
+      end = i
+      if (moving == 0) fit()
+      // the page already gets its room from here: a WebView that also knew of the keyboard would scroll on its own
+      WindowInsetsCompat.Builder(i).setInsets(imeType, Insets.NONE).build()
     }
     ViewCompat.setWindowInsetsAnimationCallback(
       root,
       object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_STOP) {
+        private fun ofKeyboard(a: WindowInsetsAnimationCompat) = a.typeMask and imeType != 0
         override fun onPrepare(animation: WindowInsetsAnimationCompat) {
-          if (animation.typeMask and imeType != 0) imeAnimating = true
+          if (ofKeyboard(animation)) moving++
         }
-        override fun onProgress(
-          insets: WindowInsetsCompat,
-          runningAnimations: MutableList<WindowInsetsAnimationCompat>,
-        ): WindowInsetsCompat {
-          if (imeAnimating) applyInsets(root, insets)
-          return insets
-        }
-        override fun onEnd(animation: WindowInsetsAnimationCompat) {
-          if (animation.typeMask and imeType != 0) {
-            imeAnimating = false
-            ViewCompat.requestApplyInsets(root)
+        override fun onStart(animation: WindowInsetsAnimationCompat, bounds: WindowInsetsAnimationCompat.BoundsCompat): WindowInsetsAnimationCompat.BoundsCompat {
+          val web = Page.web?.get()
+          val up = end?.let { below(it) - root.paddingBottom } ?: 0
+          if (!ofKeyboard(animation) || up == 0) return bounds
+          if (web == null) { fit(); return bounds }
+          val curve = (0..12).joinToString(",") { t -> (animation.interpolator?.getInterpolation(t / 12f) ?: (t / 12f)).toString() }
+          web.evaluateJavascript("!!(window.__keyboard && window.__keyboard(${up / resources.displayMetrics.density}, ${animation.durationMillis}, [$curve], ${System.currentTimeMillis()}))") { waits ->
+            if (up > 0 && waits != "true") fit()
           }
+          if (up < 0) fit()
+          return bounds
+        }
+        override fun onProgress(insets: WindowInsetsCompat, runningAnimations: MutableList<WindowInsetsAnimationCompat>) = insets
+        override fun onEnd(animation: WindowInsetsAnimationCompat) {
+          if (!ofKeyboard(animation)) return
+          moving = maxOf(0, moving - 1)
+          if (moving == 0) { fit(); Page.run("window.__keyboard && window.__keyboard(0)") }
         }
       },
     )
     ViewCompat.requestApplyInsets(root)
     preferHighRefresh()
-    if (savedInstanceState == null) ShareInbox.receive(this, intent)
+    if (savedInstanceState == null) { ShareInbox.receive(this, intent); wantsBot(intent) }
+  }
+
+  // a notification of the bot was pressed: the page asks for it when it is ready, or is told now
+  private fun wantsBot(i: Intent?) {
+    if (i?.getStringExtra("open") != "bot" || i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+    Page.openAt = "bot"
+    Page.run("window.onOpenBot&&window.onOpenBot()")
+  }
+
+  private var page: WebView? = null
+
+  override fun onDestroy() {
+    // the bot knows from this that the app is closed (another window may have come meanwhile)
+    if (Page.web?.get() === page) Page.web = null
+    super.onDestroy()
   }
 
   // the app is already open: something was shared with it
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     ShareInbox.receive(this, intent)
+    wantsBot(intent)
   }
 
   @Deprecated("Deprecated in Java")
@@ -129,30 +176,80 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     preferHighRefresh() // the display may have changed (external screen, power saving turned off)
+    Page.front = true
+  }
+
+  override fun onPause() {
+    Page.front = false
+    super.onPause()
   }
 
   private fun preferHighRefresh() = applyRefreshMode(this)
 
   override fun onWebViewCreate(webView: WebView) {
+    Bot.open(applicationContext)
     super.onWebViewCreate(webView)
     // the page's viewport tag is followed (interface size in the Settings scales the page like a browser zoom);
     // with the default tag ("width=device-width, scale 1") nothing changes
     webView.settings.useWideViewPort = true
     webView.settings.loadWithOverviewMode = false
     Page.web = java.lang.ref.WeakReference(webView)
-    webView.addJavascriptInterface(FileBridge(this), "AndroidFileBridge")
-    webView.addJavascriptInterface(PowerBridge(this), "AndroidPowerBridge")
-    val browser = AgentBrowserBridge(this, webView)
-    webView.addJavascriptInterface(browser, "AndroidAgentBrowser")
-    // Back while the agent's browser is in front: hide it (it keeps working behind the app)
+    page = webView
+    Door.giveWord(webView)
+    Door.open(webView, "AndroidFileBridge", FileBridge(this))
+    Door.open(webView, "AndroidPowerBridge", PowerBridge(this))
+    val browser = AgentBrowserBridge(this, this, webView)
+    Door.open(webView, "AndroidAgentBrowser", browser)
+    // Back closes what is in front: the agent's browser (it keeps working behind the app), then a window, a menu or the list
+    // of chats of the page. Nothing is: the app goes behind and what it is doing goes on (closing it would stop an answer)
     onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         if (browser.hideIfShown()) return
-        isEnabled = false
-        onBackPressedDispatcher.onBackPressed()
-        isEnabled = true
+        webView.evaluateJavascript("!!(window.__back && window.__back())") { if (it != "true") moveTaskToBack(true) }
       }
     })
+  }
+}
+
+/**
+ * What the page sees of the three bridges below. Android shows these objects to every frame of a page, also to the closed
+ * box where a page written by the model runs: each call carries a word that only the app's own page receives, before its
+ * scripts (dist-ui/platform.js takes it and hides it, and gives the bridges their normal look).
+ */
+class Door private constructor(private val real: Any) {
+  private val ways = real.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.associateBy { it.name }
+
+  /** What can be asked, as a JSON list of names. */
+  @JavascriptInterface
+  fun names(word: String): String = if (word == WORD) JSONArray(ways.keys.toList()).toString() else "[]"
+
+  /** `args` is a JSON list; the answer is in "v". */
+  @JavascriptInterface
+  fun call(word: String, name: String, args: String): String {
+    val way = ways[name]
+    if (word != WORD || way == null) return "{}"
+    val given = JSONArray(args)
+    val values = way.parameterTypes.mapIndexed { i, t ->
+      when (t) {
+        Boolean::class.javaPrimitiveType -> given.optBoolean(i)
+        Int::class.javaPrimitiveType -> given.optInt(i)
+        Long::class.javaPrimitiveType -> given.optLong(i)
+        else -> given.optString(i)
+      }
+    }
+    val out = way.invoke(real, *values.toTypedArray())
+    return JSONObject().put("v", if (out is Boolean || out is String) out else JSONObject.NULL).toString()
+  }
+
+  companion object {
+    // a system too old to give it to one page only: no word, as it was before
+    private val WORD = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) java.util.UUID.randomUUID().toString() else ""
+
+    fun open(web: WebView, name: String, real: Any) = web.addJavascriptInterface(Door(real), "__$name")
+
+    fun giveWord(web: WebView) {
+      if (WORD.isNotEmpty()) WebViewCompat.addDocumentStartJavaScript(web, "window.__bridgeKey='$WORD'", setOf("http://tauri.localhost", "https://tauri.localhost"))
+    }
   }
 }
 
@@ -209,7 +306,9 @@ class PowerBridge(private val activity: Activity) {
         val i = Intent(ctx, KeepAliveService::class.java).putExtra(KeepAliveService.EXTRA_LABEL, label)
         ContextCompat.startForegroundService(ctx, i)
       } else {
-        ctx.startService(Intent(ctx, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_STOP))
+        val i = Intent(ctx, KeepAliveService::class.java)
+        // already closed by the system, with the app behind: Android does not let it start again, not even to stop
+        try { ctx.startService(i.setAction(KeepAliveService.ACTION_STOP)) } catch (_: Exception) { ctx.stopService(i) }
       }
       "ok"
     } catch (e: Exception) {
@@ -230,6 +329,49 @@ class PowerBridge(private val activity: Activity) {
     val l = try { JSONArray(options) } catch (_: Exception) { JSONArray() }
     PermissionNotice.show(activity.applicationContext, id, label.take(300), (0 until minOf(l.length(), 4)).map { l.optString(it).take(80) })
   }
+
+  /** The next thing the bot has to do (milliseconds, 0 = none), whether it is on, and whether it lives on another device. */
+  @JavascriptInterface
+  fun botAlarm(next: String, on: Boolean, away: Boolean) {
+    val ctx = activity.applicationContext
+    Bot.schedule(ctx, next.toLongOrNull() ?: 0L)
+    BotLook.keep(ctx, on, away)
+  }
+
+  /** Which page of the app is on the screen: what the bot says is not notified to who is reading it. */
+  @JavascriptInterface
+  fun pageIs(name: String) { Page.at = name }
+
+  /** Something the bot has said while the app is open. */
+  @JavascriptInterface
+  fun botNotice(said: String) = try { BotNotice.show(activity.applicationContext, JSONObject(said)) } catch (_: Exception) {}
+
+  /** The bot speaks with notifications: Android asks the user, once. */
+  @JavascriptInterface
+  fun askNotices() {
+    if (Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+    activity.runOnUiThread { ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4712) }
+  }
+
+  /** What stops the bot on this phone: "battery" = with the app closed Android holds its alarms (its battery is on
+   *  "restricted"), "notices" = its notifications are off. "" = nothing. */
+  @JavascriptInterface
+  fun botStopped(): String {
+    val held = Build.VERSION.SDK_INT >= 28 && (activity.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).isBackgroundRestricted
+    return if (held) "battery" else if (!androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()) "notices" else ""
+  }
+
+  /** The page of the system where the user can change that. */
+  @JavascriptInterface
+  fun openAppSettings(what: String) {
+    val i = if (what == "notices" && Build.VERSION.SDK_INT >= 26) Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.packageName)
+      else Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", activity.packageName, null))
+    activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
+  }
+
+  /** Where a notification wants the app to open ("bot"), once. */
+  @JavascriptInterface
+  fun takeOpen(): String = Page.openAt.also { Page.openAt = "" }
 
   @JavascriptInterface
   fun clearPermission(id: String) = PermissionNotice.clear(activity.applicationContext, id)
@@ -466,8 +608,28 @@ class FileBridge(private val activity: Activity) {
  * hide it). The agent's scripts run in it with evaluateJavascript and the result goes back to the
  * app UI through window.__abDone(req, ok, data). It has no bridge objects of its own, so pages
  * loaded in it can't reach the app's files or settings.
+ * Without an activity it is the browser of the bot with the app closed: the same page, in no window.
  */
-class AgentBrowserBridge(private val activity: Activity, private val appView: WebView) {
+class AgentBrowserBridge(private val ctx: Context, private val activity: MainActivity?, private val appView: WebView?) {
+  /** The answers, when there is no page of the app to give them to: the bot with the app closed (Bot.kt). */
+  var answer: ((Long, Boolean, String) -> Unit)? = null
+
+  /** What goes in the pages of this device before their own scripts (src/page/hook.js). */
+  private var hook = ""
+
+  @JavascriptInterface
+  fun setHook(js: String) { hook = js }
+
+  /**
+   * The agent taps and writes without the user: a keyboard that comes up, or the focus taken away from the message the
+   * user is writing, would be in the way.
+   */
+  private inner class AgentWeb(ctx: Context) : WebView(ctx) {
+    override fun onCheckIsTextEditor(): Boolean = userShown && super.onCheckIsTextEditor()
+    override fun onCreateInputConnection(attrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? =
+      if (userShown) super.onCreateInputConnection(attrs) else null
+  }
+
   // ads and trackers (StevenBlack/hosts, MIT): requests to these hosts get an empty answer
   @Volatile private var blocked: Set<String> = emptySet()
   @Volatile private var adblockOn = true
@@ -501,6 +663,8 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   private var dotView: View? = null
   private var headView: LinearLayout? = null
   private var hideBtn: TextView? = null
+  private var againBtn: TextView? = null
+  private var errorsBtn: TextView? = null
   private var cardView: FrameLayout? = null
   // the browser is on screen only when the user asks (globe button); the agent works on it while it is
   // hidden: then it stays full size *behind* the app (screenshots and touches need a laid-out page)
@@ -528,6 +692,10 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
     hostView?.setTextColor(muted)
     hideBtn?.background = round(sel, 12)
     hideBtn?.setTextColor(onSel)
+    againBtn?.background = round(canvas, 12)
+    againBtn?.setTextColor(text)
+    errorsBtn?.background = round(orange, 12)
+    errorsBtn?.setTextColor(col(if (dark) "#1d1a19" else "#ffffff"))
     dotView?.background = android.graphics.drawable.GradientDrawable().apply {
       shape = android.graphics.drawable.GradientDrawable.OVAL
       setColor(if (busy) orange else muted)
@@ -543,17 +711,98 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
     p.importantForAccessibility = if (userShown) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     p.isClickable = userShown
     val js = "window.__abShown && window.__abShown(" + userShown + ")"
-    appView.evaluateJavascript(js, null)
+    appView?.evaluateJavascript(js, null)
+    ui.removeCallbacks(countErrors)
+    if (userShown) ui.post(countErrors) else if (web?.hasFocus() == true) appView?.requestFocus()
+  }
+
+  /** In a page of this device: how many errors its console has, while the user is looking. */
+  private val countErrors = object : Runnable {
+    override fun run() {
+      if (!userShown) return
+      web?.evaluateJavascript("window.__daemon?window.__daemon.log.filter(function(x){return x.kind==='error'}).length:0") { r ->
+        val n = r?.toIntOrNull() ?: 0
+        errorsBtn?.visibility = if (n > 0) View.VISIBLE else View.GONE
+        errorsBtn?.text = if (n == 1) "1 errore" else "$n errori"
+      }
+      ui.postDelayed(this, 1500)
+    }
   }
 
   private fun reply(req: Long, ok: Boolean, data: String) {
+    answer?.let { it(req, ok, data); return }
     val js = "window.__abDone && window.__abDone(" + req + "," + ok + "," + JSONObject.quote(data) + ")"
-    activity.runOnUiThread { appView.evaluateJavascript(js, null) }
+    ui.post { appView?.evaluateJavascript(js, null) }
   }
 
+  /** The page itself: the web only, no door to the app, no advertising. */
   @SuppressLint("SetJavaScriptEnabled")
+  private fun page(): WebView {
+    val w = AgentWeb(ctx)
+    w.settings.javaScriptEnabled = true
+    w.settings.domStorageEnabled = true
+    // only the web: a page cannot lead it to the files of the app or of the phone (what the agent makes has a server, preview.rs)
+    w.settings.allowFileAccess = false
+    w.settings.allowContentAccess = false
+    // a site made for computers is seen whole, and can be made bigger with two fingers
+    w.settings.useWideViewPort = true
+    w.settings.loadWithOverviewMode = true
+    w.settings.builtInZoomControls = true
+    w.settings.displayZoomControls = false
+    if (hook.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      WebViewCompat.addDocumentStartJavaScript(w, hook, setOf("*")) // it looks at the address by itself
+    }
+    // the questions of the pages (alert, confirm) and their "choose a file"
+    w.webChromeClient = object : WebChromeClient() {
+      override fun onShowFileChooser(view: WebView?, back: android.webkit.ValueCallback<Array<android.net.Uri>>, how: FileChooserParams): Boolean {
+        if (!userShown) { back.onReceiveValue(null); return true } // nobody is there to choose
+        return (activity ?: return false).chooseFile(how.createIntent()) { code, data -> back.onReceiveValue(FileChooserParams.parseResult(code, data)) }
+      }
+    }
+    w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    w.webViewClient = object : WebViewClient() {
+      override fun onPageFinished(view: WebView?, url: String?) { titleView?.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }
+      override fun shouldInterceptRequest(view: WebView?, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
+        if (request != null && isBlocked(request.url?.host)) {
+          return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+        }
+        return super.shouldInterceptRequest(view, request)
+      }
+      // "intent:", "market:", "tel:"… would open other apps: not for a page the agent is reading
+      override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean =
+        request?.url?.scheme?.lowercase() !in listOf("http", "https", "about", "blob", "data")
+    }
+    // files the page downloads go to the public Download folder; the agent asks for them with downloads()
+    w.setDownloadListener { url, ua, cd, mime, _ ->
+      try {
+        val name = URLUtil.guessFileName(url, cd, mime.takeUnless { it.isNullOrEmpty() || it.endsWith("/octet-stream") }) // "unknown" would turn a.txt into a.bin
+        val req = DownloadManager.Request(android.net.Uri.parse(url))
+        if (!mime.isNullOrEmpty()) req.setMimeType(mime)
+        CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+        if (!ua.isNullOrEmpty()) req.addRequestHeader("User-Agent", ua)
+        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val id = dm.enqueue(req)
+        val path = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name).absolutePath
+        dls.add(JSONObject().put("id", id).put("url", url).put("path", path))
+      } catch (e: Exception) {
+        dls.add(JSONObject().put("id", -1L).put("url", url).put("path", "").put("error", e.message ?: "errore"))
+      }
+    }
+    return w
+  }
+
   private fun ensure(): WebView {
     web?.let { return it }
+    val activity = activity ?: return page().also {
+      // as big as on a phone, laid out by hand: pictures and touches need it
+      val (w, h) = dp(412) to dp(880)
+      it.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+      it.layout(0, 0, w, h)
+      it.onResume()
+      web = it
+    }
     val root = activity.findViewById<FrameLayout>(android.R.id.content)
     val box = LinearLayout(activity).apply {
       orientation = LinearLayout.VERTICAL
@@ -593,45 +842,28 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
       isFocusable = true
       setOnClickListener { userShown = false; applyMode() }
     }
+    fun small(label: String, tap: () -> Unit) = TextView(activity).apply {
+      text = label
+      textSize = 13f
+      typeface = close.typeface
+      gravity = Gravity.CENTER
+      setPadding(dp(13), dp(9), dp(13), dp(9))
+      isClickable = true
+      setOnClickListener { tap() }
+    }
+    val gap = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) } }
+    // the errors go to the chat, where the agent can repair them
+    errorsBtn = small("") { userShown = false; applyMode(); appView?.evaluateJavascript("window.__abErrors && window.__abErrors()", null) }.also { it.visibility = View.GONE; bar.addView(it, gap()) }
+    againBtn = small("↻") { web?.reload() }.also { it.contentDescription = "Ricarica la pagina"; bar.addView(it, gap()) }
     bar.addView(close)
     // the page sits in a rounded tile like the rest of the app
     val card = FrameLayout(activity).apply {
       clipToOutline = true
       outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
     }
-    val w = WebView(activity)
-    w.settings.javaScriptEnabled = true
-    w.settings.domStorageEnabled = true
-    w.settings.allowFileAccess = true
-    w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-    w.webViewClient = object : WebViewClient() {
-      override fun onPageFinished(view: WebView?, url: String?) { t.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }
-      override fun shouldInterceptRequest(view: WebView?, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
-        if (request != null && isBlocked(request.url?.host)) {
-          return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
-        }
-        return super.shouldInterceptRequest(view, request)
-      }
-    }
-    // files the page downloads go to the public Download folder; the agent asks for them with downloads()
-    w.setDownloadListener { url, ua, cd, mime, _ ->
-      try {
-        val name = URLUtil.guessFileName(url, cd, mime)
-        val req = DownloadManager.Request(android.net.Uri.parse(url))
-        if (!mime.isNullOrEmpty()) req.setMimeType(mime)
-        CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
-        if (!ua.isNullOrEmpty()) req.addRequestHeader("User-Agent", ua)
-        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-        val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val id = dm.enqueue(req)
-        val path = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name).absolutePath
-        dls.add(JSONObject().put("id", id).put("url", url).put("path", path))
-      } catch (e: Exception) {
-        dls.add(JSONObject().put("id", -1L).put("url", url).put("path", "").put("error", e.message ?: "errore"))
-      }
-    }
+    val w = page()
     card.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    card.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ -> if (r - l != or - ol && trial != null) card.post { fit() } }
     box.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
     root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -645,15 +877,17 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
     cardView = card
     applyTheme()
     applyMode()
+    if (trial != null) fit()
     return w
   }
 
   @JavascriptInterface
   fun open(req: Long, url: String) {
-    activity.runOnUiThread {
+    ui.post {
       try {
         val w = ensure()
         applyMode() // never brought to the front by the agent: only the user's globe button shows it
+        if (!url.startsWith("http://") && !url.startsWith("https://")) { reply(req, false, "Il browser apre solo indirizzi http e https."); return@post }
         w.loadUrl(url)
         reply(req, true, "ok")
       } catch (e: Exception) {
@@ -664,9 +898,9 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun eval(req: Long, js: String) {
-    activity.runOnUiThread {
+    ui.post {
       val w = web
-      if (w == null) { reply(req, false, "Il browser non è aperto: usa prima browser_open."); return@runOnUiThread }
+      if (w == null) { reply(req, false, "Il browser non è aperto: usa prima browser_open."); return@post }
       w.evaluateJavascript(js) { raw ->
         // evaluateJavascript returns the value JSON-encoded: unwrap strings
         val out = try {
@@ -680,7 +914,7 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   // ---------------------------------------------------------------- screenshot, real touches and keys
   private val dls = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
   private val ui = Handler(Looper.getMainLooper())
-  private fun dens(): Float = activity.resources.displayMetrics.density
+  private fun dens(): Float = ctx.resources.displayMetrics.density
 
   private fun visibleWeb(req: Long): WebView? {
     val w = web
@@ -692,20 +926,19 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun shot(req: Long, arg: String) {
-    activity.runOnUiThread {
-      val w = visibleWeb(req) ?: return@runOnUiThread
+    ui.post {
+      val w = visibleWeb(req) ?: return@post
       try {
         val d = dens()
         val cssW = w.width / d
         val cssH = w.height / d
-        val maxW = arg.toFloatOrNull() ?: 1280f
         val bmp = Bitmap.createBitmap(w.width, w.height, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         c.translate(-w.scrollX.toFloat(), -w.scrollY.toFloat())
         w.draw(c)
-        val k = minOf(1f, maxW / cssW)
-        val tw = maxOf(1, (cssW * k).toInt())
-        val th = maxOf(1, (cssH * k).toInt())
+        // as wide as asked: a site made for computers must stay readable
+        val tw = minOf(w.width.toFloat(), arg.toFloatOrNull() ?: 1280f).toInt().coerceAtLeast(1)
+        val th = maxOf(1, (cssH * tw / cssW).toInt())
         val sc = Bitmap.createScaledBitmap(bmp, tw, th, true)
         val bos = ByteArrayOutputStream()
         sc.compress(Bitmap.CompressFormat.JPEG, 75, bos)
@@ -720,8 +953,10 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   private fun touch(w: WebView, action: Int, x: Float, y: Float, down: Long) {
     val ev = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
     ev.source = InputDevice.SOURCE_TOUCHSCREEN
+    val writing = appView?.hasFocus() == true
     w.dispatchTouchEvent(ev)
     ev.recycle()
+    if (!userShown && writing && appView?.hasFocus() == false) appView.requestFocus()
   }
 
   /** A finger from (x1,y1) to (x2,y2) in px, slowly (no fling), then `done`. */
@@ -739,8 +974,8 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun click(req: Long, arg: String) {
-    activity.runOnUiThread {
-      val w = visibleWeb(req) ?: return@runOnUiThread
+    ui.post {
+      val w = visibleWeb(req) ?: return@post
       val a = try { JSONObject(arg) } catch (e: Exception) { JSONObject() }
       val d = dens()
       val x = a.optDouble("x", 0.0).toFloat() * d
@@ -764,8 +999,8 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun drag(req: Long, arg: String) {
-    activity.runOnUiThread {
-      val w = visibleWeb(req) ?: return@runOnUiThread
+    ui.post {
+      val w = visibleWeb(req) ?: return@post
       val a = try { JSONObject(arg) } catch (e: Exception) { JSONObject() }
       val d = dens()
       swipe(w, a.optDouble("x1").toFloat() * d, a.optDouble("y1").toFloat() * d, a.optDouble("x2").toFloat() * d, a.optDouble("y2").toFloat() * d, 24) { reply(req, true, "ok") }
@@ -774,8 +1009,8 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun scroll(req: Long, arg: String) {
-    activity.runOnUiThread {
-      val w = visibleWeb(req) ?: return@runOnUiThread
+    ui.post {
+      val w = visibleWeb(req) ?: return@post
       val a = try { JSONObject(arg) } catch (e: Exception) { JSONObject() }
       val d = dens()
       val x = a.optDouble("x", w.width / d / 2.0).toFloat() * d
@@ -794,11 +1029,11 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun key(req: Long, arg: String) {
-    activity.runOnUiThread {
-      val w = visibleWeb(req) ?: return@runOnUiThread
+    ui.post {
+      val w = visibleWeb(req) ?: return@post
       val spec = try { JSONObject(arg).optString("key") } catch (e: Exception) { arg }
       val parts = spec.split("+").map { it.trim() }.filter { it.isNotEmpty() }
-      if (parts.isEmpty()) { reply(req, false, "Tasto mancante"); return@runOnUiThread }
+      if (parts.isEmpty()) { reply(req, false, "Tasto mancante"); return@post }
       var meta = 0
       for (m in parts.dropLast(1)) meta = meta or when (m.lowercase()) {
         "shift" -> KeyEvent.META_SHIFT_ON
@@ -831,7 +1066,7 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
         reply(req, true, "ok")
       } else {
         val evs = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(k.toCharArray())
-        if (evs == null) { reply(req, false, "Tasto sconosciuto: $k"); return@runOnUiThread }
+        if (evs == null) { reply(req, false, "Tasto sconosciuto: $k"); return@post }
         for (e in evs) w.dispatchKeyEvent(e)
         reply(req, true, "ok")
       }
@@ -840,11 +1075,12 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
 
   @JavascriptInterface
   fun downloads(req: Long, arg: String) {
-    val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     val arr = JSONArray()
     for (d in dls) {
       var done = d.has("error")
       var ok = false
+      var path = d.optString("path")
       val id = d.optLong("id", -1L)
       if (id >= 0) {
         try {
@@ -853,18 +1089,47 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
               val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
               done = st == DownloadManager.STATUS_SUCCESSFUL || st == DownloadManager.STATUS_FAILED
               ok = st == DownloadManager.STATUS_SUCCESSFUL
+              // with a file of the same name there already, Android gives it another one
+              val at = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI).takeIf { it >= 0 }?.let { c.getString(it) }
+              android.net.Uri.parse(at ?: "").path?.takeIf { it.isNotEmpty() && at!!.startsWith("file:") }?.let { path = it }
             }
           }
         } catch (e: Exception) {}
       }
-      arr.put(JSONObject().put("url", d.optString("url")).put("path", d.optString("path")).put("done", done).put("ok", ok))
+      arr.put(JSONObject().put("url", d.optString("url")).put("path", path).put("done", done).put("ok", ok))
     }
     reply(req, true, arr.toString())
   }
 
+  // the size a page is tried at, in its own points (null: as big as the screen)
+  private var trial: Pair<Int, Int>? = null
+
+  /** The page as on a tablet or on a computer: really that big, drawn smaller to fit. */
+  @JavascriptInterface
+  fun view(req: Long, kind: String) {
+    ui.post {
+      trial = when (kind) { "tablet" -> 820 to 1180; "desktop" -> 1280 to 800; else -> null }
+      fit()
+      ui.postDelayed({ reply(req, true, "ok") }, 60) // once it is laid out
+    }
+  }
+
+  private fun fit() {
+    val w = web ?: return
+    val t = trial
+    val whole = ViewGroup.LayoutParams.MATCH_PARENT
+    val room = (cardView?.width ?: 0).takeIf { it > 0 } ?: ctx.resources.displayMetrics.widthPixels
+    val k = if (t == null) 1f else minOf(1f, room.toFloat() / dp(t.first))
+    w.pivotX = 0f
+    w.pivotY = 0f
+    w.scaleX = k
+    w.scaleY = k
+    w.layoutParams = FrameLayout.LayoutParams(t?.let { dp(it.first) } ?: whole, t?.let { dp(it.second) } ?: whole, Gravity.TOP or Gravity.START)
+  }
+
   @JavascriptInterface
   fun show(visible: Boolean) {
-    activity.runOnUiThread {
+    ui.post {
       userShown = visible
       if (visible) ensure()
       applyMode()
@@ -875,14 +1140,22 @@ class AgentBrowserBridge(private val activity: Activity, private val appView: We
   @JavascriptInterface
   fun setBusy(isBusy: Boolean) {
     busy = isBusy
-    activity.runOnUiThread { applyTheme() }
+    ui.post { applyTheme() }
   }
 
   /** Light or dark theme of the app. */
   @JavascriptInterface
   fun setTheme(isDark: Boolean) {
     dark = isDark
-    activity.runOnUiThread { applyTheme() }
+    ui.post { applyTheme() }
+  }
+
+  /** The work of the bot is over: the page, and the memory it took, go away. */
+  fun end() {
+    ui.post {
+      web?.apply { stopLoading(); loadUrl("about:blank"); onPause(); destroy() }
+      web = null
+    }
   }
 
   /** Back button while the browser is in front: hide it (true = handled). */

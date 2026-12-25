@@ -11,7 +11,7 @@
 //! Everything here makes sure that one which is not kept goes off again, also when it comes late.
 
 use crate::catalog::{gpu_rank, ColabAssignment, GpuSearch, GpuTile};
-use crate::colab_api::{should_send_high_mem_param, ColabError};
+use crate::colab_api::{should_send_high_mem_param, ColabError, BLOCKED};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,14 +32,15 @@ fn rank(gpu: &str, high_mem: bool) -> (usize, bool) {
     (gpu_rank(gpu), !high_mem)
 }
 
-/// How a GPU is asked for and given back. Clones talk to the same account.
+/// How a GPU is asked for and given back. Clones talk to the same account. Whoever stops waiting for `ask` (drops it) gets
+/// nothing: a GPU that was arriving goes off by itself.
 pub trait Colab: Clone + Send + Sync + 'static {
     fn ask(&self, gpu: String, high_mem: bool) -> impl Future<Output = Result<ColabAssignment, ColabError>> + Send;
     fn release(&self, gpu: ColabAssignment) -> impl Future<Output = ()> + Send;
 }
 
 /// Ends when the user presses "Annulla" (never, if whoever could say it is gone).
-async fn cancelled(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn cancelled(stop: &mut watch::Receiver<bool>) {
     if stop.wait_for(|s| *s).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -55,10 +56,16 @@ pub async fn ask_together(gpus: &[String], colab: &impl Colab, stop: &watch::Rec
             if asked.best.is_some() || *stop.borrow() {
                 break;
             }
-            match colab.ask(gpu.clone(), hm).await {
+            let mut s = stop.clone();
+            let answer = tokio::select! {
+                biased;
+                _ = cancelled(&mut s) => return asked,
+                r = colab.ask(gpu.clone(), hm) => r,
+            };
+            match answer {
                 Ok(given) => asked.best = Some(given),
                 Err(e) => {
-                    let full = e.code == 412;
+                    let full = matches!(e.code, 412 | BLOCKED);
                     asked.refused.push((gpu.clone(), e));
                     if full {
                         break;
@@ -137,8 +144,12 @@ async fn ask_strong(strong: Vec<String>, colab: &impl Colab, wait: bool, stop: i
 
 /// How long a GPU that has arrived waits for an answer; without one it is used.
 pub const TO_DECIDE: Duration = Duration::from_secs(120);
-/// Between a round of requests and the next.
-const BETWEEN_ROUNDS: Duration = Duration::from_secs(15);
+/// Between a round of requests and the next one, after so many: longer and longer. Google has blocked the accounts of programs
+/// that kept asking without a rest (December 2026).
+pub fn rest(rounds: u32) -> Duration {
+    const SECS: [u64; 7] = [20, 40, 60, 90, 120, 180, 240];
+    Duration::from_secs(SECS.get(rounds.saturating_sub(1) as usize).copied().unwrap_or(300))
+}
 
 /// What the user can say during the search.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +232,8 @@ pub enum Chosen {
     Cancelled,
     /// Another GPU of the account is on: nothing can arrive
     Full,
+    /// Google gives nothing more to this account for now
+    Blocked,
 }
 
 /// "Scelgo io": asks for `gpus` round after round until the user takes one. `out` gets every change of what is to be
@@ -245,6 +258,7 @@ pub async fn choose(gpus: &[String], colab: &impl Colab, mut picks: mpsc::Unboun
     };
     let mut wanted: Option<String> = None;
     let mut closed = 0; // rounds in which everybody said that another one is on
+    let mut rounds = 0;
     loop {
         let mut arrived = None;
         if let Some(gpu) = wanted.take().or_else(|| strong(&left).is_empty().then(|| "T4".to_string())) {
@@ -255,12 +269,10 @@ pub async fn choose(gpus: &[String], colab: &impl Colab, mut picks: mpsc::Unboun
                     if *stop.borrow() {
                         return Chosen::Cancelled;
                     }
-                    match colab.ask(gpu.clone(), hm).await {
-                        Ok(given) if *stop.borrow() => {
-                            colab.release(given).await;
-                            return Chosen::Cancelled;
-                        }
+                    let mut s = stop.clone();
+                    match tokio::select! { biased; _ = cancelled(&mut s) => return Chosen::Cancelled, r = colab.ask(gpu.clone(), hm) => r } {
                         Ok(given) => return Chosen::Gpu(given),
+                        Err(e) if e.code == BLOCKED => return Chosen::Blocked,
                         Err(e) => code = e.code,
                     }
                     if code == 412 || !should_send_high_mem_param(&gpu, true) {
@@ -288,6 +300,10 @@ pub async fn choose(gpus: &[String], colab: &impl Colab, mut picks: mpsc::Unboun
                 };
                 ask_strong(strong(&left), &colab, false, enough).await
             };
+            if r.best.is_none() && r.refused.iter().any(|(_, e)| e.code == BLOCKED) {
+                return Chosen::Blocked;
+            }
+            rounds += 1;
             closed = if !r.refused.is_empty() && r.refused.iter().all(|(_, e)| e.code == 412) { closed + 1 } else { 0 };
             if closed > 2 && r.best.is_none() {
                 return Chosen::Full; // not the door closing behind one just released
@@ -305,11 +321,13 @@ pub async fn choose(gpus: &[String], colab: &impl Colab, mut picks: mpsc::Unboun
             continue;
         }
         let Some(given) = arrived else {
-            shown.change(|s| s.again = now() + BETWEEN_ROUNDS.as_millis() as i64);
+            // another GPU of the account is on: looked at again soon, to say so
+            let pause = if closed > 0 { Duration::from_secs(8) } else { rest(rounds) };
+            shown.change(|s| s.again = now() + pause.as_millis() as i64);
             tokio::select! {
                 _ = cancelled(&mut stop) => return Chosen::Cancelled,
                 p = asked_for(&mut picks) => wanted = Some(p),
-                _ = tokio::time::sleep(BETWEEN_ROUNDS) => {}
+                _ = tokio::time::sleep(pause) => {}
             }
             continue;
         };
@@ -568,6 +586,7 @@ mod tests {
                 Chosen::Gpu(g) => Some(g.endpoint),
                 Chosen::Cancelled => None,
                 Chosen::Full => Some("full".into()),
+                Chosen::Blocked => Some("blocked".into()),
             };
             let secs = self.start.elapsed().as_secs();
             self.c.only(&kept).await;
@@ -590,7 +609,7 @@ mod tests {
         s.picks.send(Pick::Ask("T4".into())).unwrap();
         let (kept, secs) = s.end().await;
         assert_eq!(kept.as_deref(), Some("T4"));
-        assert!((90..105).contains(&secs), "{secs}"); // two rounds, then at once
+        assert!((120..135).contains(&secs), "{secs}"); // two rounds, then at once
     }
 
     #[tokio::test(start_paused = true)]
@@ -639,6 +658,27 @@ mod tests {
             s.stop.send(true).unwrap();
             assert_eq!(s.end().await.0, None, "{when}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rests_grow_and_a_blocked_account_is_left_alone() {
+        assert_eq!([1, 2, 3, 7, 8, 200].map(|n| rest(n).as_secs()), [20, 40, 60, 240, 300, 300]);
+        // in an hour of search the strong GPUs are asked for about fifteen times, not eighty
+        let c = colab(&[("T4", 3)], 1);
+        let s = Search::new(c.clone(), &PLAN);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let asked = c.asked.lock().unwrap().iter().filter(|a| *a == "L4").count();
+        assert!((12..20).contains(&asked), "{asked}");
+        s.stop.send(true).unwrap();
+        assert_eq!(s.end().await.0, None);
+        #[derive(Clone)]
+        struct No(Arc<Mutex<u32>>);
+        impl Colab for No {
+            async fn ask(&self, _: String, _: bool) -> Result<ColabAssignment, ColabError> { *self.0.lock().unwrap() += 1; Err(no(BLOCKED)) }
+            async fn release(&self, _: ColabAssignment) {}
+        }
+        let (n, (_t, stop), (_p, picks), (out, _o)) = (No(Default::default()), watch::channel(false), mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        assert!(matches!(choose(&list(&PLAN), &n, picks, &stop, out).await, Chosen::Blocked) && *n.0.lock().unwrap() <= 4);
     }
 
     #[tokio::test(start_paused = true)]

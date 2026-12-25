@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tauri::State;
 
-const API_PATHS: &[&str] = &["info", "generate", "progress", "jobs", "cancel", "history", "library", "upload", "lora"];
+const API_PATHS: &[&str] = &["info", "generate", "progress", "jobs", "cancel", "history", "library", "upload", "lora", "finish"];
 
 fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -152,43 +152,7 @@ pub async fn media_api(
     if !API_PATHS.contains(&path.as_str()) {
         return Err("Richiesta non consentita".into());
     }
-    let base = media_base_url(&ctrl).await?;
-    let url = format!("{base}/api/v1/{path}");
-    let timeout = if path == "upload" || path == "lora" { 600 } else { 30 };
-    let mut body = body;
-    if path == "lora" {
-        if let Some(obj) = body.as_mut().and_then(|v| v.as_object_mut()) {
-            let empty_tok = obj.get("token").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true);
-            if empty_tok {
-                let tok = ctrl.auth.get_civitai_token().await;
-                if !tok.is_empty() {
-                    obj.insert("token".into(), json!(tok));
-                }
-            }
-        }
-    }
-    let req = match &body {
-        Some(b) => http().post(&url).json(b),
-        None => http().get(&url),
-    };
-    let resp = req
-        .header("X-Api-Key", api_key())
-        .timeout(std::time::Duration::from_secs(timeout))
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Il server immagini non risponde (timeout).".to_string()
-            } else {
-                "Connessione al server immagini persa (riprovo da solo).".to_string()
-            }
-        })?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(server_error(status, &text));
-    }
-    serde_json::from_str(&text).map_err(|_| "Risposta del server immagini non leggibile.".into())
+    api_call(&ctrl, &path, body).await
 }
 
 async fn fetch_file(base: &str, name: &str, thumb: bool) -> Result<Vec<u8>, String> {
@@ -375,7 +339,7 @@ pub fn gallery_file(ctrl: &AppController, name: &str) -> PathBuf {
     gallery_dir(ctrl).join(name)
 }
 
-/// POST/GET to the media server API without the Tauri State wrapper (chat agent)
+/// POST/GET to the media server API: the studio page and the agent
 pub async fn api_call(ctrl: &AppController, path: &str, body: Option<Value>) -> Result<Value, String> {
     let base = media_base_url(ctrl).await?;
     let url = format!("{base}/api/v1/{path}");
@@ -397,10 +361,10 @@ pub async fn api_call(ctrl: &AppController, path: &str, body: Option<Value>) -> 
     };
     let resp = req
         .header("X-Api-Key", api_key())
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(if matches!(path, "upload" | "lora") { 600 } else { 30 }))
         .send()
         .await
-        .map_err(|_| "Connessione al server immagini persa.".to_string())?;
+        .map_err(|e| if e.is_timeout() { "Il server immagini non risponde (timeout)." } else { "Connessione al server immagini persa (riprovo da solo)." }.to_string())?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {

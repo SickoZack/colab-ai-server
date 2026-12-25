@@ -77,10 +77,18 @@ pub fn size_for(w: u64, h: u64) -> String {
     }
 }
 
+fn content(prompt: &str, photos: &[String]) -> Value {
+    if photos.is_empty() { return json!(prompt); }
+    let mut parts = vec![json!({ "type": "text", "text": prompt })];
+    parts.extend(photos.iter().map(|p| json!({ "type": "image_url", "image_url": { "url": p } })));
+    json!(parts)
+}
+
 /// Makes the pictures with one provider/model. `chat_first`: try the chat way first (OpenRouter and
 /// Gemini image models), else the images endpoint first; the other one is the fallback.
-pub async fn generate(base: &str, key: &str, model: &str, prompt: &str, w: u64, h: u64) -> Result<Vec<(Vec<u8>, String)>, String> {
-    let chat_first = base.contains("openrouter.ai") || model.to_lowercase().contains("gemini");
+/// `photos` (data URLs): the pictures to change; only the providers that make pictures in a chat take them.
+pub async fn generate(base: &str, key: &str, model: &str, prompt: &str, w: u64, h: u64, photos: &[String]) -> Result<Vec<(Vec<u8>, String)>, String> {
+    let chat_first = !photos.is_empty() || base.contains("openrouter.ai") || model.to_lowercase().contains("gemini");
     let images_req = || {
         let url = crate::providers::api_url(base, "images/generations");
         let body = json!({ "model": model, "prompt": prompt, "n": 1, "size": size_for(w, h) });
@@ -89,12 +97,12 @@ pub async fn generate(base: &str, key: &str, model: &str, prompt: &str, w: u64, 
     let chat_req = || {
         let url = crate::providers::api_url(base, "chat/completions");
         let ratio = if w == h { "1:1" } else if w > h { "16:9" } else { "9:16" };
-        let body = json!({ "model": model, "messages": [ { "role": "user", "content": prompt } ],
+        let body = json!({ "model": model, "messages": [ { "role": "user", "content": content(prompt, photos) } ],
             "modalities": ["image", "text"], "image_config": { "aspect_ratio": ratio }, "stream": false });
         http().post(url).bearer_auth(key).json(&body)
     };
     let mut last_err = String::new();
-    for round in 0..2 {
+    for round in 0..if photos.is_empty() { 2 } else { 1 } {
         let use_chat = (round == 0) == chat_first;
         let resp = if use_chat { chat_req() } else { images_req() }.send().await;
         let r = match resp {
@@ -125,8 +133,8 @@ pub async fn generate(base: &str, key: &str, model: &str, prompt: &str, w: u64, 
 
 /// Makes pictures and saves them in the gallery; returns their gallery names.
 #[allow(clippy::too_many_arguments)]
-pub async fn generate_to_gallery(ctrl: &AppController, base: &str, key: &str, model: &str, provider: &str, prompt: &str, w: u64, h: u64) -> Result<Vec<String>, String> {
-    let pics = generate(base, key, model, prompt, w, h).await?;
+pub async fn generate_to_gallery(ctrl: &AppController, base: &str, key: &str, model: &str, provider: &str, prompt: &str, w: u64, h: u64, photos: &[String]) -> Result<Vec<String>, String> {
+    let pics = generate(base, key, model, prompt, w, h, photos).await?;
     let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
     let mut names = Vec::new();
     for (k, (bytes, ext)) in pics.into_iter().enumerate() {
@@ -147,7 +155,7 @@ pub async fn api_image_generate(prompt: String, width: Option<u64>, height: Opti
     let (base, key, model, provider) = crate::providers::chat_image_target()
         .or_else(crate::providers::image_target)
         .ok_or("Nessun modello immagini API scelto: impostalo in Impostazioni → Immagini via API.")?;
-    let names = generate_to_gallery(&ctrl, &base, &key, &model, &provider, prompt.trim(), width.unwrap_or(1024), height.unwrap_or(1024)).await?;
+    let names = generate_to_gallery(&ctrl, &base, &key, &model, &provider, prompt.trim(), width.unwrap_or(1024), height.unwrap_or(1024), &[]).await?;
     Ok(json!({ "names": names, "model": model, "provider": provider }))
 }
 

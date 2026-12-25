@@ -6,6 +6,7 @@ use crate::chat::prompt::tool;
 use crate::catalog::{model_by_id, ModelCategory};
 use crate::chat::{HostFuture, ToolHost};
 use crate::AppController;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +42,9 @@ const SNAPSHOT_JS: &str = r#"(function(){
     });
     var main = document.querySelector('main, article, [role=main]') || document.body;
     var text = (main ? main.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 9000);
-    return JSON.stringify({ url: location.href, title: document.title, text: text, els: els, scroll: Math.round(scrollY), height: document.body ? document.body.scrollHeight : 0 });
+    var d = window.__daemon, con = null;
+    if (d) { con = d.log.filter(function(x){ return x.n > d.seen; }); d.seen = d.n; }
+    return JSON.stringify({ url: location.href, title: document.title, text: text, els: els, con: con, scroll: Math.round(scrollY), height: document.body ? document.body.scrollHeight : 0 });
   } catch (err) { return JSON.stringify({ error: String(err) }); }
 })()"#;
 
@@ -67,6 +70,7 @@ return 'ok';}})()"#
 /// "[12]" on the picture and can say browser_click 12, or click a point of the picture.
 const MARKS_JS: &str = r#"(function(){
   var old = document.getElementById('__ai_marks'); if (old) old.remove();
+  var m = document.getElementById('__daemon_mouse'); if (m) m.style.visibility = 'hidden';
   var box = document.createElement('div'); box.id = '__ai_marks';
   box.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
   var vw = innerWidth, vh = innerHeight, n = 0;
@@ -83,7 +87,88 @@ const MARKS_JS: &str = r#"(function(){
   document.documentElement.appendChild(box);
   return JSON.stringify([innerWidth, innerHeight]);
 })()"#;
-const UNMARK_JS: &str = "(function(){var o=document.getElementById('__ai_marks');if(o)o.remove();return 'ok'})()";
+const UNMARK_JS: &str = "(function(){var o=document.getElementById('__ai_marks');if(o)o.remove();var m=document.getElementById('__daemon_mouse');if(m)m.style.visibility='';return 'ok'})()";
+
+/// In the pages of this same device, before their own scripts: what the console says and what does not load.
+const HOOK_JS: &str = include_str!("page/hook.js");
+/// What looks wrong in the page, as a JSON list of sentences.
+const CHECK_JS: &str = include_str!("page/check.js");
+/// The mouse of the agent, drawn on the page.
+const MOUSE_JS: &str = include_str!("page/cursor.js");
+
+/// Where that mouse is, in CSS px: it stays there when another page comes.
+static MOUSE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+/// `what`: move (in `ms`), press, think (the ring turns), still, gone.
+fn mouse_js(what: &str, at: Option<(f64, f64)>, ms: u64) -> String {
+    let (x, y) = at.map(|(x, y)| (format!("{x:.1}"), format!("{y:.1}"))).unwrap_or_else(|| ("null".into(), "null".into()));
+    // where the page is drawn smaller the mouse is not
+    #[cfg(any(target_os = "linux", windows))]
+    let size = 1.0 / desktop::zoom().max(0.1);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let size = 1.0;
+    format!("{}(\"{what}\",{x},{y},{ms},{size:.3})", MOUSE_JS.trim_end())
+}
+
+/// Where the page of the agent is: in the window of the app or, on a phone with the app closed, in no window at all (the bot
+/// works on it all the same, bot/phone.rs).
+#[derive(Clone)]
+pub struct Ui(pub Option<AppHandle>);
+
+impl From<&AppHandle> for Ui {
+    fn from(a: &AppHandle) -> Self {
+        Ui(Some(a.clone()))
+    }
+}
+
+impl Ui {
+    #[allow(dead_code)]
+    fn app(&self) -> Result<&AppHandle, String> {
+        self.0.as_ref().ok_or_else(|| "Il browser non è disponibile adesso.".to_string())
+    }
+    fn tell(&self, event: &str, v: impl serde::Serialize + Clone) {
+        if let Some(a) = &self.0 { let _ = a.emit(event, v); }
+    }
+}
+
+async fn mouse(app: &Ui, what: &str) {
+    let at = *MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = b_eval(app, &mouse_js(what, at, 0)).await;
+}
+
+/// The mouse goes where it is about to act, slowly enough for who is looking to follow it. Nobody is: at once.
+async fn glide(app: &Ui, to: (f64, f64)) {
+    let from = MOUSE.lock().unwrap_or_else(|e| e.into_inner()).replace(to).unwrap_or((to.0 + 160.0, to.1 + 120.0));
+    let far = (to.0 - from.0).hypot(to.1 - from.1);
+    let ms = if seen(app) && far > 3.0 { (200.0 + far * 0.45).clamp(220.0, 700.0) as u64 } else { 0 };
+    let _ = b_eval(app, &mouse_js("move", Some(to), ms)).await;
+    // the page feels it pass: what opens under a mouse opens (a finger does not do that)
+    #[cfg(any(target_os = "linux", windows))]
+    for i in 1..=ms / 45 {
+        let t = 1.0 - (1.0 - i as f64 / (ms / 45) as f64).powf(2.2);
+        let _ = b_input(app, "move", json!({ "x": from.0 + (to.0 - from.0) * t, "y": from.1 + (to.1 - from.1) * t })).await;
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// A click where the mouse has just arrived.
+async fn press(app: &Ui, (x, y): (f64, f64), button: u32, count: u32) -> Result<(), String> {
+    glide(app, (x, y)).await;
+    let _ = b_eval(app, &mouse_js("press", Some((x, y)), 0)).await;
+    b_input(app, "click", json!({ "x": x, "y": y, "button": button, "count": count })).await
+}
+
+/// Is somebody looking at the page?
+fn seen(app: &Ui) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    { app.app().is_ok_and(desktop::seen) }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { let _ = app; SEEN.load(Ordering::SeqCst) }
+}
+#[allow(dead_code)]
+static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Scrolls element `id` into view and returns its centre in CSS px, "[x,y]".
 fn center_js(id: u64) -> String {
@@ -188,13 +273,16 @@ pub fn agent_browser_reply(req: u64, ok: bool, data: String) {
 
 /// Round trip through the UI: used on Android, where the WebView lives in Kotlin.
 #[allow(dead_code)]
-async fn via_ui(app: &AppHandle, op: &str, arg: &str) -> Result<String, String> {
+async fn via_ui(app: &Ui, op: &str, arg: &str) -> Result<String, String> {
     let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = oneshot::channel();
     if let Ok(mut m) = pending().lock() {
         m.insert(req, tx);
     }
-    let _ = app.emit("agent-browser", json!({ "req": req, "op": op, "arg": arg }));
+    match &app.0 {
+        Some(a) => { let _ = a.emit("agent-browser", json!({ "req": req, "op": op, "arg": arg })); }
+        None => crate::bot::phone::browser(req, op, arg),
+    }
     match tokio::time::timeout(Duration::from_secs(45), rx).await {
         Ok(Ok(r)) => r,
         _ => {
@@ -218,6 +306,55 @@ mod desktop {
     /// panel area reported by the UI, logical px inside the main window
     pub static RECT: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
 
+    /// Size a page is tried at, in CSS px: a phone, a tablet, a computer (None: as big as the panel).
+    static VIEW: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+    /// How much the page is made smaller to fit in the panel.
+    static ZOOM: Mutex<f64> = Mutex::new(1.0);
+    type Rect = (f64, f64, f64, f64);
+
+    pub fn zoom() -> f64 {
+        *ZOOM.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The page in the panel `r`: a phone stands in the middle, a computer is shrunk.
+    fn placed((x, y, w, h): Rect, view: Option<(f64, f64)>) -> (Rect, f64) {
+        let Some((vw, vh)) = view else { return ((x, y, w, h), 1.0) };
+        let z = (w / vw).min(1.0);
+        let (pw, ph) = (vw * z, (vh * z).min(h));
+        ((x + ((w - pw) / 2.0).floor(), y + ((h - ph) / 2.0).floor(), pw, ph), z)
+    }
+
+    fn put(wv: &tauri::Webview, (x, y, w, h): Rect, z: f64) {
+        let old = std::mem::replace(&mut *ZOOM.lock().unwrap_or_else(|e| e.into_inner()), z);
+        if (old - z).abs() > 0.001 { let _ = wv.set_zoom(z); }
+        let _ = wv.set_position(LogicalPosition::new(x, y));
+        let _ = wv.set_size(LogicalSize::new(w, h));
+        let _ = wv.show();
+    }
+
+    /// "phone", "tablet", "desktop" (a computer) or "" (the panel as it is).
+    pub fn set_view(app: &AppHandle, kind: &str) {
+        let v = match kind { "phone" => Some((390.0, 844.0)), "tablet" => Some((820.0, 1180.0)), "desktop" => Some((1280.0, 800.0)), _ => None };
+        let changed = std::mem::replace(&mut *VIEW.lock().unwrap_or_else(|e| e.into_inner()), v) != v;
+        let _ = app.emit("agent-browser-view", if v.is_some() { kind } else { "" });
+        if !changed { return; }
+        if let Some(w) = app.get_webview_window(LABEL) {
+            let (vw, vh) = v.unwrap_or((1180.0, 860.0));
+            let _ = w.set_size(LogicalSize::new(vw, vh));
+        } else if AWAY.load(Ordering::SeqCst) {
+            put_away(app);
+        } else if let Some(wv) = app.get_webview(LABEL) {
+            let known = *RECT.lock().unwrap_or_else(|e| e.into_inner()); // the lock is not kept while the page is moved
+            if let Some((r, z)) = known.map(|r| placed(r, v)) { put(&wv, r, z); }
+        }
+    }
+
+    /// Somebody may be looking at the page now.
+    pub fn seen(app: &AppHandle) -> bool {
+        let up = app.get_window(if is_window(app) { LABEL } else { "main" }).is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false));
+        up && (is_window(app) || !AWAY.load(Ordering::SeqCst))
+    }
+
     /// The user hid the panel: the page stays alive and the agent keeps using it; new pages don't bring it back.
     static HIDDEN: AtomicBool = AtomicBool::new(false);
     /// The panel is not on screen now (hidden, or covered by a menu of the app).
@@ -237,8 +374,9 @@ mod desktop {
     /// Where the page goes when it is not on screen but must keep working: past the top left corner, at its usual
     /// size. A hidden view gets no clicks, and one that is all outside the window stops drawing (no scrolling, no
     /// animations): one transparent pixel stays inside.
-    fn parked(app: &AppHandle) -> (f64, f64, f64, f64) {
-        let (_, _, w, h) = RECT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| default_rect(app));
+    fn parked(app: &AppHandle) -> Rect {
+        let (_, _, w, h) = rect(app);
+        let (w, h) = VIEW.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or((w, h));
         (1.0 - w, 1.0 - h, w, h)
     }
 
@@ -258,11 +396,8 @@ mod desktop {
         AWAY.store(true, Ordering::SeqCst);
         let Some(wv) = app.get_webview(LABEL).filter(|_| !is_window(app)) else { return };
         if agent_busy() {
-            let (x, y, w, h) = parked(app);
             see_through(&wv, true);
-            let _ = wv.set_position(LogicalPosition::new(x, y));
-            let _ = wv.set_size(LogicalSize::new(w, h));
-            let _ = wv.show();
+            put(&wv, parked(app), 1.0);
         } else {
             let _ = wv.hide();
         }
@@ -297,6 +432,16 @@ mod desktop {
         let _ = app.emit("agent-browser-dock", json!({ "open": false, "hidden": true }));
     }
 
+    /// For the work of the bot: a page opened meanwhile stays behind. The next chat that opens one shows it as usual.
+    pub fn behind(app: &AppHandle, on: bool) {
+        static MINE: AtomicBool = AtomicBool::new(false);
+        if on && app.get_webview(LABEL).is_none() && !HIDDEN.swap(true, Ordering::SeqCst) {
+            MINE.store(true, Ordering::SeqCst);
+        } else if !on && MINE.swap(false, Ordering::SeqCst) {
+            HIDDEN.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// The user wants to see the browser again; false when there is no page to show.
     pub fn unhide(app: &AppHandle) -> bool {
         HIDDEN.store(false, Ordering::SeqCst);
@@ -306,6 +451,13 @@ mod desktop {
             let _ = app.emit("agent-browser-dock", json!({ "open": true, "url": url }));
         }
         there
+    }
+
+    /// Where the panel is, or would be. The lock is let go before the window is asked for its size: the window answers from its
+    /// own thread, and there the page may be giving the new place of the panel, waiting for this same lock.
+    fn rect(app: &AppHandle) -> (f64, f64, f64, f64) {
+        let known = *RECT.lock().unwrap_or_else(|e| e.into_inner());
+        known.unwrap_or_else(|| default_rect(app))
     }
 
     fn default_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
@@ -399,6 +551,7 @@ mod desktop {
         let (tx, rx) = oneshot::channel();
         app.run_on_main_thread(move || {
             let r = WebviewWindowBuilder::new(&app2, LABEL, WebviewUrl::External(url))
+                .initialization_script(super::HOOK_JS)
                 .on_download(on_download)
                 .title("Browser dell'agente · Colab AI")
                 .inner_size(1180.0, 860.0)
@@ -422,11 +575,12 @@ mod desktop {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let (x, y, w, h) = if hidden { parked(app) } else { RECT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| default_rect(app)) };
+        *ZOOM.lock().unwrap_or_else(|e| e.into_inner()) = 1.0; // a new view
+        let ((x, y, w, h), z) = if hidden { (parked(app), 1.0) } else { placed(rect(app), *VIEW.lock().unwrap_or_else(|e| e.into_inner())) };
         let win = app.get_window("main").ok_or("Finestra principale non trovata")?;
         tokio::task::spawn_blocking(move || {
-            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
-                .map(|_| ())
+            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).initialization_script(super::HOOK_JS).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
+                .map(|wv| put(&wv, (x, y, w, h), z))
                 .map_err(|e| e.to_string())
         })
         .await
@@ -526,7 +680,8 @@ mod desktop {
                     let surf = res.map_err(|e| e.to_string())?;
                     let img = cairo::ImageSurface::try_from(surf).map_err(|_| "foto non leggibile".to_string())?;
                     let (sw, sh) = (img.width() as f64, img.height() as f64);
-                    let k = (max_w / css_w).min(1.0);
+                    // a page made smaller to fit has no more detail than what is drawn
+                    let k = (max_w / css_w).min(1.0).min(if zoom() < 1.0 { sw * 1.4 / css_w } else { 1.0 });
                     let (tw, th) = ((css_w * k).round().max(1.0), (css_h * k).round().max(1.0));
                     let out = cairo::ImageSurface::create(cairo::Format::Rgb24, tw as i32, th as i32).map_err(|e| e.to_string())?;
                     {
@@ -548,6 +703,7 @@ mod desktop {
 
     /// Real input events (trusted by the page, unlike clicks made with JavaScript). Coordinates in CSS px.
     pub enum Input {
+        Move { x: f64, y: f64 },
         Click { x: f64, y: f64, button: u32, count: u32 },
         Scroll { x: f64, y: f64, dy: f64 },
         Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
@@ -605,8 +761,11 @@ mod desktop {
         let at: Vec<f64> = serde_json::from_str(&eval(app, "JSON.stringify([scrollX,scrollY,devicePixelRatio])").await?).unwrap_or_default();
         let g = |i: usize, d: f64| at.get(i).copied().unwrap_or(d);
         let k = (max_w / css_w).min(1.0) / g(2, 1.0).max(0.25);
-        let r = cdp(app, "Page.captureScreenshot", json!({ "format": "png", "clip": { "x": g(0, 0.0), "y": g(1, 0.0), "width": css_w, "height": css_h, "scale": k } })).await?;
-        let png = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).map_err(|_| "foto non leggibile".to_string())?;
+        let mut how = json!({ "format": "png" });
+        // the part to take is counted before the zoom: a page made smaller is taken whole
+        if zoom() >= 1.0 { how["clip"] = json!({ "x": g(0, 0.0), "y": g(1, 0.0), "width": css_w, "height": css_h, "scale": k }); }
+        let r = cdp(app, "Page.captureScreenshot", how).await?;
+        let png = STANDARD.decode(r["data"].as_str().unwrap_or("")).map_err(|_| "foto non leggibile".to_string())?;
         if png.len() < 24 {
             return Err("foto non leggibile".into());
         }
@@ -620,6 +779,7 @@ mod desktop {
         let mouse = |ty: &str, x: f64, y: f64, button: &str, buttons: u32, count: u32| json!({ "type": ty, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": count });
         const M: &str = "Input.dispatchMouseEvent";
         match ev {
+            Input::Move { x, y } => { cdp(app, M, mouse("mouseMoved", x, y, "none", 0, 0)).await?; }
             Input::Click { x, y, button, count } => {
                 let (name, bit) = match button { 2 => ("middle", 4), 3 => ("right", 2), _ => ("left", 1) };
                 cdp(app, M, mouse("mouseMoved", x, y, "none", 0, 0)).await?;
@@ -707,6 +867,7 @@ mod desktop {
         };
         const B1: u32 = 1 << 8; // GDK_BUTTON1_MASK
         match ev {
+            Input::Move { x, y } => motion(x, y, 0),
             Input::Click { x, y, button, count } => {
                 motion(x, y, 0);
                 for i in 0..count.max(1) {
@@ -784,9 +945,9 @@ mod desktop {
             if AWAY.swap(false, Ordering::SeqCst) {
                 see_through(&wv, false);
             }
-            let _ = wv.set_position(LogicalPosition::new(x, y));
-            let _ = wv.set_size(LogicalSize::new(w, h));
-            let _ = wv.show();
+            let view = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+            let (r, z) = placed((x, y, w, h), view);
+            put(&wv, r, z);
         }
     }
 
@@ -838,10 +999,10 @@ mod desktop {
     }
 }
 
-async fn b_open(app: &AppHandle, url: &str) -> Result<(), String> {
+async fn b_open(app: &Ui, url: &str) -> Result<(), String> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        desktop::open(app, url).await
+        desktop::open(app.app()?, url).await
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -849,10 +1010,10 @@ async fn b_open(app: &AppHandle, url: &str) -> Result<(), String> {
     }
 }
 
-async fn b_eval(app: &AppHandle, js: &str) -> Result<String, String> {
+async fn b_eval(app: &Ui, js: &str) -> Result<String, String> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        desktop::eval(app, js).await
+        desktop::eval(app.app()?, js).await
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -860,12 +1021,34 @@ async fn b_eval(app: &AppHandle, js: &str) -> Result<String, String> {
     }
 }
 
-/// Picture pixels per CSS pixel of the last screenshot (the model clicks on picture coordinates).
-static SHOT_SCALE: Mutex<f64> = Mutex::new(1.0);
+/// Picture pixels per CSS pixel of the last screenshot, and the point of the page in its corner (the model clicks on
+/// picture coordinates).
+static SHOT: Mutex<(f64, f64, f64)> = Mutex::new((1.0, 0.0, 0.0));
+
+fn shot_scale() -> f64 {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).0.max(0.05)
+}
+
+/// A point of the last screenshot → the same point of the page.
+fn from_shot(x: f64, y: f64) -> (f64, f64) {
+    let (k, ox, oy) = *SHOT.lock().unwrap_or_else(|e| e.into_inner());
+    (x / k.max(0.05) + ox, y / k.max(0.05) + oy)
+}
+
+/// On a phone the page can be drawn smaller (a site made for computers) or bigger (two fingers) than its own points:
+/// how much, and the point in the corner of what is seen.
+#[cfg(not(any(target_os = "linux", windows)))]
+async fn page_view(app: &Ui) -> (f64, f64, f64) {
+    let r = b_eval(app, "(function(){var v=window.visualViewport;return v?JSON.stringify([v.scale,v.offsetLeft,v.offsetTop]):'[1,0,0]'})()").await.unwrap_or_default();
+    match serde_json::from_str::<Vec<f64>>(&r).unwrap_or_default()[..] {
+        [k, x, y] if k > 0.05 => (k, x, y),
+        _ => (1.0, 0.0, 0.0),
+    }
+}
 const IMG_MARK: &str = "\u{1}IMG\u{1}";
 
 /// Screenshot of what the browser shows, with the element numbers drawn on it, as a data URL.
-async fn b_shot(app: &AppHandle) -> Result<String, String> {
+async fn b_shot(app: &Ui) -> Result<String, String> {
     let vp = b_eval(app, MARKS_JS).await?;
     tokio::time::sleep(Duration::from_millis(150)).await;
     let r = shot_raw(app, &vp).await;
@@ -874,30 +1057,35 @@ async fn b_shot(app: &AppHandle) -> Result<String, String> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn shot_raw(app: &AppHandle, vp: &str) -> Result<String, String> {
+async fn shot_raw(app: &Ui, vp: &str) -> Result<String, String> {
     use base64::Engine;
     let v: Vec<f64> = serde_json::from_str(vp).unwrap_or_else(|_| vec![1000.0, 800.0]);
     let (cw, ch) = (v.first().copied().unwrap_or(1000.0).max(50.0), v.get(1).copied().unwrap_or(800.0).max(50.0));
-    let (png, w, _h) = desktop::screenshot(app, cw, ch, 1280.0).await?;
-    *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()) = w as f64 / cw;
-    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+    let (png, w, _h) = desktop::screenshot(app.app()?, cw, ch, 1280.0).await?;
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = (w as f64 / cw, 0.0, 0.0);
+    Ok(format!("data:image/png;base64,{}", STANDARD.encode(png)))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-async fn shot_raw(app: &AppHandle, _vp: &str) -> Result<String, String> {
-    let raw = via_ui(app, "shot", "1280").await?;
+async fn shot_raw(app: &Ui, vp: &str) -> Result<String, String> {
+    // one pixel of the picture for each point of the page, so that a site made for computers can be read too
+    let wide = serde_json::from_str::<Vec<f64>>(vp).ok().and_then(|v| v.first().copied()).unwrap_or(1280.0).clamp(360.0, 1280.0);
+    let raw = via_ui(app, "shot", &wide.to_string()).await?;
     let v: Value = serde_json::from_str(&raw).map_err(|_| "Foto non riuscita".to_string())?;
     let (w, css) = (v["w"].as_f64().unwrap_or(1.0), v["cssW"].as_f64().unwrap_or(1.0).max(1.0));
-    *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()) = w / css;
+    let (k, ox, oy) = page_view(app).await;
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = (w / css * k, ox, oy);
     v["img"].as_str().map(String::from).ok_or_else(|| "Foto non riuscita".to_string())
 }
 
-/// Real mouse / keyboard input. `op`: click {x,y,button,count} · scroll {x,y,dy} · drag {x1,y1,x2,y2} · key {key}
-async fn b_input(app: &AppHandle, op: &str, a: Value) -> Result<(), String> {
+/// Real mouse / keyboard input. `op`: move {x,y} · click {x,y,button,count} · scroll {x,y,dy} · drag {x1,y1,x2,y2} · key {key}
+async fn b_input(app: &Ui, op: &str, a: Value) -> Result<(), String> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        // points of the page → points of the view, where the page may be drawn smaller
+        let f = |k: &str| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) * desktop::zoom();
         let ev = match op {
+            "move" => desktop::Input::Move { x: f("x"), y: f("y") },
             "click" => desktop::Input::Click { x: f("x"), y: f("y"), button: a["button"].as_u64().unwrap_or(1) as u32, count: a["count"].as_u64().unwrap_or(1) as u32 },
             "scroll" => desktop::Input::Scroll { x: f("x"), y: f("y"), dy: f("dy") },
             "drag" => desktop::Input::Drag { x1: f("x1"), y1: f("y1"), x2: f("x2"), y2: f("y2") },
@@ -915,10 +1103,22 @@ async fn b_input(app: &AppHandle, op: &str, a: Value) -> Result<(), String> {
             }
             _ => return Err(format!("operazione sconosciuta {op}")),
         };
-        desktop::input(app, ev).await
+        desktop::input(app.app()?, ev).await
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        // points of the page → points of the screen
+        let mut a = a;
+        if op != "key" {
+            let (k, ox, oy) = page_view(app).await;
+            for (names, corner) in [(["x", "x1", "x2"], ox), (["y", "y1", "y2"], oy), (["dy", "", ""], 0.0)] {
+                for n in names {
+                    if let Some(v) = a.get(n).and_then(|v| v.as_f64()) {
+                        a[n] = json!((v - corner) * k);
+                    }
+                }
+            }
+        }
         via_ui(app, op, &a.to_string()).await.map(|_| ())
     }
 }
@@ -1036,7 +1236,7 @@ fn downloads_dir() -> std::path::PathBuf {
 }
 
 /// Files downloaded by the page so far.
-async fn b_downloads(app: &AppHandle) -> Vec<Download> {
+async fn b_downloads(app: &Ui) -> Vec<Download> {
     #[cfg(any(target_os = "linux", windows))]
     {
         let _ = app;
@@ -1055,7 +1255,7 @@ async fn b_downloads(app: &AppHandle) -> Vec<Download> {
 }
 
 /// After an action: page loaded, downloads it started (waited for, up to a minute), what is on screen now.
-async fn after_action(app: &AppHandle, downloads_before: usize, navigates: bool) -> Result<String, String> {
+async fn after_action(app: &Ui, downloads_before: usize, navigates: bool) -> Result<String, String> {
     if navigates {
         wait_loaded(app).await;
     } else {
@@ -1078,11 +1278,11 @@ async fn after_action(app: &AppHandle, downloads_before: usize, navigates: bool)
 }
 
 /// The page as text + numbered elements, and (when it works) a screenshot for models that see images.
-async fn observe(app: &AppHandle, note: &str) -> Result<String, String> {
+async fn observe(app: &Ui, note: &str) -> Result<String, String> {
     let text = snapshot(app).await?;
     match b_shot(app).await {
         Ok(img) => {
-            let k = *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner());
+            let k = shot_scale();
             Ok(format!("{note}{text}\n\n(Foto della pagina allegata: i numeri arancioni sono gli elementi. Per cliccare un punto senza numero usa browser_click con x,y in pixel della foto{}.){IMG_MARK}{img}", if (k - 1.0).abs() > 0.01 { format!(", scala {k:.2}") } else { String::new() }))
         }
         Err(_) => Ok(format!("{note}{text}")),
@@ -1090,22 +1290,21 @@ async fn observe(app: &AppHandle, note: &str) -> Result<String, String> {
 }
 
 /// Centre of element `id` (scrolled into view), or of the picture point x,y, in CSS px.
-async fn target_point(app: &AppHandle, a: &Value, el_key: &str, xk: &str, yk: &str) -> Result<(f64, f64), String> {
+async fn target_point(app: &Ui, a: &Value, el_key: &str, xk: &str, yk: &str) -> Result<(f64, f64), String> {
     if let Some(id) = a.get(el_key).and_then(|v| v.as_u64()) {
         let r = b_eval(app, &center_js(id)).await?;
         let v: Vec<f64> = serde_json::from_str(&r).map_err(|_| r.clone())?;
         tokio::time::sleep(Duration::from_millis(250)).await; // after scrolling into view
         return Ok((v[0], v[1]));
     }
-    let k = SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()).max(0.05);
     match (a.get(xk).and_then(|v| v.as_f64()), a.get(yk).and_then(|v| v.as_f64())) {
-        (Some(x), Some(y)) => Ok((x / k, y / k)),
+        (Some(x), Some(y)) => Ok(from_shot(x, y)),
         _ => Err(format!("Indica `{el_key}` (numero) oppure `{xk}` e `{yk}` (pixel della foto)")),
     }
 }
 
 /// Saves the images of the page (or of one post) into a folder; returns what was saved.
-async fn save_images(app: &AppHandle, ws: &std::path::Path, a: &Value) -> Result<String, String> {
+async fn save_images(app: &Ui, ws: &std::path::Path, a: &Value) -> Result<String, String> {
     use base64::Engine;
     let id = a.get("element").and_then(|v| v.as_u64());
     let min = a.get("min_size").and_then(|v| v.as_u64()).unwrap_or(150);
@@ -1140,7 +1339,7 @@ async fn save_images(app: &AppHandle, ws: &std::path::Path, a: &Value) -> Result
             if let Ok(r) = b_eval(app, &fetch_b64_js(u)).await {
                 if let Some((mime, b64)) = r.split_once('|') {
                     if mime.starts_with("image/") {
-                        if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                        if let Ok(b) = STANDARD.decode(b64.trim()) {
                             got = Some((b, mime.to_string()));
                         }
                     }
@@ -1151,7 +1350,7 @@ async fn save_images(app: &AppHandle, ws: &std::path::Path, a: &Value) -> Result
             Some((bytes, mime)) if bytes.len() > 500 => {
                 let ext = mime.trim_start_matches("image/").split(';').next().unwrap_or("jpg").replace("jpeg", "jpg");
                 let path = free_path(&dir, &file_name_from_url(u, &ext));
-                match std::fs::write(&path, &bytes) {
+                match saved_with_journal(&dir, &path, &bytes, "browser_save_images") {
                     Ok(_) => ok.push(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
                     Err(e) => failed.push(format!("{u} ({e})")),
                 }
@@ -1182,7 +1381,7 @@ fn default_download_dir(ws: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Waits for the page to finish loading (or 15 s), then a short settle for scripts.
-async fn wait_loaded(app: &AppHandle) {
+async fn wait_loaded(app: &Ui) {
     tokio::time::sleep(Duration::from_millis(600)).await;
     // a freshly created view sits on about:blank until the real page starts loading
     for _ in 0..30 {
@@ -1196,17 +1395,23 @@ async fn wait_loaded(app: &AppHandle) {
     tokio::time::sleep(Duration::from_millis(700)).await;
 }
 
-async fn snapshot(app: &AppHandle) -> Result<String, String> {
+async fn snapshot(app: &Ui) -> Result<String, String> {
     let raw = b_eval(app, SNAPSHOT_JS).await?;
     let v: Value = serde_json::from_str(&raw).map_err(|_| "Pagina non leggibile".to_string())?;
     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
         return Err(format!("Errore nella pagina: {e}"));
     }
-    let _ = app.emit("agent-browser-url", v["url"].as_str().unwrap_or(""));
+    let url = v["url"].as_str().unwrap_or("");
+    app.tell("agent-browser-url", url);
+    let file = crate::preview::file_of(url).map(|f| format!(" (file {})", f.display())).unwrap_or_default();
+    // a page of this device says what its console has written since the last look
+    let console = v["con"].as_array().map(|l| {
+        let t: Vec<String> = l.iter().map(|x| format!("[{}] {}{}", x["kind"].as_str().unwrap_or(""), x["text"].as_str().unwrap_or(""), x["times"].as_u64().map(|n| format!(" (×{n})")).unwrap_or_default())).collect();
+        format!("--- Console, new messages ---\n{}\n\n", if t.is_empty() { "nothing".to_string() } else { t.join("\n") })
+    }).unwrap_or_default();
     let els: Vec<String> = v.get("els").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     Ok(format!(
-        "URL: {}\nTitolo: {}\nScorrimento: {} / {} px\n\n--- Testo visibile ---\n{}\n\n--- Elementi interattivi (usa il numero con browser_click / browser_type) ---\n{}",
-        v["url"].as_str().unwrap_or(""),
+        "URL: {url}{file}\nTitolo: {}\nScorrimento: {} / {} px\n\n{console}--- Testo visibile ---\n{}\n\n--- Elementi interattivi (usa il numero con browser_click / browser_type) ---\n{}",
         v["title"].as_str().unwrap_or(""),
         v["scroll"], v["height"],
         v["text"].as_str().unwrap_or(""),
@@ -1223,20 +1428,41 @@ pub async fn open_agent_browser(url: Option<String>, app: AppHandle) -> Result<(
         return Ok(());
     }
     let u = url.filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://duckduckgo.com/".into());
-    b_open(&app, &normalize_url(&u)).await
+    b_open(&Ui::from(&app), &web_address(&u)?).await
 }
 
-fn normalize_url(u: &str) -> String {
+/// "Prova" on a page the agent has made: it opens as it would on the web, in the browser of the app.
+#[tauri::command]
+pub async fn try_page(path: String, app: AppHandle, ctrl: tauri::State<'_, Arc<AppController>>) -> Result<(), String> {
+    let file = std::path::PathBuf::from(&path);
+    let work = ctrl.workspace_dir.lock().await.clone();
+    let ws = if file.starts_with(&work) { work } else { file.parent().map(|p| p.to_path_buf()).unwrap_or(work) };
+    let url = crate::preview::address(&file, &ws).await?;
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::unhide(&app);
+    b_open(&Ui::from(&app), &url).await
+}
+
+/// The address of a site: only the web. A page or a model that asks for `file:`, `data:`, `javascript:`… gets nothing.
+fn web_address(u: &str) -> Result<String, String> {
     let u = u.trim();
-    if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://") {
-        u.to_string()
-    } else if let Some(f) = Some(std::path::Path::new(u)).filter(|p| cfg!(windows) && p.is_absolute()).and_then(|p| url::Url::from_file_path(p).ok()) {
-        f.to_string()
-    } else if u.starts_with('/') {
-        format!("file://{u}")
-    } else {
-        format!("https://{u}")
+    let local = u.split(['/', ':', '?', '#']).next().is_some_and(|h| h == "localhost" || h.ends_with(".localhost") || h.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback() || a.is_unspecified() || a.is_private()));
+    let full = if u.contains("://") { u.to_string() } else { format!("{}://{u}", if local { "http" } else { "https" }) };
+    let mut url = url::Url::parse(&full).map_err(|_| format!("Indirizzo non valido: {u}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("Il browser apre solo indirizzi http e https, non «{}:». Per provare una pagina di questo dispositivo usa preview_app.", url.scheme()));
     }
+    if url.host_str() == Some("0.0.0.0") { let _ = url.set_host(Some("127.0.0.1")); }
+    Ok(url.to_string())
+}
+
+/// A file of this device given as the address of a page ("/home/x/a.html", "file:///…").
+pub(crate) fn local_file(u: &str) -> Option<std::path::PathBuf> {
+    let u = u.trim();
+    if u.len() >= 5 && u.is_char_boundary(5) && u[..5].eq_ignore_ascii_case("file:") {
+        return Some(url::Url::parse(u).ok().and_then(|u| u.to_file_path().ok()).unwrap_or_else(|| std::path::PathBuf::from(u[5..].trim_start_matches("//"))));
+    }
+    (std::path::Path::new(u).is_absolute() || u.starts_with('/') || u.starts_with("~/")).then(|| std::path::PathBuf::from(u))
 }
 
 // ---------------------------------------------------------------- the host
@@ -1271,7 +1497,7 @@ struct Acting {
     _alone: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Acting {
-    async fn start(app: &AppHandle, chat: &str, tool: &str) -> Result<Self, String> {
+    async fn start(app: &Ui, chat: &str, tool: &str) -> Result<Self, String> {
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let alone = ONE.lock().await;
         let from_another = { let t = turns(); t.chat != chat && !t.chat.is_empty() };
@@ -1318,13 +1544,26 @@ impl Turns {
     }
 }
 
-/// The answer of this chat is over: the others can use the browser.
-pub fn browser_free(chat: &str) {
+/// The bot works by itself: a browser that is not there yet opens behind, without coming in front of what the user is doing.
+pub fn browser_behind(app: &AppHandle, on: bool) {
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::behind(app, on);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (app, on);
+}
+
+/// The answer of this chat is over: the others can use the browser, and its mouse goes away.
+pub fn browser_free(app: &AppHandle, chat: &str) {
+    let mine = { let t = turns(); t.chat == chat && t.last.is_some() };
     turns().done(chat);
+    if mine {
+        let ui = Ui::from(app);
+        tauri::async_runtime::spawn(async move { mouse(&ui, "gone").await; });
+    }
 }
 
 pub struct AppToolHost {
-    app: AppHandle,
+    app: Ui,
     ctrl: Arc<AppController>,
     /// The chat it works for
     chat: String,
@@ -1381,14 +1620,14 @@ async fn gpu_media_on(ctrl: &AppController, cat: ModelCategory) -> bool {
     false
 }
 
-pub async fn build_host(app: &AppHandle, ctrl: &Arc<AppController>, chat: &str, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
+pub async fn build_host(app: Ui, ctrl: &Arc<AppController>, chat: &str, workspace: std::path::PathBuf, agent_mode: bool, web: bool) -> Option<Arc<dyn ToolHost>> {
     // pictures and videos can be asked for in any chat, also without agent mode or web search
     let media = media_sources(ctrl).await;
     if !agent_mode && !web && media.is_empty() {
         return None;
     }
     let plugins = if agent_mode { crate::mcp::ready(Duration::from_secs(20)).await } else { vec![] };
-    Some(Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(ctrl), chat: chat.to_string(), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
+    Some(Arc::new(AppToolHost { app, ctrl: Arc::clone(ctrl), chat: chat.to_string(), workspace, browser: agent_mode || web, media, agent: agent_mode, plugins }))
 }
 
 impl ToolHost for AppToolHost {
@@ -1410,14 +1649,21 @@ impl ToolHost for AppToolHost {
             v.push(tool("browser_save_images", "Save the pictures of the page in a folder, the big ones where there is a link. Scroll first if they load while scrolling.", json!({
                 "element": { "type": "integer", "description": "Only the ones of the post or message with this element" }, "folder": { "type": "string", "description": "Default Downloads/<title>" }, "min_size": { "type": "integer", "description": "Shortest side in pixels, default 150" } }), &[]));
             v.push(tool("browser_downloads", "The files downloaded by the browser, with their path.", json!({}), &[]));
-            v.push(tool("preview_app", "Try a local HTML page in the browser: returns the page and its JavaScript errors.", json!({ "path": { "type": "string" } }), &["path"]));
+        }
+        if self.browser && self.agent {
+            v.push(tool("preview_app", "Open in the browser a page or an app you are making, and use it with the browser_ tools. Returns the page, the errors of its console and what looks wrong.", json!({
+                "path": { "type": "string", "description": "An .html file, or a folder with index.html" },
+                "url": { "type": "string", "description": "Instead of path: the address of its server on this computer (http://localhost:5173), started before with run_shell in the background" },
+                "size": { "type": "string", "enum": ["phone", "tablet", "desktop"], "description": "Screen to try it on" } }), &[]));
         }
         for (cat, _) in &self.media {
             match cat {
-                ModelCategory::Image => v.push(tool("generate_image", "Make a picture. It goes in the gallery and in `generati/` of the work folder.", json!({
-                    "prompt": { "type": "string", "description": "Detailed, in English" }, "width": { "type": "integer" }, "height": { "type": "integer" } }), &["prompt"])),
+                ModelCategory::Image => v.push(tool("generate_image", "Make a picture, or change photos. It goes in the gallery and in `generati/` of the work folder.", json!({
+                    "prompt": { "type": "string", "description": "Detailed, in English. With `images`: only what to change (\"put the hat of photo 2 on the person of photo 1\")" },
+                    "images": { "type": "array", "items": { "type": "string" }, "description": "Paths of the photos to change, up to 4" },
+                    "width": { "type": "integer" }, "height": { "type": "integer" }, "enlarge": { "type": "integer", "enum": [2, 4], "description": "Times bigger at the end, up to 4K" } }), &["prompt"])),
                 ModelCategory::Video => v.push(tool("generate_video", "Make a video, it takes some minutes. It goes in the gallery and in `generati/` of the work folder.", json!({
-                    "prompt": { "type": "string", "description": "Detailed, in English" }, "seconds": { "type": "integer" } }), &["prompt"])),
+                    "prompt": { "type": "string", "description": "Detailed, in English" }, "image": { "type": "string", "description": "Path of the picture it starts from" }, "seconds": { "type": "integer" } }), &["prompt"])),
                 _ => {}
             }
         }
@@ -1431,11 +1677,14 @@ impl ToolHost for AppToolHost {
     fn prompt_lines(&self) -> Vec<String> {
         let mut l = vec![];
         if self.browser {
-            l.push("- Browser with real mouse and keyboard, for pages `fetch_url` cannot read, forms, sites where the user is signed in. Use the numbers of the elements; x,y of the picture only for what has no number. Passwords, codes and captchas: ask the user to do them in the browser window, then go on. To try a site you made use `preview_app`.".to_string());
+            l.push("- Browser with real mouse and keyboard, for pages `fetch_url` cannot read, forms, sites where the user is signed in. Use the numbers of the elements; x,y of the picture only for what has no number. Passwords, codes and captchas: ask the user to do them in the browser window, then go on.".to_string());
+            if self.agent {
+                l.push("- A site or an app you made is tried before saying it is done: `preview_app`, then use it like a person. Press every button, fill in the forms with right and wrong values, look at it at `phone` and `desktop` size. New errors of the console come with each action. Repair and try again until it works.".to_string());
+            }
         }
         for (cat, name) in &self.media {
             let video = *cat == ModelCategory::Video;
-            l.push(format!("- {name} makes {} with `{}`: when the user asks, or when the work needs them. Give the path of the file.", if video { "videos" } else { "pictures" }, if video { "generate_video" } else { "generate_image" }));
+            l.push(format!("- {name} makes {} with `{}`: when the user asks, or when the work needs them. Give the path of the file.", if video { "videos" } else { "pictures and changes photos" }, if video { "generate_video" } else { "generate_image" }));
         }
         if self.agent {
             l.push(crate::skills::prompt_line());
@@ -1461,7 +1710,7 @@ impl ToolHost for AppToolHost {
             "browser_save_images" => ("download".into(), format!("Salvo le immagini della pagina{}", if s("folder").is_empty() { String::new() } else { format!(" in {}", s("folder")) })),
             "browser_downloads" => ("download".into(), "Controllo i download".into()),
             "browser_back" => ("browser".into(), "Torno indietro".into()),
-            "preview_app" => ("browser".into(), format!("Provo l'app: {}", s("path"))),
+            "preview_app" => ("browser".into(), format!("Provo l'app: {}{}", Some(s("url")).filter(|u| !u.is_empty()).unwrap_or_else(|| Some(s("path")).filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into())), match s("size").as_str() { "phone" => " · telefono", "tablet" => " · tablet", "desktop" => " · computer", _ => "" })),
             "generate_image" => ("image".into(), format!("Genero immagine: {}", s("prompt"))),
             "generate_video" => ("video".into(), format!("Genero video: {}", s("prompt"))),
             "skill_read" => ("skill".into(), format!("Leggo la skill {}", s("name"))),
@@ -1472,6 +1721,22 @@ impl ToolHost for AppToolHost {
                 None => ("shell".into(), other.to_string()),
             },
         }
+    }
+
+    fn risk(&self, name: &str, args: &Value) -> crate::chat::RiskFuture {
+        let (app, name, args, chat) = (self.app.clone(), name.to_string(), args.clone(), self.chat.clone());
+        Box::pin(async move {
+            if !matches!(name.as_str(), "browser_click" | "browser_type" | "browser_key") { return None; }
+            let id = args.get("element").and_then(|v| v.as_u64());
+            let at = match (args.get("x").and_then(|v| v.as_f64()), args.get("y").and_then(|v| v.as_f64())) { (Some(x), Some(y)) if id.is_none() => Some(from_shot(x, y)), _ => None };
+            let js = format!("{}({},{},{})", crate::guard::TARGET_JS, id.map_or("null".into(), |n| n.to_string()), at.map_or("null".into(), |p| p.0.to_string()), at.map_or("null".into(), |p| p.1.to_string()));
+            let raw = tokio::time::timeout(Duration::from_secs(4), b_eval(&app, &js)).await.ok()?.ok()?;
+            let target: Value = serde_json::from_str(&raw).ok()?;
+            if let Some(port) = crate::guard::program_here(&target).filter(|p| !crate::fence::sites::granted(&chat, &format!("localhost:{p}"))) {
+                return Some((format!("agisce su un programma già acceso su questo computer (porta {port})"), Some(format!("localhost:{port}"))));
+            }
+            crate::guard::on_page(&name, &args, &target).map(|w| (w, None))
+        })
     }
 
     fn busy(&self, name: &str) -> Option<String> {
@@ -1490,136 +1755,171 @@ impl ToolHost for AppToolHost {
             if let Some(r) = crate::mcp::call(&plugins, &name, args.clone()).await {
                 return r;
             }
-            let _acting = if uses_browser(&name) { Some(Acting::start(&app, &chat, &name).await?) } else { None };
+            let acting = if uses_browser(&name) { Some(Acting::start(&app, &chat, &name).await?) } else { None };
             #[cfg(any(target_os = "linux", windows))]
             if name.starts_with("browser_") || name == "preview_app" {
-                desktop::wake(&app).await;
+                desktop::wake(app.app()?).await;
             }
-            match name.as_str() {
-                crate::mcp::FIND => Ok(crate::mcp::find(&plugins, args["query"].as_str().unwrap_or(""))),
-                "skill_read" => crate::skills::tool_read(args["name"].as_str().unwrap_or(""), args["file"].as_str().unwrap_or("")),
-                "skill_save" => {
-                    let r = crate::skills::tool_save(&args)?;
-                    let _ = app.emit("skills-changed", ());
-                    Ok(r)
-                }
-                "browser_open" => {
-                    let url = normalize_url(args.get("url").and_then(|v| v.as_str()).unwrap_or(""));
-                    b_open(&app, &url).await?;
-                    wait_loaded(&app).await;
-                    observe(&app, "").await
-                }
-                "browser_read" => observe(&app, "").await,
-                "browser_click" => {
-                    let before = b_downloads(&app).await.len();
-                    let (x, y) = target_point(&app, &args, "element", "x", "y").await?;
-                    let button = if args["right"].as_bool() == Some(true) { 3 } else { 1 };
-                    let count = if args["double"].as_bool() == Some(true) { 2 } else { 1 };
-                    if let Err(e) = b_input(&app, "click", json!({ "x": x, "y": y, "button": button, "count": count })).await {
-                        // no real mouse here: a click made in the page instead
-                        match args.get("element").and_then(|v| v.as_u64()) {
-                            Some(id) => { b_eval(&app, &click_js(id)).await?; }
-                            None => return Err(format!("Clic non riuscito: {e}")),
-                        }
-                    }
-                    after_action(&app, before, true).await
-                }
-                "browser_type" => {
-                    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let has_target = args.get("element").is_some() || args.get("x").is_some();
-                    let mut real = true;
-                    if has_target {
-                        let (x, y) = target_point(&app, &args, "element", "x", "y").await?;
-                        real = b_input(&app, "click", json!({ "x": x, "y": y, "button": 1, "count": 1 })).await.is_ok();
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    if !real {
-                        let id = args.get("element").and_then(|v| v.as_u64()).ok_or("Indica il campo con `element`")?;
-                        let r = b_eval(&app, &type_js(id, text, submit)).await?;
-                        if !r.contains("ok") {
-                            return Ok(r);
-                        }
-                    } else {
-                        if clear {
-                            let _ = b_input(&app, "key", json!({ "key": "ctrl+a" })).await;
-                            let _ = b_input(&app, "key", json!({ "key": "Delete" })).await;
-                        }
-                        let r = b_eval(&app, &insert_text_js(text)).await?;
-                        if !r.contains("ok") {
-                            return Ok(r);
-                        }
-                        if submit {
-                            b_input(&app, "key", json!({ "key": "Enter" })).await?;
-                        }
-                    }
-                    let before = b_downloads(&app).await.len();
-                    after_action(&app, before, submit).await
-                }
-                "browser_key" => {
-                    let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let before = b_downloads(&app).await.len();
-                    b_input(&app, "key", json!({ "key": key })).await?;
-                    after_action(&app, before, key.eq_ignore_ascii_case("enter")).await
-                }
-                "browser_scroll" => {
-                    let up = args.get("direction").and_then(|v| v.as_str()) == Some("up");
-                    let amount = args.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.1, 10.0);
-                    let vp: Vec<f64> = serde_json::from_str(&b_eval(&app, "JSON.stringify([innerWidth,innerHeight])").await?).unwrap_or_else(|_| vec![800.0, 600.0]);
-                    let (cx, cy) = if args.get("x").is_some() { target_point(&app, &args, "element", "x", "y").await? } else { (vp[0] / 2.0, vp[1] / 2.0) };
-                    let dy = vp[1] * amount * if up { -1.0 } else { 1.0 };
-                    // the part of the page under the pointer that scrolls: if the wheel did not move it, move it directly
-                    let find = format!("(function(x,y){{let e=document.elementFromPoint(x,y);const r=document.scrollingElement;while(e&&e!==document.body&&e!==r&&!(e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)))e=e.parentElement;window.__abScroll=(!e||e===document.body)?r:e;return String(window.__abScroll?.scrollTop??0)}})({cx},{cy})");
-                    let at = b_eval(&app, &find).await.unwrap_or_default();
-                    let _ = b_input(&app, "scroll", json!({ "x": cx, "y": cy, "dy": dy })).await;
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    if b_eval(&app, "String(window.__abScroll?.scrollTop??0)").await.unwrap_or_default() == at {
-                        b_eval(&app, &format!("(function(){{(window.__abScroll||window).scrollBy({{top:{dy},behavior:'instant'}});return 'ok'}})()")).await?;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    observe(&app, "").await
-                }
-                "browser_drag" => {
-                    let (x1, y1) = target_point(&app, &args, "from_element", "from_x", "from_y").await?;
-                    let k = SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner()).max(0.05);
-                    let (x2, y2) = (args["to_x"].as_f64().unwrap_or(0.0) / k, args["to_y"].as_f64().unwrap_or(0.0) / k);
-                    b_input(&app, "drag", json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2 })).await?;
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    observe(&app, "").await
-                }
-                "browser_back" => {
-                    b_eval(&app, "(function(){history.back();return 'ok'})()").await?;
-                    wait_loaded(&app).await;
-                    observe(&app, "").await
-                }
-                "browser_save_images" => save_images(&app, &ws, &args).await,
-                "browser_downloads" => {
-                    let d = b_downloads(&app).await;
-                    if d.is_empty() {
-                        return Ok("Nessun file scaricato dal browser finora.".into());
-                    }
-                    Ok(d.iter().rev().take(30).map(|d| format!("{} {} ← {}", if d.ok { "✓" } else if d.done { "✗" } else { "…" }, d.path, d.url)).collect::<Vec<_>>().join("\n"))
-                }
-                "preview_app" => {
-                    let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let path = if std::path::Path::new(p).is_absolute() { std::path::PathBuf::from(p) } else { ws.join(p) };
-                    if !path.is_file() {
-                        return Err(format!("File non trovato: {}", path.display()));
-                    }
-                    b_open(&app, &format!("file://{}", path.display())).await?;
-                    // collect JS errors from now on
-                    let _ = b_eval(&app, "(function(){window.__aiErr=window.__aiErr||[];window.addEventListener('error',function(e){window.__aiErr.push(e.message+' @'+(e.filename||'')+':'+(e.lineno||''))});return 'ok'})()").await;
-                    wait_loaded(&app).await;
-                    let errs = b_eval(&app, "JSON.stringify(window.__aiErr||[])").await.unwrap_or_default();
-                    let snap = snapshot(&app).await?;
-                    Ok(format!("{snap}\n\n--- Errori JavaScript ---\n{}", if errs.trim() == "[]" || errs.is_empty() { "nessuno".to_string() } else { errs }))
-                }
-                "generate_image" | "generate_video" => generate_media(&ctrl, &ws, &name, &args).await,
-                other => Err(format!("Strumento sconosciuto: {other}")),
+            if acting.is_some() {
+                let _ = b_eval(&app, "window.__daemon&&(window.__daemon.agent=Date.now()+60000);'ok'").await;
+                mouse(&app, "still").await;
             }
+            let done = act(&app, &ctrl, &ws, &name, &args, &plugins).await;
+            // from here the model thinks about what it has seen
+            if acting.is_some() { mouse(&app, "think").await; }
+            done
         })
     }
+}
+
+/// What a tool of the app does.
+async fn act(app: &Ui, ctrl: &Arc<AppController>, ws: &std::path::Path, name: &str, args: &Value, plugins: &[Arc<crate::mcp::Conn>]) -> Result<String, String> {
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let yes = |k: &str| args.get(k).and_then(|v| v.as_bool());
+    match name {
+        crate::mcp::FIND => Ok(crate::mcp::find(plugins, s("query"))),
+        "skill_read" => crate::skills::tool_read(s("name"), s("file")),
+        "skill_save" => {
+            let r = crate::skills::tool_save(args)?;
+            app.tell("skills-changed", ());
+            Ok(r)
+        }
+        "browser_open" => {
+            let url = match local_file(s("url")) {
+                Some(f) => crate::preview::address(&crate::harness::resolve_path(ws, &f.to_string_lossy()), ws).await?,
+                None => web_address(s("url"))?,
+            };
+            if !crate::preview::is_local(&url) { view(app, "").await; } // the size was for the app being tried
+            b_open(app, &url).await?;
+            wait_loaded(app).await;
+            observe(app, "").await
+        }
+        "browser_read" => observe(app, "").await,
+        "browser_click" => {
+            let before = b_downloads(app).await.len();
+            let at = target_point(app, args, "element", "x", "y").await?;
+            let button = if yes("right") == Some(true) { 3 } else { 1 };
+            let count = if yes("double") == Some(true) { 2 } else { 1 };
+            if let Err(e) = press(app, at, button, count).await {
+                // no real mouse here: a click made in the page instead
+                match args.get("element").and_then(|v| v.as_u64()) {
+                    Some(id) => { b_eval(app, &click_js(id)).await?; }
+                    None => return Err(format!("Clic non riuscito: {e}")),
+                }
+            }
+            after_action(app, before, true).await
+        }
+        "browser_type" => {
+            let text = s("text");
+            let submit = yes("submit").unwrap_or(false);
+            let mut real = true;
+            if args.get("element").is_some() || args.get("x").is_some() {
+                let at = target_point(app, args, "element", "x", "y").await?;
+                real = press(app, at, 1, 1).await.is_ok();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if !real {
+                let id = args.get("element").and_then(|v| v.as_u64()).ok_or("Indica il campo con `element`")?;
+                let r = b_eval(app, &type_js(id, text, submit)).await?;
+                if !r.contains("ok") { return Ok(r); }
+            } else {
+                if yes("clear").unwrap_or(true) {
+                    let _ = b_input(app, "key", json!({ "key": "ctrl+a" })).await;
+                    let _ = b_input(app, "key", json!({ "key": "Delete" })).await;
+                }
+                for piece in typed(text, seen(app)) {
+                    let r = b_eval(app, &insert_text_js(&piece)).await?;
+                    if !r.contains("ok") { return Ok(r); }
+                    if piece.len() < text.len() { tokio::time::sleep(Duration::from_millis(35)).await; }
+                }
+                if submit { b_input(app, "key", json!({ "key": "Enter" })).await?; }
+            }
+            let before = b_downloads(app).await.len();
+            after_action(app, before, submit).await
+        }
+        "browser_key" => {
+            let before = b_downloads(app).await.len();
+            b_input(app, "key", json!({ "key": s("key") })).await?;
+            after_action(app, before, s("key").eq_ignore_ascii_case("enter")).await
+        }
+        "browser_scroll" => {
+            let up = s("direction") == "up";
+            let amount = args.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.1, 10.0);
+            let vp: Vec<f64> = serde_json::from_str(&b_eval(app, "JSON.stringify([innerWidth,innerHeight])").await?).unwrap_or_else(|_| vec![800.0, 600.0]);
+            let (cx, cy) = if args.get("x").is_some() { target_point(app, args, "element", "x", "y").await? } else { (vp[0] / 2.0, vp[1] / 2.0) };
+            glide(app, (cx, cy)).await;
+            let dy = vp[1] * amount * if up { -1.0 } else { 1.0 };
+            // the part of the page under the pointer that scrolls: if the wheel did not move it, move it directly
+            let find = format!("(function(x,y){{let e=document.elementFromPoint(x,y);const r=document.scrollingElement;while(e&&e!==document.body&&e!==r&&!(e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)))e=e.parentElement;window.__abScroll=(!e||e===document.body)?r:e;return String(window.__abScroll?.scrollTop??0)}})({cx},{cy})");
+            let at = b_eval(app, &find).await.unwrap_or_default();
+            // one turn of the wheel after the other, not all of them at once (a finger already moves like that)
+            let turns = if seen(app) && cfg!(any(target_os = "linux", windows)) { (dy.abs() / 90.0).ceil().clamp(1.0, 14.0) } else { 1.0 };
+            for _ in 0..turns as u32 {
+                let _ = b_input(app, "scroll", json!({ "x": cx, "y": cy, "dy": dy / turns })).await;
+                if turns > 1.0 { tokio::time::sleep(Duration::from_millis(28)).await; }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if b_eval(app, "String(window.__abScroll?.scrollTop??0)").await.unwrap_or_default() == at {
+                b_eval(app, &format!("(function(){{(window.__abScroll||window).scrollBy({{top:{dy},behavior:'instant'}});return 'ok'}})()")).await?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            observe(app, "").await
+        }
+        "browser_drag" => {
+            let from = target_point(app, args, "from_element", "from_x", "from_y").await?;
+            glide(app, from).await;
+            let to = from_shot(args["to_x"].as_f64().unwrap_or(0.0), args["to_y"].as_f64().unwrap_or(0.0));
+            let _ = b_eval(app, &mouse_js("move", Some(to), 320)).await;
+            *MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
+            b_input(app, "drag", json!({ "x1": from.0, "y1": from.1, "x2": to.0, "y2": to.1 })).await?;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            observe(app, "").await
+        }
+        "browser_back" => {
+            b_eval(app, "(function(){history.back();return 'ok'})()").await?;
+            wait_loaded(app).await;
+            observe(app, "").await
+        }
+        "browser_save_images" => save_images(app, ws, args).await,
+        "browser_downloads" => {
+            let d = b_downloads(app).await;
+            if d.is_empty() {
+                return Ok("Nessun file scaricato dal browser finora.".into());
+            }
+            Ok(d.iter().rev().take(30).map(|d| format!("{} {} ← {}", if d.ok { "✓" } else if d.done { "✗" } else { "…" }, d.path, d.url)).collect::<Vec<_>>().join("\n"))
+        }
+        "preview_app" => {
+            let url = if s("url").trim().is_empty() {
+                let p = crate::harness::resolve_path(ws, &local_file(s("path")).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| s("path").to_string()));
+                if !p.exists() { return Err(format!("File non trovato: {}", p.display())); }
+                crate::preview::address(&p, ws).await?
+            } else {
+                let u = web_address(s("url"))?;
+                if !crate::preview::is_local(&u) {
+                    return Err("preview_app is for what runs on this device (localhost). For a site use browser_open.".into());
+                }
+                if !crate::preview::wait_for(&u, 25).await {
+                    return Err(format!("Nobody answers at {u}. Start its server with run_shell and background: true, then look at what it prints with shell_job: there are the address and the errors."));
+                }
+                u
+            };
+            view(app, s("size")).await;
+            b_open(app, &url).await?;
+            wait_loaded(app).await;
+            let wrong: Vec<String> = b_eval(app, CHECK_JS).await.ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+            let note = format!("--- What looks wrong ---\n{}\n\n", if wrong.is_empty() { "nothing (now use it: press, fill in, look at the console)".to_string() } else { wrong.join("\n") });
+            observe(app, &note).await
+        }
+        "generate_image" | "generate_video" => generate_media(ctrl, ws, name, args).await,
+        other => Err(format!("Strumento sconosciuto: {other}")),
+    }
+}
+
+/// A text as it is written: in some pieces when somebody is looking, a digit at a time in the boxes of a code.
+fn typed(text: &str, seen: bool) -> Vec<String> {
+    let c: Vec<char> = text.chars().collect();
+    let size = if c.len() <= 8 && c.iter().all(|x| x.is_ascii_digit()) { 1 } else if seen && c.len() <= 600 { c.len().div_ceil(24).max(1) } else { c.len().max(1) };
+    if c.is_empty() { vec![String::new()] } else { c.chunks(size).map(|p| p.iter().collect()).collect() }
 }
 
 async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, args: &Value) -> Result<String, String> {
@@ -1627,28 +1927,30 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
     if prompt.is_empty() {
         return Err("Prompt vuoto".into());
     }
+    let photos = photo_files(ctrl, ws, args)?;
     // pictures through the API picture model when the user chose one, or when no picture GPU is on
     if name == "generate_image" && (crate::providers::image_target().is_some() || !gpu_media_on(ctrl, ModelCategory::Image).await) {
         let (base, key, model, provider) = crate::providers::image_target().ok_or("Nessun modello immagini attivo (né GPU né API).")?;
         let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1024);
         let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(1024);
-        let names = crate::image_api::generate_to_gallery(ctrl, &base, &key, &model, &provider, &prompt, w, h).await?;
+        let urls: Vec<String> = photos.iter().map(|(n, b)| format!("data:image/{};base64,{}", if n.ends_with(".png") { "png" } else if n.ends_with(".webp") { "webp" } else { "jpeg" }, STANDARD.encode(b))).collect();
+        let names = crate::image_api::generate_to_gallery(ctrl, &base, &key, &model, &provider, &prompt, w, h, &urls).await?;
         let out_dir = ws.join("generati");
-        let _ = std::fs::create_dir_all(&out_dir);
         let lines: Vec<String> = names.iter().map(|n| {
             let dst = out_dir.join(n);
-            let _ = std::fs::copy(crate::media::gallery_file(ctrl, n), &dst);
+            let _ = std::fs::read(crate::media::gallery_file(ctrl, n)).map(|b| saved_with_journal(ws, &dst, &b, name));
             format!("{} · [gallery:{n}]", dst.display())
         }).collect();
         return Ok(format!("Creato con {model} ({provider}) e salvato (galleria + cartella di lavoro):\n{}", lines.join("\n")));
     }
-    let body = if name == "generate_video" {
-        json!({ "mode": "t2v", "prompt": prompt, "seconds": args.get("seconds").and_then(|v| v.as_u64()).unwrap_or(5).clamp(2, 20), "seed": -1 })
-    } else {
-        json!({ "mode": "t2i", "prompt": prompt, "batch": 1, "seed": -1,
-            "width": args.get("width").and_then(|v| v.as_u64()).unwrap_or(1024).clamp(256, 2048),
-            "height": args.get("height").and_then(|v| v.as_u64()).unwrap_or(1024).clamp(256, 2048) })
-    };
+    // what the model on the GPU can do says how it is asked
+    let info = crate::media::api_call(ctrl, "info", None).await?;
+    let mut sent = vec![];
+    for (n, b) in &photos {
+        let r = crate::media::api_call(ctrl, "upload", Some(json!({ "name": n, "data_base64": STANDARD.encode(b) }))).await?;
+        sent.push(r["name"].as_str().unwrap_or_default().to_string());
+    }
+    let body = media_request(name, &prompt, args, &info["caps"], &sent)?;
     // wait if the studio is already generating something
     for _ in 0..300 {
         match crate::media::api_call(ctrl, "progress", None).await {
@@ -1681,7 +1983,6 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
         return Err(format!("Generazione non riuscita: {why}"));
     }
     let out_dir = ws.join("generati");
-    let _ = std::fs::create_dir_all(&out_dir);
     let mut lines = vec![];
     for it in items {
         let Some(n) = it.get("name").and_then(|v| v.as_str()).map(String::from) else { continue };
@@ -1689,10 +1990,53 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
         meta["prompt"] = json!(prompt);
         crate::media::save_result(ctrl, n.clone(), meta).await?;
         let dst = out_dir.join(&n);
-        let _ = std::fs::copy(crate::media::gallery_file(ctrl, &n), &dst);
+        let _ = std::fs::read(crate::media::gallery_file(ctrl, &n)).map(|b| saved_with_journal(ws, &dst, &b, name));
         lines.push(format!("{} · [gallery:{n}]", dst.display()));
     }
     Ok(format!("Creato e salvato (galleria + cartella di lavoro):\n{}", lines.join("\n")))
+}
+
+/// Something new in the folder of the user: «Riavvolgi» can take it away.
+fn saved_with_journal(folder: &std::path::Path, file: &std::path::Path, data: &[u8], action: &str) -> Result<(), String> {
+    let j = crate::journal::global();
+    let seqs = j.record(&[file.to_path_buf()], action);
+    let r = crate::fence::put(folder, file, data);
+    j.settle(&seqs, r.is_ok());
+    r
+}
+
+/// The photos named in `images` or `image`: paths of this device, or `gallery:<name>`.
+fn photo_files(ctrl: &AppController, ws: &std::path::Path, args: &Value) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let list = args["images"].as_array().cloned().unwrap_or_default();
+    let mut out = vec![];
+    for p in list.iter().chain([&args["image"]]).filter_map(|v| v.as_str()).map(str::trim).filter(|p| !p.is_empty()).take(4) {
+        let path = match p.trim_matches(['[', ']']).strip_prefix("gallery:") {
+            Some(n) => crate::media::gallery_file(ctrl, n.rsplit(['/', '\\']).next().unwrap_or(n)),
+            // a link with the name of a picture can lead to a key
+            None => crate::permissions::real(&crate::harness::resolve_path(ws, p)),
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if crate::permissions::secret_place(&path.to_string_lossy()) { return Err(format!("{p} is in a folder with keys or passwords: not read.")); }
+        if ![".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| name.ends_with(e)) { return Err(format!("{p} is not a picture (png, jpg, webp).")); }
+        out.push((name, std::fs::read(&path).map_err(|e| format!("{p}: {e}"))?));
+    }
+    Ok(out)
+}
+
+/// The request to the studio server: sizes and ways of working are the ones of the model that is on.
+fn media_request(name: &str, prompt: &str, args: &Value, caps: &Value, photos: &[String]) -> Result<Value, String> {
+    let has = |m: &str| caps["modes"].as_array().is_some_and(|l| l.iter().any(|x| x == m));
+    let only = |what: &str| Err(format!("The model that is on works only from {what}."));
+    let own = |i: usize| caps["default_size"][i].as_u64().unwrap_or(1024);
+    if name == "generate_video" {
+        let mode = if photos.is_empty() { "t2v" } else { "i2v" };
+        if caps["modes"].is_array() && !has(mode) { return only(if photos.is_empty() { "a picture: give it in `image`" } else { "a text, without `image`" }); }
+        return Ok(json!({ "mode": mode, "prompt": prompt, "seconds": args["seconds"].as_u64().unwrap_or(5).clamp(1, 20), "seed": -1, "width": own(0), "height": own(1), "image": photos.first() }));
+    }
+    let mode = if photos.is_empty() { "t2i" } else if has("edit") { "edit" } else { "i2i" };
+    if caps["modes"].is_array() && !has(mode) { return only(if photos.is_empty() { "photos: give them in `images`" } else { "a text, without `images`" }); }
+    Ok(json!({ "mode": mode, "prompt": prompt, "batch": 1, "seed": -1, "image": photos.first(), "images": photos, "like_photo": !photos.is_empty() && args["width"].is_null(),
+        "width": args["width"].as_u64().unwrap_or(own(0)).clamp(256, 8192), "height": args["height"].as_u64().unwrap_or(own(1)).clamp(256, 8192), "enlarge": args["enlarge"].as_u64().unwrap_or(1) }))
 }
 
 /// Developer self-test of the in-app browser tools (no GPU, no login): run the app with
@@ -1710,6 +2054,7 @@ async fn hold(tag: &str) {
 /// Self-test: tries an advert host and an ordinary one from the page. "fermata" only counts if the other one loads.
 #[cfg(any(target_os = "linux", windows))]
 async fn ads_seen(app: &AppHandle) -> String {
+    let app = &Ui::from(app);
     let js = r#"(() => { window.__ads = {}; for (const [k, u] of [["pubblicità", "https://securepubads.g.doubleclick.net/tag/js/gpt.js"], ["normale", "https://en.wikipedia.org/favicon.ico"]]) {
         fetch(u, { mode: "no-cors", cache: "no-store" }).then(() => { window.__ads[k] = "caricata"; }, () => { window.__ads[k] = "fermata"; }); } return "ok"; })()"#;
     let _ = b_eval(app, js).await;
@@ -1777,7 +2122,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
         }
         let ws = std::env::temp_dir().join("colab-ai-selftest-ws");
         let _ = std::fs::create_dir_all(&ws);
-        let host = AppToolHost { app: app.clone(), ctrl, chat: "prova".into(), workspace: ws, browser: true, media, agent: false, plugins: vec![] };
+        let host = AppToolHost { app: Ui::from(&app), ctrl, chat: "prova".into(), workspace: ws, browser: true, media, agent: false, plugins: vec![] };
         if !host.media.is_empty() {
             let r = host.call("generate_image", json!({ "prompt": "a wood-fired neapolitan pizza on a rustic table, warm light, photo", "width": 768, "height": 768 })).await;
             let mut rep = format!("===== generate_image =====\n{}\n", match &r { Ok(s) => s.clone(), Err(e) => format!("ERRORE: {e}") });
@@ -1840,14 +2185,14 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
         }
         // real mouse / keyboard / screenshot / downloads on a test page that logs what it receives
         if let Ok(u) = std::env::var("COLAB_AB_INPUT") {
-            let logs = |app: AppHandle| async move { b_eval(&app, "document.getElementById('log').textContent").await.unwrap_or_default() };
+            let logs = |app: AppHandle| async move { b_eval(&Ui::from(&app), "document.getElementById('log').textContent").await.unwrap_or_default() };
             let r = host.call("browser_open", json!({ "url": u })).await;
             let txt = r.clone().unwrap_or_else(|e| e);
             let (t, img) = crate::chat::split_tool_image(&txt);
             rep.push_str(&format!("===== browser_open (input) =====\n{}\nfoto: {}\n", t.chars().take(1500).collect::<String>(), img.as_ref().map(|i| i.len()).unwrap_or(0)));
             if let Some(i) = img {
                 use base64::Engine;
-                if let Some(b) = i.split_once(',').and_then(|(_, b)| base64::engine::general_purpose::STANDARD.decode(b).ok()) {
+                if let Some(b) = i.split_once(',').and_then(|(_, b)| STANDARD.decode(b).ok()) {
                     let _ = std::fs::write(out.with_extension("png"), b);
                 }
             }
@@ -1866,13 +2211,13 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             step("scroll", &r, &mut rep);
             let r = host.call("browser_scroll", json!({ "direction": "up", "amount": 3.0 })).await.map(|s| s.lines().find(|l| l.starts_with("Scorrimento")).unwrap_or("").to_string());
             step("scroll su", &r, &mut rep);
-            let pos = b_eval(&app, "(function(){var r=document.getElementById('r').getBoundingClientRect();return JSON.stringify([r.left+4,r.top+r.height/2,r.right-4])})()").await.unwrap_or_default();
+            let pos = b_eval(&Ui::from(&app), "(function(){var r=document.getElementById('r').getBoundingClientRect();return JSON.stringify([r.left+4,r.top+r.height/2,r.right-4])})()").await.unwrap_or_default();
             if let Ok(v) = serde_json::from_str::<Vec<f64>>(&pos) {
-                let k = *SHOT_SCALE.lock().unwrap_or_else(|e| e.into_inner());
+                let k = shot_scale();
                 let r = host.call("browser_drag", json!({ "from_x": v[0] * k, "from_y": v[1] * k, "to_x": v[2] * k, "to_y": v[1] * k })).await.map(|_| "ok".to_string());
                 step("drag", &r, &mut rep);
             }
-            let t2 = snapshot(&app).await.unwrap_or_default();
+            let t2 = snapshot(&Ui::from(&app)).await.unwrap_or_default();
             let num2 = |label: &str| t2.lines().find(|l| l.starts_with('[') && l.contains(label)).and_then(|l| l.trim_start_matches('[').split(']').next()).and_then(|n| n.parse::<u64>().ok());
             if let Some(id) = num2("Scarica file") {
                 let r = host.call("browser_click", json!({ "element": id })).await.map(|s| s.lines().take(2).collect::<Vec<_>>().join(" | "));
@@ -1902,7 +2247,7 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
             crate::permissions::set_mode("full");
             let client = crate::chat::LlmChatClient::new();
             let ws2 = std::env::temp_dir().join("colab-ai-selftest-ws");
-            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: app.clone(), ctrl: Arc::clone(&host.ctrl), chat: host.chat.clone(), workspace: ws2.clone(), browser: true, media: vec![], agent: false, plugins: vec![] });
+            let host2: Arc<dyn ToolHost> = Arc::new(AppToolHost { app: Ui::from(&app), ctrl: Arc::clone(&host.ctrl), chat: host.chat.clone(), workspace: ws2.clone(), browser: true, media: vec![], agent: false, plugins: vec![] });
             client.set_options(crate::chat::ChatOptions { host: Some(host2), ..Default::default() });
             let t0 = std::time::Instant::now();
             let mut lines = Vec::new();
@@ -1938,6 +2283,52 @@ pub fn agent_browser_bounds(x: f64, y: f64, w: f64, h: f64, visible: bool, app: 
     let _ = (x, y, w, h, visible, app);
 }
 
+/// Size the page is tried at: "phone", "tablet", "desktop", "" = as much room as there is.
+async fn view(app: &Ui, kind: &str) {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(a) = &app.0 { desktop::set_view(a, kind); }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        static NOW: Mutex<String> = Mutex::new(String::new());
+        let kind = if kind == "phone" { "" } else { kind }; // it is one
+        let old = std::mem::replace(&mut *NOW.lock().unwrap_or_else(|e| e.into_inner()), kind.to_string());
+        if old != kind { let _ = via_ui(app, "view", kind).await; }
+    }
+}
+
+/// The buttons of the panel: the size.
+#[tauri::command]
+pub async fn agent_browser_view(kind: String, app: AppHandle) {
+    view(&Ui::from(&app), &kind).await;
+}
+
+/// The buttons of the panel: the page again, the one before.
+#[tauri::command]
+pub async fn agent_browser_go(what: String, app: AppHandle) -> Result<(), String> {
+    b_eval(&Ui::from(&app), if what == "back" { "history.back();'ok'" } else { "location.reload();'ok'" }).await.map(|_| ())
+}
+
+/// What the console of a page of this device has said: [{n, kind, text, times}]. null = it is a site, nothing is kept.
+#[tauri::command]
+pub async fn agent_browser_console(app: AppHandle) -> Result<Value, String> {
+    let raw = b_eval(&Ui::from(&app), "JSON.stringify(window.__daemon?{url:location.href,log:window.__daemon.log.slice(-200)}:null)").await?;
+    let mut v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    if let Some(f) = v["url"].as_str().and_then(crate::preview::file_of) { v["file"] = json!(f.display().to_string()); }
+    Ok(v)
+}
+
+/// The script for the pages of this device (Android puts it in its own view).
+#[tauri::command]
+pub fn agent_page_hook() -> &'static str {
+    HOOK_JS
+}
+
+/// Android: the user is looking at the browser, or it works behind the app.
+#[tauri::command]
+pub fn agent_browser_seen(on: bool) {
+    SEEN.store(on, Ordering::SeqCst);
+}
+
 /// "Scollega" / "Riaggancia" / "Nascondi" / close for the in-app browser.
 #[tauri::command]
 pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), String> {
@@ -1967,13 +2358,29 @@ pub async fn agent_browser_dock(action: String, app: AppHandle) -> Result<(), St
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
-        ("agent_tools::parts", |s| { type_js(1, s, true); insert_text_js(s); fetch_b64_js(s); file_name_from_url(s, "png"); file_name_from_url(&format!("https://a.it/{s}"), "png"); let _ = cdp_key(s); normalize_url(s); }),
+        ("agent_tools::parts", |s| { type_js(1, s, true); insert_text_js(s); fetch_b64_js(s); file_name_from_url(s, "png"); file_name_from_url(&format!("https://a.it/{s}"), "png"); let _ = cdp_key(s); let _ = web_address(s); local_file(s); typed(s, true); }),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_studio_is_asked_what_its_model_can_do() {
+        let ask = |name: &str, args: Value, modes: &[&str], photos: &[&str]| media_request(name, "p", &args, &json!({ "modes": modes, "default_size": [2048, 1536] }), &photos.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let r = ask("generate_image", json!({}), &["t2i", "edit", "inpaint", "i2i"], &[]).unwrap();
+        assert_eq!((&r["mode"], &r["width"], &r["height"], &r["like_photo"]), (&json!("t2i"), &json!(2048), &json!(1536), &json!(false)));
+        let r = ask("generate_image", json!({ "enlarge": 2 }), &["t2i", "edit", "inpaint", "i2i"], &["a", "b"]).unwrap();
+        assert_eq!((&r["mode"], &r["images"], &r["like_photo"], &r["enlarge"]), (&json!("edit"), &json!(["a", "b"]), &json!(true), &json!(2)));
+        let r = ask("generate_image", json!({ "width": 800, "height": 600 }), &["t2i", "i2i"], &["a"]).unwrap();
+        assert_eq!((&r["mode"], &r["width"], &r["like_photo"]), (&json!("i2i"), &json!(800), &json!(false)));
+        assert!(ask("generate_image", json!({}), &["edit"], &[]).unwrap_err().contains("only from photos"));
+        assert_eq!(ask("generate_video", json!({ "seconds": 99 }), &["t2v", "i2v"], &["a"]).unwrap()["mode"], "i2v");
+        assert!(ask("generate_video", json!({}), &["t2v"], &["a"]).unwrap_err().contains("only from a text"));
+        // a server of an older version says less: asked as before
+        assert_eq!(media_request("generate_image", "p", &json!({}), &Value::Null, &[]).unwrap()["width"], 1024);
+    }
 
     #[test]
     fn the_browser_goes_to_one_chat_at_a_time() {

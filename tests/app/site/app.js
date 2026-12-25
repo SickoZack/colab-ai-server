@@ -1,0 +1,11 @@
+import { next } from "./count.js";
+const $ = (id) => document.getElementById(id);
+$("data").textContent = `${(await (await fetch("/data.json")).json()).orders} orders`;
+fetch("/missing.json");
+$("add").addEventListener("click", () => { $("count").textContent = `count ${next()}`; });
+$("break").addEventListener("click", () => { throw new Error("the button is broken"); });
+$("ask").addEventListener("click", () => { $("hello").textContent = `answer ${confirm("Sure?")}`; });
+$("name").addEventListener("input", (e) => { $("hello").textContent = `hello ${e.target.value}`; });
+const width = () => { $("width").textContent = `width ${innerWidth}`; };
+addEventListener("resize", width);
+width();

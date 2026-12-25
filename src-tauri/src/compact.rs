@@ -442,10 +442,9 @@ pub fn fit(text: String, ctx: usize, workspace: &Path) -> String {
         return text;
     }
     let dir = workspace.join(".daemon").join("contesto");
-    let _ = std::fs::create_dir_all(&dir);
     prune_old_files(&dir);
     let path = dir.join(format!("risultato-{}.txt", chrono::Utc::now().format("%Y%m%d-%H%M%S%3f")));
-    let whole = if std::fs::write(&path, &text).is_ok() { format!("{} (leggilo a pezzi con read_file e start_line, o cercaci con grep_search)", path.display()) } else { "non salvato".into() };
+    let whole = if crate::fence::put(workspace, &path, text.as_bytes()).is_ok() { format!("{} (leggilo a pezzi con read_file e start_line, o cercaci con grep_search)", path.display()) } else { "non salvato".into() };
     crate::shell::head_tail(&text, max / 2, max / 3, &whole)
 }
 
@@ -456,14 +455,15 @@ pub fn clear_old_tool_results(messages: &mut [Value], from: usize, to: usize, di
     if from >= to {
         return 0;
     }
-    let _ = std::fs::create_dir_all(dir);
+    // `.daemon/contesto` of the work folder
+    let folder = dir.parent().and_then(|d| d.parent()).unwrap_or(dir);
     prune_old_files(dir);
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let mut freed = 0usize;
     for (k, m) in messages[from..to].iter_mut().enumerate() {
         let Some(c) = long_result(m, min_chars).map(String::from) else { continue };
         let path: PathBuf = dir.join(format!("risultato-{stamp}-{k}.txt"));
-        if std::fs::write(&path, &c).is_err() {
+        if crate::fence::put(folder, &path, c.as_bytes()).is_err() {
             continue;
         }
         let lines = c.lines().count();

@@ -18,7 +18,9 @@ android {
     compileSdk = 37
     namespace = "com.colabaiserver.rust"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
+        // http:// is needed by the browser of the agent (sites without https, the apps it tries on 127.0.0.1) and by the
+        // GPU reached through Tailscale (http://100.x.y.z, already encrypted)
+        manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "com.colabaiserver.rust"
         minSdk = 24
         targetSdk = 37
@@ -27,7 +29,6 @@ android {
     }
     buildTypes {
         getByName("debug") {
-            manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false

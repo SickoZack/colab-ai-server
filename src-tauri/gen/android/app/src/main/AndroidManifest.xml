@@ -6,7 +6,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The bot: reminders and jobs at their time with the app closed, also after the phone was switched off -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Only used after the user chooses a phone folder for the agent and turns the access on in the system page -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
@@ -20,6 +25,9 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.colab_ai_server"
         android:requestLegacyExternalStorage="true"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
@@ -43,6 +51,25 @@
         </activity>
 
         <receiver android:name=".PermissionReceiver" android:exported="false" />
+
+        <!-- The bot (Bot.kt). The system alone can send these messages, also to a receiver that is not exported -->
+        <receiver android:name=".BotAlarm" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".BotReceiver" android:exported="false" />
+        <service
+          android:name=".BotService"
+          android:exported="false"
+          android:foregroundServiceType="dataSync" />
+        <service
+          android:name=".BotLook"
+          android:exported="false"
+          android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <service
           android:name=".KeepAliveService"

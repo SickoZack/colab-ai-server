@@ -1900,7 +1900,8 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
 
     let supported = !variants.is_empty() && !access_denied && reason.is_none();
     let companions = |vram: f64| if backend == "diffusers" { vec![] } else { media_meta::companions_for(&arch, &packaging, vram, &src, tree) };
-    let defaults = media_meta::default_params_for(&arch, &format!("{hint_text} {default_file}"), trigger_words);
+    let defaults = own_defaults(&arch, &repo, &default_file, &variants, &trigger_words)
+        .unwrap_or_else(|| media_meta::default_params_for(&arch, &format!("{hint_text} {default_file}"), trigger_words));
     let per_gpu = media_meta::media_per_gpu_for(&variants, &arch, &default_file);
     let added = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.repo == repo);
 
@@ -1951,6 +1952,11 @@ pub async fn inspect_hf_media(repo: &str, kind_hint: Option<String>, token: &str
 /// Adds a custom Image or Video model (auto-detected or manually adjusted) to "I miei modelli".
 #[tauri::command]
 pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+    let m = add_media(spec, &ctrl.auth.get_hf_token().await).await?;
+    Ok(json!({"model": to_option(&m), "models": crate::catalog::all_models()}))
+}
+
+pub async fn add_media(spec: Value, token: &str) -> Result<CustomModel, String> {
     if spec.get("isLora").and_then(|x| x.as_bool()) == Some(true) || spec.get("supported").and_then(|x| x.as_bool()) == Some(false) {
         return Err(spec.get("reason").and_then(|x| x.as_str()).unwrap_or("Questo file non è un modello completo.").to_string());
     }
@@ -1967,8 +1973,7 @@ pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> 
     let main_file = spec.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let main_low = main_file.to_ascii_lowercase();
     if source != "civitai" && (main_low.ends_with(".safetensors") || main_low.ends_with(".gguf")) {
-        let token = ctrl.auth.get_hf_token().await;
-        match media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{weights}/resolve/main/{main_file}"), &token).await {
+        match media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{weights}/resolve/main/{main_file}"), token).await {
             Ok(h) => {
                 let fp = media_meta::fingerprint_safetensors(&h, &format!("{repo} {main_file}"));
                 if let Some(why) = media_meta::header_unloadable(&h).map(String::from).or(fp.problem) {
@@ -2033,9 +2038,10 @@ pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> 
             .filter(|c: &Vec<CompanionFile>| !c.is_empty() && !arch_corrected && spec.get("companions").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false))
             .unwrap_or_else(|| media_meta::companions_for(&arch, &packaging, 15.0, &weights, &[]))
     };
-    let defaults = spec
-        .get("defaults")
-        .cloned()
+    let words: Vec<String> = spec.pointer("/defaults/triggerWords").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let defaults = own_defaults(&arch, &repo, &main_file, &variants, &words)
+        .map(|d| json!(d))
+        .or_else(|| spec.get("defaults").cloned())
         .filter(|v| v.is_object() && !arch_corrected)
         .unwrap_or_else(|| serde_json::to_value(media_meta::default_params_for(&arch, &format!("{repo} {main_file}"), vec![])).unwrap_or(json!({})));
     // the GPUs only switch between files of the model the user picked (collections hold several models)
@@ -2058,6 +2064,7 @@ pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> 
         "externalUrl": spec.get("externalUrl").cloned().unwrap_or(Value::Null),
         "weightsRepo": if weights != repo { json!(weights) } else { Value::Null },
         "checked": if source == "civitai" { json!(MEDIA_CHECK_VERSION - 1) } else { json!(MEDIA_CHECK_VERSION) },
+        "defaultsRev": DEFAULTS_REV,
     });
 
     let id = if kind == "video" { slug_video(&repo) } else { slug_image(&repo) };
@@ -2091,7 +2098,7 @@ pub async fn hub_add_media(spec: Value, ctrl: State<'_, Arc<AppController>>) -> 
         st.insert(0, m.clone());
     }
     save()?;
-    Ok(json!({"model": to_option(&m), "models": crate::catalog::all_models()}))
+    Ok(m)
 }
 
 /// Returns architecture, variants, companions, defaults, and per-GPU VRAM estimates for any
@@ -2350,10 +2357,45 @@ pub async fn verify_media_picks(repo: &str, token: &str, arch: &str, variants: &
     changed
 }
 
+/// The settings of a file in a repository that holds several versions (the quick one next to the whole one): its own name says
+/// which it is, the tags of the page name them all. None = every file here wants the same settings.
+fn own_defaults(arch: &str, repo: &str, file: &str, variants: &[MediaVariant], words: &[String]) -> Option<media_meta::MediaDefaults> {
+    let of = |f: &str| media_meta::default_params_for(arch, &format!("{} {f}", repo.rsplit('/').next().unwrap_or(repo)), words.to_vec());
+    let mine = of(file);
+    variants.iter().map(|v| of(&v.file)).any(|d| (d.steps, d.distilled) != (mine.steps, mine.distilled)).then_some(mine)
+}
+
+/// The advised settings get better (the makers' own values): the models added before have them too. The settings chosen by
+/// the user are kept elsewhere and always win.
+const DEFAULTS_REV: i64 = 2;
+
+fn fresh_defaults(m: &mut CustomModel) -> bool {
+    let name = format!("{} {} {}", m.repo, m.name, m.file);
+    let Some(spec) = m.media_spec.as_mut().filter(|s| s["defaultsRev"].as_i64().unwrap_or(0) < DEFAULTS_REV) else { return false };
+    let old = spec["defaults"].clone();
+    let words: Vec<String> = serde_json::from_value(old["triggerWords"].clone()).unwrap_or_default();
+    let variants: Vec<MediaVariant> = serde_json::from_value(spec["variants"].clone()).unwrap_or_default();
+    if let Some(d) = own_defaults(&m.arch, &m.repo, &m.file, &variants, &words) {
+        spec["defaults"] = json!(d);
+    } else {
+        let new = media_meta::default_params_for(&m.arch, &name, words);
+        // the page of the model may have said more than its name (a distilled model with a plain name)
+        if new.distilled || old["distilled"] != json!(true) {
+            spec["defaults"] = json!(new);
+        }
+    }
+    spec["defaultsRev"] = json!(DEFAULTS_REV);
+    true
+}
+
 /// Re-checks image/video models added before LoRA/MLX detection and Wan HIGH/LOW pairing existed:
 /// flags non-models (with the reason and, for LoRAs, where they can be used) and gives CivitAI Wan
 /// models their LOW partner. Runs once per model (result stored and synced with the model).
 pub async fn check_media_models(ctrl: &AppController) -> usize {
+    let renewed = STORE.write().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|m| m.kind == "image" || m.kind == "video").map(fresh_defaults).filter(|x| *x).count();
+    if renewed > 0 {
+        let _ = save();
+    }
     let todo: Vec<CustomModel> = STORE
         .read()
         .unwrap()
@@ -2752,6 +2794,44 @@ mod tests {
         assert_eq!(d["arch"], "minimax_h3");
         assert_eq!(d["backend"], "comfyui");
         assert_eq!(d["defaultFile"], "minimax_h3_fl2va_pruned-Q4_K_M.gguf");
+    }
+
+    #[test]
+    fn older_models_get_the_better_settings() {
+        let model = |arch: &str, name: &str, d: Value| -> CustomModel {
+            let mut m: CustomModel = serde_json::from_value(json!({"id": "x", "name": name, "repo": format!("someone/{name}"), "quants": [], "file": "model.safetensors", "kind": "image", "arch": arch})).unwrap();
+            m.media_spec = Some(json!({"defaults": d}));
+            m
+        };
+        let mut m = model("flux_dev", "FLUX.1-Kontext-dev", json!({"steps": 24, "cfg": 3.5, "triggerWords": ["zkw"]}));
+        assert!(fresh_defaults(&mut m));
+        let d = m.media_spec.clone().unwrap()["defaults"].clone();
+        assert_eq!((&d["steps"], &d["cfg"], &d["triggerWords"]), (&json!(20), &json!(2.5), &json!(["zkw"])));
+        assert!(!fresh_defaults(&mut m), "once");
+        // distilled, but only its file says so
+        let mut m = model("z_image", "plain-name", json!({"steps": 8, "cfg": 1.0, "distilled": true}));
+        assert!(fresh_defaults(&mut m));
+        assert_eq!(m.media_spec.unwrap()["defaults"]["steps"], 8);
+    }
+
+    #[test]
+    fn the_quick_version_next_to_the_whole_one() {
+        let v = |f: &str| -> MediaVariant { serde_json::from_value(json!({"name": f, "file": f, "size": 1, "packaging": "unet", "dtype": "bf16"})).unwrap() };
+        let both = [v("diffusion_models/flux-2-klein-4b.safetensors"), v("diffusion_models/flux-2-klein-base-4b.safetensors")];
+        let of = |f: &str| own_defaults("flux2_klein4b", "Comfy-Org/flux2-klein-4B", f, &both, &[]).map(|d| (d.steps, d.cfg));
+        assert_eq!((of(&both[0].file), of(&both[1].file)), (Some((4, 1.0)), Some((20, 5.0))));
+        assert!(own_defaults("krea2", "x/krea2", "krea2-Q4.gguf", &[v("krea2-Q4.gguf"), v("krea2-Q8.gguf")], &[]).is_none(), "one model in several sizes");
+    }
+
+    #[test]
+    fn settings_of_the_makers() {
+        let d = |a, n: &str| { let d = crate::media_meta::default_params_for(a, n, vec![]); (d.steps, d.cfg, d.width) };
+        assert_eq!(d("hunyuan_video", "hunyuan_video_720"), (20, 6.0, 848));
+        assert_eq!(d("flux3", "flux3-image-klein-base-int8"), (50, 3.5, 1024));
+        assert_eq!(d("flux3", "flux3-image-klein-int8"), (16, 1.0, 1024));
+        assert_eq!(d("qwen_image", "qwen_image_edit_2511"), (40, 4.0, 1024));
+        assert_eq!(d("qwen_image", "Qwen-Image-Edit-2511-Lightning-4steps"), (8, 1.0, 1328));
+        assert_eq!(d("qwen_image21", "qwen-image-2.1").2, 2048);
     }
 
     #[test]

@@ -42,18 +42,19 @@ function slimMessage(m, depth = 0) {
   return s;
 }
 
-/** The answers of the open chat, also those in the other branches and versions: what "Annulla" can take back. */
-function answerIds() {
+/** Every answer in these messages, also in their other branches and versions. */
+function answersIn(messages) {
   const ids = new Set();
   const walk = (list) => (list || []).forEach((m) => {
     if (!m) return;
     if (m.role === "assistant") { ids.add(m.id); (m.versions || []).forEach((v) => v?.id && ids.add(v.id)); }
     (m.branches || []).forEach(walk);
   });
-  walk(chatHistory);
-  (rewound?.list || []).forEach(walk);
+  walk(messages);
   return [...ids].filter(Boolean);
 }
+/** The answers of the open chat: what "Annulla" can take back. */
+const answerIds = () => answersIn([...chatHistory, ...(rewound?.list || []).flat()]);
 
 // ---------------------------------------------------------------- branches
 // A user message with alternatives has `branches`: one list of messages (itself and what followed) for each,
@@ -136,32 +137,50 @@ function adoptRewound(msg) {
   setRewound(null);
   return withNewBranch(r, msg);
 }
-async function rewindTo(idx) {
-  if (chatBusy()) return;
-  const msg = chatHistory[idx];
-  const ids = chatHistory.slice(idx).filter((m) => m.role === "assistant").map((m) => m.id).filter(Boolean);
+// ---------------------------------------------------------------- what the agent did after a message
+/** The files its answers have changed from this message on: { ids, good: how many can come back, words }. */
+async function doneSince(idx) {
+  const ids = answersIn(chatHistory.slice(idx));
   let files = [];
-  try { files = (await invoke("rewind_preview", { messageIds: ids })) || []; } catch (_) {}
+  try { files = (ids.length && (await invoke("rewind_preview", { messageIds: ids }))) || []; } catch (_) {}
   const what = { restore: "torna com'era", remove: "viene tolto (l'ha creato l'agente)", lost: "non si può ripristinare" };
-  const good = files.filter((f) => f.what !== "lost");
   const lines = files.slice(0, 8).map((f) => `${f.name}: ${what[f.what] || f.what}${f.touched ? ", ma è stato cambiato anche dopo" : ""}`);
   if (files.length > 8) lines.push(`… e altri ${files.length - 8}`);
+  return { ids, any: files.length > 0, good: files.filter((f) => f.what !== "lost").length, words: lines.join("\n") };
+}
+const backNote = (n) => (n === 1 ? "Rimette a posto 1 file" : `Rimette a posto ${n} file`);
+/** Everything these answers did goes back: the files as they were, the servers they left running stopped. */
+async function undoWork(ids) {
+  try {
+    const mine = ((await invoke("shell_jobs")) || []).filter((j) => ids.includes(j.answer));
+    await Promise.all(mine.map((j) => invoke("shell_job_stop", { id: j.id })));
+    const r = await invoke("rewind_files", { chatId: currentChatId || "", messageIds: ids });
+    if (r?.problems?.length) notify(`File non ripristinati: ${r.problems.join(" · ")}`, "warn", 9000);
+    if (r?.restored) notify(r.restored === 1 ? "1 file rimesso com'era." : `${r.restored} file rimessi com'erano.`, "ok", 3500);
+    refreshUndoBtn();
+    refreshJobs();
+    return true;
+  } catch (e) { notify(errText(e)); return false; }
+}
+/** Before the answers from this message on are done again: do the files they had changed go back? False = he thought better of it. */
+async function filesBefore(idx) {
+  const done = await doneSince(idx);
+  if (!done.good) return true;
+  const c = await askChoice("E i file cambiati da qui in poi?", done.words, [{ label: "Rimettili com'erano", note: "L'agente riparte dai file di allora" }, { label: "Lasciali così", note: "Riparte dai file di adesso" }]);
+  return c === 1 || (c === 0 && undoWork(done.ids));
+}
+
+async function rewindTo(idx) {
+  if (chatBusy()) return;
+  const msg = chatHistory[idx], done = await doneSince(idx);
   const opts = [];
-  if (good.length) opts.push({ id: "both", label: "Chat e file", note: good.length === 1 ? "Rimette a posto 1 file" : `Rimette a posto ${good.length} file` });
+  if (done.good) opts.push({ id: "both", label: "Chat e file", note: backNote(done.good) });
   opts.push({ id: "chat", label: "Solo la chat", note: "I file restano come sono adesso" });
-  if (good.length) opts.push({ id: "files", label: "Solo i file", note: "La conversazione resta com'è" });
-  const hint = files.length ? lines.join("\n") : "Dopo questo messaggio non risultano file cambiati dall'agente su questo dispositivo.";
-  const c = await askChoice("Riavvolgi a prima di questo messaggio", hint, opts);
+  if (done.good) opts.push({ id: "files", label: "Solo i file", note: "La conversazione resta com'è" });
+  const c = await askChoice("Riavvolgi a prima di questo messaggio", done.any ? done.words : "Dopo questo messaggio non risultano file cambiati dall'agente su questo dispositivo.", opts);
   if (c < 0) return;
   const pick = opts[c].id;
-  if (pick !== "chat") {
-    try {
-      const r = await invoke("rewind_files", { chatId: currentChatId || "", messageIds: ids });
-      if (r?.problems?.length) notify(`File non ripristinati: ${r.problems.join(" · ")}`, "warn", 9000);
-      if (r?.restored) notify(r.restored === 1 ? "1 file rimesso com'era." : `${r.restored} file rimessi com'erano.`, "ok", 3500);
-      refreshUndoBtn();
-    } catch (e) { notify(errText(e)); return; }
-  }
+  if (pick !== "chat" && !(await undoWork(done.ids))) return;
   if (pick === "files") return;
   const parked = parkTail(chatHistory.slice(idx));
   chatHistory = chatHistory.slice(0, idx);
@@ -175,21 +194,73 @@ async function rewindTo(idx) {
   input.focus();
 }
 
-// The row under each message of the user: branches, edit, rewind
+// ---------------------------------------------------------------- deleting
+const UNDO_MS = 8000;
+/** A message goes with everything below it. If the agent had changed files one says whether they go back too; for a moment the
+ *  messages can be put back, then what the app kept of those answers leaves the disk as well. */
+async function deleteFrom(idx) {
+  if (chatBusy()) return;
+  const chat = currentChatId, first = chatHistory[idx], more = chatHistory.slice(idx + 1).filter((m) => m.role !== "compacted").length;
+  const title = !more ? "Eliminare questo messaggio?" : more === 1 ? "Eliminare questo messaggio e quello dopo?" : `Eliminare questo messaggio e i ${more} dopo?`;
+  const done = await doneSince(idx), others = (first.branches || []).filter(Boolean).length;
+  const note = others ? "Al suo posto torna l'altra versione di questo messaggio." : "";
+  let files = false;
+  if (done.good) {
+    const c = await askChoice(title, [done.words, note].filter(Boolean).join("\n"), [{ label: "Messaggi e file", note: backNote(done.good) }, { label: "Solo i messaggi", note: "I file restano come sono adesso" }]);
+    if (c < 0) return;
+    files = c === 0;
+  } else if (!(await askConfirm([title, note].filter(Boolean).join("\n"), "Elimina"))) return;
+  if (currentChatId !== chat || chatHistory[idx] !== first || chatBusy()) return; // something else happened meanwhile
+  if (files && !(await undoWork(done.ids))) return;
+  const was = { list: chatHistory, rewound, saved: savedChats.find((c) => c.id === chat) };
+  const { list, cur } = parkTail(chatHistory.slice(idx)), left = list.filter((_, k) => k !== cur), k = Math.max(0, Math.min(cur, left.length) - 1);
+  chatHistory = chatHistory.slice(0, idx);
+  if (left[k]) {
+    const tail = left[k];
+    if (left.length > 1) { left[k] = null; tail[0] = { ...tail[0], branches: left, branchIdx: k }; }
+    chatHistory = [...chatHistory, ...tail];
+  }
+  dropStaleMemory();
+  setRewound(null);
+  SoundFX.click();
+  const empty = !chatHistory.length;
+  if (empty) ChatFolders.drop(chat); // there was nothing before it: the chat goes
+  else { renderChat(true); persistChats(); }
+  refreshUndoBtn();
+  const gone = done.ids.filter((id) => !answerIds().includes(id));
+  const forget = setTimeout(() => invoke("forget_answers", { messageIds: gone }).catch(() => {}), UNDO_MS + 500);
+  notify(empty ? "Chat eliminata." : "Messaggi eliminati.", "ok", UNDO_MS, { label: "Rimetti", run: () => {
+    clearTimeout(forget);
+    if (empty) { ChatFolders.restore({ ...was.saved, id: chat, messages: was.list.map((m) => slimMessage(m)) }); return; }
+    if (currentChatId !== chat || chatBusy()) { const c = savedChats.find((x) => x.id === chat); if (c) { c.messages = was.list.map((m) => slimMessage(m)); c.updatedAt = Date.now(); ChatFolders.save(); } return; }
+    chatHistory = was.list;
+    setRewound(was.rewound);
+    recountContext();
+    renderChat(true);
+    persistChats();
+    refreshUndoBtn();
+  } });
+}
+
+// The row under each message of the user: branches, edit, rewind, delete
 const UT_ICON = {
   edit: '<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   rewind: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5"/>',
+  copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 5.5v-.5a2 2 0 0 0-2-2H5.5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/>',
+  again: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
 };
+/** A small button with a drawing; `word` is written next to it where there is room. */
+function toolButton(icon, label, run, word = "") {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "ut-btn"; b.title = label; b.setAttribute("aria-label", label);
+  b.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UT_ICON[icon]}</svg>${word ? `<span>${word}</span>` : ""}`;
+  b.addEventListener("click", () => run(b));
+  return b;
+}
 function userTools(msg, idx, el) {
   const row = document.createElement("div");
   row.className = "user-tools";
-  const btn = (icon, label, run) => {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "ut-btn"; b.title = label; b.setAttribute("aria-label", label);
-    b.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UT_ICON[icon]}</svg>`;
-    b.addEventListener("click", run);
-    return b;
-  };
   if (Array.isArray(msg.branches) && msg.branches.length > 1) {
     const cur = msg.branchIdx || 0, n = msg.branches.length;
     const nav = document.createElement("span");
@@ -200,9 +271,11 @@ function userTools(msg, idx, el) {
     nav.append(go("‹", cur - 1, "Conversazione precedente"), lbl, go("›", cur + 1, "Conversazione successiva"));
     row.append(nav);
   }
-  const edit = btn("edit", "Modifica e riparti da qui", () => { row.remove(); startEditMessage(idx, el); });
+  // its answer is not there (deleted, or never come): it can be asked for
+  if (idx === chatHistory.length - 1 && !msg.awaits) row.append(toolButton("again", "Rispondi", () => regenerateLast(), "Rispondi"));
+  const edit = toolButton("edit", "Modifica e riparti da qui", () => { row.remove(); startEditMessage(idx, el); });
   edit.dataset.edit = "";
-  row.append(edit, btn("rewind", "Riavvolgi a qui", () => rewindTo(idx)));
+  row.append(edit, toolButton("rewind", "Riavvolgi a qui", () => rewindTo(idx)), toolButton("trash", "Elimina da qui in giù", () => deleteFrom(idx)));
   return row;
 }
 
@@ -228,7 +301,7 @@ async function answerNow(btn) {
   btn.disabled = true;
   const msg = chatHistory.find((m) => m.isStreaming);
   if (msg) { msg.answerAsked = true; setTimeout(() => { msg.answerAsked = false; }, 12000); } // the redraws keep it
-  try { await invoke("answer_now", { chatId: currentChatId }); SoundFX.click(); } catch (e) { if (msg) msg.answerAsked = false; notify(errText(e), "info", 2500); }
+  try { await (remoteOpen() ? remoteAsk("now") : invoke("answer_now", { chatId: currentChatId })); SoundFX.click(); } catch (e) { if (msg) msg.answerAsked = false; notify(errText(e), "info", 2500); }
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest?.('[data-action="answer-now"]');
@@ -260,13 +333,18 @@ async function refreshJobs() {
     if (!chip) {
       chip = document.createElement("div");
       chip.className = "steer-chip"; chip.dataset.id = j.id;
-      chip.innerHTML = '<span class="steer-tag">In corso</span><span class="steer-text mono"></span><small></small><button class="btn-mini">Ferma</button>';
+      chip.innerHTML = '<span class="steer-tag">In corso</span><span class="steer-text mono"></span><small></small><button class="btn-mini job-try" hidden>Prova</button><button class="btn-mini job-stop">Ferma</button>';
       chip.querySelector(".steer-text").textContent = j.command;
       chip.title = j.command;
-      chip.querySelector("button").addEventListener("click", async (e) => { e.target.disabled = true; await invoke("shell_job_stop", { id: j.id }).catch(() => {}); refreshJobs(); });
+      chip.querySelector(".job-try").addEventListener("click", (e) => tryApp({ url: e.target.dataset.url }));
+      chip.querySelector(".job-stop").addEventListener("click", async (e) => { e.target.disabled = true; await invoke("shell_job_stop", { id: j.id }).catch(() => {}); refreshJobs(); });
       box.append(chip);
     }
     chip.querySelector("small").textContent = time(j.seconds);
+    // a server that shows a page: one press and it opens in the browser of the app
+    const go = chip.querySelector(".job-try");
+    go.hidden = !j.url;
+    if (j.url) { go.dataset.url = j.url; go.title = j.url; }
   }
   known.forEach((c) => c.remove());
   if (list.length) jobsTimer = setTimeout(refreshJobs, 3000);
@@ -276,6 +354,7 @@ async function refreshJobs() {
 const askedFor = new Map(); // step of an answer → id of its question
 function permissionWaiting(step, { id: chat, msg, open }) {
   const key = `${msg.id} ${step.id}`;
+  if (window.Bot?.isChat(chat)) return updateSendButton(); // the app tells it by itself (bot/hands.rs)
   if (open) updateSendButton();
   else { renderLiveStrip(); renderChatDrawer(); }
   if (step.done) { window.AndroidPowerBridge?.clearPermission?.(askedFor.get(key) || ""); return; }

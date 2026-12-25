@@ -109,7 +109,7 @@ class Vm:
         rs.start_metrics_streamer = lambda s: threading.Event()
         rs.try_prebuilt_llama = lambda d: "/opt/llama"
         rs.cuda_lib_env = lambda d: {}
-        rs.llama_knows_arch = lambda *a: True
+        rs.llama_objects = lambda *a: ""
         rs.hf_download = self.download
         rs.try_launch_llama = self.launch_llama
         rs.publish_server = lambda *a: self.ready.append(a[:6])
@@ -271,6 +271,42 @@ class EngineStart(unittest.TestCase):
         v.start("custom_x", {"engine": "strata"}, {"repo": "a/b", "alias": "custom_x", "arch": "mistral9", "quants": [{"name": "Q4_K_M", "size": 9 * 1024 ** 3, "files": ["x-Q4_K_M.gguf"]}]})
         self.assertEqual((v.calls(), len(v.llama)), ([], 1))
         self.assertTrue(any("non supporta ancora l'architettura «mistral9»" in l for l in v.log))
+
+    def test_numbers_only_their_authors_can_read(self):
+        """A Bonsai file stopped the start with a line of llama-server (25 December 2026)."""
+        BONSAI = {"repo": "a/b", "alias": "custom_b", "arch": "qwen35", "quants": [{"name": "PTQ1_0", "size": 6 * 1024 ** 3, "files": ["b-PTQ1_0.gguf"]}]}
+        v = self.vm()
+        v.arch = "qwen35"
+        v.rs.llama_objects = lambda b, env, m: "" if "prism" in b else "type 143"
+        v.start("custom_b", {}, BONSAI)
+        self.assertTrue(v.llama[-1][1]["llama_bin"].endswith("prism-b12397-30256a2/llama-server"), v.llama[-1][1]["llama_bin"])
+        self.assertTrue(any("PrismML" in l for l in v.log))
+        # a number that comes after the ones of the official llama.cpp: its newest release
+        v = self.vm()
+        v.arch = "qwen35"
+        v.rs.llama_objects = lambda b, env, m: "" if "b99999" in b else "type 45"
+        v.rs.install_latest_llama = lambda: ("/content/llama-b99999", "b99999")
+        v.start("custom_b", {}, BONSAI)
+        self.assertTrue(v.llama[-1][1]["llama_bin"].endswith("b99999/llama-server"))
+        # nobody reads it: it is said, and nothing is tried eight times
+        v = self.vm()
+        v.arch = "qwen35"
+        v.rs.llama_objects = lambda *a: "type 200"
+        with self.assertRaisesRegex(RuntimeError, "Prova un altro file"):
+            v.start("custom_b", {}, BONSAI)
+        self.assertEqual(v.llama, [])
+
+    def test_what_llama_says_of_a_file(self):
+        v = self.vm()
+        spec = importlib.util.spec_from_file_location("remote_start_plain", ROOT / "src-tauri/scripts/remote_start.py")
+        plain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plain)
+        for said, want in [("0.00.354.087 E gguf_init_from_reader: tensor 'output.weight' has invalid ggml type 143. should be in [0, 44)", "type 143"),
+                           ("error loading model: unknown model architecture: 'x'", "arch"), ("print_info: arch = llama", ""), ("", "")]:
+            b = v.content / "server"
+            b.write_text(f"#!/bin/sh\necho \"{said}\"\n")
+            b.chmod(0o755)
+            self.assertEqual(plain.llama_objects(str(b), dict(os.environ), "m.gguf"), want, said)
 
     def test_room_on_the_disk(self):
         v = self.vm(free_gib=30)

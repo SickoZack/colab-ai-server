@@ -174,19 +174,24 @@ def try_prebuilt_llama(official_dir: str) -> str | None:
         return None
 
 
-def llama_knows_arch(llama_bin: str, env: dict, model_path: str) -> bool:
-    """llama.cpp rejects an unknown architecture right after reading the GGUF header (< 1 s), before any weight is
+def llama_objects(llama_bin: str, env: dict, model_path: str) -> str:
+    """Why llama.cpp cannot read this model: "" = it can, "arch" = an architecture it does not know, "type 143" = numbers
+    written in a way it does not know. It says so right after reading the GGUF header (< 1 s), before any weight is
     loaded: start it on the CPU and stop it as soon as it is past that point."""
     proc = subprocess.Popen([llama_bin, "-m", model_path, "-ngl", "0", "-c", "256", "--host", "127.0.0.1", "--port", "11499"],
                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             errors="replace", start_new_session=True)
-    known = [True]
+    why = [""]
     done = threading.Event()
 
     def read() -> None:
         for line in proc.stdout:  # type: ignore[union-attr]
             if "unknown model architecture" in line:
-                known[0] = False
+                why[0] = "arch"
+                break
+            odd = re.search(r"invalid ggml type (\d+)", line)
+            if odd:
+                why[0] = f"type {odd[1]}"
                 break
             # past the architecture check (NOT "common_params_print_info", printed before the model is read)
             if "print_info: arch" in line or "load_tensors" in line:
@@ -203,7 +208,7 @@ def llama_knows_arch(llama_bin: str, env: dict, model_path: str) -> bool:
         except Exception:
             proc.kill()
         proc.wait()
-    return known[0]
+    return why[0]
 
 
 # Architectures that work only with the llama.cpp branch of their authors, until the official one takes them in:
@@ -212,6 +217,38 @@ ARCH_BUILDS = {
     # NVIDIA Nemotron Labs Dory 2.0 (github.com/ggml-org/llama.cpp/pull/32766), revision given by its model card
     "dory2": ("https://github.com/shan18/llama.cpp.git", "c7a2009584dce855eb7dece379010e89f1ceb521", "llama-dory2-c7a20095"),
 }
+
+
+# PrismML (Bonsai) writes the weights with one or two bits in ways of its own, numbered from 100 on: only its llama.cpp reads
+# them (MIT). The release is the one of 24 December 2026.
+PRISM = "prism-b12397-30256a2"
+
+
+def install_prism_llama() -> tuple[str, str]:
+    dst = f"/content/llama-{PRISM}"
+    if not os.path.exists(f"{dst}/llama-server"):
+        url = f"https://github.com/PrismML-Eng/llama.cpp/releases/download/{PRISM}/llama-{PRISM}-bin-linux-cuda-12.8-x64.tar.gz"
+        # it comes without the CUDA libraries: the ones of the official release are of the same version
+        cudart = "https://github.com/ggml-org/llama.cpp/releases/download/b13045/cudart-llama-b13045-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        log("Scarico la llama.cpp di PrismML, l'unica che legge questo formato (235 MB)...")
+        subprocess.run(["bash", "-lc", f"""
+set -euo pipefail
+mkdir -p "{dst}"
+curl -fsSL --retry 3 -o /tmp/prism.tar.gz '{url}'
+tar -xzf /tmp/prism.tar.gz -C "{dst}" --strip-components=1
+find "{dst}" -mindepth 2 -name '*.so*' -exec mv -f {{}} "{dst}/" \\;
+find "{dst}" -mindepth 2 -name 'llama-server' -exec mv -f {{}} "{dst}/" \\;
+if ls /content/llama-b13045/libcudart.so* >/dev/null 2>&1; then
+  cp -an /content/llama-b13045/libcu*.so* /content/llama-b13045/libnv*.so* "{dst}/" 2>/dev/null || true
+else
+  curl -fsSL --retry 3 -o /tmp/cudart.tar.gz '{cudart}'
+  tar -xzf /tmp/cudart.tar.gz -C "{dst}" --strip-components=1
+  find "{dst}" -mindepth 2 -name '*.so*' -exec mv -f {{}} "{dst}/" \\;
+fi
+chmod +x "{dst}/llama-server"
+rm -f /tmp/prism.tar.gz /tmp/cudart.tar.gz
+"""], check=True)
+    return dst, PRISM
 
 
 def cuda_lib_env(d: str) -> dict:
@@ -1550,26 +1587,32 @@ fi
         log(f"Impostazioni calcolate: {ctx_info}")
         # A model newer than the pinned llama.cpp (unknown architecture): use the newest official release instead
         try:
-            arch_ok = llama_knows_arch(f"{llama_dir}/llama-server", ldd_env, model_path)
+            why_not = llama_objects(f"{llama_dir}/llama-server", ldd_env, model_path)
         except Exception as arch_exc:  # noqa: BLE001
-            arch_ok = True
+            why_not = ""
             log(f"Controllo architettura saltato ({str(arch_exc)[:120]})")
-        if not arch_ok:
+        if why_not:
             arch_name = meta.get("general.architecture", "?") if isinstance(meta, dict) else "?"
-            if arch_name in ARCH_BUILDS:
+            what = f"L'architettura «{arch_name}»" if why_not == "arch" else f"Il formato dei pesi di questo file ({quant['name']})"
+            if why_not != "arch" and int(why_not.split()[1]) >= 100:
+                log(f"{what} è quello di PrismML (Bonsai): uso il loro motore.")
+                new_dir, new_tag = install_prism_llama()
+            elif arch_name in ARCH_BUILDS:
                 log(f"L'architettura «{arch_name}» non è ancora nella llama.cpp ufficiale: uso quella dei suoi autori.")
                 new_dir, new_tag = install_arch_llama(arch_name)
             else:
-                log(f"L'architettura «{arch_name}» è più nuova della llama.cpp di base: passo all'ultima versione di llama.cpp.")
+                log(f"{what} è più nuovo della llama.cpp di base: passo all'ultima versione di llama.cpp.")
                 new_dir, new_tag = install_latest_llama()
             new_env = cuda_lib_env(new_dir)
             if "not found" in subprocess.check_output(["ldd", f"{new_dir}/llama-server"], env=new_env, text=True):
                 raise RuntimeError(f"llama.cpp {new_tag}: librerie CUDA mancanti")
-            if not llama_knows_arch(f"{new_dir}/llama-server", new_env, model_path):
-                raise RuntimeError(f"L'architettura «{arch_name}» non è supportata nemmeno da llama.cpp {new_tag}: questo modello non si può ancora avviare.")
+            if llama_objects(f"{new_dir}/llama-server", new_env, model_path):
+                raise RuntimeError(f"{what} non si legge nemmeno con llama.cpp {new_tag}: questo modello non si può ancora avviare. Prova un altro file dello stesso modello.")
             llama_dir, ldd_env = new_dir, new_env
             llama_label = f"llama.cpp {new_tag} ({spec.get('name', repo_id)} {quant['name']})"
-            log(f"✓ llama.cpp {new_tag} riconosce «{arch_name}».")
+            log(f"✓ llama.cpp {new_tag} legge questo modello.")
+            if why_not != "arch" and "T4" in gpu_name:
+                log("Su una T4 il primo avvio con questo motore prepara i calcoli per la GPU: può restare fermo qualche minuto, è normale.")
 
     try:
         hint = {} if MS else json.loads(os.environ.get("LAUNCH_HINT", "") or "{}")

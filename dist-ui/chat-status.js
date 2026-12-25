@@ -1,4 +1,4 @@
-// The thin line under the message box: the agent's folder on the left, how much of the context
+// The thin line under the message box: the agent's folder and its last changes to undo on the left, how much of the context
 // came from the cache on the right.
 (() => {
   const el = (id) => document.getElementById(id);
@@ -39,9 +39,20 @@
     if (c.textContent !== txt) c.textContent = txt;
     c.title = info?.tip || "";
     f.hidden = !agentOn();
-    const name = baseName(activeWorkspaceDir);
+    const dir = window.Bot?.here() ? Bot.home() : activeWorkspaceDir; // the bot has a folder of its own
+    const name = baseName(dir);
     if (el("csFolderTxt").textContent !== name) el("csFolderTxt").textContent = name;
-    f.title = activeWorkspaceDir ? `Cartella dell'agente: ${activeWorkspaceDir}` : "Cartella dell'agente";
+    f.title = dir ? `Cartella dell'agente: ${dir}` : "Cartella dell'agente";
+  }
+
+  // ---- what holds the agent on this device (fence.rs)
+  let safety = null;
+  async function readSafety() {
+    try { safety = await invoke("agent_safety"); } catch (_) {}
+    const auto = document.querySelector('#permMenu .dd-item[data-perm="auto"] small'), full = document.querySelector('#permMenu .dd-item[data-perm="full"] small');
+    if (!safety || !auto || !full) return;
+    if (safety.fence) auto.textContent = "lavora da solo nella sua cartella, chiuso in un recinto; chiede per il resto";
+    if (safety.system !== "android") full.textContent = "legge e cambia tutto quello che puoi tu, chiavi comprese, senza chiedere";
   }
 
   // ---- folder menu
@@ -54,20 +65,28 @@
         `<div class="cs-foot"><button class="btn-chip" data-act="back">Indietro</button><button class="btn-primary" data-use="${esc(view.path)}"${view.path ? "" : " disabled"}>Usa questa</button></div>`;
     }
     const others = recent().filter((p) => p !== activeWorkspaceDir).slice(0, 4);
-    return `<div class="dd-title">Cartella dell'agente</div>` + row(`data-act="stay"`, baseName(activeWorkspaceDir), activeWorkspaceDir, true) +
+    // what holds the agent here, and a folder of its own when this one is full of other things
+    const held = safety?.fence ? `<div class="tools-hint">I programmi che avvia scrivono solo qui dentro: lo fa rispettare il sistema.</div>` : "";
+    const own = safety?.wide ? `<button class="dd-item cs-own" data-use="${esc(safety.own)}"><span>Dagli una cartella tutta sua</span><small>così i tuoi documenti restano fuori</small></button>` : "";
+    return `<div class="dd-title">Cartella dell'agente</div>` + row(`data-act="stay"`, baseName(activeWorkspaceDir), activeWorkspaceDir, true) + held + own +
       others.map((p) => row(`data-use="${esc(p)}"`, baseName(p), p)).join("") +
       `<div class="cs-acts"><button class="dd-item" data-act="pick"><span>Scegli un'altra cartella</span></button>` +
       (phone() ? `<button class="dd-item" data-act="app"><span>Usa quella dell'app</span></button>` : `<button class="dd-item" data-act="show"><span>Apri nel gestore file</span></button>`) + `</div>`;
   }
   function render() { el("csPop").innerHTML = menuHtml(); }
+  let anchor = null; // the button it was opened from, when it is not the one under the chat (the Settings)
   function place() {
-    const r = (el("csFolder").hidden ? el("btnTools") : el("csFolder")).getBoundingClientRect();
-    const m = 12, w = Math.min(340, innerWidth - 2 * m);
-    Object.assign(el("csPop").style, { width: `${w}px`, left: `${Math.max(m, Math.min(r.left, innerWidth - w - m))}px`, top: "auto", bottom: `${innerHeight - r.top + 8}px`, maxHeight: `${Math.max(200, r.top - 2 * m)}px` });
+    const r = (anchor || (el("csFolder").hidden ? el("btnTools") : el("csFolder"))).getBoundingClientRect();
+    const m = 12, w = Math.min(340, innerWidth - 2 * m), up = r.top > innerHeight / 2;
+    Object.assign(el("csPop").style, { width: `${w}px`, left: `${Math.max(m, Math.min(r.left, innerWidth - w - m))}px`, top: up ? "auto" : `${r.bottom + 8}px`, bottom: up ? `${innerHeight - r.top + 8}px` : "auto", maxHeight: `${Math.max(200, (up ? r.top : innerHeight - r.bottom) - 2 * m)}px` });
   }
-  async function openMenu() {
+  async function openMenu(from) {
     if (open) { close(); return; }
+    if (window.Bot?.here() && !(from instanceof Element && from !== el("csFolder"))) { Bot.openHome(); return; }
+    anchor = from instanceof Element && from !== el("csFolder") ? from : null;
+    el("csLayer").classList.toggle("over", !!anchor);
     try { activeWorkspaceDir = await invoke("get_workspace_dir"); } catch (_) {}
+    await readSafety();
     open = true;
     view = null;
     render();
@@ -75,7 +94,7 @@
     layer.hidden = false;
     layer.classList.remove("closing");
     place();
-    if (window.Drop) Drop.open(el("csPop"), el("csFolder"));
+    if (window.Drop) Drop.open(el("csPop"), anchor || el("csFolder"));
     el("csFolder").setAttribute("aria-expanded", "true");
   }
   function close() {
@@ -107,16 +126,18 @@
     if (!card || el("chatStatus")) return;
     card.insertAdjacentHTML("afterend", `<div class="chat-status" id="chatStatus"><button class="cs-folder" id="csFolder" aria-haspopup="dialog" aria-expanded="false" hidden>${FOLDER}<span id="csFolderTxt" data-no-i18n></span></button><span class="cs-cache" id="csCache"></span></div>`);
     document.body.insertAdjacentHTML("beforeend", `<div class="hub-pop-layer" id="csLayer" hidden><div class="hub-pop dd-menu open tools-pop" id="csPop" role="dialog" aria-label="Cartella dell'agente"></div></div>`);
-    el("csFolder").addEventListener("click", openMenu);
+    el("csFolder").after(el("btnUndoEdit"));
+    el("csFolder").addEventListener("click", () => openMenu());
     el("csPop").addEventListener("click", onClick);
     el("csLayer").addEventListener("click", (e) => { if (e.target === el("csLayer")) close(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && open) { e.preventDefault(); close(); } });
     window.addEventListener("resize", () => { if (open) place(); });
     new MutationObserver(sync).observe(el("btnAgentMode"), { attributes: true, attributeFilter: ["aria-pressed"] });
     invoke("get_workspace_dir").then((p) => { activeWorkspaceDir = p; remember(p); sync(); }).catch(() => {});
+    readSafety();
     sync();
   }
-  window.ChatStatus = { sync, remember, openMenu };
+  window.ChatStatus = { sync, remember, openMenu, safety: () => safety, readSafety };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

@@ -96,6 +96,13 @@ pub fn save(data_dir: &Path, id: &str, mut log: Log) {
     }
 }
 
+/// The messages were deleted: their steps go too.
+pub fn forget(data_dir: &Path, ids: &[String]) {
+    for id in ids.iter().filter(|id| !id.is_empty()) {
+        let _ = std::fs::remove_file(file(data_dir, id));
+    }
+}
+
 fn load(data_dir: &Path, m: &WireMessage) -> Option<Log> {
     let l: Log = serde_json::from_str(&std::fs::read_to_string(file(data_dir, m.id.as_deref()?)).ok()?).ok()?;
     let shown = m.content.as_str()?.trim().to_string();
@@ -127,9 +134,11 @@ pub fn text_of(content: &Value) -> String {
 
 /// What the user typed, without the documents attached to it.
 fn question(m: &WireMessage) -> String {
-    let t = text_of(&m.content);
-    let typed = if t.starts_with("--- File: ") { "" } else { t.split("\n\n--- File: ").next().unwrap_or("") };
-    typed.chars().take(1500).collect()
+    typed(&m.content).chars().take(1500).collect()
+}
+pub fn typed(content: &Value) -> String {
+    let t = text_of(content);
+    if t.starts_with("--- File: ") { String::new() } else { t.split("\n\n--- File: ").next().unwrap_or("").to_string() }
 }
 
 /// Steps as text, for the search in the original conversation.

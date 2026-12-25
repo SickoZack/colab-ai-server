@@ -1,0 +1,74 @@
+DAEMON - CODE OF OTHER PROJECTS
+
+The bot has parts that come from two projects under the MIT licence, rewritten in Rust or changed for this app.
+Thank you to their authors.
+
+
+----------------------------------------
+moltis - https://github.com/moltis-org/moltis
+Used in: src-tauri/src/bot/heartbeat.rs
+The rounds in which the bot looks by itself for something useful to tell: the word of who has nothing to say
+and how it is taken off, the list of things to look at, the events to relay, the instructions of the round.
+(From crates/cron/src/heartbeat.rs.)
+----------------------------------------
+
+MIT License
+
+Copyright (c) 2025 Fabien Penso
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------
+nanobot - https://github.com/HKUDS/nanobot
+Used in: src-tauri/src/bot/memory.rs
+What stays of a chat that never ends: the checkpoint that takes the place of the oldest messages and the work
+on the long-term memory ("Dream"), with their instructions.
+(From nanobot/agent/memory.py, nanobot/agent/dream.py and nanobot/templates/agent.)
+----------------------------------------
+
+MIT License
+
+Copyright (c) 2025-present Xubin Ren and the nanobot contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------
+Also inside the app, each with its own licence file:
+
+pdf.js (Apache License 2.0) - https://github.com/mozilla/pdf.js - dist-ui/vendor/pdfjs-LICENSE
+Google Sans Flex and Silkscreen (SIL Open Font License 1.1) - dist-ui/fonts/OFL-googlesansflex.txt, OFL-silkscreen.txt
+----------------------------------------

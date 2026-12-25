@@ -65,7 +65,12 @@ mod programs {
     const PYTHON: &str = "import ast,sys\ntry: ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])\nexcept SyntaxError as e: print(f'line {e.lineno}: {e.msg}: {(e.text or \"\").strip()[:160]}'); sys.exit(1)";
 
     async fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
+        let seen = args.last().map(|p| Path::new(*p)).filter(|p| p.is_absolute());
         let mut c = tokio::process::Command::new(program);
+        // it reads the project around the file (node wants its package.json), and that is all
+        let around = seen.and_then(|f| f.ancestors().skip(1).take(6).find(|d| d.join("package.json").exists()).or(f.parent()));
+        let _held = crate::fence::around_a_look(c.as_std_mut(), &around.map(Path::to_path_buf).into_iter().collect::<Vec<_>>());
+        c.current_dir(std::env::temp_dir());
         c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]
         c.creation_flags(crate::CREATE_NO_WINDOW);
@@ -77,7 +82,7 @@ mod programs {
         let p = path.to_str()?;
         let name = path.file_name()?.to_str()?;
         let (ok, said) = match ext {
-            "py" | "pyw" => match run(if cfg!(windows) { "python" } else { "python3" }, &["-c", PYTHON, p]).await {
+            "py" | "pyw" => match run(if cfg!(windows) { "python" } else { "python3" }, &["-I", "-c", PYTHON, p]).await {
                 // the shop that opens instead of Python on Windows
                 Some((false, t)) if !t.contains("line ") => return None,
                 r => r?,
@@ -85,7 +90,8 @@ mod programs {
             "js" | "mjs" | "cjs" => run("node", &["--check", p]).await?,
             "html" | "htm" => {
                 let scripts = super::page_scripts(&std::fs::read_to_string(path).ok()?)?;
-                let f = std::env::temp_dir().join(format!("daemon-page-{}.cjs", uuid::Uuid::new_v4().simple()));
+                let f = crate::fence::for_agent("controllo").join(format!("pagina-{}.cjs", uuid::Uuid::new_v4().simple()));
+                std::fs::create_dir_all(f.parent()?).ok()?;
                 std::fs::write(&f, scripts).ok()?;
                 let r = run("node", &["--check", f.to_str()?]).await;
                 let _ = std::fs::remove_file(&f);

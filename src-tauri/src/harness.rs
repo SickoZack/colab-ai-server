@@ -1,31 +1,27 @@
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// The folder of the documents of the user. A desktop without one says that it is the home itself: that is not a folder to
+/// work in, what the terminal and the desktop start by themselves is there.
+#[cfg(target_os = "linux")]
+fn documents(home: &Path) -> Option<PathBuf> {
+    let same = |a: &Path| a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let xdg = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
+    let said = xdg.lines().find_map(|l| l.trim().strip_prefix("XDG_DOCUMENTS_DIR=")).map(|d| PathBuf::from(d.trim().trim_matches('"').replace("$HOME", &home.to_string_lossy())));
+    said.into_iter().chain(["Documenti", "Documents"].map(|d| home.join(d))).find(|d| d.is_dir() && !same(home).starts_with(same(d)))
+}
+
+/// `Daemon` in a folder of the user; the one that has this name already is its own.
+pub fn own_folder(docs: &Path) -> PathBuf {
+    if docs.file_name().is_some_and(|n| n == "Daemon") { docs.to_path_buf() } else { docs.join("Daemon") }
+}
+
 pub fn default_workspace_dir(data_dir: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let home_p = PathBuf::from(&home);
-            if let Ok(xdg) = std::fs::read_to_string(home_p.join(".config/user-dirs.dirs")) {
-                if let Some(line) = xdg.lines().find(|l| l.starts_with("XDG_DOCUMENTS_DIR=")) {
-                    let dir = PathBuf::from(
-                        line.trim_start_matches("XDG_DOCUMENTS_DIR=")
-                            .trim_matches('"')
-                            .replace("$HOME", &home),
-                    );
-                    if dir.is_dir() {
-                        return dir;
-                    }
-                }
-            }
-            for sub in ["Documenti", "Documents"] {
-                let docs = home_p.join(sub);
-                if docs.is_dir() {
-                    return docs;
-                }
-            }
-            return home_p;
-        }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()) {
+        if let Some(d) = documents(&home) { return d; }
+        let own = home.join("Daemon");
+        if std::fs::create_dir_all(&own).is_ok() { return own; }
     }
     #[cfg(windows)]
     if let Some(d) = dirs::document_dir().filter(|d| d.is_dir()) {
@@ -48,7 +44,7 @@ pub fn resolve_path(workspace: &Path, raw: &str) -> PathBuf {
     }
     let p = PathBuf::from(trimmed);
     if p.is_absolute() {
-        p
+        crate::fence::place(p, workspace)
     } else {
         workspace.join(p)
     }
@@ -271,13 +267,17 @@ pub fn extract_office_zip_bytes(doc_name: &str, ext: &str, data: &[u8]) -> Resul
 pub fn extract_pdf_bytes(doc_name: &str, data: &[u8]) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
-        let tmp = std::env::temp_dir().join(format!("colab_pdf_{}.pdf", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, data).map_err(|e| format!("Errore scrittura temporanea PDF: {e}"))?;
-        let res = std::process::Command::new("pdftotext")
-            .arg(&tmp)
-            .arg("-")
-            .output();
-        let _ = std::fs::remove_file(&tmp);
+        use std::process::Stdio;
+        let mut c = std::process::Command::new("pdftotext");
+        c.args(["-", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let _held = crate::fence::around_a_look(&mut c, &[]);
+        let res = c.spawn().and_then(|mut p| {
+            let mut to = p.stdin.take();
+            std::thread::scope(|s| {
+                s.spawn(move || to.as_mut().map(|t| t.write_all(data)));
+                p.wait_with_output()
+            })
+        });
         if let Ok(out) = res {
             if out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -959,11 +959,32 @@ pub fn undo_last(answers: &[String]) -> Result<String, String> {
     crate::journal::global().undo_last(answers)
 }
 
+thread_local! {
+    /// How far the tool at work in this thread may go: the limits, its folder, what it may read besides
+    static LIMITS: std::cell::RefCell<Option<(crate::fence::Reach, PathBuf, Vec<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lets a tool that changes files work with these limits (`touch`).
+pub fn limited<T>(reach: &crate::fence::Reach, ws: &Path, read: &[PathBuf], tool: impl FnOnce() -> T) -> T {
+    LIMITS.set(Some((reach.clone(), ws.to_path_buf(), read.to_vec())));
+    let r = tool();
+    LIMITS.set(None);
+    r
+}
+
+/// The part of a tool that opens the files: inside the fence, the journal of the app stays outside.
+fn touch<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    match LIMITS.with_borrow(|l| l.clone()) {
+        Some((reach, ws, read)) => crate::fence::within(&reach, &ws, &read, work)?,
+        None => work(),
+    }
+}
+
 /// Runs a change of `path` with its journal entry: kept when it worked, dropped when it failed.
-fn journaled<T>(path: &Path, action: &str, change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn journaled<T: Send>(path: &Path, action: &str, change: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
     let j = crate::journal::global();
     let seqs = j.record(&[path.to_path_buf()], action);
-    let r = change();
+    let r = touch(change);
     j.settle(&seqs, r.is_ok());
     r
 }
@@ -1458,7 +1479,7 @@ pub fn tool_edit_file_multi(workspace: &Path, raw_path: &str, edits: &[(String, 
         })?;
         return Ok((p, n, diff));
     }
-    let mut text = std::fs::read_to_string(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;
+    let mut text = touch(|| std::fs::read_to_string(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display())))?;
     let mut n = 0;
     for (i, (f, r)) in edits.iter().enumerate() {
         let (t, c) = replace_unique(&text, f, r, all, &label).map_err(|e| if edits.len() > 1 { format!("Errore nella modifica {} di {} (non ho salvato nessuna delle modifiche): {e}", i + 1, edits.len()) } else { e })?;
@@ -1468,6 +1489,9 @@ pub fn tool_edit_file_multi(workspace: &Path, raw_path: &str, edits: &[(String, 
     journaled(&p, "edit_file", || std::fs::write(&p, &text).map_err(|e| format!("Errore salvataggio {}: {e}", p.display())))?;
     Ok((p, n, diff))
 }
+
+/// The most a file of an archive may become.
+const MAX_UNZIPPED: u64 = 2 << 30;
 
 pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) -> Result<String, String> {
     let zp = resolve_path(workspace, raw_zip_path);
@@ -1480,9 +1504,7 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
     } else {
         resolve_path(workspace, dest_rel)
     };
-    std::fs::create_dir_all(&dest).map_err(|e| format!("Errore creazione cartella destinazione: {e}"))?;
-
-    let data = std::fs::read(&zp).map_err(|e| format!("Errore lettura ZIP: {e}"))?;
+    let data = touch(|| std::fs::read(&zp).map_err(|e| format!("Errore lettura ZIP: {e}")))?;
     let mut archive = zip::ZipArchive::new(Cursor::new(data))
         .map_err(|e| format!("Archivio ZIP non valido: {e}"))?;
 
@@ -1492,6 +1514,8 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
         .collect();
     let journal = crate::journal::global();
     let seqs = journal.record(&targets, "extract_zip");
+    let extracted = touch(|| {
+    std::fs::create_dir_all(&dest).map_err(|e| format!("Errore creazione cartella destinazione: {e}"))?;
     let mut extracted = 0usize;
     for i in 0..archive.len().min(300) {
         let Ok(mut entry) = archive.by_index(i) else {
@@ -1508,12 +1532,16 @@ pub fn tool_extract_zip(workspace: &Path, raw_zip_path: &str, dest_rel: &str) ->
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(mut out_f) = std::fs::File::create(&target) {
-                let _ = std::io::copy(&mut entry, &mut out_f);
+                // an archive of a few KB can become a disk full of zeros
+                let _ = std::io::copy(&mut (&mut entry).take(MAX_UNZIPPED), &mut out_f);
                 extracted += 1;
             }
         }
     }
-    journal.settle(&seqs, true);
+    Ok(extracted)
+    });
+    journal.settle(&seqs, extracted.is_ok());
+    let extracted = extracted?;
     Ok(format!(
         "Estratti {extracted} file da {} in {}",
         zp.display(),
@@ -1538,6 +1566,25 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_home_is_not_a_folder_to_work_in() {
+        let h = std::env::temp_dir().join(format!("daemon-casa-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(h.join(".config")).unwrap();
+        assert_eq!(documents(&h), None);
+        // a desktop without the folder of the documents says that it is the home
+        std::fs::write(h.join(".config/user-dirs.dirs"), "XDG_DESKTOP_DIR=\"$HOME/x\"\nXDG_DOCUMENTS_DIR=\"$HOME/\"\n").unwrap();
+        assert_eq!(documents(&h), None);
+        std::fs::create_dir_all(h.join("Documents")).unwrap();
+        assert_eq!(documents(&h), Some(h.join("Documents")));
+        std::fs::create_dir_all(h.join("Carte")).unwrap();
+        std::fs::write(h.join(".config/user-dirs.dirs"), "XDG_DOCUMENTS_DIR=\"$HOME/Carte\"\n").unwrap();
+        assert_eq!(documents(&h), Some(h.join("Carte")));
+        assert_eq!([own_folder(&h.join("Carte")), own_folder(&h.join("Daemon"))], [h.join("Carte/Daemon"), h.join("Daemon")]);
+        std::fs::remove_dir_all(h).unwrap();
+    }
+
 
     fn zip_with(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());

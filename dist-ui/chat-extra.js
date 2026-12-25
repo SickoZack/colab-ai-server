@@ -37,6 +37,7 @@ const SLASH = [
   { cmd: "/piano", args: "<compito>", desc: "Prima crea la lista dei passi (to-do), poi esegui", send: (a) => `Prima crea il piano con todo_write, poi eseguilo passo per passo:\n${a}` },
   { cmd: "/cerca", args: "<domanda>", desc: "Ricerca web approfondita con fonti", send: (a) => `Cerca sul web in modo approfondito (più query, leggi le pagine) e rispondi con le fonti:\n${a}`, web: true },
   { cmd: "/browser", args: "<url o compito>", desc: "Usa il browser integrato", send: (a) => `Usa il browser integrato (browser_open ecc.) per: ${a}` },
+  { cmd: "/prova", args: "[file o indirizzo]", desc: "L'agente apre la tua app, la usa come una persona e sistema quello che non va", send: (a) => `Prova con preview_app ${a || "l'app di questo progetto"} come farebbe una persona: sul telefono e sul computer, premi ogni pulsante, compila i campi, guarda la console. Correggi quello che non va e riprova finché funziona tutto; alla fine dimmi che cosa hai provato e che cosa hai sistemato.` },
   { cmd: "/immagine", args: "<descrizione>", desc: "Genera un'immagine (serve un modello immagini attivo)", send: (a) => `Genera un'immagine con generate_image: ${a}` },
   { cmd: "/video", args: "<descrizione>", desc: "Genera un video (serve un modello video attivo)", send: (a) => `Genera un video con generate_video: ${a}` },
   { cmd: "/visual", args: "<argomento>", desc: "Spiegazione con grafico interattivo", send: (a) => `Spiegamelo con una spiegazione visiva interattiva (blocco \`\`\`visual): ${a}` },
@@ -45,6 +46,7 @@ const SLASH = [
   { cmd: "/agente", desc: "Accende/spegne la modalità agente", run: () => $("btnAgentMode")?.click() },
   { cmd: "/web", desc: "Accende/spegne la ricerca web", run: () => $("btnWebSearch")?.click() },
   { cmd: "/sottoagenti", desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; setChoice("subagentsEnabled", subagentsEnabled); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
+  { cmd: "/squadra", desc: "Un modello comanda, gli altri lavorano: scegli chi", run: () => Team.open() },
   { cmd: "/esporta", desc: "Esporta la chat in Markdown", run: () => $("btnExportChat")?.click() },
   { cmd: "/skill", desc: "Crea, modifica o importa le skill", run: () => window.Addons?.open("skill") },
   { cmd: "/plugin", desc: "Collega o gestisci i plugin", run: () => window.Addons?.open("plugin") },
@@ -167,18 +169,19 @@ function renderPinnedTodo() {
 // to the app, no network to the app). Height follows the content.
 const pageAddresses = new Map(); // page → its address
 let pagesSize = 0;
-/** Shows a page written by the model, apart from everything of the app. On the PC it has an address of its own
- *  (visuals.rs): the app's page refuses the scripts of others, and a frame filled from here would inherit that. */
+/** Shows a page written by the model, apart from everything of the app. It has an address of its own (visuals.rs): the
+ *  app's page refuses the scripts of others, and a frame filled from here would inherit that. */
 function fillFrame(frame, html) {
   frame.setAttribute("sandbox", "allow-scripts");
   frame.setAttribute("referrerpolicy", "no-referrer");
-  const address = window.AndroidPowerBridge ? null : window.__TAURI__.core.convertFileSrc;
-  if (!address) frame.srcdoc = html;
-  else if (pageAddresses.has(html)) frame.src = pageAddresses.get(html);
-  else invoke("visual_page", { html }).then((id) => {
+  const address = window.__TAURI__.core.convertFileSrc;
+  const show = (src) => { frame.style.height = `${pageHeights.get(src) || 320}px`; frame.src = src; };
+  if (pageAddresses.has(html)) return show(pageAddresses.get(html));
+  frame.style.height = "320px";
+  invoke("visual_page", { html }).then((id) => {
     if ((pagesSize += html.length) > 12e6) { pageAddresses.clear(); pagesSize = html.length; } // the app keeps the last 40 MB
     pageAddresses.set(html, address(id, "visual"));
-    frame.src = pageAddresses.get(html);
+    show(pageAddresses.get(html));
   }).catch(() => {});
 }
 function renderVisualBlock(code) {
@@ -187,10 +190,8 @@ function renderVisualBlock(code) {
   const frame = document.createElement("iframe");
   frame.loading = "lazy";
   const dark = document.documentElement.dataset.theme !== "light";
-  const css = `<style>:root{color-scheme:${dark ? "dark" : "light"};--text:${dark ? "#f5f4ee" : "#1f1e1c"};--muted:${dark ? "#a8a59b" : "#6f6c63"};--accent:${dark ? "#d97757" : "#c96442"};--surface:${dark ? "#3a3a37" : "#f2f0e8"}}html,body{margin:0;background:transparent;}body{padding:8px 4px;color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}</style>`;
-  const sizer = `<script>(function(){function s(){var b=document.body;parent.postMessage({__visualH:Math.ceil(b.getBoundingClientRect().height)+16},"*")}new ResizeObserver(s).observe(document.body);addEventListener("load",s);setTimeout(s,300)})();<\/script>`;
-  fillFrame(frame, `<!doctype html><html><head><meta charset="utf-8">${css}</head><body>${code}${sizer}</body></html>`);
-  frame.style.height = "320px";
+  const css = `<style>*{box-sizing:border-box}:root{color-scheme:${dark ? "dark" : "light"};--text:${dark ? "#f5f4ee" : "#1f1e1c"};--muted:${dark ? "#a8a59b" : "#6f6c63"};--accent:${dark ? "#d97757" : "#c96442"};--surface:${dark ? "#3a3a37" : "#f2f0e8"}}html,body{margin:0;background:transparent;}body{padding:8px 4px;color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}</style>`;
+  fillFrame(frame, `<!doctype html><html><head><meta charset="utf-8">${css}</head><body>${code}${PAGE_SIZE}</body></html>`);
   wrap.appendChild(frame);
   const bar = document.createElement("div");
   bar.className = "visual-bar";
@@ -204,12 +205,40 @@ function renderVisualBlock(code) {
   wrap.appendChild(bar);
   return wrap;
 }
+/** Put at the end of a page in a frame: it says how tall the page is, how tall the frame is, and how tall is what is drawn. */
+const PAGE_SIZE = `<style>html{scrollbar-width:none}</style><script>(()=>{let was="";const tall=(e)=>e.getBoundingClientRect().height;
+const say=()=>{const d=document.documentElement,b=document.body;if(!b)return;let top=innerHeight,end=0,low=0;
+for(const e of b.querySelectorAll("*")){if(e.ownerSVGElement||/^(script|style)$/i.test(e.tagName))continue;
+if(!/^(svg|canvas|img|video|input|button|select|textarea|table)$/i.test(e.tagName)&&![...e.childNodes].some((n)=>n.nodeType===3&&n.data.trim()))continue;
+const r=e.getBoundingClientRect();if(r.width&&r.height){top=Math.min(top,Math.max(0,r.top));end=Math.max(end,Math.min(innerHeight,r.bottom));low=Math.max(low,r.bottom+scrollY)}}
+const page=tall(d)<40?low+16:tall(d),m=[page,innerHeight,Math.max(0,end-top)].map(Math.ceil);if(m.join()!==was){was=m.join();parent.postMessage({__page:m},"*")}};
+const o=new ResizeObserver(say);o.observe(document.documentElement);o.observe(document.body);addEventListener("load",say);addEventListener("resize",say);setTimeout(say,300)})()<\/script>`;
+const pageHeights = new Map(); // address of a page → its height, for when it is drawn again
+/** The frame takes the height of its page. But a page can take the one of the frame (100vh, height: 100%), and the two would
+ *  chase each other to no end: then what counts is what is drawn in it. */
+function fitFrame(f, [page, view, drawn]) {
+  if (!(page >= 0 && view >= 20 && drawn >= 0) || !f.offsetHeight) return; // hidden, or not a size
+  const s = (f._fit ||= { from: f.offsetHeight, px: view / f.offsetHeight, chase: 0 });
+  const [has, seen, art] = [page, view, drawn].map((n) => n / s.px);
+  if (s.asked && Math.abs(seen - s.asked) > 2) return; // said before the last change
+  const fresh = s.fresh, tight = s.asked == null; // the first word after a change; nothing was changed yet
+  s.fresh = false;
+  const set = (h) => {
+    s.asked = Math.round(Math.min(1400, Math.max(56, h)));
+    s.fresh = true;
+    f.style.height = `${s.asked}px`;
+    pageHeights.set(f.src, s.asked);
+  };
+  // the drawing with some air around; one as tall as the frame would follow it too
+  const settle = () => { s.stop = true; set(art && art < seen - 4 ? art + 32 : s.from); };
+  if (Math.abs(has - seen) <= 2) { if (tight && !pageHeights.has(f.src)) settle(); }
+  else if (has > seen && fresh && (s.stop || ++s.chase > 1)) { if (!s.stop) settle(); }
+  else if (!s.stop || has > seen + 40) set(has);
+}
 window.addEventListener("message", (e) => {
-  const h = e.data && e.data.__visualH;
-  if (!h) return;
-  document.querySelectorAll(".visual-block iframe, iframe.code-preview-frame").forEach((f) => {
-    if (f.contentWindow === e.source) f.style.height = `${Math.min(1400, Math.max(120, h + 4))}px`;
-  });
+  if (!Array.isArray(e.data?.__page)) return;
+  const f = [...document.querySelectorAll(".visual-block iframe, iframe.code-preview-frame")].find((x) => x.contentWindow === e.source);
+  if (f) fitFrame(f, e.data.__page.map(Number));
 });
 
 // ---------------------------------------------------------------- generated media thumbnails in steps
@@ -271,191 +300,10 @@ function startEditMessage(idx, el) {
   cancel.addEventListener("click", () => { renderChat(true); updateJumpButton(); });
   ok.addEventListener("click", async () => {
     const t = ta.value.trim();
-    if (!t) return;
-    await resendFrom(idx, t);
-  });
-}
-
-// ---------------------------------------------------------------- browser status on the globe button
-// "live": the agent used the browser in the last seconds of a running answer (orange, pulsing);
-// "idle": a browser is open but nobody is using it now (grey dot); nothing: no browser yet.
-// So the browser can stay hidden and the globe still tells whether the agent is browsing.
-const BR_HOLD_MS = 7000; // the model thinks between two browser actions: stay "live" across those pauses
-let brOpened = false, brShown = false, brLastAct = 0, brLive = null, brTimer = null;
-const chatRunning = () => [currentChatId, ...aside.keys()].some((id) => unfinished(id));
-/** An answer is running and has already used the browser: the agent may need the page again. */
-const agentBrowsing = () => chatRunning() && brOpened;
-function updateBrowserBtn() {
-  const btn = $("btnBrowser");
-  if (!btn) return;
-  const live = chatRunning() && Date.now() - brLastAct < BR_HOLD_MS;
-  const open = brShown || bpOpen || bpDetached;
-  btn.classList.toggle("br-live", live);
-  btn.classList.toggle("br-idle", !live && brOpened);
-  btn.classList.toggle("br-shown", open);
-  btn.title = live ? (open ? "L'agente sta navigando: tocca per nascondere il browser" : "L'agente sta navigando: tocca per guardare")
-    : brOpened ? (open ? "Browser in pausa: tocca per nasconderlo" : "Browser in pausa: tocca per aprirlo")
-    : "Browser integrato (l'agente lo usa per siti dinamici e per provare le app)";
-  btn.setAttribute("aria-label", btn.title);
-  if (live !== brLive) {
-    brLive = live;
-    try { window.AndroidAgentBrowser?.setBusy?.(live); } catch (_) {}
-  }
-  clearTimeout(brTimer);
-  if (live) brTimer = setTimeout(updateBrowserBtn, BR_HOLD_MS - (Date.now() - brLastAct) + 50);
-}
-function noteBrowserUse(open) {
-  brLastAct = Date.now();
-  if (open) brOpened = true;
-  updateBrowserBtn();
-}
-// called on every streaming redraw: a running browser step means the agent is browsing
-window.noteBrowserSteps = (msg) => {
-  const st = (msg?.toolSteps || []).filter((x) => x.kind === "browser");
-  if (!st.length) { if (brLive) updateBrowserBtn(); return; }
-  if (st.some((x) => !x.done)) noteBrowserUse(true);
-  else { brOpened = true; updateBrowserBtn(); }
-};
-// straight from the agent's events too, so the globe reacts even before the chat is redrawn
-if (typeof listen === "function") listen("chat-delta", (ev) => {
-  const st = ev?.payload?.toolStep;
-  if (st?.kind !== "browser") return;
-  brOpened = true;
-  brLastAct = Date.now();
-  setTimeout(updateBrowserBtn, 0); // after the app has marked the answer as running
-});
-window.__abShown = (v) => { brShown = !!v; if (v) brOpened = true; updateBrowserBtn(); };
-// the native Android browser follows the app's light / dark theme
-function syncBrowserTheme() {
-  try { window.AndroidAgentBrowser?.setTheme?.(document.documentElement.dataset.theme !== "light"); } catch (_) {}
-}
-
-// ---------------------------------------------------------------- in-app browser bridge (Android)
-window.__abDone = (req, ok, data) => { invoke("agent_browser_reply", { req, ok: !!ok, data: String(data ?? "") }).catch(() => {}); };
-function wireAgentBrowser() {
-  listen("agent-browser", (ev) => {
-    const { req, op, arg } = ev.payload || {};
-    const br = window.AndroidAgentBrowser;
-    if (br && op !== "downloads") noteBrowserUse(op === "open");
-    if (!br) { window.__abDone(req, false, "Browser non disponibile su questo dispositivo"); return; }
-    try {
-      if (op === "open") br.open(req, arg);
-      else if (op === "eval") br.eval(req, arg);
-      // screenshot, real touches, keys, downloads: same (req, arg) shape in MainActivity.kt
-      else if (["shot", "click", "scroll", "drag", "key", "downloads"].includes(op) && typeof br[op] === "function") br[op](req, String(arg ?? ""));
-      else window.__abDone(req, false, "operazione non disponibile: aggiorna l'app");
-    } catch (e) { window.__abDone(req, false, String(e)); }
-  });
-  $("btnBrowser")?.addEventListener("click", async () => {
-    const br = window.AndroidAgentBrowser;
-    if (br) { br.show(!brShown); return; } // the globe shows the browser, or hides it when it is in front
-    try {
-      if (bpOpen) await invoke("agent_browser_dock", { action: "hide" }); // the page stays: the globe brings it back
-      else if (bpDetached) { bpDetached = false; await invoke("agent_browser_dock", { action: "attach" }); }
-      else await invoke("open_agent_browser", { url: null });
-    } catch (e) { notify(errText(e)); }
-  });
-  wireBrowserPanel();
-  syncBrowserTheme();
-  new MutationObserver(syncBrowserTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  updateBrowserBtn();
-}
-
-// ---------------------------------------------------------------- docked browser panel (Linux)
-// The page is a native webview that Rust lays over #bpSlot: the UI only reports where the slot is.
-let bpOpen = false, bpDetached = false, bpCovered = false, bpWatch = null;
-function bpReport() {
-  const panel = $("browserPanel"), slot = $("bpSlot");
-  if (!panel || !slot) return;
-  const r = slot.getBoundingClientRect();
-  const visible = bpOpen && !panel.hidden && !bpCovered && !document.hidden && r.width > 20 && r.height > 20;
-  const z = window.uiNativeZoom || 1; // page zoom (interface size): CSS pixels → window pixels
-  invoke("agent_browser_bounds", { x: r.left * z, y: r.top * z, w: r.width * z, h: r.height * z, visible }).catch(() => {});
-}
-// little room left beside the browser: the Server page goes to one column
-function bpNarrow() {
-  const main = document.querySelector(".main-area");
-  document.querySelector(".app-shell")?.classList.toggle("main-narrow", bpOpen && !!main && main.clientWidth < 720);
-}
-function setBrowserOpen(open, url) {
-  bpOpen = open;
-  if (open) brOpened = true;
-  clearInterval(bpWatch);
-  if (open) bpWatch = setInterval(bpCheckCovered, 250);
-  setTimeout(updateBrowserBtn, 0);
-  $("browserPanel").hidden = !open;
-  document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
-  bpNarrow();
-  if (url) $("bpUrl").textContent = url;
-  requestAnimationFrame(() => requestAnimationFrame(bpReport));
-}
-// a menu, dialog or popup of the app drawn over the panel would end up under the native page:
-// hide the page while something covers it
-function bpCheckCovered() {
-  if (!bpOpen) return;
-  const r = $("bpSlot").getBoundingClientRect();
-  const pts = [[0.5, 0.5], [0.08, 0.06], [0.92, 0.06], [0.08, 0.94], [0.92, 0.94], [0.5, 0.1]];
-  const panel = $("browserPanel");
-  let covered = false;
-  for (const [fx, fy] of pts) {
-    const top = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
-    if (top && !panel.contains(top) && !top.closest("#toastHost")) { covered = true; break; }
-  }
-  if (covered !== bpCovered) { bpCovered = covered; bpReport(); }
-}
-function wireBrowserPanel() {
-  const panel = $("browserPanel");
-  if (!panel || window.AndroidAgentBrowser) return;
-  const shell = document.querySelector(".app-shell");
-  const saved = Number(localStorage.getItem("browserWidth") || 0);
-  if (saved > 0) shell.style.setProperty("--bw", `${saved}px`);
-  listen("agent-browser-dock", (ev) => {
-    const p = ev.payload || {};
-    if (p.detached) {
-      bpDetached = true;
-      setBrowserOpen(false);
-      notify("Browser aperto in una finestra separata. Premi il globo nella chat per riagganciarlo.", "info", 6000);
-      return;
-    }
-    if (p.open || p.hidden) bpDetached = false;
-    if (p.hidden) brOpened = true;
-    setBrowserOpen(!!p.open, p.url);
-  });
-  listen("agent-browser-url", (ev) => { if (ev.payload) $("bpUrl").textContent = ev.payload; });
-  const dock = (action) => invoke("agent_browser_dock", { action }).catch((e) => notify(errText(e)));
-  $("bpHide").addEventListener("click", () => dock("hide"));
-  // closing would take the page away from the agent: while it works, × only hides
-  $("bpClose").addEventListener("click", () => {
-    if (!agentBrowsing()) { brOpened = false; dock("close"); return; }
-    dock("hide");
-    notify("Browser nascosto: l'agente continua a usarlo. Per rivederlo premi il globo nella chat.", "info", 5000);
-  });
-  $("bpDetach").addEventListener("click", () => dock("detach"));
-  new ResizeObserver(() => bpReport()).observe($("bpSlot"));
-  new ResizeObserver(() => requestAnimationFrame(bpNarrow)).observe(document.querySelector(".main-area"));
-  window.addEventListener("resize", bpReport);
-  document.addEventListener("visibilitychange", bpReport);
-  // drag the left edge to change the width
-  const grip = $("bpResize");
-  grip.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    grip.setPointerCapture(e.pointerId);
-    grip.classList.add("drag");
-    bpCovered = true; bpReport(); // the native page would swallow the drag
-    const move = (ev) => {
-      const w = Math.max(320, Math.min(window.innerWidth - 480, window.innerWidth - ev.clientX));
-      shell.style.setProperty("--bw", `${w}px`);
-    };
-    const up = () => {
-      grip.classList.remove("drag");
-      grip.removeEventListener("pointermove", move);
-      grip.removeEventListener("pointerup", up);
-      const w = parseInt(getComputedStyle($("browserPanel")).width, 10);
-      if (w) localStorage.setItem("browserWidth", String(w));
-      bpCovered = false; bpReport();
-    };
-    grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", up);
+    if (!t || ok.disabled) return;
+    ok.disabled = true;
+    if (await filesBefore(idx)) await resendFrom(idx, t);
+    else ok.disabled = false;
   });
 }
 
@@ -583,7 +431,7 @@ let syncTimer = null, syncBusy = false, lastStamp = "";
  *  stay as they are (the app does not send them until they are over). */
 function adoptChats(merged, since) {
   const here = new Map(savedChats.map((c) => [c.id, c]));
-  const mine = (c) => unfinished(c.id) || compactions.has(c.id);
+  const mine = (c) => !remote.has(c.id) && (unfinished(c.id) || compactions.has(c.id));
   const out = merged.map((c) => {
     const h = here.get(c.id);
     here.delete(c.id);
@@ -591,7 +439,7 @@ function adoptChats(merged, since) {
     if (h && (h.updatedAt || 0) < (c.updatedAt || 0) && aside.has(c.id)) aside.get(c.id).messages = null; // it went on elsewhere
     return c;
   });
-  savedChats = [...[...here.values()].filter((h) => mine(h) || (h.updatedAt || 0) >= since), ...out];
+  savedChats = [...[...here.values()].filter((h) => mine(h) || remote.has(h.id) || (h.updatedAt || 0) >= since), ...out];
 }
 async function syncChatsNow() {
   if (!syncEnabled || syncBusy || !snap?.isSignedIn) return;
@@ -612,7 +460,9 @@ async function syncChatsNow() {
     const shownLast = chatHistory[chatHistory.length - 1]?.id;
     const curLast = cur?.messages?.[cur.messages.length - 1]?.id;
     // the open chat was continued on another device: show the newer copy
-    if (cur && curLast && curLast !== shownLast && cur.messages.length > chatHistory.length) {
+    // (or it was followed from here while it was written there: this is the whole one)
+    if (cur && curLast && (curLast !== shownLast && cur.messages.length > chatHistory.length || staleView === cur.id && curLast === shownLast)) {
+      staleView = null;
       chatHistory = cur.messages.map((m) => ({ ...m }));
       recountContext();
       renderChat(true);
@@ -695,7 +545,7 @@ function wireChatExtras() {
   const sc = $("chkSyncChats");
   if (sc) {
     sc.checked = syncEnabled;
-    sc.addEventListener("change", () => { syncEnabled = sc.checked; localStorage.setItem("syncChats", String(syncEnabled)); if (syncEnabled) syncChatsNow(); });
+    sc.addEventListener("change", () => { syncEnabled = sc.checked; localStorage.setItem("syncChats", String(syncEnabled)); invoke("live_share", { on: syncEnabled }).catch(() => {}); if (syncEnabled) syncChatsNow(); });
   }
   $("btnInstallDsh")?.addEventListener("click", installDsh);
   $("btnAddMemory")?.addEventListener("click", async () => {
@@ -711,14 +561,9 @@ function wireChatExtras() {
     } catch (e) { notify(errText(e), "warn"); }
   });
   $("memoryInput")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddMemory")?.click(); } });
-  $("btnChatSettings")?.addEventListener("click", () => refreshMemoryList());
   refreshMemoryList();
   setTimeout(syncChatsNow, 2500);
-  // near-instant pull: a tiny probe every 8 s, the real download only when the Drive file changed
-  setInterval(async () => {
-    if (document.hidden || !syncEnabled || syncBusy || !snap?.isSignedIn) return;
-    try { const st = await invoke("sync_remote_stamp"); if (st && st !== lastStamp) syncChatsNow(); } catch (_) {}
-  }, 8000);
+  wireRemote(); // near-instant pull: a tiny probe every 8 s, the real download only when the Drive file has changed
   setInterval(() => { if (!document.hidden) syncChatsNow(); }, 180000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(800); });
   renderGoalBar();
@@ -730,25 +575,3 @@ function bootChatExtras() {
 }
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootChatExtras);
 else bootChatExtras();
-
-// ---------------------------------------------------------------- ad blocking in the agent's browser (adblock.rs)
-function wireAdblock() {
-  const chk = $("chkAdblock");
-  const apply = (st) => {
-    if (!st) return;
-    if (chk) chk.checked = !!st.enabled;
-    if ($("adblockCount")) $("adblockCount").textContent = st.count ? `${st.count.toLocaleString("it-IT")} domini bloccati.` : "";
-    // Android: the browser is a native WebView, it reads the list itself
-    try { window.AndroidAgentBrowser?.setAdblock?.(st.path || "", !!st.enabled); } catch (_) {}
-  };
-  const load = () => invoke("adblock_state").then(apply).catch(() => {});
-  load();
-  setTimeout(load, 90000); // the list is downloaded in the background the first time
-  chk?.addEventListener("change", () => {
-    invoke("adblock_set", { enabled: chk.checked }).then((st) => {
-      apply(st);
-      if (typeof scheduleSync === "function") scheduleSync(800);
-      notify(chk.checked ? "Pubblicità bloccata nel browser dell'agente (vale dalla prossima pagina aperta)" : "Blocco pubblicità spento", "ok", 3000);
-    }).catch((e) => notify(errText(e)));
-  });
-}

@@ -271,7 +271,9 @@ fn unpack(s: &Skill) -> Option<PathBuf> {
     if cfg!(target_os = "android") {
         return None;
     }
-    let dir = std::env::temp_dir().join("daemon-skill").join(&s.name);
+    // where commands read and do not write: one of them could change it for the next chat
+    let dir = crate::fence::for_agent("skill").join(slug(&s.name));
+    let _ = std::fs::remove_dir_all(&dir);
     for f in &s.files {
         let p = dir.join(inner_path(&f.path)?);
         std::fs::create_dir_all(p.parent()?).ok()?;

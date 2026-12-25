@@ -244,7 +244,7 @@ pub fn owner_of_connection(tables: &str, from: u16, to: u16) -> Option<u32> {
 
 /// Other users of the computer reach the door too, and can write any header.
 #[cfg(target_os = "linux")]
-fn comes_from_this_user(from: u16, to: u16) -> bool {
+pub fn comes_from_this_user(from: u16, to: u16) -> bool {
     let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
     tables.is_empty() || owner_of_connection(&tables.concat(), from, to) == Some(unsafe { libc::getuid() })
 }
@@ -687,7 +687,7 @@ fn with_efforts(body: Vec<String>, f: usize, reasoning: &Reasoning) -> Vec<Strin
         }
     }
     let p = " ".repeat(f);
-    let on_off = known.is_empty() && *reasoning != Reasoning::Fixed;
+    let on_off = *reasoning == Reasoning::OnOff;
     if !known.is_empty() {
         compat.push(format!("{p}  thinkingFormat: openai"));
         compat.push(format!("{p}  supportsReasoningEffort: true"));

@@ -6,10 +6,15 @@
   const add = (el) => { document.body.append(el); return el; };
   document.addEventListener("securitypolicyviolation", (e) => refused.push(`${e.effectiveDirective} ${String(e.blockedURI).slice(0, 90)} ${e.sourceFile || ""}:${e.lineNumber || ""}`));
   try {
+    // the window of a test remembers nothing: neither the user's app nor the test before
+    ok("the memory of the window is its own", !localStorage.getItem("testWasHere") && !localStorage.getItem("recentFolders")?.includes("/home/"), Object.keys(localStorage)); localStorage.setItem("testWasHere", "1");
     const straight = await fetch(window.__TAURI__.core.convertFileSrc("app_version", "ipc"), { method: "POST", body: "{}" }).then(() => true, () => false);
     ok("the commands reach the app the fast way", (await invoke("app_version")).length > 3 && straight && !refused.length, [straight, refused]);
     let events = 0; const stop = await listen("state-update", () => events++); await invoke("set_reasoning_effort", { effort: "medium" });
     ok("the events reach the page", await till(() => events > 0)); stop();
+    // the Back key of the phone: closes what is in front, says no when nothing is (then the app goes behind)
+    await wait(500); const none = window.__back(); const d = document.getElementById("stMask"); d.showModal(); const shut = window.__back() && !d.open;
+    ok("Back closes a window, and says when there is none", none === false && shut, [none, shut]);
     ok("the fonts are there", (await document.fonts.load('14px "Google Sans Flex"')).length > 0, [...document.fonts].map((f) => f.family + " " + f.status).slice(0, 5));
     const styled = add(document.createElement("div")); styled.innerHTML = '<i style="position:absolute;width:37px"></i>'; ok("the styles in the page count", styled.firstChild.offsetWidth === 37); styled.remove();
 
@@ -43,9 +48,13 @@
     const picture = new Image(); picture.src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="; ok("a picture is shown", await till(() => picture.naturalWidth === 1));
     const other = document.createElement("iframe"); other.src = `${snap.activeUrl}/page/frame`; add(other); ok("the page of another program opens in its frame", await till(() => heard?.[0] === "page frame"), [heard, refused]); other.remove();
     for (const b of document.querySelectorAll("nav [data-tab]")) { b.click(); await wait(200); }
-    for (const open of [() => Settings.open(), () => Providers.openSheet(), () => Addons.open(), () => $("btnModelSettings").click()]) {
+    for (const open of [() => Settings.open(), () => Providers.openSheet(), () => Picker.open(), () => Addons.open(), () => $("btnModelSettings").click()]) {
       open(); await wait(350); document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); document.querySelectorAll('[id$="Close"]').forEach((x) => x.offsetParent && x.click()); await wait(120);
     }
+    // a drawing as tall as its frame (100vh): the two do not chase each other
+    const art = add(renderVisualBlock('<style>body{margin:0;min-height:100vh;display:grid;place-items:center}</style><svg width="200" height="180"><circle cx="100" cy="90" r="80"/></svg>')), box = art.querySelector("iframe"), tall = new Set();
+    box.loading = "eager"; for (let i = 0; i < 40; i++) { tall.add(box.offsetHeight); await wait(50); }
+    ok("the frame of a drawing takes its height and stays still", box.offsetHeight > 180 && box.offsetHeight < 280 && tall.size <= 4, [...tall]); art.remove();
     applyTheme("light"); await wait(150); applyTheme("dark"); SoundFX.click(); await wait(300);
     ok("nothing of the whole app is refused", !refused.length, refused);
   } catch (e) { out.push(`NO error: ${e} ${e.stack || ""}`); }

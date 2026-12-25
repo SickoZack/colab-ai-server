@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="color-scheme" content="dark" />
   <title>Daemon</title>
   <link rel="stylesheet" href="fonts.css" />
   <link rel="stylesheet" href="style.css" />
@@ -30,7 +31,6 @@
             <button class="dd-item" id="btnCivitai" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13l9-9M16 7l2 2M14 9l2 2"/></svg><span>CivitAI</span></button>
             <button class="dd-item" id="btnHf" role="menuitem" title="Token Hugging Face: avvio LLM molto più veloce su T4 e A100"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13l9-9M16 7l2 2M14 9l2 2"/></svg><span>Hugging Face</span></button>
             <button class="dd-item" id="btnSearchKey" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><span>Ricerca web</span></button>
-            <button class="dd-item" id="btnLang" role="menuitem"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Lingua</span><span class="dd-lang-cur" id="langLabel" data-no-i18n></span></button>
           </div>
         </div>
       </div>
@@ -200,6 +200,7 @@
 
       <!-- TAB 2: CHAT LLM (ChatGPT / Claude / Harness Style) -->
       <section class="tab-panel" id="tab-chat">
+        <div class="bot-head" id="botTopChat"></div>
         <div class="chat-header">
           <div class="chat-header-left">
             <button class="icon-btn" id="btnToggleDrawer" aria-label="Conversazioni salvate" title="Conversazioni salvate"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
@@ -291,23 +292,14 @@
                     <div class="dd-title">Permessi dell'agente</div>
                     <button class="dd-item" data-perm="plan" role="option"><span>Plan (Solo lettura)</span><small>esplora, cerca e progetta un piano senza modificare file</small></button>
                     <button class="dd-item" data-perm="ask" role="option"><span>Chiedi</span><small>conferma prima di scrivere file o eseguire comandi</small></button>
-                    <button class="dd-item" data-perm="auto" role="option"><span>Auto</span><small>lavora da solo nella cartella di lavoro, chiede per il resto</small></button>
+                    <button class="dd-item" data-perm="auto" role="option"><span>Auto</span><small>lavora da solo nella sua cartella, chiede per il resto</small></button>
                     <button class="dd-item" data-perm="full" role="option"><span>Accesso completo</span><small>nessuna conferma: fa tutto da solo</small></button>
                   </div>
                 </div>
                 <button class="tool-pill undo-btn" id="btnUndoEdit" hidden title="Annulla l'ultima modifica ai file fatta dall'agente">↶ Annulla edit</button>
                 <div class="dd-wrap">
                   <button class="tool-pill effort-btn" id="effortBtn" aria-haspopup="listbox" aria-expanded="false" title="Livello di ragionamento"><span id="effortTxt">Medio</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
-                  <div class="dd-menu dd-up" id="effortMenu" role="listbox" aria-label="Ragionamento">
-                    <div class="dd-title">Ragionamento</div>
-                    <button class="dd-item" data-effort="off" role="option"><span>Spento</span><small>risposta diretta</small></button>
-                    <button class="dd-item" data-effort="minimal" role="option" hidden><span>Minimo</span><small>veloce</small></button>
-                    <button class="dd-item" data-effort="low" role="option"><span>Basso</span><small>veloce</small></button>
-                    <button class="dd-item" data-effort="medium" role="option"><span>Medio</span><small>bilanciato</small></button>
-                    <button class="dd-item" data-effort="high" role="option"><span>Alto</span><small>più accurato</small></button>
-                    <button class="dd-item" data-effort="xhigh" role="option"><span>Molto alto</span><small>lento</small></button>
-                    <button class="dd-item" data-effort="max" role="option" hidden><span>Massimo</span><small>il più lento</small></button>
-                  </div>
+                  <div class="dd-menu dd-up" id="effortMenu" role="listbox" aria-label="Ragionamento"></div>
                 </div>
               </div>
               <button class="send-circle" id="btnSendChat" aria-label="Invia" title="Invia"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
@@ -340,49 +332,59 @@
           <div class="studio" id="imgStudio" hidden>
             <div class="studio-grid">
               <div class="studio-form card">
-                <div class="seg" id="stMode" role="tablist">
-                  <button data-mode="t2i" class="on">Crea</button>
-                  <button data-mode="i2i" id="stModeI2i">Da immagine</button>
+                <div class="field">
+                  <div class="seg" id="stMode" role="group" aria-label="Cosa vuoi fare"></div>
+                  <p class="st-hint" id="stModeHint"></p>
                 </div>
+                <!-- the pictures the model starts from, looks at, ends on: one tile each (studio.js, slots) -->
                 <div class="st-start" id="stStart" hidden>
-                  <div class="st-start-img" id="stStartImg" tabindex="0">
-                    <span class="st-start-empty"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>Trascina qui un'immagine o sceglila</span>
-                  </div>
+                  <div class="st-pics" id="stPics"></div>
                   <div class="st-row">
                     <button class="btn-chip" id="stPickFile">Dal dispositivo</button>
                     <button class="btn-chip" id="stPickGallery">Dalla galleria</button>
                   </div>
+                  <button class="btn-chip accent" id="stPaint" hidden>Colora la zona</button>
                   <input type="file" id="stFile" accept="image/png,image/jpeg,image/webp" hidden>
+                </div>
+                <div class="field" id="stJoinWrap" hidden>
+                  <span class="field-label" data-tip="join">Il video di prima</span>
+                  <div class="seg small" id="stJoin"></div>
                 </div>
                 <div class="field">
                   <label for="stPrompt" data-tip="prompt"><span id="stPromptLabel">Prompt</span></label>
                   <textarea id="stPrompt" class="st-text" rows="4" placeholder="Descrivi l'immagine: soggetto, luce, stile, inquadratura… (anche in italiano)"></textarea>
                 </div>
-                <div class="field">
+                <div class="field" id="stSizeWrap">
                   <span class="field-label" data-tip="format">Formato</span>
                   <div class="st-aspects" id="stAspects" role="radiogroup" aria-label="Proporzioni"></div>
                   <div class="st-size-row">
-                    <div class="seg small" id="stTier" role="radiogroup" aria-label="Dimensione"></div>
+                    <div class="seg small" id="stTier" role="group" aria-label="Dimensione"></div>
                     <button class="btn-chip" id="stSwap" title="Scambia orizzontale e verticale">Ruota</button>
                     <button class="btn-chip" id="stRatioCustom" title="Larghezza e altezza a mano">Su misura</button>
                   </div>
-                  <div class="st-size-info" id="stSizeInfo"></div>
-                  <div class="st-chips" id="stRatio" hidden></div>
                   <div class="st-custom" id="stCustom" hidden>
                     <label>L <input type="number" id="stW" min="256" step="16" inputmode="numeric"></label>
                     <span>×</span>
                     <label>A <input type="number" id="stH" min="256" step="16" inputmode="numeric"></label>
                     <small id="stCustomHint"></small>
                   </div>
+                  <div class="st-size-info" id="stSizeInfo"></div>
                 </div>
                 <div class="field" id="stDurWrap" hidden>
-                  <div class="st-slider"><label data-tip="seconds">Durata <small id="stDurHint"></small></label><div><input type="range" id="stDur" step="1"><output id="stDurV"></output></div></div>
+                  <div class="st-slider"><label data-tip="seconds" for="stDur">Durata <small id="stDurHint"></small></label><div><input type="range" id="stDur" step="1"><output id="stDurV"></output></div></div>
                 </div>
-                <div class="field" id="stPresetWrap" hidden>
-                  <span class="field-label" data-tip="preset">Velocità / qualità</span>
-                  <div class="seg small" id="stPreset"></div>
+                <div class="field" id="stFpsWrap" hidden>
+                  <span class="field-label" data-tip="fps">Fotogrammi al secondo</span>
+                  <div class="seg small" id="stFps"></div>
                 </div>
-                <div id="stToggles"></div>
+                <div class="field" id="stEnlargeWrap" hidden>
+                  <span class="field-label" data-tip="enlarge">Ingrandisci alla fine</span>
+                  <div class="seg small st-two-lines" id="stEnlarge"></div>
+                </div>
+                <div class="field" id="stSmoothWrap" hidden>
+                  <span class="field-label" data-tip="smooth">Più fluido alla fine</span>
+                  <div class="seg small" id="stSmooth"></div>
+                </div>
                 <div class="field" id="stBatchWrap">
                   <span class="field-label" data-tip="batch">Quante immagini</span>
                   <div class="seg small" id="stBatch"></div>
@@ -402,10 +404,9 @@
                     <label for="stNeg" data-tip="negative">Prompt negativo <small>cosa evitare</small></label>
                     <textarea id="stNeg" class="st-text" rows="2"></textarea>
                   </div>
-                  <div class="st-slider" id="stStepsWrap"><label data-tip="steps">Step <small>più step = più dettaglio, più tempo</small></label><div><input type="range" id="stSteps"><output id="stStepsV"></output></div></div>
-                  <div class="st-slider" id="stCfgWrap"><label data-tip="cfg">CFG <small>quanto seguire il prompt</small></label><div><input type="range" id="stCfg" step="0.5"><output id="stCfgV"></output></div></div>
-                  <div class="st-slider" id="stDenoiseWrap" hidden><label data-tip="denoise">Forza modifica <small>bassa = resta simile all'originale</small></label><div><input type="range" id="stDenoise" step="0.05"><output id="stDenoiseV"></output></div></div>
-                  <div class="st-slider" id="stImgStrWrap" hidden><label data-tip="img_strength">Fedeltà all'immagine <small>alta = più fedele, meno movimento</small></label><div><input type="range" id="stImgStr" step="0.05"><output id="stImgStrV"></output></div></div>
+                  <div class="st-slider" id="stStepsWrap"><label data-tip="steps" for="stSteps">Step <small>più step = più dettaglio, più tempo</small></label><div><input type="range" id="stSteps"><output id="stStepsV"></output></div></div>
+                  <div class="st-slider" id="stCfgWrap"><label data-tip="cfg" for="stCfg"><span id="stCfgName">CFG</span> <small>quanto seguire il prompt</small></label><div><input type="range" id="stCfg" step="0.5"><output id="stCfgV"></output></div></div>
+                  <div class="st-slider" id="stDenoiseWrap" hidden><label data-tip="denoise" for="stDenoise">Quanto cambiare <small>poco = resta simile all'originale</small></label><div><input type="range" id="stDenoise" step="0.05"><output id="stDenoiseV"></output></div></div>
                   <div class="st-two">
                     <div class="field" id="stSamplerWrap">
                       <span class="field-label" data-tip="sampler">Campionatore</span>
@@ -416,7 +417,7 @@
                       <div class="dd-wrap full"><button class="select-btn" id="stSchedBtn"><span class="select-txt" id="stSchedTxt"></span><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="dd-menu dd-full" id="stSchedMenu"></div></div>
                     </div>
                   </div>
-                  <div class="st-slider" id="stShiftWrap"><label data-tip="shift">Shift <small>sposta il dettaglio verso la composizione</small></label><div><input type="range" id="stShift" step="0.1"><output id="stShiftV"></output></div></div>
+                  <div class="st-slider" id="stShiftWrap"><label data-tip="shift" for="stShift">Shift <small>sposta il dettaglio verso la composizione</small></label><div><input type="range" id="stShift" step="0.1"><output id="stShiftV"></output></div></div>
                   <div class="field">
                     <span class="field-label" data-tip="seed">Seed</span>
                     <div class="st-seed">
@@ -425,15 +426,10 @@
                       <button class="btn-chip" id="stSeedLast" title="Riusa il seed dell'ultima immagine">Ultimo</button>
                     </div>
                   </div>
-                  <div class="field" id="stHiresWrap">
-                    <span class="field-label" data-tip="hires">Rifinitura HD <small>ingrandisce e ripassa i dettagli (più lento)</small></span>
-                    <div class="seg small" id="stHires"></div>
-                    <div class="st-slider" id="stHiresDenWrap" hidden><label data-tip="hires_denoise">Forza rifinitura</label><div><input type="range" id="stHiresDen" min="0.15" max="0.7" step="0.05"><output id="stHiresDenV"></output></div></div>
-                  </div>
                   <div class="field" id="stLoraWrap">
                     <span class="field-label" data-tip="lora">LoRA</span>
                     <div class="dd-wrap full"><button class="select-btn" id="stLoraBtn"><span class="select-txt" id="stLoraTxt">Nessuno</span><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="dd-menu dd-full" id="stLoraMenu"></div></div>
-                    <div class="st-slider" id="stLoraStrWrap" hidden><label data-tip="lora_strength">Forza LoRA</label><div><input type="range" id="stLoraStr" min="-1" max="2" step="0.05"><output id="stLoraStrV"></output></div></div>
+                    <div class="st-slider" id="stLoraStrWrap" hidden><label data-tip="lora_strength" for="stLoraStr">Forza LoRA</label><div><input type="range" id="stLoraStr" min="-1" max="2" step="0.05"><output id="stLoraStrV"></output></div></div>
                     <div class="st-seed">
                       <input type="text" id="stLoraUrl" placeholder="Link CivitAI / Hugging Face o ID versione (resta salvato)">
                       <button class="btn-chip" id="stLoraAdd">Aggiungi</button>
@@ -468,10 +464,18 @@
         <div class="st-viewer" id="stViewer" hidden>
           <div class="st-viewer-img"><img id="stViewerImg" alt=""><video id="stViewerVid" controls playsinline loop hidden></video></div>
           <div class="st-viewer-info" id="stViewerInfo"></div>
-          <div class="st-viewer-actions">
+          <!-- what the model on the GPU can do with this file, then the file itself -->
+          <div class="st-viewer-actions" id="stVTools">
             <button class="btn-chip" id="stVReuse">Riusa impostazioni</button>
             <button class="btn-chip" id="stVVariant">Variante</button>
+            <button class="btn-chip" id="stVEdit">Modifica</button>
+            <button class="btn-chip" id="stVPaint">Ritocca</button>
             <button class="btn-chip" id="stVStart">Usa come partenza</button>
+            <button class="btn-chip" id="stVCont">Continua il video</button>
+            <button class="btn-chip" id="stVBigger">Ingrandisci</button>
+          </div>
+          <div class="st-viewer-actions" id="stVSizes" hidden></div>
+          <div class="st-viewer-actions" id="stVFile">
             <button class="btn-chip" id="stVChat">Usa in chat</button>
             <button class="btn-chip" id="stVShare" hidden>Condividi</button>
             <button class="btn-chip" id="stVExport">Salva sul dispositivo</button>
@@ -479,12 +483,32 @@
             <button class="btn-chip accent" id="stVClose">Chiudi</button>
           </div>
         </div>
+        <!-- painting the part of a photo to change (studio-mask.js) -->
+        <dialog class="st-mask" id="stMask" aria-labelledby="stMaskTitle">
+          <div class="st-mask-head">
+            <h1 id="stMaskTitle">Colora la zona da cambiare</h1>
+            <button class="btn-mini" id="stMaskCancel">Annulla</button>
+          </div>
+          <div class="st-mask-view" id="stMaskView"><canvas id="stMaskCanvas"></canvas></div>
+          <div class="st-mask-tools">
+            <div class="seg small" id="stMaskTool" role="group" aria-label="Strumento"><button data-t="brush" class="on">Pennello</button><button data-t="erase">Gomma</button></div>
+            <label class="st-mask-size"><span>Grandezza</span><input type="range" id="stMaskSize" min="2" max="40" step="1" value="12"></label>
+            <button class="btn-chip" id="stMaskUndo">Indietro</button>
+            <button class="btn-chip" id="stMaskClear">Svuota</button>
+            <button class="btn-primary" id="stMaskDone" autofocus>Fatto</button>
+          </div>
+        </dialog>
         <div class="st-picker" id="stPicker" hidden>
           <div class="card st-picker-card">
-            <div class="st-gal-head"><span class="card-title">Scegli l'immagine di partenza</span><button class="btn-mini" id="stPickerClose">Chiudi</button></div>
+            <div class="st-gal-head"><span class="card-title">Scegli dalla galleria</span><button class="btn-mini" id="stPickerClose">Chiudi</button></div>
             <div class="st-gallery" id="stPickerGrid"></div>
           </div>
         </div>
+      </section>
+      <!-- TAB: BOT (dist-ui/bot.js) -->
+      <section class="tab-panel" id="tab-bot">
+        <div class="bot-head" id="botTopPage"></div>
+        <div class="bot-scroll"><div class="bot-body" id="botBody"></div></div>
       </section>
       <!-- TAB: ESPLORA MODELLI (Hugging Face GGUF -> I miei modelli) -->
       <section class="tab-panel" id="tab-hub">
@@ -583,23 +607,40 @@
       </section>
     </main>
 
-    <!-- In-app browser docked beside the content (Linux): the page itself is a native webview laid over #bpSlot -->
-    <aside class="browser-panel" id="browserPanel" hidden>
+    <!-- In-app browser docked beside the content (Linux, Windows): the page itself is a native webview laid over #bpSlot.
+         #bpTry is there only for the pages of this device: the apps being made (browser-panel.js) -->
+    <aside class="browser-panel" id="browserPanel" aria-label="Browser" hidden>
       <div class="bp-resize" id="bpResize" title="Trascina per cambiare la larghezza"></div>
       <div class="bp-head">
-        <svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
-        <span class="bp-url" id="bpUrl">Browser</span>
-        <button class="btn-chip" id="bpDetach" title="Apri il browser in una finestra separata">Scollega</button>
-        <button class="icon-btn bp-close" id="bpHide" title="Nascondi il browser: l'agente continua a usarlo" aria-label="Nascondi il browser: l'agente continua a usarlo"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
-        <button class="icon-btn bp-close" id="bpClose" title="Chiudi il browser" aria-label="Chiudi il browser">×</button>
+        <div class="bp-row">
+          <button class="bp-ic" id="bpBack" title="Pagina precedente" aria-label="Pagina precedente"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+          <button class="bp-ic" id="bpReload" title="Ricarica la pagina" aria-label="Ricarica la pagina"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 4v7h-7"/></svg></button>
+          <span class="bp-url" id="bpUrl" data-no-i18n>Browser</span>
+          <button class="bp-ic" id="bpDetach" title="Apri il browser in una finestra separata" aria-label="Apri il browser in una finestra separata"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg></button>
+          <button class="bp-ic" id="bpHide" title="Nascondi il browser: l'agente continua a usarlo" aria-label="Nascondi il browser: l'agente continua a usarlo"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+          <button class="bp-ic" id="bpClose" title="Chiudi il browser" aria-label="Chiudi il browser"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
+        <div class="bp-row bp-try" id="bpTry" hidden>
+          <span class="set-seg" id="bpSizes" role="group" aria-label="Provala come su">
+            <button type="button" data-size="phone" title="Come su un telefono" aria-label="Come su un telefono" aria-pressed="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/></svg></button>
+            <button type="button" data-size="tablet" title="Come su un tablet" aria-label="Come su un tablet" aria-pressed="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M10.5 18h3"/></svg></button>
+            <button type="button" data-size="desktop" title="Come su un computer" aria-label="Come su un computer" aria-pressed="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+          </span>
+          <button class="btn-mini bp-con" id="bpConsole" aria-expanded="false" aria-controls="bpLog"><span>Console</span><b id="bpErrors" hidden></b></button>
+        </div>
       </div>
-      <div class="bp-slot" id="bpSlot"><div class="bp-hint">Caricamento della pagina…</div></div>
+      <div class="bp-slot" id="bpSlot"><div class="bp-hint">Caricamento della pagina…</div><div class="bp-frame" id="bpFrame" hidden></div></div>
+      <div class="bp-log" id="bpLog" hidden>
+        <div class="bp-row"><b class="bp-log-name">Console</b><button class="btn-mini" id="bpCopy">Copia</button><button class="btn-mini bp-fix" id="bpFix">Chiedi di sistemare</button></div>
+        <div class="bp-log-list" id="bpLogList" role="log" aria-live="off" tabindex="0" aria-label="Messaggi della pagina"></div>
+      </div>
     </aside>
 
     <!-- Bottom Navigation -->
     <nav class="bottom-nav">
       <button class="nav-btn active" data-tab="server"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span>Server</span></button>
       <button class="nav-btn" data-tab="chat"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span><span>Chat</span></button>
+      <button class="nav-btn" data-tab="bot"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 8V4M9 13v2M15 13v2M2 13v2M22 13v2"/></svg></span><span>Bot</span></button>
       <button class="nav-btn" id="navDsh" data-tab="dsh" style="display:none"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3a3 3 0 0 0-3 3v.5A3.5 3.5 0 0 0 4 13a3.5 3.5 0 0 0 3 5.5A3 3 0 0 0 12 20V5a2 2 0 0 0-3-2z"/><path d="M15 3a3 3 0 0 1 3 3v.5a3.5 3.5 0 0 1 2 6.5 3.5 3.5 0 0 1-3 5.5A3 3 0 0 1 12 20"/></svg></span><span>DeepSeek</span></button>
       <button class="nav-btn" data-tab="hub"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6M11 8v6"/></svg></span><span>Modelli</span></button>
       <button class="nav-btn" data-tab="media" title="Immagini e video"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Immagini</span></button>
@@ -680,58 +721,123 @@
     </div>
   </div>
 
-  <!-- Modal: Chat Profile / System Prompt / Temperature -->
-  <div class="modal-backdrop" id="modalChatSettings" style="display:none">
-    <div class="modal">
-      <h3>Profilo e impostazioni chat</h3>
-      <div class="field">
-        <span class="field-label" id="lblProfile">Profilo dell'assistente</span>
-        <div class="dd-wrap full">
-          <button class="select-btn" id="ddProfileBtn" aria-labelledby="lblProfile" aria-haspopup="listbox" aria-expanded="false"><span class="select-txt" id="ddProfileTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-          <div class="dd-menu dd-full" id="ddProfileMenu" role="listbox"></div>
-        </div>
-        <select id="selectProfile" class="native-hidden" aria-hidden="true" tabindex="-1">
-          <option value="assistant">Assistente (bilanciato · stile ChatGPT/Claude)</option>
-          <option value="coder">Coder / Sviluppatore (codice rigoroso & debug)</option>
-          <option value="researcher">Ricercatore Web (approfondito · fonti & tabelle)</option>
-          <option value="creative">Creativo / Libero (zero formalismi)</option>
-          <option value="custom">Personalizzato</option>
-        </select>
+  <!-- Settings: tiles with the state of things, and a short page behind each one (settings.js). What is changed is saved at once -->
+  <div class="set-sheet" id="setSheet" hidden role="dialog" aria-modal="true" aria-labelledby="setTitle">
+    <div class="set-win" id="setWin" data-at="">
+      <div class="set-home">
+        <header class="set-head"><h2 class="set-title" id="setTitle" tabindex="-1">Impostazioni</h2><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+        <label class="set-find"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input type="search" id="setFind" placeholder="Cerca un'impostazione" aria-label="Cerca un'impostazione" autocomplete="off" spellcheck="false"/></label>
+        <nav class="set-tiles" id="setTiles" aria-label="Impostazioni">
+          <button type="button" class="set-tile" data-go="look"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg><b>Aspetto</b><small id="setSum_look"></small></button>
+          <button type="button" class="set-tile" data-go="keys"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3M16 7l3 3M14 9l2 2"/></svg><b>Account e chiavi</b><small id="setSum_keys"></small></button>
+          <button type="button" class="set-tile" data-go="chat"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"/></svg><b>Chat</b><small id="setSum_chat"></small></button>
+          <button type="button" class="set-tile" data-go="agent"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4M9 13v1.5M15 13v1.5M2 13v2M22 13v2"/></svg><b>Agente</b><small id="setSum_agent"></small></button>
+          <button type="button" class="set-tile" data-go="safe"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><b>Sicurezza</b><small id="setSum_safe"></small></button>
+          <button type="button" class="set-tile" data-go="gpu"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h4v4H7zM15 10h2M15 14h2"/></svg><b>GPU e rete</b><small id="setSum_gpu"></small></button>
+          <button type="button" class="set-tile" data-go="info"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><b>Informazioni</b><small id="setSum_info"></small></button>
+        </nav>
+        <div class="set-found" id="setFound" hidden></div>
       </div>
-      <div class="field">
-        <label for="systemPromptInput">System Prompt</label>
-        <textarea id="systemPromptInput" rows="4" placeholder="Istruzioni personalizzate per il modello..."></textarea>
-      </div>
-      <label class="check-row"><input type="checkbox" id="chkSyncChats"/> <span><b>Sincronizza le chat tra i dispositivi</b><br><small>Tramite un file privato nel tuo Google Drive (solo l'app lo vede). <span id="syncState"></span></small></span></label>
-      <label class="check-row"><input type="checkbox" id="chkAdblock" checked/> <span><b>Blocca pubblicità nel browser dell'agente</b><br><small>Le pagine si aprono più veloci e l'agente legge meno spazzatura. Lista di StevenBlack (MIT), aggiornata ogni settimana. <span id="adblockCount"></span></small></span></label>
-      <label class="check-row"><input type="checkbox" id="chkSubagents"/> <span><b>Sotto-agenti</b><br><small>L'agente può affidare sotto-compiti a copie di sé con contesto pulito (più lento, ma non riempie la chat).</small></span></label>
-      <div class="field">
-        <label for="tempRange">Temperatura: <strong id="tempValue">automatica</strong></label>
-        <input type="range" id="tempRange" min="0" max="1.5" step="0.1" value="0" />
-        <small class="field-hint">Tutta a sinistra è automatica: quella consigliata da chi ha fatto il modello.</small>
-      </div>
-      <div class="field">
-        <label for="workspaceDirInput">Cartella di lavoro dell'agente (dove crea e modifica i file)</label>
-        <div style="display:flex;gap:6px">
-          <input type="text" id="workspaceDirInput" placeholder="/home/..." />
-          <button class="btn-mini" id="btnOpenWorkspace" title="Apri cartella Workspace">Apri</button>
-        </div>
-        <div class="acc-more" id="phoneFolderRow" hidden>
-          <button class="btn-chip" id="btnPickFolder">Scegli una cartella del telefono</button>
-          <button class="btn-chip" id="btnAppFolder">Usa quella dell'app</button>
-        </div>
-      </div>
-      <div class="field">
-        <label for="memoryInput">Memoria persistente dell'agente <small style="color:var(--muted);font-size:12px">(sincronizzata su Drive tra PC e Android)</small></label>
-        <div style="display:flex;gap:6px">
-          <input type="text" id="memoryInput" placeholder="Es. Preferisco codice Rust idiomatico e risposte concise…" />
-          <button class="btn-mini" id="btnAddMemory">Aggiungi</button>
-        </div>
-        <div class="memory-list" id="memoryList"></div>
-      </div>
-      <div class="btn-row" style="margin-top:10px">
-        <button class="btn-chip" id="btnExportChat">Esporta chat (.md)</button>
-        <button class="btn-primary" id="btnSaveChatSettings">Salva & Chiudi</button>
+      <div class="set-pages">
+        <section class="set-page" data-page="look" aria-labelledby="setPg_look" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_look" tabindex="-1">Aspetto</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><div class="set-box">
+            <div class="set-row" data-k="scuro chiaro notte giorno colori dark light theme"><span class="set-row-main"><b>Tema</b></span><span class="set-seg " id="setTheme" role="radiogroup" aria-label="Tema"><button type="button" role="radio" data-v="light">Chiaro</button><button type="button" role="radio" data-v="dark">Scuro</button></span></div>
+            <div class="set-row set-tall" data-k="zoom dimensione interfaccia testo caratteri ridimensionare scala size"><span class="set-row-main"><b>Grandezza</b><small>Testo, pulsanti e riquadri, solo su questo dispositivo</small></span><span class="set-seg set-seg-wide" id="setScale" role="radiogroup" aria-label="Grandezza"><button type="button" role="radio" data-v="80">80%</button><button type="button" role="radio" data-v="90">90%</button><button type="button" role="radio" data-v="100">100%</button><button type="button" role="radio" data-v="110">110%</button><button type="button" role="radio" data-v="120">120%</button><button type="button" role="radio" data-v="130">130%</button></span></div>
+            <div class="set-row" data-k="lingua language inglese english idioma"><span class="set-row-main"><b>Lingua</b><small>Uguale su tutti i tuoi dispositivi</small></span><select class="set-select" id="setLang" aria-label="Lingua" data-no-i18n></select></div>
+          </div></div>
+          <div class="set-group"><h4 class="set-cap">Suoni e movimento</h4><div class="set-box">
+            <label class="set-row" data-k="audio effetti sound"><span class="set-row-main"><b>Suoni</b></span><input type="checkbox" role="switch" id="setSound"/></label>
+            <label class="set-row" data-k="aptico tocco haptic" id="setHapticRow" hidden><span class="set-row-main"><b>Vibrazione</b><small>Quando premi un pulsante e mentre arriva la risposta</small></span><input type="checkbox" role="switch" id="setHaptic"/></label>
+            <label class="set-row" data-k="animazione scritta risposta smooth"><span class="set-row-main"><b>Testo fluido</b><small>Le risposte scorrono lettera per lettera</small></span><input type="checkbox" role="switch" id="setSmooth"/></label>
+            <div class="set-row" data-k="frequenza aggiornamento hz fps batteria schermo refresh"><span class="set-row-main"><b>Fluidità dello schermo</b><small id="setHzSub"></small></span><span class="set-seg " id="setRefresh" role="radiogroup" aria-label="Fluidità dello schermo"><button type="button" role="radio" data-v="auto">Massima</button><button type="button" role="radio" data-v="60">60 Hz</button></span></div>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="keys" aria-labelledby="setPg_keys" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_keys" tabindex="-1">Account e chiavi</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><h4 class="set-cap">Google</h4><div class="set-box">
+            <div class="set-row" data-k="login accedi esci gmail colab account"><span class="set-row-main"><b>Account Google</b><small id="setGoogleSub"></small></span><button type="button" class="btn-chip" data-act="google" id="setGoogle"></button></div>
+            <label class="set-row" data-k="sincronizzazione drive dispositivi telefono sync"><span class="set-row-main"><b>Sincronizza le chat</b><small>In un file privato del tuo Google Drive. <span id="syncState"></span></small></span><input type="checkbox" role="switch" id="chkSyncChats"/></label>
+          </div></div>
+          <div class="set-group"><h4 class="set-cap">Modelli via internet</h4><div class="set-box">
+            <button type="button" class="set-row" data-act="providers" data-k="api chiave modelli internet openrouter gemini openai key"><span class="set-row-main"><b>Provider API</b><small>OpenRouter, Google AI Studio, DeepSeek, Groq…</small></span><span class="set-row-val" id="setProvVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+          </div></div>
+          <div class="set-group"><h4 class="set-cap">Chiavi facoltative</h4><div class="set-box">
+            <button type="button" class="set-row" data-act="hf" data-k="token chiave hf"><span class="set-row-main"><b>Hugging Face</b><small>Avvia più in fretta gli LLM</small></span><span class="set-row-val" id="setHfVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="civitai" data-k="token chiave"><span class="set-row-main"><b>CivitAI</b><small>Per scaricare modelli e LoRA</small></span><span class="set-row-val" id="setCivitaiVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="search" data-k="chiave web internet cerca"><span class="set-row-main"><b>Brave Search</b><small>Per una ricerca web completa</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="chat" aria-labelledby="setPg_chat" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_chat" tabindex="-1">Chat</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><h4 class="set-cap">Come risponde</h4><div class="set-box">
+            <div class="set-row set-tall" data-k="profilo assistente coder personalità carattere"><span class="set-row-main"><b>Stile</b></span><div class="set-chips" id="setProfile" role="radiogroup" aria-label="Stile"><label class="set-chip"><input type="radio" name="setProfile" value="assistant"/><span>Assistente</span></label><label class="set-chip"><input type="radio" name="setProfile" value="coder"/><span>Coder</span></label><label class="set-chip"><input type="radio" name="setProfile" value="researcher"/><span>Ricercatore</span></label><label class="set-chip"><input type="radio" name="setProfile" value="creative"/><span>Creativo</span></label><label class="set-chip"><input type="radio" name="setProfile" value="custom"/><span>Il mio</span></label></div></div>
+            <label class="set-row set-tall" data-k="system prompt istruzioni personalizzate regole"><span class="set-row-main"><b>Istruzioni</b><small>Come deve comportarsi in tutte le chat</small></span><textarea id="systemPromptInput" rows="4" placeholder="Es. Rispondi in modo breve, con esempi"></textarea></label>
+            <label class="set-row set-tall" data-k="temperatura creatività fantasia"><span class="set-row-main"><b>Creatività</b><small id="tempValue"></small></span><input type="range" id="tempRange" min="0" max="1.5" step="0.1" value="0"/></label>
+          </div></div>
+          <div class="set-group"><h4 class="set-cap">Memoria</h4><div class="set-box">
+            <label class="set-row" data-k="memoria contesto riassunto token compattare"><span class="set-row-main"><b>Compattazione automatica</b><small>Riassume la chat quando il contesto si riempie</small></span><input type="checkbox" role="switch" id="setCompact"/></label>
+            <div class="set-row set-tall" data-k="memoria ricordi note preferenze"><span class="set-row-main"><b>Ricordi</b><small>Valgono in tutte le chat, su tutti i dispositivi</small></span><div class="memory-list" id="memoryList"></div><div class="set-add"><input type="text" id="memoryInput" placeholder="Es. Preferisco risposte brevi" aria-label="Nuovo ricordo"/><button type="button" class="btn-chip" id="btnAddMemory">Aggiungi</button></div></div>
+          </div></div>
+          <div class="set-group"><div class="set-box">
+            <div class="set-row" data-k="generazione immagini foto disegni"><span class="set-row-main"><b>Immagini in chat</b><small id="setImgSub"></small></span><select class="set-select" id="setImgModel" aria-label="Immagini in chat" data-no-i18n></select></div>
+            <button type="button" class="set-row" id="btnExportChat" data-k="esporta markdown copia salva"><span class="set-row-main"><b>Copia questa chat</b><small>In Markdown, pronta da incollare</small></span></button>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="agent" aria-labelledby="setPg_agent" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_agent" tabindex="-1">Agente</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><div class="set-box">
+            <div class="set-row set-tall" data-k="workspace cartella file documenti folder"><span class="set-row-main"><b>Cartella di lavoro</b><small>Qui legge, crea e modifica i file</small></span><div class="set-path" id="setFolder" data-no-i18n></div><div class="set-acts"><button type="button" class="btn-chip" id="setFolderPick">Cambia</button><button type="button" class="btn-chip" id="btnOpenWorkspace">Apri</button><button type="button" class="btn-chip" id="btnPickFolder" hidden>Scegli una cartella</button><button type="button" class="btn-chip" id="btnAppFolder" hidden>Usa quella dell'app</button></div></div>
+            <button type="button" class="set-row" data-act="addons" data-k="mcp skill plugin strumenti"><span class="set-row-main"><b>Skill e plugin</b><small>Guide e strumenti in più</small></span><span class="set-row-val" id="setAddVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="team" data-k="orchestratore modelli team"><span class="set-row-main"><b>Squadra</b><small>Un modello comanda, gli altri lavorano</small></span><span class="set-row-val" id="setTeamVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <label class="set-row" data-k="sotto-agenti subagents swarm"><span class="set-row-main"><b>Aiutanti</b><small>Affida parti del lavoro a copie di sé, con la mente libera</small></span><input type="checkbox" role="switch" id="chkSubagents"/></label>
+            <label class="set-row" data-k="adblock pubblicità annunci browser"><span class="set-row-main"><b>Blocca la pubblicità</b><small>Nel browser dell'agente. <span id="adblockCount"></span></small></span><input type="checkbox" role="switch" id="chkAdblock" checked/></label>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="safe" aria-labelledby="setPg_safe" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_safe" tabindex="-1">Sicurezza</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><h4 class="set-cap">Quanto può fare da solo</h4><div class="set-box">
+            <label class="set-row set-pick" data-k="permessi plan"><span class="set-row-main"><b>Solo lettura</b><small>Guarda e propone un piano, non cambia niente</small></span><input type="radio" name="setPerm" value="plan"/></label>
+            <label class="set-row set-pick" data-k="permessi conferma"><span class="set-row-main"><b>Chiedi</b><small>Chiede prima di ogni modifica e di ogni comando</small></span><input type="radio" name="setPerm" value="ask"/></label>
+            <label class="set-row set-pick" data-k="permessi automatico"><span class="set-row-main"><b>Auto</b><small>Fa da solo nella sua cartella, per il resto chiede</small></span><input type="radio" name="setPerm" value="auto"/></label>
+            <label class="set-row set-pick" data-k="permessi completo turbo"><span class="set-row-main"><b>Accesso completo</b><small id="setFullSub">Fa tutto da solo, senza chiedere</small></span><input type="radio" name="setPerm" value="full"/></label>
+          </div></div>
+          <div class="set-group"><h4 class="set-cap">Il tuo computer</h4><div class="set-box">
+            <label class="set-row" data-k="rete internet connessioni network" id="setSitesRow"><span class="set-row-main"><b>Chiedi per i siti nuovi</b><small>Quando un suo programma vuole un sito che non conosco</small></span><input type="checkbox" role="switch" id="setSites"/></label>
+            <details class="set-more" id="setGuard" data-k="recinto protezione difese sandbox contenitore virus sicurezza computer"><summary class="set-row"><span class="set-row-main"><b>Cosa ti protegge</b><small id="setGuardSub"></small></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></summary><ul class="set-guard" id="setGuardList"></ul></details>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="gpu" aria-labelledby="setPg_gpu" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_gpu" tabindex="-1">GPU e rete</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><div class="set-box">
+            <div class="set-row" data-k="spegnimento inattività crediti unità idle"><span class="set-row-main"><b>Spegnimento automatico</b><small>Dopo questo tempo senza richieste</small></span><select class="set-select" id="setIdle" aria-label="Spegnimento automatico" data-no-i18n></select></div>
+            <button type="button" class="set-row" data-act="tailscale" data-k="vpn rete cloudflare collegamento"><span class="set-row-main"><b>Tailscale</b><small>Rete privata tra la GPU e i tuoi dispositivi</small></span><span class="set-row-val" id="setTsVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <div class="set-row" data-k="aggiorna stato crediti ricarica refresh"><span class="set-row-main"><b>Stato</b><small>GPU, account e crediti</small></span><button type="button" class="btn-chip" data-act="refresh">Ricontrolla</button></div>
+          </div></div>
+          </div>
+        </section>
+        <section class="set-page" data-page="info" aria-labelledby="setPg_info" hidden>
+          <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_info" tabindex="-1">Informazioni</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
+          <div class="set-scroll">
+          <div class="set-group"><div class="set-box">
+            <div class="set-row" data-k="versione aggiornamento release"><span class="set-row-main"><b>Versione</b></span><span class="set-row-val" id="setVersion" data-no-i18n></span></div>
+            <button type="button" class="set-row" data-act="github" data-k="github sorgente licenza"><span class="set-row-main"><b>Codice e novità</b><small>Daemon su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="issue" data-k="bug errore aiuto assistenza"><span class="set-row-main"><b>Segnala un problema</b><small>Si apre su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="third" data-k="licenze licenza mit open source crediti progetti"><span class="set-row-main"><b>Progetti usati</b><small>moltis, nanobot, pdf.js e le loro licenze</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+          </div></div>
+          </div>
+        </section>
       </div>
     </div>
   </div>
@@ -751,16 +857,6 @@
   </div>
 
   <!-- Modal: Confirm Close while GPU active -->
-  <div class="modal-backdrop" id="modalLang" style="display:none">
-    <div class="modal">
-      <h3>Lingua</h3>
-      <p class="modal-desc">Lingua dell'interfaccia, uguale su tutti i tuoi dispositivi.</p>
-      <div class="lang-list" id="langList" data-no-i18n></div>
-      <div class="btn-row" style="margin-top:12px">
-        <button class="btn-chip full-w" id="btnLangClose">Chiudi</button>
-      </div>
-    </div>
-  </div>
   <div class="modal-backdrop" id="modalCloseConfirm" style="display:none">
     <div class="modal">
       <h3>GPU Colab ancora attiva</h3>
@@ -964,6 +1060,8 @@
             </div>
           </div>
         </div>
+  <script src="platform.js"></script>
+  <script src="motion.js"></script>
   <script src="i18n-data.js"></script>
   <script src="i18n.js"></script>
   <script src="drop.js"></script>
@@ -973,16 +1071,23 @@
   <script src="app.js"></script>
   <script src="choices.js"></script>
   <script src="gpu-choice.js"></script>
+  <script src="keyboard.js"></script>
   <script src="chat-live.js"></script>
+  <script src="chat-remote.js"></script>
   <script src="chat-memory.js"></script>
   <script src="chat-branches.js"></script>
   <script src="chat-ask.js"></script>
   <script src="chat-comfort.js"></script>
+  <script src="browser-panel.js"></script>
   <script src="chat-extra.js"></script>
+  <script src="studio-mask.js"></script>
   <script src="studio.js"></script>
   <script src="hub.js"></script>
   <script src="model-settings.js"></script>
+  <script src="team.js"></script>
+  <script src="bot.js"></script>
   <script src="providers.js"></script>
+  <script src="model-picker.js"></script>
   <script src="settings.js"></script>
   <script src="gallery.js"></script>
   <script src="chat-tools.js"></script>
