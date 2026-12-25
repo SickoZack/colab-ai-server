@@ -97,10 +97,7 @@ pub fn start(ctrl: Arc<AppController>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let hands = App(app, ctrl.clone());
         tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 12 })).await; // the page first
-        loop {
-            if next_at(&ctrl.data_dir).is_some_and(|t| t <= chrono::Utc::now().timestamp_millis()) { show(&hands, work(&ctrl.data_dir, &hands).await); }
-            until_next(&ctrl.data_dir).await;
-        }
+        watch(&ctrl.data_dir, &hands, LOOK, |l| show(&hands, l)).await;
     });
 }
 
@@ -133,15 +130,24 @@ pub(super) fn moved() {
 }
 static CLOCK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Until there is something to do, or something has changed. Never more than some seconds: a computer can have been asleep.
-/// And never less than one: what stays due after the work, whatever the reason, does not start again at once.
-pub(super) async fn until_next(dir: &Path) {
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let most = if cfg!(debug_assertions) { 1_000 } else { 14_000 };
-    let left = next_at(dir).map(|t| t - chrono::Utc::now().timestamp_millis()).filter(|ms| (1..most).contains(ms)).unwrap_or(most);
-    tokio::select! {
-        _ = CLOCK.notified() => {}
-        _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
+/// How often the time is looked at in any case: a computer can have been asleep, another device can have made a task.
+pub(super) const LOOK: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 15 });
+
+/// Does every thing when it is due, as long as the program is open. It wakes up at the moment of the next one, or when
+/// something changes.
+pub(super) async fn watch(dir: &Path, hands: &dyn Hands, look: Duration, tell: impl Fn(Vec<Said>)) {
+    let left = || next_at(dir).map(|t| t - chrono::Utc::now().timestamp_millis());
+    loop {
+        if left().is_some_and(|ms| ms <= 0) {
+            tell(work(dir, hands).await);
+            // still due, whatever the reason: not again at once
+            if left().is_some_and(|ms| ms <= 0) { tokio::time::sleep(look).await; continue; }
+        }
+        let wait = left().map_or(look, |ms| Duration::from_millis(ms.max(0) as u64).min(look));
+        tokio::select! {
+            _ = CLOCK.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 

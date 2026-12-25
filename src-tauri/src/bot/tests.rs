@@ -118,6 +118,29 @@ async fn the_tool_makes_and_changes_tasks() {
     assert!(crate::storage::read_list(&prefs(&dir)).iter().any(|e| e["deleted"] == true));
 }
 
+/// A task for a moment from now does not wait for the next look at the time, that in the app comes every 15 seconds: also when
+/// its moment comes while something else is changing.
+#[tokio::test]
+async fn it_wakes_up_when_something_is_due() {
+    let (_r, dir, h) = ready(vec![]).await;
+    let rung = Arc::new(Mutex::new(Vec::new()));
+    let (d, r) = (dir.clone(), rung.clone());
+    let on = tokio::spawn(async move { hands::watch(&d, &h, Duration::from_secs(60), |l| lock(&r).extend(l.into_iter().map(|s| (s.title, Local::now().timestamp_millis())))).await });
+    for (title, ms, pause) in [("Uno", 700, 300), ("Due", 350, 340), ("Tre", 120, 0)] {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let at = Local::now().timestamp_millis() + ms;
+        save(&dir, Task { remind: true, when: When { at: Some(at), ..Default::default() }, ..job(title, "x") }).unwrap();
+        hands::moved();
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        hands::moved();
+        for _ in 0..60 { if lock(&rung).iter().any(|(t, _)| t == title) { break; } tokio::time::sleep(Duration::from_millis(50)).await; }
+        let l = lock(&rung).clone();
+        let when = l.iter().find(|(t, _)| t == title).unwrap_or_else(|| panic!("{title} has not rung: {l:?}")).1;
+        assert!((0..1500).contains(&(when - at)), "{title}: {} ms late", when - at);
+    }
+    on.abort();
+}
+
 #[tokio::test]
 async fn a_reminder_needs_no_model() {
     let (r, dir, _) = ready(vec![]).await;

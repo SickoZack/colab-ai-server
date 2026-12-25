@@ -11,12 +11,12 @@
     await Providers.load(); Bot.openChat(); await wait(400);
     ok("and it says where it lives", await till(() => /Sul PC · boss/i.test(top()), 15000), top());
     let live = false, passed = false; const eye = setInterval(() => { live ||= /w\d+ /.test(shown()) && answering(); passed ||= /Lo passo al PC|Ci pensa il PC/.test(top()); }, 40);
-    const t0 = Date.now(); say("slow 80 w");
-    ok("the message is in the chat at once", await till(() => /slow 80 w/.test(shown()), 2000), shown());
-    ok("the answer comes from the other device", await till(() => its().some((m) => /w79 end\./.test(m.content) && m.by !== Bot.state().device), 45000), its());
-    clearInterval(eye); out.push(`   (${((Date.now() - t0) / 1000).toFixed(1)} s, four of them to write it)`);
+    const t0 = Date.now(); say("slow 160 w");
+    ok("the message is in the chat at once", await till(() => /slow 160 w/.test(shown()), 2000), shown());
+    ok("the answer comes from the other device", await till(() => its().some((m) => /w159 end\./.test(m.content) && m.by !== Bot.state().device), 45000), its());
+    clearInterval(eye); out.push(`   (${((Date.now() - t0) / 1000).toFixed(1)} s, eight of them to write it)`);
     ok("it said who was working, and was seen while it was written", passed && live, [passed, live]);
-    ok("at the end it is there once", await till(() => !answering() && (shown().match(/w79 end\./g) || []).length === 1, 8000), shown());
+    ok("at the end it is there once", await till(() => !answering() && (shown().match(/w159 end\./g) || []).length === 1, 8000), shown());
     await invoke("bot_put", { task: { id: "", title: "Far job", what: "hello", remind: false, news: false, on: true, when: { at: Date.now() + 4000 } } }); await Bot.load();
     ok("a job given here is done there, and told here", await till(() => its().some((m) => m.title === "Far job" && m.by !== Bot.state().device && m.content === "Done by boss."), 45000), its().map((m) => [m.title, m.by]));
     ok("only once", its().filter((m) => m.title === "Far job").length === 1, "");

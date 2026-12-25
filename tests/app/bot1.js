@@ -12,7 +12,7 @@
     await invoke("sync_chats");
     ok("it lives here", Bot.state().here && Bot.state().homeOn, Bot.state());
     ok("the other device appears in the list", await till(() => Bot.state().places.length === 2, 40000), Bot.state().places);
-    ok("what is written there arrives here and is answered", await till(() => its().some((m) => m.role === "assistant" && /w79 end\./.test(m.content)), 60000), its());
+    ok("what is written there arrives here and is answered", await till(() => its().some((m) => m.role === "assistant" && /w159 end\./.test(m.content)), 60000), its());
     ok("the message says where it was written", its()[0]?.by && its()[0].by !== Bot.state().device, its()[0]);
     ok("the job given there is done here", await till(() => its().some((m) => m.title === "Far job" && m.by === Bot.state().device), 60000), its().map((m) => [m.title, m.by]));
     ok("the yes given there is good here", await till(() => its().some((m) => (m.toolSteps || []).some((s) => /^Consentito/.test(s.label))), 60000), its().slice(-2));

@@ -1660,9 +1660,8 @@ async fn sign_out(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result
     Ok(())
 }
 
-/// The version people see, "beta 1.0.0": in the app, in the names of the files, on GitHub. For the systems that install it
-/// there is another number, that only goes up (Cargo.toml): the last alpha was 1.0.104.
-pub const RELEASE: &str = env!("DAEMON_RELEASE");
+/// Release channel shown in the app and in the file names ("beta 1.1.0"); the number is the Cargo version.
+pub const RELEASE_CHANNEL: &str = "beta";
 /// Not an error: the start ends because the user asked so.
 const START_CANCELLED: &str = "Avvio annullato dall'utente.";
 /// Colab answers HTTP 412 to /assign when the account already has as many GPUs on as it may.
@@ -1670,8 +1669,8 @@ const GPU_BLOCKED_MSG: &str = "Google ha fermato le richieste di GPU da questo a
 const GPU_LIMIT_MSG: &str = "Il tuo account Colab tiene accesa una sola GPU alla volta e ne hai già una accesa. Spegni l'altra sessione, oppure genera le immagini via API (Impostazioni → Immagini via API).";
 
 #[tauri::command]
-fn app_version() -> &'static str {
-    RELEASE
+fn app_version() -> String {
+    format!("{RELEASE_CHANNEL} {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[tauri::command]

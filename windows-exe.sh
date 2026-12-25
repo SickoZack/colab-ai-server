@@ -3,7 +3,7 @@
 # when the windows branch is pushed: run this after the push, it waits for the build (about 12 minutes).
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-N="daemon-$(node -p "require('./package.json').release.replace(' ', '-')")"
+N="daemon-beta-$(node -p "require('./package.json').version")"
 OUT="${OUT_DIR:-$(xdg-user-dir DOCUMENTS 2>/dev/null || echo "$HOME/Documents")/Colab AI Server}"
 EXE="$N-windows-setup.exe"
 RUN="$(gh run list --workflow windows.yml --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"

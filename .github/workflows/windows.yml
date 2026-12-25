@@ -67,8 +67,8 @@ jobs:
         run: |
           New-Item -ItemType Directory out | Out-Null
           $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          $v = (Get-Content package.json | ConvertFrom-Json).release.Replace(' ', '-')
-          Copy-Item $setup "out/daemon-$v-windows-setup.exe"
+          $v = (Get-Content package.json | ConvertFrom-Json).version
+          Copy-Item $setup "out/daemon-beta-$v-windows-setup.exe"
           Start-Process $setup -ArgumentList '/S' -Wait
           $exe = Get-ChildItem "$env:LOCALAPPDATA/Daemon/*.exe" | Where-Object Name -ne 'uninstall.exe' | Select-Object -First 1
           "installed: $exe"

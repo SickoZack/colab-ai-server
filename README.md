@@ -6,7 +6,7 @@
 **Google Colab** with your own account, or at an API provider when you have no GPU running. Chats, settings, memory and
 pictures are the same on all your devices: start on the computer, go on from the phone.
 
-**[Download the latest version](https://github.com/SickoZack/colab-ai-server/releases/latest)**: installer for Windows,
+**[Download the beta](https://github.com/SickoZack/colab-ai-server/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and program for Linux.
 
 <p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>

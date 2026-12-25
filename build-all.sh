@@ -1,7 +1,8 @@
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export RUSTC_WRAPPER="$PWD/rustc-no-home.sh"
-echo "versione: $(python3 bump-version.py $KEEP)" # KEEP=--keep: the numbers stay as they are
+[ -n "$KEEP" ] || python3 bump-version.py > /dev/null # KEEP=1: the number stays as it is
+echo "versione: beta $(node -p "require('./package.json').version")"
 curl -fsSL -o src-tauri/assets/modern-web-guidance.zip.new https://codeload.github.com/GoogleChrome/modern-web-guidance/zip/refs/heads/main && mv src-tauri/assets/modern-web-guidance.zip.new src-tauri/assets/modern-web-guidance.zip || echo "guide Chrome: uso la copia già presente"
 npx tauri build --bundles deb 2>&1 | tail -4
 G=src-tauri/gen/android/gradle.properties
@@ -31,7 +32,7 @@ P="$(mktemp -d)"
 $BT/zipalign -f -p 4 "$UNS" "$P/aligned.apk"
 $BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
 rm -f dist/*.idsig
-N="daemon-$(node -p "require('./package.json').release.replace(' ', '-')")" # daemon-beta-1.0.0
+N="daemon-beta-$(node -p "require('./package.json').version")"
 rm -f dist/colab-ai-server-* dist/daemon-*
 cp src-tauri/target/release/colab-ai-server "dist/$N-linux"
 cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/$N-linux.deb"

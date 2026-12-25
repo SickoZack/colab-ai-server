@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> i32 {
 async fn serve(dir: PathBuf) -> i32 {
     crate::journal::global().set_dir(dir.join("undo"));
     let ctrl = Arc::new(AppController::new(dir.clone()));
-    println!("Daemon {} · {}", crate::RELEASE, t("senza finestra", "without a window"));
+    println!("Daemon {} · {}", env!("CARGO_PKG_VERSION"), t("senza finestra", "without a window"));
     // the first time this device is a home for the bot
     let new = !places(&dir).iter().any(|p| p.server && p.id.ends_with(&device(&dir)));
     if !ctrl.auth.is_signed_in().await && !sign_in(&ctrl).await { return 1; }
@@ -61,12 +61,8 @@ async fn serve(dir: PathBuf) -> i32 {
     tokio::spawn(async move { follow_settings(&c).await });
     println!("{}", t("Pronto. Scrivi al bot dal telefono o dal PC.", "Ready. Write to the bot from the phone or the computer."));
     let me = phone::Alone::with(ctrl);
-    loop {
-        if next_at(&d).is_some_and(|t| t <= chrono::Utc::now().timestamp_millis()) {
-            for s in work(&d, &me).await { println!("{} · {}: {}", Local::now().format("%d/%m %H:%M"), s.title, s.line); }
-        }
-        hands::until_next(&d).await;
-    }
+    hands::watch(&d, &me, hands::LOOK, |l| for s in l { println!("{} · {}: {}", Local::now().format("%d/%m %H:%M"), s.title, s.line); }).await;
+    0
 }
 
 async fn sign_in(ctrl: &AppController) -> bool {
