@@ -263,3 +263,8 @@ updating from an older version keeps your chats and settings.
 | `design` | app icon sources, screens of this page |
 | `src-tauri/examples/live_probe.rs` | command-line test tool |
 | `tests` | the scripts tried without a GPU, the whole app tried on a virtual screen (`tests/app`), the exam of the agent with a real model (`tests/exam`) |
+
+## License
+
+Daemon is under the [MIT License](LICENSE), the icon included: use it, change it and share it, keeping the notice.
+The parts that come from other projects keep their own licences, listed in [`dist-ui/third-party.txt`](dist-ui/third-party.txt).
