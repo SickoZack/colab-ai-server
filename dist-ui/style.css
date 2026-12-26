@@ -1227,7 +1227,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .att-icon { font-size: 20px; line-height: 1; }
 .att-badge { position: absolute; right: -5px; bottom: -5px; min-width: 16px; height: 16px; padding: 0 3px; border-radius: 8px; background: var(--cyan); color: #0b1120; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; }
 .att-ring-svg { width: 34px; height: 34px; transform: rotate(-90deg); }
-.att-ring-svg.spin { animation: att-spin 1s linear infinite; }
+.att-ring-svg.spin { animation: att-spin 1s linear infinite paused; }
 .att-ring-bg { fill: none; stroke: rgba(148, 163, 184, 0.25); stroke-width: 3.2; }
 .att-ring-fg { fill: none; stroke: var(--cyan); stroke-width: 3.2; stroke-linecap: round; transition: stroke-dasharray var(--short) var(--move); }
 .att-ring-txt { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; color: var(--text); }
@@ -1319,7 +1319,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, textarea:focus-visi
 .btn-primary { background: var(--accent); color: var(--on-accent); min-height: 52px; border-radius: 16px; font-size: 15px; font-weight: 700; }
 .btn-primary:hover { filter: brightness(1.05); }
 .btn-primary.busy { position: relative; overflow: hidden; }
-.btn-primary.busy::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.25), transparent) 200% 0 / 50% 100% no-repeat; animation: v2sweep 1.4s steps(28) infinite; }
+.btn-primary.busy::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.25), transparent) 200% 0 / 50% 100% no-repeat; animation: v2sweep 1.4s infinite paused; }
 /* Waiting signs that never stop: steps() (~20 redraws a second instead of 60-165) on properties that are painted.
    On transform and opacity WebKit ignores the steps and recomposes the whole window at every frame. */
 @keyframes v2sweep { from { background-position: -100% 0; } to { background-position: 200% 0; } }
@@ -1485,7 +1485,7 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .st-prog-pct { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--accent); }
 .st-bar { height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
 .st-bar-fill { height: 100%; width: 0; border-radius: 99px; background: var(--accent); transition: width var(--long) var(--move); }
-.st-prog.busy .st-bar-fill { background: linear-gradient(90deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 45%, transparent) 50%, var(--accent) 100%); background-size: 200% 100%; animation: stflow 1.6s steps(32) infinite; }
+.st-prog.busy .st-bar-fill { background: linear-gradient(90deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 45%, transparent) 50%, var(--accent) 100%); background-size: 200% 100%; animation: stflow 1.6s infinite paused; }
 .st-prog.error .st-prog-title { color: var(--danger); }
 .st-prog.error .st-bar-fill { background: var(--danger); width: 100% !important; opacity: .35; }
 .st-prog.done .st-prog-title { color: var(--ok); }
@@ -1616,7 +1616,7 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
   background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 35%, var(--text) 50%, var(--muted) 65%, var(--muted) 100%);
   background-size: 250% 100%;
   -webkit-background-clip: text; background-clip: text; color: transparent;
-  animation: activityShimmer 1.8s steps(36) infinite;
+  animation: activityShimmer 1.8s linear infinite paused;
 }
 @keyframes activityShimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
 
@@ -1648,7 +1648,7 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .msg details.sources-box .sources-strip { flex-wrap: wrap; overflow: visible; animation: v2fade var(--medium) var(--enter); }
 
 /* Streaming dot instead of the block cursor */
-.stream-dot { display: inline-block; width: 9px; height: 9px; margin-left: 4px; border-radius: 50%; color: var(--text); background: radial-gradient(circle closest-side, currentColor 88%, transparent) center / 100% 100% no-repeat; vertical-align: middle; animation: streamDot 1s steps(10) infinite; }
+.stream-dot { display: inline-block; width: 9px; height: 9px; margin-left: 4px; border-radius: 50%; color: var(--text); background: radial-gradient(circle closest-side, currentColor 88%, transparent) center / 100% 100% no-repeat; vertical-align: middle; animation: streamDot 1s infinite paused; }
 @keyframes streamDot { 0%, 100% { color: color-mix(in srgb, var(--text) 35%, transparent); background-size: 78% 78%; } 50% { color: var(--text); background-size: 100% 100%; } }
 @media (prefers-reduced-motion: reduce) {
   .activity-live { animation: none; color: var(--text); background: none; }
@@ -1726,7 +1726,7 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .todo-count { color: var(--muted); font-weight: 400; }
 .todo-item { display: flex; align-items: flex-start; gap: 9px; line-height: 1.4; }
 .todo-box { flex: 0 0 auto; width: 13px; height: 13px; margin-top: 3px; border-radius: 50%; border: 1.5px solid var(--muted); }
-.todo-item.in_progress .todo-box { border-color: var(--accent); border-right-color: transparent; animation: spin 0.9s linear infinite; }
+.todo-item.in_progress .todo-box { border-color: var(--accent); border-right-color: transparent; animation: spin 0.9s linear infinite paused; }
 .todo-item.completed { color: var(--muted); text-decoration: line-through; }
 .todo-item.completed .todo-box { background: var(--accent); border-color: var(--accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -2420,7 +2420,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .gpu-tile { display: flex; align-items: center; gap: 12px; min-height: 58px; box-sizing: border-box; padding: 10px 10px 10px 14px; border-radius: 14px; background: var(--surface-2); transition: background var(--short) var(--move); }
 .gpu-tile i { flex: none; width: 8px; height: 8px; background: var(--muted); opacity: .5; }
 .gpu-tile.free i { background: var(--text); opacity: 1; }
-.gpu-tile.asking i { background: var(--accent); opacity: 1; animation: gpu-ask 1.2s ease-in-out infinite; }
+.gpu-tile.asking i { background: var(--accent); opacity: 1; animation: gpu-ask 1.2s infinite paused; }
 @keyframes gpu-ask { 50% { opacity: .25; } }
 .gpu-tile > b { flex: none; width: 46px; font-size: 16px; }
 .gpu-say { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; line-height: 1.35; }

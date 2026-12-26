@@ -168,7 +168,7 @@ class Server(BaseHTTPRequestHandler):
             self.flame((200, b"<!doctype html><title>Seen</title><h1>Here I am</h1><script>const say=()=>console.log('page '+document.visibilityState+' '+innerWidth);say();document.addEventListener('visibilitychange',say)</script>"))
         elif self.path.startswith("/glide"):  # it writes where the mouse of the agent is, at every frame in which it has moved
             self.flame((200, b"<!doctype html><title>Glide</title><style>button{position:fixed;padding:14px}</style><button style='left:20px;top:20px'>First</button><button style='right:20px;bottom:20px'>Second</button>"
-                             b"<script>let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
+                             b"<script>if(matchMedia('(prefers-reduced-motion: reduce)').matches)console.log('calm');let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
                              b"(function look(){const m=document.querySelector('#__daemon_mouse > div');if(m){const r=m.getBoundingClientRect(),n=Math.round(r.left)+','+Math.round(r.top);if(n!==was){was=n;console.log('at '+n)}}requestAnimationFrame(look)})()</script>"))
         elif self.path.startswith("/forge"):
             self.flame(Forge.answer("GET", self.path, self.headers))
@@ -267,6 +267,14 @@ class Server(BaseHTTPRequestHandler):
                 self.say(content=f"{words[2]}{i} ")
                 time.sleep(0.05)
             self.say(content="end.")
+        elif words[0] == "rich":  # rich <a text as JSON>: written in uneven pieces, like a model does
+            said = next(text(m) for m in reversed(messages) if m["role"] == "user" and "rich " in text(m))
+            whole, i = json.JSONDecoder().raw_decode(said[said.index("rich ") + 5:])[0], 0
+            while i < len(whole):
+                n = 3 + (i * 7) % 11
+                self.say(content=whole[i:i + n])
+                i += n
+                time.sleep(0.045)
         elif words[0] == "file" and step < 2:  # file <name>: writes it, reads it again
             time.sleep(0.3)
             self.call(*[("write_file",), ("read_file",)][step], path=words[1], **({"content": words[1]} if step == 0 else {}))

@@ -331,14 +331,12 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .dm-line { opacity: 0; fill: none; stroke: var(--eye); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
 .dm-body { transform-origin: 50px 85px; }
 .dm-look { transition: transform .18s ease-out; }
-.dm-eyes { transform-origin: 50px 57.5px; animation: dm-blink 5.2s 1.2s infinite; }
+.dm-eyes { transform-origin: 50px 57.5px; } /* logo.js makes them blink */
 .dm[data-face] .dm-eyes { opacity: 0; }
 .dm[data-face="smile"] .dm-smile, .dm[data-face="squint"] .dm-squint { opacity: 1; }
 .at-work .brand .dm { --ink: var(--orange); }
-.at-work .brand .dm-look { animation: dm-look 2.6s infinite var(--move); }
-@keyframes dm-blink { 0%, 95%, 100% { transform: none; } 97.5% { transform: scaleY(.12); } }
-@keyframes dm-look { 0%, 100% { transform: translateX(-6px); } 45%, 55% { transform: translateX(6px); } }
-@media (prefers-reduced-motion: reduce) { .dm-eyes, .dm-look { animation: none !important; transition: none; } }
+.at-work .brand .dm-look { transition: transform .45s var(--move); }
+@media (prefers-reduced-motion: reduce) { .dm-look { transition: none; } }
 
 /* tools menu: the chosen chips stay dark (like the selected tile), several search sources can be on */
 .tools-chips .btn-chip { border: none !important; }
@@ -578,9 +576,9 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 #btnBrowser::after { content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%;
   background: var(--muted); box-shadow: 0 0 0 2px var(--surface); opacity: 0; transform: scale(.4); transition: opacity var(--short) var(--move), transform var(--short) var(--move), background var(--short) var(--move); }
 #btnBrowser.br-idle::after { opacity: 1; transform: scale(1); }
-#btnBrowser.br-live::after { opacity: 1; transform: scale(1); background: var(--orange); animation: brPulse 1.4s steps(14) infinite; }
+#btnBrowser.br-live::after { opacity: 1; transform: scale(1); background: var(--orange); animation: brPulse 1.4s infinite paused; }
 #btnBrowser.br-live { color: var(--orange); }
-#btnBrowser.br-live .ic > * { transform-origin: 12px 12px; animation: brSpin 6s steps(120) infinite; }
+#btnBrowser.br-live .ic > * { transform-origin: 12px 12px; animation: brSpin 6s linear infinite paused; }
 #btnBrowser.br-shown { background: var(--selected) !important; color: var(--on-selected) !important; }
 @keyframes brPulse { 0%, 100% { box-shadow: 0 0 0 2px var(--surface), 0 0 0 0 color-mix(in srgb, var(--orange) 60%, transparent); }
   50% { box-shadow: 0 0 0 2px var(--surface), 0 0 0 5px color-mix(in srgb, var(--orange) 0%, transparent); } }
@@ -918,7 +916,7 @@ button.set-line:focus-visible { outline: 2px solid var(--orange); outline-offset
 /* the small square before the title: grey = off, blinking = starting, orange = ready */
 .status-card .badge::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 12px; vertical-align: 3px; background: color-mix(in srgb, var(--muted) 45%, transparent); }
 .status-card .badge.running::before, .status-card .badge.warn::before { background: #f4511e; }
-.status-card .badge.warn::before { animation: stBlink 1.2s step-end infinite; }
+.status-card .badge.warn::before { animation: stBlink 1.2s step-end infinite paused; }
 .st-meta { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; font-size: 13px; line-height: 18px; color: var(--muted); }
 .st-meta .usage-text, .st-meta .session-row { font-size: 13px; color: var(--muted); margin: 0; padding: 0; gap: 16px; }
 .st-meta span:empty { display: none; }
@@ -943,7 +941,7 @@ button.set-line:focus-visible { outline: 2px solid var(--orange); outline-offset
 .ms-badge::before { content: ""; width: 8px; height: 8px; background: color-mix(in srgb, var(--muted) 45%, transparent); }
 .ms-badge.on, .ms-badge.warn { color: var(--text) !important; }
 .ms-badge.on::before, .ms-badge.warn::before { background: var(--orange); }
-.ms-badge.warn::before { animation: stBlink 1.2s step-end infinite; }
+.ms-badge.warn::before { animation: stBlink 1.2s step-end infinite paused; }
 .ts-card, .media-session { display: flex; flex-direction: column; gap: 12px; }
 .ts-card > .set-line, .media-session > .ms-row { margin-top: auto; }
 .ts-switch { justify-content: space-between; }
@@ -1304,13 +1302,13 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 @media (hover: hover) { .lc-tile:not([data-state="ask"]):hover { background: var(--surface-2); } }
 /* the little square of the answers: full and breathing at work, empty in line, still when it is over */
 .lc-mark { flex: 0 0 auto; box-sizing: border-box; width: 9px; height: 9px; background: var(--orange); }
-[data-state="work"] .lc-mark { animation: lcBreath 1.6s ease-in-out infinite; }
+[data-state="work"] .lc-mark { animation: lcBreath 1.6s infinite paused; }
 [data-state="wait"] .lc-mark { background: none; border: 2px solid currentColor; }
 [data-state="done"] .lc-mark { background: var(--text); }
 [data-state="error"] .lc-mark { background: var(--danger); }
 .lc-tile[data-state="ask"] { background: var(--selected); }
 .lc-tile[data-state="ask"] .lc-open, .lc-tile[data-state="ask"] small { color: var(--on-selected); }
-.lc-tile[data-state="ask"] .lc-mark { background: currentColor; animation: lcBreath 1s ease-in-out infinite; }
+.lc-tile[data-state="ask"] .lc-mark { background: currentColor; animation: lcBreath 1s infinite paused; }
 @keyframes lcBreath { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .lc-mark { animation: none !important; } }
 .lc-now { display: flex; align-items: center; gap: 6px; }
@@ -1599,10 +1597,9 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .bot-face { flex: 0 0 auto; width: 40px; height: 40px; border-radius: 14px; background: var(--surface-2); display: flex; align-items: center; justify-content: center; gap: 7px; transition: background var(--medium) var(--move); }
 .bot-face i { width: 6px; height: 11px; border-radius: 2.5px; background: var(--text); transform: scaleY(.2); transition: transform var(--medium) var(--spring); }
 :is(.bot-top.on, .bot-hello) .bot-face { background: var(--selected); }
-:is(.bot-top.on, .bot-hello) .bot-face i { background: var(--on-selected); transform: none; animation: bot-blink 5.2s 1.2s infinite; }
+:is(.bot-top.on, .bot-hello) .bot-face i { background: var(--on-selected); transform: none; }
 .bot-top.busy .bot-face { background: var(--orange); }
 .bot-top.busy .bot-face i { background: var(--on-orange, #1d1a19); animation: bot-look 2.6s infinite var(--move); }
-@keyframes bot-blink { 0%, 95%, 100% { transform: none; } 97.5% { transform: scaleY(.12); } }
 @keyframes bot-look { 0%, 100% { transform: translateX(-4px); } 45%, 55% { transform: translateX(4px); } }
 /* its chat: nothing to choose for each message, only what to write */
 #tab-chat.of-bot :is(#btnTools, #modeChip, #effortBtn, .assistant-head, #btnUndoEdit, .composer-left > .dd-wrap, .in-tools:not(#btnAttach), .goal-bar, .remote-bar) { display: none !important; }
@@ -1770,7 +1767,7 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
 .prov-say { display: grid; gap: 3px; padding: 14px 16px; border-radius: 18px; background: var(--surface); font-size: 13.5px; line-height: 19px; text-wrap: pretty; }
 .prov-say small { font-size: 12.5px; line-height: 18px; color: var(--muted); }
 .prov-say.bad { background: var(--orange); color: var(--on-orange); font-weight: 600; }
-.prov-say.busy, .prov-wait, .pk-wait p { animation: prov-breath 1.4s ease-in-out infinite; }
+.prov-say.busy, .prov-wait, .pk-wait p { animation: prov-breath 1.4s infinite paused; }
 @keyframes prov-breath { 50% { opacity: .5; } }
 @media (max-width: 700px) { .pk.prov { width: 100vw; height: 100dvh; border-radius: 0; box-shadow: none; padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px); } }
 @media (prefers-reduced-motion: reduce) { .prov-say.busy, .prov-wait, .pk-wait p { animation: none; } }

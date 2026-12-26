@@ -117,7 +117,7 @@ function setBrowserOpen(open, url) {
   bpOpen = open;
   if (open) brOpened = true;
   clearInterval(bpWatch);
-  if (open) bpWatch = setInterval(bpCheckCovered, 250);
+  if (open) bpWatch = setInterval(bpCheckCovered, 400);
   setTimeout(updateBrowserBtn, 0);
   $("browserPanel").hidden = !open;
   document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
@@ -129,7 +129,7 @@ function setBrowserOpen(open, url) {
 // a menu, dialog or popup of the app drawn over the panel would end up under the native page:
 // hide the page while something covers it
 function bpCheckCovered() {
-  if (!bpOpen) return;
+  if (!bpOpen || document.hidden) return;
   const r = $("bpSlot").getBoundingClientRect();
   const pts = [[0.5, 0.5], [0.08, 0.06], [0.92, 0.06], [0.08, 0.94], [0.92, 0.94], [0.5, 0.1]];
   const panel = $("browserPanel");

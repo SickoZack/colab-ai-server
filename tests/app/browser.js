@@ -30,7 +30,9 @@
     ok("both buttons are pressed", clicks.length === 2 && /First/.test(log[clicks[0]]) && /Second/.test(log[clicks[1]]), log.slice(-12));
     const trip = log.slice(clicks[0], clicks[1]).filter((t) => t.startsWith("at ")).map((t) => t.slice(3).split(",").map(Number));
     const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]), whole = trip.length > 1 ? far(trip[0], trip.at(-1)) : 0, jump = Math.max(0, ...trip.slice(1).map((p, i) => far(p, trip[i])));
-    ok("the mouse glides from one to the other", whole > 300 && trip.length >= 12 && jump < whole * 0.25, { steps: trip.length, whole, jump });
+    // a system that wants nothing to move is obeyed: there the mouse is only where it presses
+    if (log.includes("calm")) ok("without movement, the mouse is where it presses", log.some((t) => t.startsWith("at ")), log.slice(-12));
+    else ok("the mouse glides from one to the other", whole > 300 && trip.length >= 12 && jump < whole * 0.25, { steps: trip.length, whole, jump, log: log.slice(0, 12) });
     out.push(`ok (the trip: ${Math.round(whole)} points in ${trip.length} steps, the longest ${Math.round(jump)})`);
   } catch (e) { out.push(`NO error: ${e} ${e?.stack || ""}`); }
   window.__report = out.join("\n");

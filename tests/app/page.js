@@ -56,6 +56,12 @@
     box.loading = "eager"; for (let i = 0; i < 40; i++) { tall.add(box.offsetHeight); await wait(50); }
     ok("the frame of a drawing takes its height and stays still", box.offsetHeight > 180 && box.offsetHeight < 280 && tall.size <= 4, [...tall]); art.remove();
     applyTheme("light"); await wait(150); applyTheme("dark"); SoundFX.click(); await wait(300);
+    // at rest nothing keeps the window awake, and the signs of a work that goes on move all the same
+    switchToTab("chat"); await wait(1200);
+    const endless = () => document.getAnimations().filter((a) => a.playState === "running" && a.effect.getComputedTiming().iterations === Infinity).map((a) => a.animationName || "js");
+    ok("at rest no animation goes on without an end", !endless().length, endless());
+    const sign = add(Object.assign(document.createElement("span"), { className: "activity-live", textContent: "at work" })), x = () => getComputedStyle(sign).backgroundPosition, x1 = x(); await wait(450);
+    ok("a sign of work moves, without keeping the window awake", x() !== x1 && !endless().length, [x1, x(), endless()]); sign.remove();
     ok("nothing of the whole app is refused", !refused.length, refused);
   } catch (e) { out.push(`NO error: ${e} ${e.stack || ""}`); }
   window.__report = out.join("\n");

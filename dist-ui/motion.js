@@ -68,3 +68,16 @@ const Motion = (() => {
 
   return { pages, turn, leave, rise, fresh };
 })();
+
+// ---------------------------------------------------------------- what moves for as long as something is at work
+// The signs of a work that goes on (a light on a word, a ring, a small square) have no end. Left to the page, one of them
+// alone keeps the whole window awake at every frame of the screen, 144 times a second on some. In the style sheets they are
+// "paused": one clock moves them all, ten times a second, and only while there is one.
+(() => {
+  const SLOW = new Set(["activityShimmer", "att-spin", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "spin", "stBlink", "stflow", "streamDot", "v2sweep"]);
+  setInterval(() => {
+    if (document.hidden) return;
+    const now = performance.now();
+    for (const a of document.getAnimations()) if (SLOW.has(a.animationName)) a.currentTime = now;
+  }, 100);
+})();

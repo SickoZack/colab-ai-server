@@ -4,7 +4,7 @@
   const ID = "__daemon_mouse", NS = "http://www.w3.org/2000/svg", ORANGE = "#f4511e";
   const make = (tag, at, into) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); into && into.appendChild(e); return e; };
   let box = document.getElementById(ID);
-  if (what === "gone") { if (box) box.remove(); return "ok"; }
+  if (what === "gone") { if (box) { clearInterval(box.__d && box.__d.spin); box.remove(); } return "ok"; }
   if (!box) {
     if (!document.documentElement) return "ok";
     box = document.createElement("div");
@@ -12,8 +12,9 @@
     box.setAttribute("aria-hidden", "true");
     Object.assign(box.style, { position: "fixed", left: "0", top: "0", width: "0", height: "0", margin: "0", padding: "0", border: "0", pointerEvents: "none", zIndex: "2147483647", display: "block", contain: "layout style", colorScheme: "normal" });
     const hand = document.createElement("div");
-    Object.assign(hand.style, { position: "absolute", left: "0", top: "0", width: "44px", height: "44px", transformOrigin: "0 0", willChange: "transform", filter: "drop-shadow(0 2px 3px rgba(0,0,0,.35))" });
+    Object.assign(hand.style, { position: "absolute", left: "0", top: "0", width: "44px", height: "44px", transformOrigin: "0 0" });
     const svg = make("svg", { width: 44, height: 44, viewBox: "0 0 44 44" }, null);
+    make("path", { d: "M3 2.5 L3 23.5 L8.6 18.6 L12.2 27 L16.4 25.2 L12.9 17 L20.4 16.6 Z", transform: "translate(1.2 2.2)", fill: "#000", stroke: "#000", "stroke-width": 3, "stroke-linejoin": "round", opacity: 0.22 }, svg); // its shadow, without a filter: that is made again at every turn of the ring
     make("path", { d: "M3 2.5 L3 23.5 L8.6 18.6 L12.2 27 L16.4 25.2 L12.9 17 L20.4 16.6 Z", fill: ORANGE, stroke: "#fff", "stroke-width": 2, "stroke-linejoin": "round" }, svg);
     const ring = make("g", { opacity: 0 }, svg);
     make("circle", { cx: 30, cy: 30, r: 8.5, fill: "rgba(255,255,255,.92)" }, ring);
@@ -34,8 +35,9 @@
   if (d.x === null || d.big !== big) { d.big = big; put(d.x ?? x ?? innerWidth * 0.62, d.y ?? y ?? innerHeight * 0.7); }
   const think = (on) => {
     d.ring.setAttribute("opacity", on ? 1 : 0);
-    if (on && !d.spin) d.spin = d.turn.animate([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], { duration: calm ? 2400 : 850, iterations: Infinity });
-    if (!on && d.spin) { d.spin.cancel(); d.spin = null; }
+    // turned by hand, twelve steps a turn: an animation without an end keeps the page awake at every frame of the screen
+    if (on && !d.spin) { let n = 0; d.spin = setInterval(() => { d.turn.style.transform = `rotate(${(n = (n + 1) % 12) * 30}deg)`; }, calm ? 200 : 100); }
+    if (!on && d.spin) { clearInterval(d.spin); d.spin = null; }
   };
   if (what === "think") { think(true); return "ok"; }
   think(false);

@@ -68,7 +68,8 @@
           const med = d[Math.floor(d.length / 2)] || 16.7;
           const hz = 1000 / med;
           const common = [30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
-          resolve(common.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a)));
+          const near = common.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a));
+          resolve(Math.abs(near - hz) < near * 0.04 ? near : Math.round(hz)); // a screen of any other rate says its own
         }
       };
       requestAnimationFrame(step);
@@ -185,7 +186,7 @@
   const showTemperature = () => { const v = parseFloat(el("tempRange").value); say("tempValue", t(v > 0 ? `Temperatura ${v.toFixed(1)}` : "Automatica: quella consigliata dal modello")); };
   function showHz() {
     say("setHzSub", t("Misuro…"));
-    setTimeout(() => measureHz().then((hz) => say("setHzSub", t(`Ora ${hz} Hz. A 60 consuma meno batteria.`))), 400);
+    setTimeout(() => measureHz().then((hz) => say("setHzSub", t(`Ora ${hz} Hz. Ridotta consuma meno.`))), 400);
   }
 
   // ------------------------------------------------------------------ what the controls do
@@ -208,7 +209,7 @@
     });
     pick("setTheme", (v) => switchTheme(v));
     pick("setScale", async (v) => { localStorage.setItem("uiScale", v); await applyScale(+v); });
-    pick("setRefresh", (v) => { localStorage.setItem("refreshMode", v); applyRefresh(); showHz(); });
+    pick("setRefresh", (v) => { localStorage.setItem("refreshMode", v); applyRefresh().then((later) => (later ? say("setHzSub", t("Vale dalla prossima apertura di Daemon.")) : showHz())); });
     change("setLang", (x) => chooseLang(x.value));
     change("setSound", () => el("btnSoundToggle")?.click());
     change("setHaptic", (x) => { localStorage.setItem("haptics", x.checked ? "1" : "0"); if (x.checked) window.Haptic?.fire("done"); }); // feel it right away
@@ -396,9 +397,12 @@
     el("btnChatSettings")?.addEventListener("click", () => open("chat"));
   }
 
-  // Android: the window asks the display for its fastest mode, or 60 Hz (MainActivity.kt)
+  // Android: the window asks the display for its fastest mode, or 60 Hz (MainActivity.kt). Linux: as fast as the screen, or
+  // half of it when it is a fast one (refresh.rs)
   function applyRefresh() {
-    try { window.AndroidPowerBridge?.setRefreshMode?.(localStorage.getItem("refreshMode") === "60" ? "60" : "auto"); } catch (_) {}
+    const less = localStorage.getItem("refreshMode") === "60";
+    try { window.AndroidPowerBridge?.setRefreshMode?.(less ? "60" : "auto"); } catch (_) {}
+    return invoke("set_refresh", { full: !less }).catch(() => false);
   }
 
   function wireAll() {

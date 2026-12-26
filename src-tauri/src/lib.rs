@@ -41,6 +41,7 @@ pub mod visuals;
 #[cfg(test)]
 mod pretend;
 pub mod providers;
+pub mod refresh;
 pub mod adblock;
 pub mod compact;
 pub mod recall;
@@ -3681,6 +3682,7 @@ pub fn run() {
             get_media_state,
             sync::sync_chats,
             sync::drive_folder_link,
+            refresh::set_refresh,
             sync::lora_library_get,
             sync::lora_library_put,
             sync::sync_remote_stamp,

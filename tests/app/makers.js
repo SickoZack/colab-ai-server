@@ -8,7 +8,7 @@
   /** How many times it was asked for a picture or a film, and whether the last time was right: told by the sides of a picture. */
   const asked = () => new Promise((r) => { const i = new Image(); i.onload = () => r([i.naturalWidth - 1, i.naturalHeight === 2]); i.onerror = () => r([-1, false]); i.src = `${snap.activeUrl}/flame/asked/${Date.now()}`; });
   try {
-    await till(() => snap?.activeUrl);
+    I18N.setLang("it"); await till(() => snap?.activeUrl);
     // typed: only the site of the provider
     Providers.openSheet(); write("provFind", `${snap.activeUrl}/flame/ai/v3/chat/completions`);
     $("provBody").querySelector("[data-base]").click(); await wait(100);

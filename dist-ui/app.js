@@ -2768,8 +2768,9 @@ function patchStreamingMessage(msgId) {
   followThinking(el);
   chatStickToBottom(scroller);
   updateJumpButton();
-  updateContextMeter();
+  if (performance.now() - meterAt > 300) { meterAt = performance.now(); updateContextMeter(); } // a figure that nobody reads 60 times a second
 }
+let meterAt = 0;
 
 // Fluid (every frame) while redraws are cheap; when a long agent answer makes each redraw slow,
 // the pause grows with it so the page never stops responding.
@@ -2777,10 +2778,11 @@ let lastStreamPatch = 0;
 let lastPatchCost = 0;
 let streamTimer = null;
 // Smooth writing: the model sends text in bursts (several words per packet, uneven gaps); the chat shows it
-// letter by letter at the screen's frame rate (60/120/144 Hz) catching up with a short delay, so it flows
-// instead of jumping. Off in the Settings ("Testo fluido"); "Frequenza fissa" draws at most 60 times a second.
-const SMOOTH_CATCHUP_MS = 160;
-let smoothRaf = null, smoothLast = 0;
+// letter by letter at the rate of the screen, whatever it is, catching up with a short delay, so it flows instead of jumping.
+// Off in the Settings ("Testo fluido"); "Ridotta" draws at most 60 times a second. A step is cheap: the new letters go at the
+// end of the last words. The whole answer is made again some times a second, and when there is more than plain words.
+const SMOOTH_CATCHUP_MS = 160, WHOLE_EVERY_MS = 240;
+let smoothRaf = null, smoothLast = 0, smoothPart = 0, smoothWhole = 0;
 const smoothOn = () => localStorage.getItem("smoothText") !== "0";
 function shownContent(msg) {
   const c = msg.content || "";
@@ -2790,20 +2792,38 @@ function shownContent(msg) {
   if (code >= 0xd800 && code <= 0xdbff) n++; // never split an emoji
   return c.slice(0, n);
 }
+const PLAIN = /^[\p{L}\p{N} ,.;?!'’"“”«»…]+$/u;
+/** Adds the letters from..to at the end of what is on the screen. False = they are not plain words after plain words. */
+function growText(msg, from, to) {
+  let piece = msg.content.slice(from, to);
+  const tail = msg.content.slice(Math.max(0, from - 8), from), words = tail.trimEnd();
+  if (words.length < 4 || !PLAIN.test(tail) || !PLAIN.test(piece)) return false;
+  let at = document.querySelector(`#chatMessages > [data-msg-id="${msg.id}"] > .md-body`);
+  while (at && at.nodeType === 1) { at = at.lastChild; while (at && (at.nodeType === 1 ? at.classList.contains("stream-dot") : !at.data?.trim())) at = at.previousSibling; }
+  if (at?.nodeType !== 3 || at.parentElement.closest("pre, code, a, .katex, .cite, table")) return false;
+  if (!at.data.endsWith(tail)) { if (!at.data.endsWith(words)) return false; piece = tail.slice(words.length) + piece; }
+  at.appendData(piece);
+  return true;
+}
 function smoothText(msg) {
   if (!smoothOn()) { msg._shown = null; return; }
   if (smoothRaf != null) return;
   const tick = (now) => {
     smoothRaf = null;
-    const fixed = localStorage.getItem("refreshMode") === "60";
-    if (fixed && now - smoothLast < 15.5) { smoothRaf = requestAnimationFrame(tick); return; }
+    if (localStorage.getItem("refreshMode") === "60" && now - smoothLast < 15.5) { smoothRaf = requestAnimationFrame(tick); return; }
     const dt = smoothLast ? Math.min(100, now - smoothLast) : 16.7;
     smoothLast = now;
     const m = chatHistory.find((x) => x.isStreaming && x._shown != null && x._shown < (x.content || "").length);
-    if (!m) { smoothLast = 0; return; }
-    const backlog = m.content.length - m._shown;
-    m._shown += Math.max(1, Math.ceil(backlog * dt / SMOOTH_CATCHUP_MS));
-    if (m.id) scheduleStreamingRender(m.id);
+    if (!m) { smoothLast = smoothPart = 0; return; }
+    // an even pace: on a fast screen a letter does not come at every frame, and the part of it that is due is kept
+    smoothPart += Math.max(dt * 0.03, (m.content.length - m._shown) * dt / SMOOTH_CATCHUP_MS);
+    const n = Math.floor(smoothPart), from = m._shown;
+    if (n > 0) {
+      smoothPart -= n;
+      m._shown = Math.min(m.content.length, from + n);
+      if (now - smoothWhole < WHOLE_EVERY_MS && m.id && growText(m, from, m._shown)) chatStickToBottom($("chatScroll"));
+      else if (m.id) { smoothWhole = now; scheduleStreamingRender(m.id); }
+    }
     smoothRaf = requestAnimationFrame(tick);
   };
   smoothRaf = requestAnimationFrame(tick);

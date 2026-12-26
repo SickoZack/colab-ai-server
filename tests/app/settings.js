@@ -28,6 +28,7 @@
     const s0 = soundEnabled; await flip("setSound"); ok("sounds", soundEnabled !== s0 && $("setSound").checked === soundEnabled); await flip("setSound");
     await flip("setSmooth"); ok("smooth text", localStorage.getItem("smoothText") === "0" && !$("setSmooth").checked); await flip("setSmooth");
     q('#setRefresh [data-v="60"]').click(); await wait(100); ok("refresh rate", localStorage.getItem("refreshMode") === "60"); q('#setRefresh [data-v="auto"]').click();
+    await wait(200); if (/prossima apertura/.test($("setHzSub").textContent)) { await page("keys"); await page("look"); } // Linux: good from the next time, and it is said
     ok("the rate of the screen is measured", await till(() => /\d+ Hz/.test($("setHzSub").textContent)), $("setHzSub").textContent);
 
     await page("chat");
