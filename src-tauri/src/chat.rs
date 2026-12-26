@@ -676,9 +676,13 @@ fn body_for_api(url: &str, body: &Value, thinks: &crate::providers::Thinking) ->
     b
 }
 
-/// Bearer key for a chat endpoint: an API provider's own key, else the Colab server key.
-pub fn auth_for(url: &str) -> String {
-    crate::providers::key_for(url).unwrap_or_else(api_key)
+/// The key of who answers at `url`, shown the way it wants. The key of the Colab server goes only there: a provider without a
+/// key gets none.
+pub fn signed(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    match crate::providers::pass_for(url) {
+        Some((key, how)) => crate::providers::door::signed(req, &how, &key),
+        None => req.header("Authorization", format!("Bearer {}", api_key())),
+    }
 }
 
 /// Which model really wrote an answer, by message: a router ("openrouter/free") says it only in the stream.
@@ -711,7 +715,7 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
         return v.clone();
     }
     let ask = |path: &str| {
-        let req = http.get(format!("{}{path}", base_url.trim_end_matches('/'))).header("Authorization", format!("Bearer {}", auth_for(base_url)));
+        let req = signed(http.get(format!("{}{path}", base_url.trim_end_matches('/'))), base_url);
         tokio::time::timeout(Duration::from_secs(8), req.send())
     };
     let Ok(Ok(resp)) = ask("/props").await else {
@@ -2088,6 +2092,8 @@ fn busy_for(error: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stuck {
     Credit,
+    /// What the plan gives is used up, and nobody says until when (Google, also without paying)
+    Quota,
     Day,
     Key,
     Gone,
@@ -2103,7 +2109,9 @@ fn stuck(error: &str, base_url: &str) -> Option<Stuck> {
     if !crate::providers::is_external(base_url) { return down.then_some(Stuck::Down); }
     if has(&["flagged", "moderation"]) { return None; }
     if matches!(code, 403 | 429) && has(&["per day", "per-day", "perday", "daily"]) { return Some(Stuck::Day); }
-    if code == 402 || matches!(code, 400 | 403 | 429) && busy_for(error).is_none() && has(&["insufficient", "credit", "balance", "billing", "payment"]) { return Some(Stuck::Credit); }
+    if code == 402 || matches!(code, 400 | 403 | 429) && busy_for(error).is_none() && has(&["insufficient", "credit", "balance", "payment"]) { return Some(Stuck::Credit); }
+    if matches!(code, 403 | 429) && busy_for(error).is_none() && has(&["quota", "billing"]) { return Some(Stuck::Quota); }
+    if code == 400 && has(&["billing"]) { return Some(Stuck::Credit); }
     if matches!(code, 401 | 403) || code == 400 && has(&["api key", "api_key"]) { return Some(Stuck::Key); }
     if code == 404 || has(&["no endpoints found"]) { return Some(Stuck::Gone); }
     (down || busy_for(error).is_some()).then_some(Stuck::Down)
@@ -2118,31 +2126,42 @@ impl Stuck {
         let who = crate::providers::name_for(base_url).unwrap_or_else(|| "Il server Colab".into());
         match self {
             Stuck::Credit => format!("Crediti finiti su {who}"),
+            Stuck::Quota => format!("Quota esaurita su {who}"),
             Stuck::Day => format!("Limite di oggi raggiunto su {who}"),
             Stuck::Key => format!("{who} non accetta la chiave"),
             Stuck::Gone => format!("{who} non ha più questo modello"),
             Stuck::Down => format!("{who} non risponde"),
         }
     }
-    /// For the user, when nobody takes its place.
-    fn told(self, base_url: &str, error: &str) -> String {
+    /// For the user, when nobody takes its place. `before` = the chosen model, that had stopped first: this is the one of
+    /// reserve, and without saying it the user reads of a service they have not chosen.
+    fn told(self, base_url: &str, error: &str, before: Option<&(String, String)>) -> String {
+        if let Some((why, raw)) = before {
+            let raw = if raw.is_empty() { String::new() } else { format!("{raw}\n\n") };
+            return format!("{why}. Neanche il modello di riserva può rispondere: {}. Scegli un altro modello, oppure riprova più tardi.\n\n{raw}{}", self.why(base_url), said(error));
+        }
         let what = match self {
             Stuck::Credit => "Ricaricali sul suo sito, oppure scegli un altro modello.",
+            Stuck::Quota => "Aspetta che si rinnovi o guarda il tuo piano sul suo sito, oppure scegli un altro modello.",
             Stuck::Day => "Si azzera domani: intanto scegli un altro modello.",
             Stuck::Key => "Controllala nelle Impostazioni, in Modelli API.",
             Stuck::Gone => "Scegline un altro dal menu dei modelli.",
             Stuck::Down => "Riprova tra poco, oppure scegli un altro modello.",
         };
-        // what the service has written, without its wrapping
-        static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^(HTTP \d{3}): \{.*?"message"\s*:\s*"((?:[^"\\]|\\.)*)"?"#).unwrap());
-        let raw = SAID.captures(error).map(|c| format!("{}: {}", &c[1], &c[2])).unwrap_or_else(|| error.to_string());
-        format!("{}. {what} Con un modello di riserva, la prossima volta continuo da solo con quello.\n\n{raw}", self.why(base_url))
+        format!("{}. {what} Con un modello di riserva, la prossima volta continuo da solo con quello.\n\n{}", self.why(base_url), said(error))
     }
 }
 
+/// What the service has written, without its wrapping (Google puts it in a list, on many lines).
+fn said(error: &str) -> String {
+    static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?s)^(HTTP \d{3}): \[?\s*\{.*?"message"\s*:\s*"((?:[^"\\]|\\.)*)"?"#).unwrap());
+    SAID.captures(error).map(|c| format!("{}: {}", &c[1], &c[2])).unwrap_or_else(|| error.to_string())
+}
+
 /// The models that had no credit (or key) a little while ago: they are not asked again at every message, when there is
-/// another one. "address|model" → when, and why.
-static LATELY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (std::time::Instant, Stuck)>>> = std::sync::LazyLock::new(Default::default);
+/// another one. "address|model" → when, why, and the words of the service.
+static LATELY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Late>>> = std::sync::LazyLock::new(Default::default);
+type Late = (std::time::Instant, Stuck, String);
 const LATELY_FOR: Duration = Duration::from_secs(900);
 
 /// Did this model fail a moment ago for a reason that lasts?
@@ -2685,10 +2704,7 @@ impl LlmChatClient {
     pub async fn answer_now(&self) -> Result<(), String> {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|l| l.thinking).ok_or("In questo momento il modello non sta ragionando.")?;
         if !crate::providers::is_external(&live.endpoint) && !live.id.is_empty() {
-            let r = self
-                .http
-                .post(format!("{}/control", live.endpoint))
-                .header("Authorization", format!("Bearer {}", auth_for(&live.endpoint)))
+            let r = signed(self.http.post(format!("{}/control", live.endpoint)), &live.endpoint)
                 .timeout(Duration::from_secs(8))
                 .json(&json!({ "id": live.id, "action": "reasoning_end" }))
                 .send()
@@ -3063,8 +3079,7 @@ impl LlmChatClient {
             "stream": false, "temperature": 0.3, "max_tokens": max_tokens,
         });
         apply_reasoning_params(&mut body, "off");
-        let resp = tokio::time::timeout(Duration::from_secs(120), self.http.post(&endpoint)
-            .header("Authorization", format!("Bearer {}", auth_for(&endpoint)))
+        let resp = tokio::time::timeout(Duration::from_secs(120), signed(self.http.post(&endpoint), &endpoint)
             .header("Content-Type", "application/json")
             .json(&body_for(&endpoint, &body)).send())
             .await.map_err(|_| "tempo scaduto".to_string())?.map_err(|e| e.to_string())?;
@@ -3417,7 +3432,7 @@ impl LlmChatClient {
         }
         let url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
         let ask = async {
-            let r = self.http.get(url).header("Authorization", format!("Bearer {}", auth_for(endpoint))).send().await.ok()?;
+            let r = signed(self.http.get(url), endpoint).send().await.ok()?;
             let code = r.status().as_u16();
             Some((code, r.text().await.ok()?))
         };
@@ -3469,10 +3484,7 @@ impl LlmChatClient {
         if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
             body["return_progress"] = Value::Bool(true);
         }
-        let send_fut = self
-            .http
-            .post(endpoint)
-            .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
+        let send_fut = signed(self.http.post(endpoint), endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .json(&body_for(endpoint, &body))
@@ -3572,9 +3584,7 @@ impl LlmChatClient {
             }
             match tokio::time::timeout(
                 Duration::from_secs(90),
-                self.http
-                    .post(endpoint)
-                    .header("Authorization", format!("Bearer {}", auth_for(endpoint)))
+                signed(self.http.post(endpoint), endpoint)
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
                     .json(&body_for(endpoint, &body))
@@ -3660,7 +3670,7 @@ impl LlmChatClient {
                     // nothing was written yet and the server still answers, keep waiting (up to ~15 minutes)
                     // instead of dropping the request and sending a new one (the old one would keep a slot busy).
                     if approx_tokens == 0 && turn_content.is_empty() && raw_tool_calls.is_empty() && stall_waits < 9 {
-                        let alive = tokio::time::timeout(Duration::from_secs(10), self.http.get(&health_url).header("Authorization", format!("Bearer {}", auth_for(endpoint))).send())
+                        let alive = tokio::time::timeout(Duration::from_secs(10), signed(self.http.get(&health_url), endpoint).send())
                             .await
                             .ok()
                             .and_then(|r| r.ok())
@@ -4083,7 +4093,8 @@ impl LlmChatClient {
         let mut reasoning_effort: &str = &first_effort;
         let (effective_web, any_tools, mut ctx_size) = (su.web, su.any_tools, su.ctx);
         let mut spare = opts.spare.as_ref().filter(|s| !is_sub && (s.url != base_url || s.alias != model_alias));
-        let mut change: Option<Stuck> = spare.and_then(|_| LATELY.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{base_url}|{model_alias}")).filter(|l| l.0.elapsed() < LATELY_FOR).map(|l| l.1));
+        let mut change: Option<(Stuck, String)> = spare.and_then(|_| LATELY.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{base_url}|{model_alias}")).filter(|l| l.0.elapsed() < LATELY_FOR).map(|l| (l.1, l.2.clone())));
+        let mut before: Option<(String, String)> = None; // why the chosen model has stopped
         let step_dir = opts.data_dir.as_deref().filter(|_| !is_sub);
         let mut messages = su.messages();
         // where the request being answered is: what follows are the steps of this answer
@@ -4224,9 +4235,10 @@ impl LlmChatClient {
                 break;
             }
             // the chosen model cannot go on: the one of reserve goes on from here, with the same conversation
-            if let Some((why, s)) = change.take().and_then(|w| Some((w, spare.take()?))) {
+            if let Some(((why, words), s)) = change.take().and_then(|w| Some((w, spare.take()?))) {
                 step_counter += 1;
-                on_event(step_event(&message_id, &format!("switch_{step_counter}"), "switch", format!("{}: continuo con {}", why.why(base_url), s.name), None, true, None));
+                on_event(step_event(&message_id, &format!("switch_{step_counter}"), "switch", format!("{}: continuo con {}", why.why(base_url), s.name), Some(words.clone()).filter(|w| !w.is_empty()), true, None));
+                before = Some((why.why(base_url), words));
                 (base_url, model_alias) = (&s.url, &s.alias);
                 if let Ok(mut o) = self.opts.write() { o.model_name = s.name.clone(); }
                 let mut other = self.prepare(base_url, model_alias, &[], chosen_effort, web_search, agent_mode, &workspace_dir, custom_system_prompt.clone(), temperature).await;
@@ -4300,18 +4312,27 @@ impl LlmChatClient {
             }
             if let Some(err) = res.fatal_error {
                 if is_context_overflow(&err) && compactions < MAX_STEPS {
+                    // the provider says how much it holds: remembered, for this answer and for the next ones
+                    if let Some(n) = crate::providers::known::size_in(&err).filter(|_| crate::providers::is_external(base_url)) {
+                        crate::providers::learn_size(base_url, model_alias, n);
+                        ctx_size = n as usize;
+                    }
                     full = true;
                     continue; // the same turn again, with some room
                 }
                 let why = stuck(&err, base_url);
                 if let Some(w) = why.filter(|w| w.lasts()) {
-                    LATELY.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{base_url}|{model_alias}"), (std::time::Instant::now(), w));
+                    LATELY.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{base_url}|{model_alias}"), (std::time::Instant::now(), w, said(&err)));
                 }
                 if spare.is_some() && why.is_some() {
-                    change = why;
+                    change = why.map(|w| (w, said(&err)));
                     continue; // the same turn again, with the other model
                 }
-                let err = why.filter(|_| crate::providers::is_external(base_url)).map(|w| w.told(base_url, &err)).unwrap_or(err);
+                let err = match (why.filter(|_| before.is_some() || crate::providers::is_external(base_url)), &before) {
+                    (Some(w), b) => w.told(base_url, &err, b.as_ref()),
+                    (None, Some((first, _))) => format!("{first}. Neanche il modello di riserva può rispondere.\n\n{}", said(&err)),
+                    (None, None) => err,
+                };
                 save_steps(&messages, req, compacted, &gone, &message_id, "");
                 on_event(ChatDeltaEvent {
                     message_id,
@@ -5527,16 +5548,25 @@ mod busy_tests {
 
     #[test]
     fn why_a_service_stops() {
-        use super::{hand_over, stuck, Stuck};
+        use super::{hand_over, said, stuck, Stuck};
         use serde_json::json;
         // the server on Colab: only that it does not answer
         let gpu = "https://una-prova.trycloudflare.com";
         assert_eq!([stuck("Errore rete LLM: connection refused", gpu), stuck("HTTP 400: bad request", gpu), stuck("HTTP 402: credits", gpu)], [Some(Stuck::Down), None, None]);
         assert!(!Stuck::Down.lasts() && Stuck::Credit.lasts() && Stuck::Down.why(gpu) == "Il server Colab non risponde");
-        let t = Stuck::Credit.told(gpu, "HTTP 402: x");
+        let t = Stuck::Credit.told(gpu, "HTTP 402: x", None);
         assert!(t.starts_with("Crediti finiti su ") && t.ends_with("\n\nHTTP 402: x") && t.contains("riserva"), "{t}");
-        assert!(Stuck::Credit.told(gpu, r#"HTTP 402: {"error":{"code":402,"message":"No \"credit\" left","x":1}}"#).ends_with("\n\nHTTP 402: No \\\"credit\\\" left"));
-        assert!(Stuck::Credit.told(gpu, r#"HTTP 402: {"error":{"message":"cut in the mid"#).ends_with("\n\nHTTP 402: cut in the mid"));
+        assert!(Stuck::Credit.told(gpu, r#"HTTP 402: {"error":{"code":402,"message":"No \"credit\" left","x":1}}"#, None).ends_with("\n\nHTTP 402: No \\\"credit\\\" left"));
+        assert!(Stuck::Credit.told(gpu, r#"HTTP 402: {"error":{"message":"cut in the mid"#, None).ends_with("\n\nHTTP 402: cut in the mid"));
+        // Google: a list on many lines, and a quota that is not a credit; the reserve that stops too does not hide it
+        let google = "https://generativelanguage.googleapis.com/v1beta/openai";
+        crate::providers::PRETEND.lock().unwrap().push(json!({ "id": "prova-google", "name": "Google di prova", "base": google }));
+        let e = "HTTP 429: [{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details.\",\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n}]";
+        assert_eq!([stuck(e, google), stuck("HTTP 429: You exceeded your current quota, insufficient_quota", google), stuck("HTTP 400: billing not active", google)], [Some(Stuck::Quota), Some(Stuck::Credit), Some(Stuck::Credit)]);
+        assert!(Stuck::Quota.lasts() && said(e) == "HTTP 429: You exceeded your current quota, please check your plan and billing details.");
+        let t = Stuck::Day.told("https://openrouter.ai/api", "HTTP 429: free-models-per-day", Some(&("Quota esaurita su Google".into(), said(e))));
+        assert!(t.starts_with("Quota esaurita su Google. Neanche il modello di riserva può rispondere: Limite di oggi raggiunto su ") && !t.contains("Con un modello di riserva"), "{t}");
+        assert!(t.contains("current quota") && t.ends_with("HTTP 429: free-models-per-day"), "{t}");
         // the marks of one maker do not go to another
         let mut m = vec![json!({ "role": "assistant", "content": null, "reasoning_content": "mmh", "tool_calls": [{ "id": "1", "function": { "name": "x", "arguments": "{}" }, "extra_content": { "google": { "thought_signature": "abc" } } }] })];
         hand_over(&mut m, "https://api.deepseek.com");

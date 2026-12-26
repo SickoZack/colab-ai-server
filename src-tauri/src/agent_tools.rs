@@ -147,7 +147,9 @@ async fn mouse(app: &Ui, what: &str) {
 async fn glide(app: &Ui, to: (f64, f64)) {
     let from = MOUSE.lock().unwrap_or_else(|e| e.into_inner()).replace(to).unwrap_or((to.0 + 160.0, to.1 + 120.0));
     let far = (to.0 - from.0).hypot(to.1 - from.1);
-    let ms = if seen(app) && far > 3.0 { (200.0 + far * 0.45).clamp(220.0, 700.0) as u64 } else { 0 };
+    let ms = if seen(app) && far > 3.0 { (260.0 + far * 0.6).clamp(300.0, 950.0) as u64 } else { 0 };
+    // another page has come in the meantime: there it starts from where it was, it does not appear at the end
+    let _ = b_eval(app, &mouse_js("still", Some(from), 0)).await;
     let _ = b_eval(app, &mouse_js("move", Some(to), ms)).await;
     // the page feels it pass: what opens under a mouse opens (a finger does not do that)
     #[cfg(any(target_os = "linux", windows))]
@@ -636,8 +638,12 @@ mod desktop {
         if r.is_ok() {
             set_up_view(app);
         }
+        // while it was being made the panel may have been hidden, or have moved
         if r.is_ok() && AWAY.load(Ordering::SeqCst) {
-            put_away(app); // born hidden
+            put_away(app);
+        } else if let Some(wv) = app.get_webview(LABEL).filter(|_| r.is_ok() && !is_window(app)) {
+            let (p, z) = placed(rect(app), *VIEW.lock().unwrap_or_else(|e| e.into_inner()));
+            put(&wv, p, z);
         }
         r
     }
@@ -944,23 +950,26 @@ mod desktop {
         Ok(())
     }
 
-    pub fn bounds(app: &AppHandle, x: f64, y: f64, w: f64, h: f64, visible: bool) {
+    /// Where the panel is now. True = the page is there; false = it is away, or it is still being made.
+    pub fn bounds(app: &AppHandle, x: f64, y: f64, w: f64, h: f64, visible: bool) -> bool {
         if visible && w > 20.0 && h > 20.0 {
             *RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, w, h));
         }
         if is_window(app) {
-            return;
+            return true;
         }
         if !visible || w <= 20.0 || h <= 20.0 || HIDDEN.load(Ordering::SeqCst) {
             put_away(app);
-        } else if let Some(wv) = app.get_webview(LABEL) {
-            if AWAY.swap(false, Ordering::SeqCst) {
-                see_through(&wv, false);
-            }
-            let view = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
-            let (r, z) = placed((x, y, w, h), view);
-            put(&wv, r, z);
+            return false;
         }
+        // also when the page is still being made: it must not be born away, with a panel that waits for it
+        let was = AWAY.swap(false, Ordering::SeqCst);
+        let Some(wv) = app.get_webview(LABEL) else { return false };
+        if was { see_through(&wv, false); }
+        let view = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, z) = placed((x, y, w, h), view);
+        put(&wv, r, z);
+        true
     }
 
     fn current_url(app: &AppHandle) -> Option<tauri::Url> {
@@ -1591,7 +1600,7 @@ pub struct AppToolHost {
 
 /// Which media model can the chat use right now (second session first, then the main one)
 async fn media_sources(ctrl: &AppController) -> Vec<(ModelCategory, String)> {
-    let api = crate::providers::image_target();
+    let api = |video: bool| crate::providers::media_target(video);
     let mut out: Vec<(ModelCategory, String)> = vec![];
     let mut slots: Vec<&AppController> = vec![];
     let ms = ctrl.media_slot();
@@ -1603,15 +1612,15 @@ async fn media_sources(ctrl: &AppController) -> Vec<(ModelCategory, String)> {
         let st = c.inner.lock().await;
         if st.snapshot.is_running && !st.snapshot.active_url.is_empty() {
             let m = model_by_id(&st.snapshot.active_model_id);
-            // pictures go to the API model when the user chose one (chat menu or Settings)
-            let skip = m.is_llm() || (m.category == ModelCategory::Image && api.is_some());
+            // they go to the API model when the user chose one (page of the pictures, chat menu or Settings)
+            let skip = m.is_llm() || api(m.category == ModelCategory::Video).is_some();
             if !skip && !out.iter().any(|(c, _)| *c == m.category) {
                 out.push((m.category, m.label.clone()));
             }
         }
     }
-    if let Some((_, _, model, provider)) = api {
-        out.push((ModelCategory::Image, format!("{model} ({provider}, via API)")));
+    for (video, cat) in [(false, ModelCategory::Image), (true, ModelCategory::Video)] {
+        if let Some((pid, model)) = api(video).as_deref().and_then(|t| t.split_once('|')) { out.push((cat, format!("{model} ({}, via API)", crate::providers::name_of(pid)))); }
     }
     out
 }
@@ -1941,20 +1950,21 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
         return Err("Prompt vuoto".into());
     }
     let photos = photo_files(ctrl, ws, args)?;
-    // pictures through the API picture model when the user chose one, or when no picture GPU is on
-    if name == "generate_image" && (crate::providers::image_target().is_some() || !gpu_media_on(ctrl, ModelCategory::Image).await) {
-        let (base, key, model, provider) = crate::providers::image_target().ok_or("Nessun modello immagini attivo (né GPU né API).")?;
-        let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1024);
-        let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(1024);
-        let urls: Vec<String> = photos.iter().map(|(n, b)| format!("data:image/{};base64,{}", if n.ends_with(".png") { "png" } else if n.ends_with(".webp") { "webp" } else { "jpeg" }, STANDARD.encode(b))).collect();
-        let names = crate::image_api::generate_to_gallery(ctrl, &base, &key, &model, &provider, &prompt, w, h, &urls).await?;
+    // through the API model when the user chose one, or when no GPU makes them
+    let video = name == "generate_video";
+    let kind = if video { ModelCategory::Video } else { ModelCategory::Image };
+    if crate::providers::media_target(video).is_some() || !gpu_media_on(ctrl, kind).await {
+        let target = crate::providers::media_target(video).ok_or("Nessun modello acceso (né GPU né API) per farlo.")?;
+        let n = |k: &str| args[k].as_u64().map(|n| n as u32);
+        let files: Vec<Vec<u8>> = photos.iter().map(|p| p.1.clone()).collect();
+        let (names, who) = crate::makers::studio::for_chat(ctrl, &target, video, &prompt, &files, n("width").zip(n("height")), n("seconds").unwrap_or(0)).await?;
         let out_dir = ws.join("generati");
         let lines: Vec<String> = names.iter().map(|n| {
             let dst = out_dir.join(n);
             let _ = std::fs::read(crate::media::gallery_file(ctrl, n)).map(|b| saved_with_journal(ws, &dst, &b, name));
             format!("{} · [gallery:{n}]", dst.display())
         }).collect();
-        return Ok(format!("Creato con {model} ({provider}) e salvato (galleria + cartella di lavoro):\n{}", lines.join("\n")));
+        return Ok(format!("Creato con {who} e salvato (galleria + cartella di lavoro):\n{}", lines.join("\n")));
     }
     // what the model on the GPU can do says how it is asked
     let info = crate::media::api_call(ctrl, "info", None).await?;
@@ -2289,11 +2299,11 @@ pub fn spawn_selftest(app: AppHandle, ctrl: Arc<AppController>, out: std::path::
 
 /// Panel area for the docked browser (UI keeps it in sync with the layout).
 #[tauri::command]
-pub fn agent_browser_bounds(x: f64, y: f64, w: f64, h: f64, visible: bool, app: AppHandle) {
+pub fn agent_browser_bounds(x: f64, y: f64, w: f64, h: f64, visible: bool, app: AppHandle) -> bool {
     #[cfg(any(target_os = "linux", windows))]
-    desktop::bounds(&app, x, y, w, h, visible);
+    { desktop::bounds(&app, x, y, w, h, visible) }
     #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = (x, y, w, h, visible, app);
+    { let _ = (x, y, w, h, visible, app); true }
 }
 
 /// Size the page is tried at: "phone", "tablet", "desktop", "" = as much room as there is.

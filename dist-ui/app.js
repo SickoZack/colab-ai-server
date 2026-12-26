@@ -276,7 +276,7 @@ function askConfirm(message, okLabel = "Conferma", danger = true) {
 }
 window.askConfirm = askConfirm;
 /** One line of text in the same small window: null = cancelled or empty. */
-function askText(message, value = "", okLabel = "Salva", max = 80) {
+function askText(message, value = "", okLabel = "Salva", max = 80, empty = false) { // `empty`: nothing written is an answer too
   return new Promise((resolve) => {
     const back = document.createElement("div");
     back.className = "confirm-back";
@@ -288,7 +288,7 @@ function askText(message, value = "", okLabel = "Salva", max = 80) {
     const done = (v) => { document.removeEventListener("keydown", onKey, true); Motion.leave(back); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
     back.addEventListener("click", (e) => { if (e.target === back || e.target.closest('[data-r="0"]')) done(null); });
-    back.querySelector("form").addEventListener("submit", (e) => { e.preventDefault(); done(input.value.trim() || null); });
+    back.querySelector("form").addEventListener("submit", (e) => { e.preventDefault(); done(input.value.trim() || (empty ? "" : null)); });
     document.addEventListener("keydown", onKey, true);
     document.body.appendChild(back);
     input.focus();
@@ -965,9 +965,21 @@ function chatSnap() {
 // else the one llama.cpp reports for the GPU model. `known` false = an estimate (shown with "~").
 function chatCtxInfo() {
   const at = window.apiTarget;
-  if (at) return at.ctx > 0 ? { max: at.ctx, known: true } : { max: 131072, known: false };
+  if (at) return at.ctx > 0 ? { max: at.ctx, known: true, from: at.ctxFrom } : { max: 131072, known: false, from: "" };
   const s = chatSnap();
   return s?.activeCtx > 0 ? { max: s.activeCtx, known: true } : { max: 131072, known: false };
+}
+
+const CTX_FROM = { mine: "l'hai scritto tu", seen: "lo dice il provider", list: "lo dice il provider", typed: "l'hai scritto tu per questo provider", known: "dall'elenco pubblico dei modelli", "": "stima: nessuno dice quanto tiene" };
+/** How much the API model holds, who says it, and the way to correct it. */
+async function changeCtx() {
+  const at = window.apiTarget;
+  if (!at) return;
+  const t = await askText(`Quanto contesto tiene ${shortModel(at.model)}? Per esempio 1M o 262144. Vuoto = come lo trova l'app.`, at.ctxFrom === "mine" ? String(at.ctx) : "", "Salva", 20, true);
+  if (t == null) return;
+  const m = /^([\d.,]+)\s*([kKmM]?)$/.exec(t.trim()), n = !t.trim() ? 0 : m ? Math.round(m[2] ? parseFloat(m[1].replace(",", ".")) * (/k/i.test(m[2]) ? 1e3 : 1e6) : +m[1].replace(/[.,]/g, "")) : NaN;
+  if (Number.isNaN(n)) return notify("Scrivi un numero, per esempio 1M, 262k o 262144.", "warn");
+  if (await Providers.setSize(n)) updateContextMeter();
 }
 
 let ctxMeterTimer = 0;
@@ -991,6 +1003,8 @@ function updateContextMeter(hintText = null) {
 
   lbl.textContent = `${fmtTok(used)} / ${maxStr} token usati (${pct}%)`;
   bar.style.width = `${pct}%`;
+  $("ctxFrom").hidden = !window.apiTarget;
+  if (window.apiTarget) $("ctxFromTxt").textContent = CTX_FROM[ci.from ?? ""];
   const bd = $("ctxBreakdown");
   if (bd) {
     const b = chatHistory.length || pendingAttachments.length ? contextBreakdown() : { sys: 0, conv: 0, att: 0 };
@@ -1195,8 +1209,6 @@ window.addEventListener("unhandledrejection", (ev) => {
 // so turning the screen off never freezes the app or drops its connection mid-generation.
 let keepAliveState = "";
 function updateKeepAlive(s) {
-  const br = window.AndroidPowerBridge;
-  if (!br || typeof br.setBusy !== "function") return;
   const gen = !!s.metrics?.genActive;
   let label = "";
   if (s.isStarting && s.gpuSearch) label = s.gpuSearch.arrived ? `È arrivata una ${s.gpuSearch.arrived}: scegli entro 2 minuti` : "Cerco una GPU libera";
@@ -1205,7 +1217,11 @@ function updateKeepAlive(s) {
   else if (s.chatRuns?.some((r) => r.message)) label = "Risposta della chat in corso";
   else if (window.Bot?.waiting()) label = "Il bot lavora su un altro dispositivo";
   else if (compactions.size) label = "Compatto la conversazione";
+  else if (window.Studio?.busy?.()) label = Studio.busy();
   else if (gen) label = `Generazione in corso · ${s.metrics.genPct || 0}%`;
+  document.body.classList.toggle("at-work", !!label); // the logo looks around
+  const br = window.AndroidPowerBridge;
+  if (!br || typeof br.setBusy !== "function") return;
   const key = label ? label.replace(/ · \d+%$/, "") : "";
   if (key === keepAliveState) return;
   keepAliveState = key;
@@ -1404,25 +1420,13 @@ function renderMediaTab() {
   if (!s) return;
   const activeModel = useSecond ? msModel : modelById(s.activeModelId);
   const mediaReady = s.isRunning && activeModel && activeModel.category !== "llm" && !!s.activeUrl;
-  const nativeStudio = typeof Studio !== "undefined" && Studio.onSnapshot(s, activeModel, mediaReady);
-  if (mediaReady && nativeStudio) {
-    $("mediaEmpty").style.display = "none";
-  } else if (mediaReady) {
-    $("mediaStatus").textContent = `${activeModel.badgeTag} · ${s.activeUrl}`;
-    $("mediaEmpty").style.display = "none";
-    $("mediaFrame").style.display = "block";
-    if (loadedMediaUrl !== s.activeUrl) {
-      loadedMediaUrl = s.activeUrl;
-      $("mediaFrame").src = s.activeUrl;
-    }
-  } else {
-    $("mediaStatus").textContent = "Nessun generatore Immagini/Video attivo";
-    $("mediaEmpty").style.display = "";
-    $("mediaFrame").style.display = "none";
-    if (loadedMediaUrl) {
-      loadedMediaUrl = "";
-      $("mediaFrame").src = "about:blank";
-    }
+  // the studio is made here or by a model with a key; only an old server has a page of its own to show
+  const web = Studio.onSnapshot(s, activeModel, mediaReady);
+  $("mediaFrame").style.display = web ? "block" : "none";
+  const at = web ? s.activeUrl : "";
+  if (loadedMediaUrl !== at) {
+    loadedMediaUrl = at;
+    $("mediaFrame").src = at || "about:blank";
   }
 }
 
@@ -3020,6 +3024,7 @@ function switchToTab(tabName) {
   }, moved);
   window.AndroidPowerBridge?.pageIs?.(inChats ? "bot" : tabName);
   if (tabName === "bot") window.Bot?.load();
+  if (tabName === "media") Studio.shown();
   if (tabName === "dsh") {
     const curLlmUrl = (snap?.isRunning && snap?.activeUrl) ? snap.activeUrl : "";
     if (!dshLoaded || (curLlmUrl && dshSyncedUrl && curLlmUrl !== dshSyncedUrl)) {
@@ -3261,7 +3266,7 @@ async function imageTurn(id) {
   try {
     const r = await invoke("api_image_generate", { prompt, width: null, height: null });
     const names = r?.names || [];
-    msg.toolSteps[0] = { id: "img1", kind: "image", label: `Immagine creata con ${r.model} (${r.provider})`, done: true, detail: names.map((n) => `[gallery:${n}]`).join("\n") };
+    msg.toolSteps[0] = { id: "img1", kind: "image", label: `Immagine creata con ${r.model}`, done: true, detail: names.map((n) => `[gallery:${n}]`).join("\n") };
     msg.content = names.length > 1 ? `Ecco ${names.length} immagini. Le trovi anche nella Galleria.` : "Ecco l'immagine. La trovi anche nella Galleria.";
     if (typeof Studio !== "undefined") Studio.refreshGallery?.();
   } catch (e) {
@@ -3370,6 +3375,7 @@ async function init() {
   refreshUndoBtn();
   wireTailscale();
   setupDropdown("ctxPill", "ctxPop", () => updateContextMeter());
+  $("ctxChange").addEventListener("click", changeCtx);
   for (const id of ["btnRefresh", "btnCivitai", "btnHf", "btnSearchKey"]) $(id)?.addEventListener("click", () => closeDropdown());
   buildSelectMenu("selectModel", "ddModelMenu", true);
   buildSelectMenu("selectGpu", "ddGpuMenu", false);

@@ -12,7 +12,7 @@
   const calls = (l) => `calls ${JSON.stringify(l)}`;
   try {
     I18N.setLang("it"); setPerm("auto"); await wait(300);
-    await invoke("providers_put", { provider: { id: "t", name: "Test", base: snap.activeUrl, key: "", models: ["boss", "alpha", "poor"], ctxManual: 60000 } });
+    await invoke("providers_put", { provider: { id: "t", name: "Test", base: snap.activeUrl, key: "", models: ["boss", "alpha", "poor", "worn"], ctxManual: 60000 } });
     await Providers.load(); await Providers.choose("t|boss");
     switchToTab("chat"); await say("hello"); await till(() => !answering() && messagesOf().length === 2); const other = currentChatId;
     document.querySelector('.nav-btn[data-tab="bot"]').click(); await wait(500);
@@ -60,6 +60,8 @@
     ok("the reserve is one for the chats and for the bot", /alpha/i.test(document.querySelector('[data-act="backup"]').textContent) && Providers.backup() === "t|alpha", document.querySelector('[data-act="backup"]').textContent);
     Bot.go("chat"); await wait(300); await say("calls []"); await over();
     ok("another model takes its place, and it says so", steps(last()).some((s) => /Crediti finiti su Test: continuo con alpha/.test(s)), [last().content, steps(last())]);
+    await Providers.setBackup("t|worn"); await say("calls []"); await over();
+    ok("when the reserve stops too, the chosen model is not hidden", last().failed && /^Non ci sono riuscito\. Crediti finiti su Test\. Neanche il modello di riserva può rispondere: Limite di oggi raggiunto su Test\./.test(last().content) && (last().toolSteps || []).some((s) => /Insufficient credits/.test(s.detail || "")), [last().content, last().toolSteps]);
     await Providers.setBackup(""); await say("calls []"); await over();
     ok("without a reserve it is said in words, and can be asked again", last().failed && /^Non ci sono riuscito\. Crediti finiti su Test\./.test(last().content) && await till(() => $("chatMessages").querySelector(".bot-again"), 3000), last());
     await invoke("bot_set", { settings: { ...Bot.state().settings, brain: "t|boss" } }); await Bot.load(); const n = its().length;

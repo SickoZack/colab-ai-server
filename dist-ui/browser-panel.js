@@ -96,7 +96,7 @@ function wireAgentBrowser() {
 
 // ---------------------------------------------------------------- docked browser panel (Linux)
 // The page is a native webview that Rust lays over #bpSlot: the UI only reports where the slot is.
-let bpOpen = false, bpDetached = false, bpCovered = false, bpWatch = null, bpSize = "";
+let bpOpen = false, bpDetached = false, bpCovered = false, bpWatch = null, bpSize = "", bpWaiting = false;
 function bpReport() {
   const panel = $("browserPanel"), slot = $("bpSlot");
   if (!panel || !slot) return;
@@ -105,7 +105,8 @@ function bpReport() {
   const visible = bpOpen && !panel.hidden && !bpCovered && !document.hidden && w > 20 && h > 20;
   bpDrawFrame(edge, w, h);
   const z = window.uiNativeZoom || 1; // page zoom (interface size): CSS pixels → window pixels
-  invoke("agent_browser_bounds", { x: (r.left + edge) * z, y: (r.top + edge) * z, w: w * z, h: h * z, visible }).catch(() => {});
+  invoke("agent_browser_bounds", { x: (r.left + edge) * z, y: (r.top + edge) * z, w: w * z, h: h * z, visible })
+    .then((there) => { bpWaiting = visible && !there; }).catch(() => {});
 }
 // little room left beside the browser: the Server page goes to one column
 function bpNarrow() {
@@ -137,7 +138,8 @@ function bpCheckCovered() {
     const top = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
     if (top && !panel.contains(top) && !top.closest("#toastHost")) { covered = true; break; }
   }
-  if (covered !== bpCovered) { bpCovered = covered; bpReport(); }
+  // the page is not on the panel yet: it is said again where it goes, until it is
+  if (covered !== bpCovered || bpWaiting) { bpCovered = covered; bpReport(); }
 }
 function wireBrowserPanel() {
   const panel = $("browserPanel");

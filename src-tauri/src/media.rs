@@ -114,13 +114,17 @@ pub fn local_paths(ctrl: &AppController, name: &str) -> (PathBuf, PathBuf) {
     (dir.join(name), dir.join("thumbs").join(format!("{name}.jpg")))
 }
 
-/// A picture made elsewhere (API provider): written in the gallery, with itself as thumbnail.
+/// Something made elsewhere (API provider): written in the gallery. The page makes its small copy (`studio_thumb`).
 pub fn store_local(ctrl: &AppController, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let name = safe_name(name)?;
-    let (full, thumb) = local_paths(ctrl, &name);
-    std::fs::write(&full, bytes).map_err(|e| format!("Immagine non salvata sul dispositivo: {e}"))?;
-    let _ = std::fs::write(&thumb, bytes);
-    Ok(())
+    let (full, _) = local_paths(ctrl, &safe_name(name)?);
+    std::fs::write(&full, bytes).map_err(|e| format!("File non salvato sul dispositivo: {e}"))
+}
+
+/// The small copy of a file of the gallery.
+pub fn store_thumb(ctrl: &AppController, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let (full, thumb) = local_paths(ctrl, &safe_name(name)?);
+    if !full.is_file() { return Err("File non trovato sul dispositivo.".into()); }
+    std::fs::write(&thumb, bytes).map_err(|e| format!("Anteprima non salvata: {e}"))
 }
 
 fn write_index(ctrl: &AppController, items: &[Value]) -> Result<(), String> {
@@ -245,6 +249,8 @@ pub async fn media_local_read(
     if !(thumb && t.is_file()) && !dir.join(&name).is_file() {
         crate::sync::gallery_fetch(&ctrl, &name, thumb).await?;
     }
+    // a film is not a picture: its small copy is made by the page
+    if thumb && !t.is_file() && is_video_name(&name) { return Err("Anteprima ancora da fare.".into()); }
     let p = if thumb && t.is_file() { t } else { dir.join(&name) };
     let bytes = tokio::fs::read(&p)
         .await

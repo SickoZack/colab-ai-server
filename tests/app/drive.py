@@ -1,4 +1,5 @@
-"""drive.py <port>: a pretend Google Drive that keeps files in memory, for the tests with two devices (devices.sh)."""
+"""drive.py <port> [old]: a pretend Google Drive that keeps files in memory, for the tests with two devices (devices.sh). With
+"old" it begins with the loose files that the versions until 1.1.2 left in its first page."""
 import json
 import re
 import sys
@@ -10,10 +11,67 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 files, lock, calls = {}, threading.Lock(), {"n": 0}
+FOLDER = "application/vnd.google-apps.folder"
 
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def make(meta, data=b"{}"):
+    f = {"id": uuid.uuid4().hex, "mimeType": "application/json", "parents": ["ROOT"], "appProperties": {}, **meta, "createdTime": now(), "modifiedTime": now(), "data": data}
+    files[f["id"]] = f
+    return f
+
+
+def gone(f):
+    return bool(f.get("trashed")) or any(p in files and gone(files[p]) for p in f["parents"])
+
+
+def cut(q, word):
+    """Splits at a word that is neither inside brackets nor inside quotes."""
+    out, deep, quoted, start, i = [], 0, False, 0, 0
+    while i < len(q):
+        c = q[i]
+        quoted ^= c == "'"
+        if not quoted:
+            deep += c in "({"
+            deep -= c in ")}"
+            if not deep and q.startswith(word, i):
+                out.append(q[start:i])
+                i += len(word)
+                start = i
+                continue
+        i += 1
+    return out + [q[start:]]
+
+
+def fits(q, f):
+    q = q.strip()
+    for word, some in ((" or ", any), (" and ", all)):
+        l = cut(q, word)
+        if len(l) > 1:
+            return some(fits(x, f) for x in l)
+    if q.startswith("("):
+        return fits(q[1:-1], f)
+    if q.replace(" ", "") == "trashed=false":
+        return not gone(f)
+    m = re.fullmatch(r"(name|mimeType)\s*=\s*'([^']*)'", q)
+    if m:
+        return f[m[1]] == m[2]
+    m = re.fullmatch(r"name contains '([^']*)'", q)
+    if m:
+        return f["name"].startswith(m[1])
+    m = re.fullmatch(r"'([^']*)' in parents", q)
+    if m:
+        return ("ROOT" if m[1] == "root" else m[1]) in f["parents"]
+    m = re.fullmatch(r"appProperties has \{ key='([^']*)' and value='([^']*)' \}", q)
+    return bool(m) and f["appProperties"].get(m[1]) == m[2]
+
+
+def where(f):
+    p = files.get(f["parents"][0])
+    return (where(p) + "/" if p else "") + f["name"]
 
 
 class Drive(BaseHTTPRequestHandler):
@@ -39,25 +97,31 @@ class Drive(BaseHTTPRequestHandler):
         with lock:
             calls["n"] += 1
             if u.path == "/state":  # for the tests
-                return self.reply({"calls": calls["n"], "names": [f["name"] for f in files.values()]})
+                return self.reply({"calls": calls["n"], "names": [f["name"] for f in files.values()], "tree": sorted(where(f) for f in files.values() if not gone(f)), "ids": {f["name"]: f["id"] for f in files.values()}})
             if self.headers.get("Authorization") != "Bearer test":
                 return self.reply({"error": "who are you"}, 401)
             if self.command == "GET" and fid == "files":
-                same, starts = re.findall(r"name\s*=\s*'([^']*)'", q["q"]), re.findall(r"name contains '([^']*)'", q["q"])
-                found = [f for f in files.values() if f["name"] in same or any(f["name"].startswith(s) for s in starts)]
-                found.sort(key=lambda f: f["modifiedTime"], reverse=True)
-                return self.reply({"files": [{k: f[k] for k in ("id", "name", "modifiedTime")} for f in found]})
+                found = [f for f in files.values() if fits(q.get("q", "trashed=false"), f)]
+                newest = q.get("orderBy", "modifiedTime desc").startswith("modified")
+                found.sort(key=lambda f: f["modifiedTime" if newest else "createdTime"], reverse=newest)
+                return self.reply({"files": [{k: v for k, v in f.items() if k != "data"} for f in found]})
             if self.command == "POST":
                 parts = body.split(b"\r\n\r\n", 2)  # a name and its content, or a folder (only a name)
                 meta = json.loads(parts[1].split(b"\r\n--")[0] if len(parts) == 3 else body)
-                f = {"id": uuid.uuid4().hex, "name": meta["name"], "modifiedTime": now(), "data": parts[2].rsplit(b"\r\n--", 1)[0] if len(parts) == 3 else b"{}"}
-                files[f["id"]] = f
-                return self.reply({"id": f["id"]})
+                if any(p != "ROOT" and p not in files for p in meta.get("parents", [])):
+                    return self.reply({"error": "not found"}, 404)
+                f = make(meta, parts[2].rsplit(b"\r\n--", 1)[0] if len(parts) == 3 else b"{}")
+                return self.reply({"id": f["id"], "modifiedTime": f["modifiedTime"], "trashed": gone(f)})
             f = files.get(fid)
             if not f:
                 return self.reply({"error": "not found"}, 404)
-            if self.command == "PATCH":
+            if self.command == "PATCH" and u.path.startswith("/upload/"):
                 f["data"], f["modifiedTime"] = body, now()
+                return self.reply({"id": fid, "modifiedTime": f["modifiedTime"]})
+            if self.command == "PATCH":  # its place, its name: what is in it stays, and so does its date
+                away = q.get("removeParents", "").split(",")
+                f["parents"] = [p for p in f["parents"] if p not in away] + [p for p in q.get("addParents", "").split(",") if p]
+                f.update(json.loads(body or b"{}"))
                 return self.reply({"id": fid})
             if self.command == "DELETE":
                 del files[fid]
@@ -67,4 +131,11 @@ class Drive(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PATCH = do_DELETE = go
 
 
+if "old" in sys.argv:
+    chat = {"id": "c-old", "title": "Before", "updatedAt": 1766000000000, "messages": [{"id": "u-1", "role": "user", "content": "written with an older version"}]}
+    make({"name": "colab-ai-chats.json"}, json.dumps({"version": 1, "chats": [chat], "deleted": {}, "prefs": []}).encode())
+    make({"name": "daemon-live-0123456789ab"})
+    old = make({"name": "Daemon - Galleria", "mimeType": FOLDER})
+    make({"name": "fox.png", "mimeType": "image/png", "parents": [old["id"]]}, b"picture")
+    make({"name": "holiday.txt", "mimeType": "text/plain"}, b"of the user")
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Drive).serve_forever()

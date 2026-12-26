@@ -1,5 +1,6 @@
 //! Chats synced between the user's devices through one private file in their Google Drive
-//! (the `drive.file` scope the app already has: it only sees files it created itself).
+//! (the `drive.file` scope the app already has: it only sees files it created itself). Everything the app keeps there is in
+//! one folder (home.rs).
 //! Merge rule: per chat, the most recently updated copy wins; deleted chats leave a tombstone
 //! so they don't come back from another device.
 
@@ -8,6 +9,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::State;
+
+pub(crate) mod home;
 
 pub(crate) const FILE_NAME: &str = "colab-ai-chats.json";
 
@@ -645,22 +648,31 @@ pub(crate) async fn upload_told(token: &str, quota_project: Option<&str>, id: Op
         .await,
         None => {
             let boundary = "colabaisync7f3a";
-            let meta = json!({ "name": name, "mimeType": "application/json" }).to_string();
+            let mut meta = json!({ "name": name, "mimeType": "application/json" });
+            let folder = home::known().map(|h| h.data);
+            if let Some(f) = &folder { meta["parents"] = json!([f]); }
+            let meta = meta.to_string();
             let mut b = Vec::new();
             b.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n").as_bytes());
             b.extend_from_slice(&data);
             b.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
-            apply_drive_auth(
+            let r = apply_drive_auth(
                 http()
                     .post(format!("{}/upload/drive/v3/files", drive()))
-                    .query(&[("uploadType", "multipart"), ("fields", "id,modifiedTime")])
+                    .query(&[("uploadType", "multipart"), ("fields", "id,modifiedTime,trashed")])
                     .header("Content-Type", format!("multipart/related; boundary={boundary}"))
                     .body(b),
                 token,
                 quota_project,
             )
             .send()
-            .await
+            .await;
+            // the user has thrown the folder away: the file is made outside, and a new folder will take it in
+            if folder.is_some() && r.as_ref().is_ok_and(|r| r.status().as_u16() == 404) {
+                home::forget();
+                return Box::pin(upload_told(token, quota_project, None, name, body)).await;
+            }
+            r
         }
     }
     .map_err(|e| e.to_string())?;
@@ -668,6 +680,11 @@ pub(crate) async fn upload_told(token: &str, quota_project: Option<&str>, id: Op
         return Err(format!("Caricamento su Drive non riuscito ({})", r.status()));
     }
     let v: Value = r.json().await.unwrap_or_default();
+    if id.is_none() && v["trashed"] == true && home::known().is_some() {
+        home::forget();
+        remove(token, quota_project, v["id"].as_str().unwrap_or("")).await;
+        return Box::pin(upload_told(token, quota_project, None, name, body)).await;
+    }
     Ok((id.map(String::from).or_else(|| v["id"].as_str().map(String::from)).unwrap_or_default(), v["modifiedTime"].as_str().unwrap_or("").to_string()))
 }
 
@@ -714,7 +731,17 @@ pub(crate) async fn is_there(token: &str, quota_project: Option<&str>, id: &str)
 pub(crate) async fn ready_access(ctrl: &AppController) -> Option<(String, String)> {
     if !ctrl.auth.is_signed_in().await { return None; }
     let qp = read_quota_project(ctrl)?;
-    Some((ctrl.auth.get_valid_access_token().await.ok()?, qp))
+    let token = ctrl.auth.get_valid_access_token().await.ok()?;
+    home::soon(&token, Some(&qp), &ctrl.data_dir);
+    Some((token, qp))
+}
+
+/// The address of the folder of the app, for who wants to look at it.
+#[tauri::command]
+pub async fn drive_folder_link(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    let (token, qp) = drive_auth(&ctrl).await?;
+    let h = home::ready(&token, qp.as_deref(), &ctrl.data_dir).await.ok_or("Google Drive non risponde: riprova tra poco.")?;
+    Ok(format!("https://drive.google.com/drive/folders/{}", h.id))
 }
 
 /// Downloads the chats of the other devices, merges, saves locally and uploads the result.
@@ -731,11 +758,9 @@ pub async fn sync_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, S
 }
 
 // ---------------------------------------------------------------- gallery on Drive
-// Every generated picture / video is uploaded to the "Daemon - Galleria" folder of the user's Drive (the
-// app's drive.file access: only files it created). The index travels with the chats; other devices get the
-// thumbnails at once and the full file when it is opened.
+// Every generated picture / video is uploaded to the gallery inside the folder of the app (home.rs). The index travels with
+// the chats; other devices get the thumbnails at once and the full file when it is opened.
 
-const GALLERY_FOLDER: &str = "Daemon - Galleria";
 static GALLERY_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn drive_auth(ctrl: &AppController) -> Result<(String, Option<String>), String> {
@@ -744,32 +769,6 @@ async fn drive_auth(ctrl: &AppController) -> Result<(String, Option<String>), St
     }
     let token = ctrl.auth.get_valid_access_token().await?;
     Ok((token, read_quota_project(ctrl)))
-}
-
-async fn gallery_folder(ctrl: &AppController, token: &str, qp: Option<&str>) -> Result<String, String> {
-    let cache = ctrl.data_dir.join("gallery").join("drive_folder.txt");
-    if let Some(id) = std::fs::read_to_string(&cache).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return Ok(id);
-    }
-    let q = format!("name='{GALLERY_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false");
-    let r = apply_drive_auth(http().get(format!("{}/drive/v3/files", drive())).query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id)")]), token, qp)
-        .send().await.map_err(|e| e.to_string())?;
-    let v: Value = r.json().await.unwrap_or(Value::Null);
-    let id = match v.pointer("/files/0/id").and_then(|x| x.as_str()) {
-        Some(id) => id.to_string(),
-        None => {
-            let r = apply_drive_auth(http().post(format!("{}/drive/v3/files", drive())).query(&[("fields", "id")])
-                .json(&json!({ "name": GALLERY_FOLDER, "mimeType": "application/vnd.google-apps.folder" })), token, qp)
-                .send().await.map_err(|e| e.to_string())?;
-            if !r.status().is_success() {
-                return Err(format!("Cartella su Drive non creata ({})", r.status()));
-            }
-            let v: Value = r.json().await.map_err(|e| e.to_string())?;
-            v.get("id").and_then(|x| x.as_str()).ok_or("Cartella su Drive senza id")?.to_string()
-        }
-    };
-    let _ = std::fs::write(&cache, &id);
-    Ok(id)
 }
 
 fn mime_of(name: &str) -> &'static str {
@@ -782,11 +781,12 @@ fn mime_of(name: &str) -> &'static str {
 async fn drive_upload_file(token: &str, qp: Option<&str>, folder: &str, name: &str, path: &std::path::Path) -> Result<String, String> {
     let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
     let mime = mime_of(name);
-    let start = apply_drive_auth(http().post(format!("{}/upload/drive/v3/files", drive())).query(&[("uploadType", "resumable"), ("fields", "id")])
+    let start = apply_drive_auth(http().post(format!("{}/upload/drive/v3/files", drive())).query(&[("uploadType", "resumable"), ("fields", "id,trashed")])
         .header("X-Upload-Content-Type", mime).header("X-Upload-Content-Length", bytes.len().to_string())
         .json(&json!({ "name": name, "parents": [folder], "mimeType": mime })), token, qp)
         .send().await.map_err(|e| e.to_string())?;
     if !start.status().is_success() {
+        if start.status().as_u16() == 404 { home::forget(); } // the folder is not there any more: the next time in a new one
         return Err(format!("Drive ha rifiutato il caricamento ({})", start.status()));
     }
     let loc = start.headers().get("location").and_then(|v| v.to_str().ok()).ok_or("Drive non ha dato l'indirizzo di caricamento")?.to_string();
@@ -795,7 +795,13 @@ async fn drive_upload_file(token: &str, qp: Option<&str>, folder: &str, name: &s
         return Err(format!("Caricamento su Drive non riuscito ({})", r.status()));
     }
     let v: Value = r.json().await.map_err(|e| e.to_string())?;
-    v.get("id").and_then(|x| x.as_str()).map(String::from).ok_or("Drive non ha dato l'id del file".into())
+    let id = v["id"].as_str().map(String::from).ok_or("Drive non ha dato l'id del file")?;
+    if v["trashed"] == true {
+        home::forget();
+        remove(token, qp, &id).await;
+        return Err("La cartella dell'app su Drive è nel cestino.".into());
+    }
+    Ok(id)
 }
 
 async fn drive_download(token: &str, qp: Option<&str>, id: &str) -> Result<Vec<u8>, String> {
@@ -833,7 +839,7 @@ pub async fn drive_trash(ctrl: &AppController, ids: &[String]) {
 pub async fn gallery_drive_sync(ctrl: &AppController) {
     let Ok(_guard) = GALLERY_SYNC.try_lock() else { return };
     let Ok((token, qp)) = drive_auth(ctrl).await else { return };
-    let Ok(folder) = gallery_folder(ctrl, &token, qp.as_deref()).await else { return };
+    let Some(folder) = home::ready(&token, qp.as_deref(), &ctrl.data_dir).await.map(|h| h.gallery) else { return };
     for v in crate::media::read_index(ctrl) {
         let Some(name) = v.get("name").and_then(|n| n.as_str()).map(String::from) else { continue };
         let (full, thumb) = crate::media::local_paths(ctrl, &name);
@@ -882,6 +888,8 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         }
         Err((_, msg)) => return Err(msg),
     };
+    // the first file of all is made inside; the ones that are already there can wait
+    if id.is_none() { home::ready(&token, quota_project.as_deref(), &ctrl.data_dir).await; } else { home::soon(&token, quota_project.as_deref(), &ctrl.data_dir); }
     let mut tomb_remote: HashMap<String, i64> = HashMap::new();
     let mut remote: Vec<Value> = vec![];
     let mut remote_loras: Vec<Value> = vec![];

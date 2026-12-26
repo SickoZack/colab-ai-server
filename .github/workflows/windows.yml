@@ -105,7 +105,7 @@ jobs:
           $env:COLAB_AB_LLM_URL = 'http://127.0.0.1:18391'
           $env:COLAB_AB_WAIT = '170'
           $bad = @()
-          foreach ($t in 'page', 'chats', 'tryapp', 'safe', 'rewind', 'delete', 'team', 'settings', 'effort', 'bot') {
+          foreach ($t in 'page', 'chats', 'tryapp', 'safe', 'rewind', 'delete', 'team', 'settings', 'effort', 'bot', 'makers', 'browser') {
             Remove-Item "$env:TEMP/colab-ai-selftest*" -Recurse -Force -ErrorAction SilentlyContinue
             $env:COLAB_AB_PAGE = "$PWD/tests/app/$t.js"
             $env:COLAB_AB_SELFTEST = "$PWD/out/$t.txt"

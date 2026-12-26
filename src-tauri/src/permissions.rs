@@ -899,8 +899,9 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
             let what = format!("{}{}", if ask { format!("{}\n\n", clip(&s("prompt"), 600)) } else { String::new() }, "È fuori dalla cartella di lavoro, e la foto viene mandata al modello che la modifica. Il sì vale per tutta la cartella, in questa chat.");
             return Some(Question { grants: vec![folder_grant(&folder)], ..ask_for(format!("Posso usare la foto {}?", tilde(&p)), what) });
         }
-        "generate_image" | "generate_video" if ask => {
-            return Some(ask_for(format!("Posso generare {} sulla GPU?", if name == "generate_video" { "un video" } else { "un'immagine" }), clip(&s("prompt"), 600)));
+        "generate_image" | "generate_video" => {
+            let film = name == "generate_video";
+            if let Some(q) = making(m, film, crate::makers::studio::who_makes(film), &clip(&s("prompt"), 600)) { return Some(q); }
         }
         // a task is done later with nobody in front: it must come from the user, not from a page that was read
         "bot_task" if (ask || m.outside_read) && s("action") != "list" => {
@@ -930,6 +931,19 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
         }
     }
     None
+}
+
+/// Pictures and films with a key are paid by the user: a film can cost some dollars, and a page that was read could ask for a
+/// hundred pictures. One yes is good for the whole chat.
+fn making(m: &Moment, film: bool, who: Option<crate::makers::studio::Who>, prompt: &str) -> Option<Question> {
+    let (ask, thing) = (m.mode == Mode::Ask, if film { "un video" } else { "un'immagine" });
+    let Some(w) = who else { return ask.then(|| ask_for(format!("Posso generare {thing} sulla GPU?"), prompt)) };
+    let price = if w.price > 0.0 { format!("\n\nPrezzo indicato: {} $ {}.", format!("{:.3}", w.price).trim_end_matches('0').trim_end_matches('.').replace('.', ","), if film { "al secondo" } else { "a immagine" }) } else { String::new() };
+    let label = format!("Posso creare {thing} con {}?", w.name);
+    if ask { return Some(ask_for(label, format!("{prompt}{price}"))); }
+    let g = format!("paid:{film}:{}", w.target);
+    (film || m.outside_read).then_some(())?;
+    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], ..ask_for(label, format!("{prompt}{price}\n\nSi paga con la tua chiave API. Il sì vale per tutta questa chat.")) })
 }
 
 /// What a tool would open on another computer (Windows). Having spoken of it is not enough: the name can come from a page.
@@ -1297,6 +1311,23 @@ mod tests {
         assert!(q(mine.clone(), "metti il cappello alla foto mare.jpg", "foto-1").is_none(), "the user has named it");
         allowed("foto-1", &asked);
         assert!(q(mine.clone(), "", "foto-1").is_none() && q(mine, "", "foto-2").is_some(), "one yes for the folder, in that chat");
+    }
+
+    #[test]
+    fn what_is_paid_with_a_key_is_asked_for_once() {
+        let who = || Some(crate::makers::studio::Who { target: "p1|veo".into(), name: "Veo 3.1 (Prova)".into(), price: 0.4 });
+        let w = home();
+        let at = |mode: Mode, chat: &'static str, outside_read: bool| Moment { mode, ws: &w, chat, said: "", real: None, outside_read };
+        let q = making(&at(Mode::Auto, "paga-1", false), true, who(), "onde").unwrap();
+        assert!(q.label == "Posso creare un video con Veo 3.1 (Prova)?" && q.detail.contains("onde") && q.detail.contains("0,4 $ al secondo"), "{q:?}");
+        // a picture costs little: only after something of the web was read
+        assert!(making(&at(Mode::Auto, "paga-1", false), false, who(), "x").is_none() && making(&at(Mode::Auto, "paga-1", true), false, who(), "x").is_some());
+        allowed("paga-1", &q);
+        assert!(making(&at(Mode::Auto, "paga-1", true), true, who(), "x").is_none() && making(&at(Mode::Auto, "paga-2", false), true, who(), "x").is_some(), "one yes, in that chat");
+        assert!(making(&at(Mode::Auto, "paga-1", true), false, who(), "x").is_some(), "a yes for films is not one for pictures");
+        // on the user's own GPU nothing is paid
+        assert!(making(&at(Mode::Auto, "paga-1", true), true, None, "x").is_none() && making(&at(Mode::Ask, "paga-1", false), true, None, "x").unwrap().label.contains("sulla GPU"));
+        assert!(making(&at(Mode::Ask, "paga-1", false), true, who(), "x").is_some_and(|q| q.grants.is_empty()), "who wants to be asked is asked every time");
     }
 
     #[test]

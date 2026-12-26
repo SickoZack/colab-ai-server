@@ -30,7 +30,17 @@ mkdir -p dist
 # in a folder of its own: in /tmp another user could put a file with the same name in the way
 P="$(mktemp -d)"
 $BT/zipalign -f -p 4 "$UNS" "$P/aligned.apk"
-$BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
+# the key of the app is kept out of the project, in the folder of DAEMON_KEYS. Phones with Android 12 or older still want the
+# first one; the lineage is the proof that the new one takes its place, so nobody has to uninstall. Who does not have them
+# signs with the debug key of their own computer.
+KEYS="${DAEMON_KEYS:-$HOME/.local/share/daemon-firma}"
+if [ -s "$KEYS/daemon.p12" ]; then
+  $BT/apksigner sign --lineage "$KEYS/passaggio.lineage" --ks "$KEYS/vecchia-debug.keystore" --ks-pass pass:android \
+    --next-signer --ks "$KEYS/daemon.p12" --ks-pass "file:$KEYS/password.txt" --out "$P/signed.apk" "$P/aligned.apk"
+else
+  echo "APK: signed with the debug key of this computer"
+  $BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
+fi
 rm -f dist/*.idsig
 N="daemon-beta-$(node -p "require('./package.json').version")"
 rm -f dist/colab-ai-server-* dist/daemon-*

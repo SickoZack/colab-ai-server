@@ -1,4 +1,4 @@
-// Small pixel icons of the chat tiles, and the app logo repeated inside the pages (always the original drawing).
+// Small pixel icons of the chat tiles, and the app logo repeated inside the pages (logo.js).
 (() => {
   const DRAW = {
     news: ["########..", "#......#..", "#.####.###", "#......#.#", "#.####.#.#", "#......#.#", "#.####.#.#", "#......#.#", "##########"],

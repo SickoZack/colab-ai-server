@@ -57,7 +57,7 @@
 
     await page("keys");
     for (const [act, box, x] of [["hf", "modalHf", "btnCloseHf"], ["search", "modalSearchKey", "btnCloseSearchKey"]]) { q(`[data-act="${act}"]`).click(); await wait(300); const front = document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest(`#${box}`); $(x).click(); await wait(100); ok(`the key of ${act} opens in front`, !!front && shown()); }
-    q('[data-act="providers"]').click(); await wait(500); const prov = document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest(".hub-sheet"); await esc(); ok("so do the API providers", !!prov && shown());
+    q('[data-act="providers"]').click(); await wait(500); const prov = document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest("#provSheet"); await esc(); ok("so do the API providers", !!prov && shown());
 
     await page("safe");
     q('input[name="setPerm"][value="ask"]').click(); await wait(150); ok("how far the agent goes", currentPerm() === "ask");

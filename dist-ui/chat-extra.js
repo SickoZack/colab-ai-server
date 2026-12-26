@@ -247,10 +247,8 @@ async function fillGalleryThumbs(root) {
   for (const img of root.querySelectorAll("img[data-gallery]:not([src])")) {
     const name = img.dataset.gallery;
     try {
-      if (!thumbCache.has(name)) {
-        const b64 = await invoke("media_local_read", { name, thumb: true });
-        thumbCache.set(name, `data:image/jpeg;base64,${b64}`);
-      }
+      // the first picture of a new film is drawn by the page of the pictures, the first time it is seen
+      if (!thumbCache.has(name)) thumbCache.set(name, await Studio.thumbUrl(name));
       // the streaming render may have swapped nodes meanwhile: fill every copy still on screen
       document.querySelectorAll(`img[data-gallery="${CSS.escape(name)}"]:not([src])`).forEach((x) => (x.src = thumbCache.get(name)));
       img.src = thumbCache.get(name);

@@ -2360,18 +2360,6 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .chat-model-btn:hover { border-color: var(--border); background: var(--surface-2); }
 .chat-model-btn #chatModelTxt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .chat-model-btn .ic { flex: none; opacity: .7; }
-#provSheet .prov-card { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
-.prov-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); }
-.prov-row-main { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.prov-row-main small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.prov-empty, .prov-note { font-size: 13px; color: var(--muted); line-height: 1.45; }
-.prov-sec { font-weight: 700; font-size: 14px; margin-top: 4px; }
-.prov-presets { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
-.prov-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 16px; }
-.prov-form[hidden] { display: none; }
-.prov-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-.prov-field input { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; font-size: 14px; }
-.prov-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .btn-mini.danger { color: var(--danger); }
 .todo-card.stopped .todo-item.in_progress .todo-box { animation: none; border-color: var(--muted); border-style: dashed; }
 

@@ -6,6 +6,14 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub mod door;
+pub mod facts;
+pub mod known;
+pub mod look;
+#[cfg(test)]
+#[path = "providers/tests.rs"]
+mod unknown;
+
 static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 const PREF_ID: &str = "apiProviders";
 
@@ -80,15 +88,12 @@ pub fn normalize_base(base: &str) -> String {
     b.strip_suffix("/v1").unwrap_or(b).trim_end_matches('/').to_string()
 }
 
-/// Full URL of an API path ("chat/completions", "models"). Most servers live under "/v1"; Google AI Studio's
-/// OpenAI-compatible API already carries its version in the base ("…/v1beta/openai").
+/// Full URL of an API path ("chat/completions", "models"). Where the service really is was found when it was added
+/// (`door`); for the ones saved before, "/v1" is the usual place.
 pub fn api_url(base: &str, path: &str) -> String {
     let b = base.trim_end_matches('/');
-    if b.contains("/v1beta") || b.ends_with("/openai") && b.contains("generativelanguage.googleapis.com") {
-        format!("{b}/{path}")
-    } else {
-        format!("{b}/v1/{path}")
-    }
+    if let Some(root) = provider_for(b).and_then(|p| p["root"].as_str().filter(|r| !r.is_empty()).map(String::from)) { return format!("{root}/{path}"); }
+    if b.contains("/v1beta") { format!("{b}/{path}") } else { format!("{b}/v1/{path}") }
 }
 
 fn providers() -> Vec<Value> {
@@ -103,17 +108,15 @@ fn providers() -> Vec<Value> {
 #[cfg(test)]
 pub static PRETEND: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 
-/// The provider an endpoint belongs to (None = the Colab server).
+/// The provider an endpoint belongs to (None = the Colab server). Of two at the same site, the one with the nearest address.
 fn provider_for(url: &str) -> Option<Value> {
-    providers().into_iter().find(|p| {
-        let b = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
-        !b.is_empty() && (url == b || url.starts_with(&format!("{b}/")))
-    })
+    let of = |p: &Value| normalize_base(p["base"].as_str().unwrap_or(""));
+    providers().into_iter().filter(|p| { let b = of(p); !b.is_empty() && (url == b || url.starts_with(&format!("{b}/"))) }).max_by_key(|p| of(p).len())
 }
 
-/// The API key of the provider an endpoint belongs to.
-pub fn key_for(url: &str) -> Option<String> {
-    provider_for(url).and_then(|p| p.get("key").and_then(|v| v.as_str()).map(String::from)).filter(|k| !k.is_empty())
+/// The key of the provider an endpoint belongs to and how it is shown. None = the Colab server; an empty key = it wants none.
+pub fn pass_for(url: &str) -> Option<(String, String)> {
+    provider_for(url).map(|p| (p["key"].as_str().unwrap_or("").to_string(), p["say"].as_str().unwrap_or("").to_string()))
 }
 
 /// true for an API provider: no llama.cpp extras (thinking budgets, /props) in the requests.
@@ -178,22 +181,26 @@ pub async fn providers_set_team(on: bool, helpers: Vec<String>) -> Result<Value,
     update_entry(true, |e| e["team"] = json!({ "on": on && !list.is_empty(), "helpers": list }))
 }
 
-/// The context window of an API model, in tokens: read from the provider's model list ("ctx", saved by
-/// providers_models), else the size the user typed for that provider ("ctxManual"). None = unknown.
+/// The context window of an API model, in tokens. Who counts more comes first: the user, a refusal of the provider ("maximum
+/// context length is…"), its list of models, the size typed for the whole provider, the public catalogue. None = unknown.
+/// The page does the same (`ctxOf` in providers.js).
 pub fn ctx_for(url: &str, model: &str) -> Option<u64> {
-    let p = provider_for(url)?;
-    p.pointer(&format!("/ctx/{}", model.replace('~', "~0").replace('/', "~1"))).and_then(|v| v.as_u64()).filter(|&n| n > 0)
-        .or_else(|| p.get("ctxManual").and_then(|v| v.as_u64()).filter(|&n| n > 0))
+    ctx_in(&provider_for(url)?, model)
+}
+fn ctx_in(p: &Value, model: &str) -> Option<u64> {
+    let of = |k: &str| p[k][model].as_u64().filter(|n| *n > 0);
+    of("ctxMine").or_else(|| of("ctxSeen")).or_else(|| of("ctx")).or_else(|| p["ctxManual"].as_u64().filter(|n| *n > 0)).or_else(|| of("ctxKnown"))
 }
 
-/// The context window in one entry of a /models list. Every provider names it differently: OpenRouter and
-/// Together "context_length", Groq "context_window", Mistral "max_context_length", vLLM "max_model_len",
-/// Google's own list "inputTokenLimit".
-fn ctx_of_model(m: &Value) -> Option<u64> {
-    ["context_length", "context_window", "max_context_length", "max_model_len", "inputTokenLimit", "max_input_tokens"]
-        .iter().find_map(|k| m.get(*k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))))
-        .or_else(|| m.pointer("/top_provider/context_length").and_then(|v| v.as_u64()))
-        .filter(|&n| n >= 1024)
+/// A provider said how much a model holds. True = it was not known.
+pub fn learn_size(url: &str, model: &str, n: u64) -> bool {
+    let Some(p) = provider_for(url).filter(|p| ctx_in(p, model) != Some(n) && p["ctxMine"][model].is_null()) else { return false };
+    write_in(&p["id"], |p| p["ctxSeen"][model] = json!(n)).is_ok()
+}
+
+/// Changes one provider, without making it "newer" for the sync.
+fn write_in(id: &Value, change: impl Fn(&mut Value)) -> Result<Value, String> {
+    update_entry(false, |e| e["providers"].as_array_mut().into_iter().flatten().filter(|p| p["id"] == *id).for_each(change))
 }
 
 /// How a model thinks: only what it really has is offered in the chat, and only that is sent.
@@ -233,19 +240,19 @@ impl Thinking {
 }
 
 /// The reasoning of one entry of a /models list, in the short form saved with the provider ("think"): "-" = none,
-/// else the levels, with "none" when it can be switched off. OpenRouter declares it for every model
-/// ("supported_parameters" and "reasoning"), Google's own list only says "thinking". None = not declared.
+/// else the levels, with "none" when it can be switched off. Two forms say more than their words do: OpenRouter's
+/// ("supported_parameters" and "reasoning") and Google's ("thinking"); the others are read by `facts`. None = not declared.
 fn thinking_of_model(m: &Value, id: &str) -> Option<String> {
     let join = |l: Vec<&str>, off: bool| Some(l.into_iter().chain(off.then_some("none")).collect::<Vec<_>>().join(" "));
     if m["supportedGenerationMethods"].is_array() {
         return if m["thinking"] == true { join(vec!["low", "medium", "high"], true) } else { Some("-".into()) };
     }
-    let params = m["supported_parameters"].as_array()?;
+    let Some(params) = m["supported_parameters"].as_array().filter(|_| m["reasoning"].is_null() || m["reasoning"].get("supported_efforts").is_some() || m["reasoning"].get("mandatory").is_some()) else { return facts::think_of(m) };
     let (r, off) = (&m["reasoning"], m["reasoning"]["mandatory"] != true);
     if r.is_null() {
         // the routers ("openrouter/free") pick another model each time: the level is made fit for that one there
         let any = id.starts_with("openrouter/") || params.iter().any(|p| p == "reasoning");
-        return if any { join(vec!["low", "medium", "high"], true) } else { Some("-".into()) };
+        return if any { join(vec!["low", "medium", "high"], true) } else { facts::think_of(m).or(Some("-".into())) };
     }
     match &r["supported_efforts"] {
         Value::Array(said) => join(LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect(), off),
@@ -374,61 +381,54 @@ fn version(name: &str) -> f64 {
     digits.trim_end_matches('.').parse().unwrap_or(f64::MAX)
 }
 
-/// Dollars for a million tokens, read and written ("0.3/2.5"), where the list tells (OpenRouter, by the single token).
-fn cost_of_model(m: &Value) -> Option<String> {
-    let of = |k: &str| m["pricing"][k].as_str().and_then(|s| s.parse::<f64>().ok()).or(m["pricing"][k].as_f64()).filter(|n| *n >= 0.0);
-    let (read, written) = (of("prompt")? * 1e6, of("completion")? * 1e6);
-    // two figures are enough to choose
-    let short = |n: f64| { let digits = if n >= 10.0 { 0 } else { 1 - n.max(1e-4).log10().floor() as i32 }.max(0) as usize; let t = format!("{n:.digits$}"); if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
-    (read + written > 0.0).then(|| format!("{}/{}", short(read), short(written)))
+/// Who makes the pictures (or the films) asked for in the chat, chosen by the user ("" = the GPU).
+pub fn media_target(video: bool) -> Option<String> {
+    entry()[if video { "videoTarget" } else { "imageTarget" }].as_str().filter(|t| t.contains('|')).map(String::from)
 }
 
-/// true when a model of the list makes pictures: OpenRouter says so ("output_modalities" with "image"),
-/// for the others the usual names (gpt-image, dall-e, imagen, flux, "-image" models such as Gemini's).
-fn makes_images(m: &Value, id: &str) -> bool {
-    if id.starts_with("openrouter/") {
-        return false; // the routers choose a model each time: they answer, whatever they could do
-    }
-    let listed = m.pointer("/architecture/output_modalities").and_then(|v| v.as_array())
-        .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
-    if let Some(b) = listed {
-        return b;
-    }
-    let l = id.to_lowercase();
-    ["gpt-image", "dall-e", "imagen", "flux", "stable-diffusion", "sdxl", "seedream", "recraft", "ideogram", "-image"].iter().any(|k| l.contains(k))
-}
-
-/// The picture model chosen in Settings → Immagini via API: (base url, key, model, provider name).
-pub fn image_target() -> Option<(String, String, String, String)> {
-    let t = entry().get("imageTarget").and_then(|v| v.as_str()).unwrap_or("").to_string();
+/// The API model of the chat, when it is a picture model: the chat then makes pictures from the message instead of answering.
+pub fn chat_image_target() -> Option<String> {
+    let t = target();
     let (pid, model) = t.split_once('|')?;
-    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))?;
-    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
-    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    (!base.is_empty() && !model.is_empty()).then(|| (base, key, model.to_string(), name))
+    saved(pid)?["img"].as_array()?.iter().any(|m| m == model).then_some(t.clone())
 }
 
-/// Base url, key and provider name of the API chat model, when it is a picture model (the chat then
-/// makes pictures from the message instead of answering with text).
-pub fn chat_image_target() -> Option<(String, String, String, String)> {
-    let t = entry().get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let (pid, model) = t.split_once('|')?;
-    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))?;
-    let is_img = p.get("img").and_then(|v| v.as_array()).map(|a| a.iter().any(|x| x.as_str() == Some(model))).unwrap_or(false);
-    if !is_img {
-        return None;
-    }
-    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
-    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    Some((base, key, model.to_string(), name))
-}
-
-/// "" = no picture model; "<provider id>|<model>" = the model the agent (and the chat) use for pictures.
+/// "" = the GPU; "<provider id>|<model>" = the model that makes pictures (or films) for the chat, the agent and the bot.
 #[tauri::command]
-pub async fn providers_set_image_target(target: String) -> Result<Value, String> {
-    update_entry(true, |e| e["imageTarget"] = json!(target))
+pub async fn providers_set_media_target(target: String, video: bool) -> Result<Value, String> {
+    if !(target.is_empty() || target.contains('|')) { return Err("Modello sconosciuto.".into()); }
+    update_entry(true, |e| e[if video { "videoTarget" } else { "imageTarget" }] = json!(target))
+}
+
+/// Address and key of a provider.
+pub fn place_of(id: &str) -> Option<(String, String)> {
+    let p = saved(id)?;
+    Some((normalize_base(p["base"].as_str().unwrap_or("")), p["key"].as_str().unwrap_or("").to_string())).filter(|x| !x.0.is_empty())
+}
+pub fn name_of(id: &str) -> String {
+    saved(id).and_then(|p| p["name"].as_str().filter(|n| !n.is_empty()).map(String::from)).unwrap_or_else(|| "Il provider".into())
+}
+
+/// What was found of a provider, saved with it: so the model list is there on the other devices too. `chat` = its models for
+/// the chat, `made` = who makes pictures and films there.
+/// Has the app already found models to talk to, at the address it has now?
+pub fn has_chat(id: &str) -> bool { saved(id).is_some_and(|p| p["models"].as_array().is_some_and(|l| !l.is_empty())) }
+
+pub fn remember(id: &str, chat: Option<&look::Look>, made: Option<&crate::makers::Shelf>, asked: bool) -> Result<Value, String> {
+    let names = |video: bool| {
+        let mut l: Vec<String> = made.into_iter().flat_map(|s| s.makers.iter()).filter(|m| m.video == video).map(|m| m.id.clone()).collect();
+        if made.is_none_or(|s| s.makers.is_empty()) { l.extend(chat.into_iter().flat_map(|c| if video { c.vid.iter() } else { c.img.iter() }).cloned()); }
+        l.sort();
+        l.dedup();
+        json!(l)
+    };
+    update_entry(asked, |e| {
+        for q in e["providers"].as_array_mut().into_iter().flatten().filter(|q| q["id"] == id) {
+            if let Some(l) = chat { l.save(q); }
+            (q["img"], q["vid"]) = (names(false), names(true));
+            if asked { for k in ["learned", "ctxSeen"] { q[k] = json!({}); } } // asked by hand: what the refusals taught is learned again
+        }
+    })
 }
 
 /// For the UI: everything but the keys (only whether one is set and its last 4 characters).
@@ -449,7 +449,7 @@ fn public_view(e: &Value) -> Value {
         }
         p
     }).collect();
-    json!({ "providers": list, "target": e.get("target").cloned().unwrap_or(json!("")), "imageTarget": e.get("imageTarget").cloned().unwrap_or(json!("")), "backup": e.get("backup").cloned().unwrap_or(json!("")), "team": { "on": e["team"]["on"] == true, "helpers": e["team"]["helpers"].as_array().cloned().unwrap_or_default() } })
+    json!({ "providers": list, "target": e.get("target").cloned().unwrap_or(json!("")), "imageTarget": e.get("imageTarget").cloned().unwrap_or(json!("")), "videoTarget": e.get("videoTarget").cloned().unwrap_or(json!("")), "backup": e.get("backup").cloned().unwrap_or(json!("")), "team": { "on": e["team"]["on"] == true, "helpers": e["team"]["helpers"].as_array().cloned().unwrap_or_default() } })
 }
 
 #[tauri::command]
@@ -457,28 +457,23 @@ pub async fn providers_get() -> Result<Value, String> {
     Ok(public_view(&entry()))
 }
 
-/// Adds or updates a provider. An empty `key` keeps the saved one.
+/// Adds or updates a provider. An empty `key` keeps the saved one, and what was found of it stays while the address is the same.
 #[tauri::command]
 pub async fn providers_put(provider: Value) -> Result<Value, String> {
-    let name = provider.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let base = normalize_base(provider.get("base").and_then(|v| v.as_str()).unwrap_or(""));
-    if !(base.starts_with("https://") || base.starts_with("http://")) {
-        return Err("Indirizzo non valido: deve iniziare con https://".into());
-    }
-    let id = provider.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from)
-        .unwrap_or_else(|| format!("p{}", chrono::Utc::now().timestamp_millis()));
-    let new_key = provider.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let models: Vec<Value> = provider.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let ctx_manual = provider.get("ctxManual").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
+    let name = provider["name"].as_str().unwrap_or("").trim().to_string();
+    let base = normalize_base(&door::tidy(provider["base"].as_str().unwrap_or("")));
+    if door::host(&base).is_none_or(|h| h.is_empty()) || !base.starts_with("http") { return Err("Indirizzo non valido: incolla quello che trovi nella guida del provider, per esempio https://api.esempio.com/v1".into()); }
+    let id = provider["id"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| format!("p{}", chrono::Utc::now().timestamp_millis()));
+    let new_key = provider["key"].as_str().unwrap_or("").trim().to_string();
+    let ctx_manual = provider["ctxManual"].as_u64().or_else(|| provider["ctxManual"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0);
     update_entry(true, |e| {
         let mut list = e["providers"].as_array().cloned().unwrap_or_default();
-        // what was read from the provider's model list stays; the typed context comes from the form (0 = none)
         let old = list.iter().find(|p| p["id"] == id.as_str()).cloned().unwrap_or(json!({}));
-        let kept = |k: &str, none: Value| old.get(k).cloned().unwrap_or(none);
-        let key = if new_key.is_empty() { kept("key", json!("")) } else { json!(new_key) };
+        let mut p = if old["base"] == base.as_str() { old.clone() } else { json!({ "id": id, "key": old["key"].as_str().unwrap_or(""), "models": provider["models"].as_array().cloned().unwrap_or_default(), "ctx": {}, "img": [], "learned": {}, "cost": {} }) };
+        for (k, v) in [("name", json!(if name.is_empty() { door::host(&base).unwrap_or_else(|| base.clone()) } else { name.clone() })), ("base", json!(base)), ("ctxManual", json!(ctx_manual))] { p[k] = v; }
+        if !new_key.is_empty() { p["key"] = json!(new_key); }
         list.retain(|p| p["id"] != id.as_str());
-        list.push(json!({ "id": id, "name": if name.is_empty() { base.clone() } else { name }, "base": base, "key": key, "models": models,
-            "ctx": kept("ctx", json!({})), "img": kept("img", json!([])), "think": kept("think", Value::Null), "learned": kept("learned", json!({})), "cost": kept("cost", json!({})), "ctxManual": ctx_manual }));
+        list.push(p);
         e["providers"] = json!(list);
     })
 }
@@ -493,7 +488,7 @@ fn remove_provider(e: &mut Value, id: &str) {
     if let Some(l) = e["providers"].as_array_mut() {
         l.retain(|p| p["id"] != id);
     }
-    for k in ["target", "imageTarget", "backup"] {
+    for k in ["target", "imageTarget", "videoTarget", "backup"] {
         if e[k].as_str().and_then(|t| t.split_once('|')).is_some_and(|(pid, _)| pid == id) {
             e[k] = json!("");
         }
@@ -510,105 +505,62 @@ pub async fn providers_set_target(target: String) -> Result<Value, String> {
     update_entry(true, |e| e["target"] = json!(target))
 }
 
-/// The models a provider offers (GET /v1/models), sorted by name; also saved with the provider.
-/// `quiet` = read again by the app itself, not asked by the user.
+fn http() -> Result<reqwest::Client, String> {
+    crate::http_client_builder().user_agent("Daemon").connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())
+}
+
+fn saved(id: &str) -> Option<Value> {
+    providers().into_iter().find(|p| p["id"] == id)
+}
+
+/// Everything about a provider's chat, looked for again and saved with it: where it answers, its models, what is known of each.
+/// `quiet` = the app does it by itself, once a day. What it makes besides is looked for by `studio_models`.
 #[tauri::command]
 pub async fn providers_models(id: String, quiet: Option<bool>) -> Result<Vec<String>, String> {
-    let p = providers().into_iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).ok_or("Provider non trovato")?;
-    let base = normalize_base(p.get("base").and_then(|v| v.as_str()).unwrap_or(""));
-    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let http = crate::http_client_builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
-    let mut req = http.get(api_url(&base, "models"));
-    if !key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-    let resp = req.send().await.map_err(|e| format!("Provider non raggiungibile: {e}"))?;
-    let code = resp.status().as_u16();
-    if code == 401 || code == 403 {
-        return Err("Chiave API non valida o senza permessi.".into());
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Il provider ha risposto con errore HTTP {code}."));
-    }
-    let v: Value = resp.json().await.map_err(|e| format!("Risposta non valida: {e}"))?;
-    let entries = v.get("data").or_else(|| v.get("models")).and_then(|d| d.as_array()).cloned().unwrap_or_default();
-    let clean = |x: &str| x.strip_prefix("models/").unwrap_or(x).to_string(); // Google AI Studio lists "models/gemini-…"
-    // the newest first, where the list says when they came out
-    let mut entries = entries;
-    entries.sort_by_key(|m| std::cmp::Reverse(m["created"].as_u64().unwrap_or(0)));
-    let dated = entries.first().zip(entries.last()).is_some_and(|(a, b)| a["created"] != b["created"]);
-    let mut ctx = serde_json::Map::new();
-    let mut cost = serde_json::Map::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut img: Vec<String> = Vec::new();
-    let mut think = serde_json::Map::new();
-    for m in &entries {
-        let Some(id) = m.get("id").or_else(|| m.get("name")).and_then(|x| x.as_str()).map(clean) else { continue };
-        if let Some(n) = ctx_of_model(m) {
-            ctx.insert(id.clone(), json!(n));
+    let asked = quiet != Some(true);
+    if place_of(&id).is_some_and(|p| crate::makers::houses::only_media(&p.0)) { crate::makers::studio::refresh(&id, asked).await?; return Ok(vec![]); }
+    Ok(crate::makers::studio::chat_of(&id, asked).await?.names.clone())
+}
+
+/// The size of a model that no list tells: asked to who made it, to the server, and at last by asking it for too much. Once
+/// for each model while the app is open.
+#[tauri::command]
+pub async fn providers_size(target: String) -> Result<Value, String> {
+    static ASKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    let (id, model) = target.split_once('|').ok_or("Modello sconosciuto.")?;
+    let p = saved(id).ok_or("Provider non trovato")?;
+    if ctx_in(&p, model).is_some() || !ASKED.lock().unwrap_or_else(|e| e.into_inner()).insert(target.clone()) { return providers_get().await; }
+    let base = normalize_base(p["base"].as_str().unwrap_or(""));
+    let root = api_url(&base, "").trim_end_matches('/').to_string();
+    let found = known::look_for(&http()?, &base, &root, p["say"].as_str().unwrap_or(""), p["key"].as_str().unwrap_or(""), model).await;
+    let Some((n, from)) = found else { return providers_get().await };
+    write_in(&p["id"], |p| p[if from == "page" { "ctxKnown" } else { "ctxSeen" }][model] = json!(n))
+}
+
+/// The size of a model as the user knows it (0 = as the app finds it).
+#[tauri::command]
+pub async fn providers_set_size(target: String, tokens: u64) -> Result<Value, String> {
+    let (id, model) = target.split_once('|').ok_or("Modello sconosciuto.")?;
+    if tokens > 0 && !(1024..=100_000_000).contains(&tokens) { return Err("Scrivi una misura tra 1.024 e 100 milioni di token.".into()); }
+    update_entry(true, |e| {
+        for p in e["providers"].as_array_mut().into_iter().flatten().filter(|p| p["id"] == id) {
+            if tokens > 0 { p["ctxMine"][model] = json!(tokens); } else if let Some(o) = p["ctxMine"].as_object_mut() { o.shift_remove(model); }
         }
-        if makes_images(m, &id) {
-            img.push(id.clone());
-        }
-        if let Some(c) = cost_of_model(m) {
-            cost.insert(id.clone(), json!(c));
-        }
-        if let Some(t) = thinking_of_model(m, &id) {
-            think.insert(id.clone(), json!(t));
-        }
-        names.push(id);
-    }
-    img.sort();
-    img.dedup();
-    let mut mute = std::collections::HashSet::new();
-    // Google's OpenAI-compatible list has no sizes: its own list (same key) has them as "inputTokenLimit"
-    if base.contains("generativelanguage.googleapis.com") && !key.is_empty() {
-        let native = format!("{}/v1beta/models?pageSize=1000", base.split("/v1beta").next().unwrap_or(&base));
-        if let Ok(r) = http.get(native).header("x-goog-api-key", &key).send().await {
-            if let Ok(g) = r.json::<Value>().await {
-                for m in g.get("models").and_then(|d| d.as_array()).cloned().unwrap_or_default() {
-                    let Some(id) = m["name"].as_str().map(clean) else { continue };
-                    // search by meaning, live voice, music: they cannot answer in a chat
-                    if m["supportedGenerationMethods"].as_array().is_some_and(|l| !l.iter().any(|x| x == "generateContent")) && !img.contains(&id) {
-                        mute.insert(id);
-                        continue;
-                    }
-                    if let Some(t) = thinking_of_model(&m, &id) {
-                        think.insert(id.clone(), json!(t));
-                    }
-                    if let Some(n) = ctx_of_model(&m) {
-                        ctx.insert(id, json!(n));
-                    }
-                }
-            }
-        }
-    }
-    if !dated {
-        names.sort_by(|a, b| version(b).total_cmp(&version(a)).then_with(|| a.cmp(b)));
-    }
-    let mut seen = std::collections::HashSet::new();
-    names.retain(|n| !mute.contains(n) && seen.insert(n.clone()));
-    // remember them, so the model list is there on the other devices too
-    update_entry(quiet != Some(true), |e| {
-        for q in e["providers"].as_array_mut().into_iter().flatten().filter(|q| q["id"] == id.as_str()) {
-            q["models"] = json!(names);
-            q["ctx"] = json!(ctx);
-            q["img"] = json!(img);
-            q["think"] = json!(think);
-            q["cost"] = json!(cost);
-            if quiet != Some(true) {
-                q["learned"] = json!({}); // asked by hand: what the refusals taught is learned again
-            }
-        }
-    })?;
-    Ok(names)
+    })
+}
+
+/// The providers of the public catalogue, for the search of the page where one is added.
+#[tauri::command]
+pub async fn providers_catalogue() -> Result<Vec<Value>, String> {
+    Ok(known::book(&http()?, 72).await.map(|b| b.names()).unwrap_or_default())
 }
 
 /// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
-        ("providers::urls", |s| { api_url(s, "models"); normalize_base(s); let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); ctx_of_model(&v); thinking_of_model(&v, s); makes_images(&v, s); public_view(&v); }),
+        ("providers::urls", |s| { api_url(s, "models"); normalize_base(s); normalize_base(&door::tidy(s)); door::same_house(s, "https://x.dev"); let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); thinking_of_model(&v, s); public_view(&v); }),
+        ("providers::facts", |s| { let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); facts::list_of(&v); facts::ctx_of(&v); facts::think_of(&v); facts::cost_of(&v); facts::makes_of(&v).settle(s, s); known::size_in(s); }),
     ]
 }
 
@@ -633,15 +585,6 @@ mod tests {
         assert_eq!(normalize_base("https://api.groq.com/openai/v1"), "https://api.groq.com/openai");
         assert_eq!(normalize_base("https://api.deepseek.com"), "https://api.deepseek.com");
         assert_eq!(normalize_base("https://x.dev/v1/chat/completions"), "https://x.dev");
-    }
-    #[test]
-    fn model_context_windows_are_read() {
-        assert_eq!(ctx_of_model(&json!({"id": "a", "context_length": 262144})), Some(262144));
-        assert_eq!(ctx_of_model(&json!({"id": "a", "top_provider": {"context_length": 131072}})), Some(131072));
-        assert_eq!(ctx_of_model(&json!({"id": "a", "context_window": 32768})), Some(32768));
-        assert_eq!(ctx_of_model(&json!({"name": "models/gemini-3-pro", "inputTokenLimit": 1048576})), Some(1048576));
-        assert_eq!(ctx_of_model(&json!({"id": "a", "max_context_length": "128000"})), Some(128000));
-        assert_eq!(ctx_of_model(&json!({"id": "a"})), None);
     }
     #[test]
     fn reasoning_levels_are_the_models_own() {
@@ -719,25 +662,5 @@ mod tests {
         let mut l = ["gemini-2.5-pro", "gemma-4-31b-it", "gemini-3.8-flash", "gemini-pro-latest", "gemini-4-neon"];
         l.sort_by(|a, b| version(b).total_cmp(&version(a)).then_with(|| a.cmp(b)));
         assert_eq!(l, ["gemini-pro-latest", "gemini-4-neon", "gemma-4-31b-it", "gemini-3.8-flash", "gemini-2.5-pro"]);
-    }
-    #[test]
-    fn what_a_model_costs() {
-        let of = |read: &str, written: &str| cost_of_model(&json!({ "pricing": { "prompt": read, "completion": written } }));
-        assert_eq!(of("0.000004", "0.00002").unwrap(), "4/20");
-        assert_eq!(of("0.0000003", "0.0000025").unwrap(), "0.3/2.5");
-        assert_eq!(of("0.000000035", "0.0000001405").unwrap(), "0.035/0.14");
-        assert_eq!(of("0.00015", "0.0006").unwrap(), "150/600");
-        assert_eq!((of("0", "0"), of("-1", "-1"), cost_of_model(&json!({}))), (None, None, None));
-    }
-    #[test]
-    fn picture_models_are_recognised() {
-        let or_img = json!({"id": "google/gemini-3-pro-image", "architecture": {"output_modalities": ["image", "text"]}});
-        let or_txt = json!({"id": "openai/gpt-image-like-name", "architecture": {"output_modalities": ["text"]}});
-        assert!(makes_images(&or_img, "google/gemini-3-pro-image"));
-        assert!(!makes_images(&or_txt, "openai/gpt-image-like-name")); // OpenRouter's own list wins
-        assert!(!makes_images(&or_img, "openrouter/auto"));
-        assert!(makes_images(&json!({"id": "gpt-image-1"}), "gpt-image-1"));
-        assert!(makes_images(&json!({"id": "imagen-4.0-generate-001"}), "imagen-4.0-generate-001"));
-        assert!(!makes_images(&json!({"id": "gemini-3-flash"}), "gemini-3-flash"));
     }
 }

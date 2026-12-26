@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The icon in the colours of the wallpaper (Android 13) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <group android:translateX="20" android:translateY="19.66" android:scaleX="0.68" android:scaleY="0.68">
+  <path android:fillColor="#FFFFFFFF" android:pathData="M27 50C20 37 20 24 25 14C30 24 36 29 45 31L45 50Z M73 50C80 37 80 24 75 14C70 24 64 29 55 31L55 50Z"/>
+  <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M42 31h16a20 20 0 0 1 20 20v14a20 20 0 0 1 -20 20h-16a20 20 0 0 1 -20 -20v-14a20 20 0 0 1 20 -20Z M42 50h1a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-1a3 3 0 0 1 -3 -3v-9a3 3 0 0 1 3 -3Z M57 50h1a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-1a3 3 0 0 1 -3 -3v-9a3 3 0 0 1 3 -3Z"/>
+  </group>
+</vector>

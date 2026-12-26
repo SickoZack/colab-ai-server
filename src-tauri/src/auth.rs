@@ -127,6 +127,7 @@ impl ColabAuth {
     }
 
     pub async fn sign_out(&self) {
+        crate::sync::home::forget(); // the next account has a Drive of its own
         let mut st = self.state.lock().await;
         st.access_token.clear();
         st.refresh_token.clear();

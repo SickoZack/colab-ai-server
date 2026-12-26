@@ -3,8 +3,9 @@
 # Daemon
 
 **An AI chat, an agent that does things and a bot that does them while you are away, on Windows, Linux and Android.** The models run on the GPUs of
-**Google Colab** with your own account, or at an API provider when you have no GPU running. Chats, settings, memory and
-pictures are the same on all your devices: start on the computer, go on from the phone.
+**Google Colab** with your own account, or at any API provider when you have no GPU running: give the app an address and a key,
+and it finds the rest by itself. Chats, settings, memory and pictures are the same on all your devices: start on the computer,
+go on from the phone.
 
 **[Download the beta](https://github.com/SickoZack/colab-ai-server/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and program for Linux.
@@ -23,7 +24,7 @@ APK for Android, `.deb` and program for Linux.
 <td valign="top"><img src="design/screens/memory.webp" alt="The settings of a model with the memory bar"><br><b>Memory under control</b><br>The bar fills while you change context, version and engine, so you know what fits.</td>
 </tr>
 <tr>
-<td valign="top"><img src="design/screens/images.webp" alt="Two photos and what to do with them"><br><b>Pictures and videos</b><br>Create, edit your photos with words, retouch a part, go on with a video: with what each model can really do.</td>
+<td valign="top"><img src="design/screens/images.webp" alt="Two photos and what to do with them"><br><b>Pictures and videos</b><br>On your GPU or with a key, at any provider. Create, edit your photos with words, go on with a video: with what each model can really do.</td>
 <td valign="top"><img src="design/screens/models.webp" alt="The search of models on Hugging Face"><br><b>Models from Hugging Face</b><br>Search, add, and see at once on which GPUs each one runs.</td>
 <td valign="top"><img src="design/screens/phone-chat.webp" alt="The same chat in the light theme, with the work going on in two more chats"><br><b>Light or dark</b><br>The same app on every device, with your chats, tasks and settings already there.</td>
 </tr>
@@ -73,7 +74,8 @@ own, like a container, made by the system itself with nothing to install:
 - the agent reads and writes files behind the same walls, so a link hidden in a project leads nowhere;
 - what git would run later, outside of the room, is taken away after every command.
 
-On every system it asks before paying, sending, publishing, deleting, typing a password or opening a device of your network. The
+On every system it asks before paying, sending, publishing, deleting, typing a password or opening a device of your network, and
+before making a video that is paid with your key: it says with which model, and what it costs. The
 question shows the whole command, hidden characters included. When a page or a file tries to give it orders it does not follow
 them, tells you, and from then on asks before every action. The instructions of a folder (`AGENTS.md`) are followed only after
 you have read them and said yes. On Windows there is no such room: there the rules and the questions do the work, and the agent
@@ -144,7 +146,7 @@ one you are told in plain words which service has stopped and why; nothing is sp
 
 ## The same on every device
 
-Through private files in your Google Drive: chats, folders, chat settings, the tasks of the bot, the memory of the agent, skills, plugins, your models with
+Everything is in one folder of your Google Drive, "Daemon" (the app sees only the files it has made): chats, folders, chat settings, the tasks of the bot, the memory of the agent, skills, plugins, your models with
 their settings, LoRAs, API providers, and the gallery of pictures and videos.
 
 **A chat at work on another device is there live.** Start something on the computer, open the same chat on the phone and see
@@ -155,17 +157,38 @@ opened on the computer.
 
 - **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves.
 - **Other engines** for big mixture-of-experts models, chosen per model: [FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0) and [Strata](https://github.com/Niko1221/Strata) (MIT). They are downloaded from their authors onto the Colab machine at the first start; if one does not start, llama.cpp takes over.
-- **API models** from OpenRouter, Google AI Studio (Gemini), DeepSeek, Groq, Mistral, OpenAI or any OpenAI-compatible server, each with the reasoning levels it really has, one provider at a time, with context and prices.
+- **API models from any provider**: see below.
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI. LoRAs are recognised and offered only with the models they fit. See below.
 - **Colab's official interface**: the GPU is asked for with Google's public API, so the stronger ones arrive when they are there.
 - **GPU choice**: the strongest free GPU among the ones you accept, or a live search in which you decide about each GPU as it arrives.
 - The connection to the GPU goes through **Cloudflare** (default) or **Tailscale** (private network, optional).
 
+### Any provider, found by the app
+
+<p align="center"><img src="design/screens/any-provider.webp" width="820" alt="The choice of who makes the pictures: the GPU of Colab, or the models of three providers of APIs"></p>
+
+Paste an address, even only the one of its site, and a key. Nothing is written in the app for one provider or another: it looks
+by itself for
+
+- where the service answers and how it wants the key to be shown;
+- its models, how much context each one holds, at which levels it reasons and what it costs. What the provider does not say is looked for in the public
+  catalogue of [models.dev](https://models.dev), then asked to the server itself; and you can always correct it by hand;
+- which models make **pictures** and which make **videos**, where they are asked for and with which words: from the description
+  of the API when there is one, from the guide of the provider, and at last by trying with a request that costs nothing and reading why it is
+  refused. What it learns is kept, so the next request is right at once.
+
+A key goes only to the house of its provider, and never follows a redirect out of it. A photo that a model does not accept is
+never dropped in silence: nothing is made, and nothing is spent.
+
 ## Pictures and videos
+
+Choose who makes them, one for the pictures and one for the videos: the GPU of Colab, or a model of any provider you have a key
+for. The page shows only the shapes, the sizes, the lengths and the options that model has, with the price where it is known and
+the real cost at the end. A video keeps being made if you close the app, and it is there when you open it again.
 
 <p align="center"><img src="design/screens/edit-photo.webp" width="820" alt="Editing with words: the photo of a fox, the photo of a scarf, and the fox wearing that scarf"></p>
 
-The app knows what each family of models can do (Flux, Flux.2, Flux.3, Qwen-Image, Z-Image, Krea 2, SDXL, SD 3.5, Chroma, MiniMax H3,
+On your GPU the app knows what each family of models can do (Flux, Flux.2, Flux.3, Qwen-Image, Z-Image, Krea 2, SDXL, SD 3.5, Chroma, MiniMax H3,
 LTX-2, Wan, HunyuanVideo and more) and shows only that: the sizes it makes by itself on your GPU up to its largest one, the
 length, the frame rates, and only the settings that change something.
 
@@ -185,7 +208,8 @@ chosen language.
 - soft, tactile interface sounds, synthesised on the fly (no audio files);
 - fonts are bundled with the app: Google Sans Flex for text and Silkscreen for the pixel titles (both SIL Open Font License, see `dist-ui/fonts/`).
 
-The icon, "Ombra", is a shadow demon drawn for this app; its sources are in `design/`.
+The icon, "Cornetti" (little horns), is a small shadow demon drawn for this app: touch it and it hops, or laughs. Its sources
+are in `design/`.
 
 ## Ideas from other projects
 
@@ -202,6 +226,9 @@ check of the syntax): [pi](https://github.com/earendil-works/pi), [opencode](htt
 [deepagents](https://github.com/langchain-ai/deepagents) and [lossless-claw](https://github.com/Martian-Engineering/lossless-claw).
 For the jobs of the bot and the one home for all the devices: [PicoClaw](https://github.com/sipeed/picoclaw) and
 [OpenClaw](https://github.com/openclaw/openclaw).
+
+The sizes and the prices that a provider does not publish come from the open catalogue of
+[models.dev](https://github.com/anomalyco/models.dev) (MIT).
 
 ## Building
 
@@ -220,7 +247,8 @@ The Windows installer is also built and tested on a real Windows machine by the 
 
 `build-all.sh` does Linux and Android, bumps the version (not with `KEEP=1`) and copies the packages to `~/Documents/Colab AI Server`
 (or to the folder set in `OUT_DIR`). After the push, `windows-exe.sh` waits for the Windows build and puts its
-installer there too, then `github-release.sh` publishes them all on the downloads page.
+installer there too, then `github-release.sh` publishes them all on the downloads page. The APK is signed with the key in the
+folder of `DAEMON_KEYS`; without it, with the debug key of your computer, and it does not install over the published one.
 
 The app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
 updating from an older version keeps your chats and settings.
@@ -229,7 +257,7 @@ updating from an older version keeps your chats and settings.
 
 | Folder | Contents |
 |---|---|
-| `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models, API providers) |
+| `src-tauri/src` | Rust app (Colab account, GPUs, chat, sync, models). `providers` finds out what an API provider has, `makers` how it makes pictures and videos |
 | `src-tauri/scripts` | Python scripts run on the Colab GPU (llama.cpp, ComfyUI, tunnel) |
 | `dist-ui` | user interface (HTML/JS/CSS, theme, fonts) |
 | `design` | app icon sources, screens of this page |

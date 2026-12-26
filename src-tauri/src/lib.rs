@@ -9,6 +9,7 @@ pub mod desktop_hooks;
 pub mod harness;
 pub mod journal;
 pub mod lint;
+pub mod makers;
 pub mod mcp;
 pub mod shell;
 pub mod skills;
@@ -37,6 +38,8 @@ pub mod web_guidance;
 pub mod tailscale;
 pub mod storage;
 pub mod visuals;
+#[cfg(test)]
+mod pretend;
 pub mod providers;
 pub mod adblock;
 pub mod compact;
@@ -3600,6 +3603,7 @@ pub fn run() {
             if bot::autostart::hidden(std::env::args()) && bot::hands::goes_on(&controller.data_dir) {
                 if let Some(w) = app.get_window("main") { let _ = w.hide(); }
             }
+            tauri::async_runtime::spawn(makers::studio::resume(Arc::clone(&controller)));
             app.manage(controller);
             Ok(())
         })
@@ -3676,6 +3680,7 @@ pub fn run() {
             queue_chat_message,
             get_media_state,
             sync::sync_chats,
+            sync::drive_folder_link,
             sync::lora_library_get,
             sync::lora_library_put,
             sync::sync_remote_stamp,
@@ -3713,9 +3718,15 @@ pub fn run() {
             providers::providers_delete,
             providers::providers_set_target,
             providers::providers_set_team,
-            providers::providers_set_image_target,
+            providers::providers_set_media_target,
+            makers::studio::studio_models,
+            makers::studio::studio_api,
+            makers::studio::studio_thumb,
             image_api::api_image_generate,
             providers::providers_models,
+            providers::providers_size,
+            providers::providers_set_size,
+            providers::providers_catalogue,
             adblock::adblock_state,
             adblock::adblock_set,
             desktop_hooks::install_deepseek_harness,

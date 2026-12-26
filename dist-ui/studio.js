@@ -1,6 +1,6 @@
-// Native image/video studio: the app talks to the media server's JSON API (/api/v1/* via the media_api
-// command) instead of loading the Gradio web page. The server's caps decide which fields are shown.
-// Results are copied into a local gallery that stays on the device after the GPU is released.
+// Native image/video studio: the app talks to the media server's JSON API (/api/v1/* via the media_api command) instead of
+// loading the Gradio web page, or to a model of a provider of APIs, which answers in the same way (makers/studio.rs). What the
+// model can do decides which fields are shown. Results stay in a gallery on the device after the GPU is released.
 const Studio = (() => {
   const PHASES = [["queue", "Coda"], ["load", "Modelli"], ["encode", "Prompt"], ["sample", "Generazione"], ["decode", "Decodifica"], ["finish", "Rifinitura"], ["save", "Salvataggio"]];
   // what a model can do, in plain words: the server says which of these it has
@@ -18,7 +18,13 @@ const Studio = (() => {
   };
   const SCHED_NAMES = { beta: "Beta", simple: "Simple", normal: "Normal", sgm_uniform: "SGM Uniform", karras: "Karras", exponential: "Exponential", ddim_uniform: "DDIM Uniform", linear_quadratic: "Linear Quadratic", kl_optimal: "KL Optimal" };
 
-  let url = "";            // tunnel URL the studio is attached to
+  let kind = localStorage.getItem("studioKind") === "video" ? "video" : "image"; // what the page makes: each of the two has its own maker
+  let gpu = null;          // the model of pictures or films on the GPU, when it is on: { url, model, video }
+  let first = "";          // the GPU just started goes before a model with a key, until the user chooses again
+  let src = null;          // who the page is attached to: { target, video } = a model with a key, { url } = the GPU
+  let trouble = "";        // why it cannot be used
+  let words = null;        // what was written, for the next maker of the same kind: { video, text }
+  let url = "";            // tunnel URL the studio is attached to, or the name of the model with a key
   let info = null;         // /api/v1/info
   let curModel = null;     // catalog entry of the model the studio is attached to (loraBase)
   let mode = "off";        // off | checking | native | web
@@ -46,7 +52,8 @@ const Studio = (() => {
   }
   const isVidName = (n) => /\.(mp4|webm|mov)$/i.test(n || "");
   const blobUrls = new Set();
-  const api = (path, body) => invoke("media_api", body === undefined ? { path } : { path, body });
+  const api = (path, body) => (src?.target ? invoke("studio_api", { target: src.target, video: src.video, path, body: body ?? null }) : invoke("media_api", body === undefined ? { path } : { path, body }));
+  const byKey = () => !!src?.target;
 
   function famKey() { return `stSettings_${info?.family || "x"}`; }
   function defaults() {
@@ -59,7 +66,7 @@ const Studio = (() => {
       w: ds[0], h: ds[1], batch: 1, steps: c.steps ? c.steps[2] : 8, cfg: c.cfg ? c.cfg[2] : 1,
       sampler: c.sampler_default || "euler", scheduler: c.scheduler_default || "simple",
       shift: c.shift ? c.shift[2] : 1, denoise: c.denoise ? c.denoise[2] : 0.65, repaint: c.repaint ? c.repaint[2] : 1, seed: "",
-      lora: "", lora_strength: 1, defaults_sig: c.defaults_sig || "",
+      lora: "", lora_strength: 1, defaults_sig: c.defaults_sig || "", level: "", audio: true,
     };
   }
   function loadSettings() {
@@ -74,6 +81,7 @@ const Studio = (() => {
     if (saved.start && !saved.pics) saved.pics = [saved.start]; // until 1.0.99: one picture only
     delete saved.start;
     S = { ...def, ...saved };
+    if (words?.video === vid()) S.prompt = words.text; // another model: the same words go to it
     if (!info.caps?.batch || S.batch > info.caps.batch) S.batch = 1;
     clampMode();
   }
@@ -101,40 +109,97 @@ const Studio = (() => {
   function dropUrl(u) { if (u && blobUrls.has(u)) { URL.revokeObjectURL(u); blobUrls.delete(u); } }
   const fmt = (sec) => { sec = Math.max(0, Math.round(sec || 0)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`; };
 
-  // ---------- attach / detach (called from renderSnapshot) ----------
+  // ---------- who makes them ----------
+  const film = () => kind === "video";
+  /** The maker of what the page shows now: the GPU when it has one of this kind, unless another was chosen; null = nobody. */
+  function maker() {
+    const target = window.Providers?.mediaTarget(film()) || "", here = gpu && gpu.video === film() ? { url: gpu.url } : null;
+    return here && (!target || first === gpu.url) ? here : target ? { target, video: film() } : here;
+  }
+  /** Called at every news of the servers. True = the web page of the server has to be shown instead. */
   function onSnapshot(s, model, ready) {
-    const frame = el("mediaFrame");
-    curModel = model || curModel;
-    if (!ready) {
-      if (url) detach();
-      return false;
+    const was = gpu?.url;
+    gpu = ready ? { url: s.activeUrl, model, video: model?.category === "video" } : null;
+    if (gpu && gpu.url !== was) { first = gpu.url; setKind(gpu.video ? "video" : "image", true); } // it was started to be used
+    return attach();
+  }
+  let open = false; // the page was looked at: before that nothing is asked to a provider
+  function shown() { open = true; attach(); }
+  function attach() {
+    const to = open || !maker()?.target ? maker() : null, id = to?.target ? `${to.video ? "film" : "picture"}|${to.target}` : to?.url || "";
+    if (id !== url) {
+      detach();
+      [src, url] = [to, id];
+      if (to) {
+        if (!to.target) curModel = gpu.model || curModel;
+        mode = "checking";
+        checkNative();
+      }
     }
-    if (s.activeUrl !== url) {
-      url = s.activeUrl;
-      info = null;
-      mode = "checking";
-      el("mediaStatus").textContent = `${model?.badgeTag || ""} · collegamento al generatore…`;
-      checkNative();
-    }
-    const native = mode === "native" && !forceWeb;
-    el("imgStudio").hidden = !native;
-    el("btnMediaWeb").hidden = !(mode === "native" || forceWeb);
-    el("btnMediaWeb").textContent = forceWeb ? "Versione app" : "Versione web";
-    if (frame) frame.style.display = native || mode === "checking" ? "none" : "block";
-    return native || mode === "checking"; // true: the caller must not load the iframe
+    paintHead();
+    return !!to && !to.target && (mode === "web" || forceWeb) && mode !== "checking";
+  }
+  function setKind(k, quiet) {
+    if (k === kind) return;
+    kind = k;
+    try { setChoice("studioKind", k); } catch (_) {}
+    if (!quiet) attach();
   }
 
+  const PIC = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="1.8"/><path d="M21 15l-4.5-4.5L5.5 21"/></svg>';
+  const FILM = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="13" height="14" rx="3.5"/><path d="M15.5 11l6-3.5v9l-6-3.5"/></svg>';
+  /** On top: pictures or films, and who makes them. */
+  function paintHead() {
+    const native = mode === "native" && !forceWeb, web = !byKey() && !!src;
+    for (const b of el("mediaKind").children) { const on = b.dataset.kind === kind; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+    const [name, where] = !src ? [film() ? "Chi fa i video?" : "Chi fa le immagini?", "scegli un modello"]
+      : byKey() ? [Providers.makerName(film()).split(" · ")[0], mode === "checking" ? "guardo che cosa sa fare…" : Providers.makerName(film()).split(" · ").slice(1).join(" · ")]
+      : [info?.name || gpu?.model?.label || "GPU Colab", mode === "checking" ? "collegamento al generatore…" : info ? `${info.gpu} ${Math.round((info.vram_mb || 0) / 1024)} GB` : "GPU Colab"];
+    for (const [id, t, plain] of [["mediaName", name, !!src], ["mediaStatus", where, !!src && mode !== "checking"]]) { const x = el(id); if (x.textContent !== t) x.textContent = t; x.toggleAttribute("data-no-i18n", plain); }
+    el("mediaActions").hidden = !web;
+    el("btnMediaWeb").hidden = !(web && (mode === "native" || forceWeb));
+    el("btnMediaWeb").textContent = forceWeb ? "Versione app" : "Versione web";
+    el("imgStudio").hidden = !native;
+    paintEmpty(!src || !!trouble || (byKey() && mode === "checking"));
+  }
+  /** Nobody makes them yet, or who should cannot: what can be done. */
+  function paintEmpty(on) {
+    const box = el("mediaEmpty");
+    box.style.display = on ? "" : "none";
+    if (!on) return;
+    const n = window.Providers?.count() || 0, v = film();
+    const tile = (act, name, small) => `<button type="button" class="pk-tile" data-do="${act}"><b>${name}</b><small>${small}</small></button>`;
+    const html = src && !trouble ? '<div class="logo" data-logo aria-hidden="true"></div><p>Guardo che cosa sa fare questo modello…</p>'
+      : trouble ? `<div class="logo" data-logo aria-hidden="true"></div><h2>Non riesco a usarlo</h2><p>${esc(trouble)}</p><div class="empty-actions">${tile("again", "Riprova", "guardo di nuovo")}${tile("pick", "Scegli un altro modello", v ? "per i video" : "per le immagini")}</div>`
+      : `<div class="logo" data-logo aria-hidden="true"></div><h2>${v ? "Chi fa i video?" : "Chi fa le immagini?"}</h2><p>${v ? "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab." : "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab."}</p>
+        <div class="empty-actions">${n ? tile("pick", "Scegli un modello", "dai tuoi provider API") : tile("add", "Aggiungi un provider", "ti serve solo la sua chiave")}${tile("server", "GPU Colab", "avvia un modello in Server")}</div>
+        <button type="button" class="st-link" data-do="${n ? "add" : "hub"}">${n ? "Aggiungi un altro provider" : "Cerca un modello da scaricare"}</button>`;
+    if (box.dataset.sig === html) return;
+    box.dataset.sig = html;
+    box.innerHTML = html;
+    window.Pixel?.fill(box);
+  }
+  const pickMaker = () => Picker.open({ anchor: el("mediaMaker"), mode: kind, only: true });
+
+  // ---------- attach / detach ----------
   function detach() {
-    url = ""; info = null; mode = "off"; myJob = null;
+    if (S?.prompt && info) words = { video: vid(), text: S.prompt };
+    url = ""; src = null; info = null; mode = "off"; myJob = null; trouble = "";
     stopPolling();
     el("imgStudio").hidden = true;
-    el("btnMediaWeb").hidden = true;
   }
 
   async function checkNative() {
     const at = url;
     let tries = 0;
-    while (at === url) {
+    if (byKey()) {
+      trouble = "";
+      try {
+        const i = await api("info");
+        if (at !== url) return;
+        [info, mode] = [i, "native"];
+      } catch (e) { if (at !== url) return; mode = "off"; trouble = errText(e); return paintHead(); }
+    } else while (at === url) {
       try {
         const i = await api("info");
         if (at !== url) return;
@@ -152,7 +217,9 @@ const Studio = (() => {
     if (mode === "native") {
       loadSettings();
       buildForm();
+      paintHead();
       await refreshGallery();
+      if (at !== url) return;
       await recoverMissedJobs();
       poll(true);
     }
@@ -160,7 +227,7 @@ const Studio = (() => {
   }
 
   async function recoverMissedJobs() {
-    if (mode !== "native") return;
+    if (mode !== "native" || byKey()) return; // a provider's work ends in the gallery by itself
     try {
       const data = await api("jobs");
       const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
@@ -205,7 +272,6 @@ const Studio = (() => {
   }
   function buildForm() {
     const c = info.caps;
-    el("mediaStatus").textContent = `${info.name} · ${info.gpu} ${Math.round((info.vram_mb || 0) / 1024)} GB`;
     clampMode();
     buildSizes();
     el("stW").max = el("stH").max = info.max_side;
@@ -221,6 +287,10 @@ const Studio = (() => {
     el("stNegWrap").hidden = !c.negative;
     addTips(el("imgStudio"));
 
+    el("stSeedWrap").hidden = c.seed === false;
+    el("stAdvToggle").hidden = c.api && !c.negative && c.seed === false;
+    if (el("stAdvToggle").hidden) el("stAdv").hidden = true;
+
     fillMenu("stSamplerMenu", info.samplers || [], SAMPLER_NAMES, () => S.sampler, (v) => { S.sampler = v; });
     fillMenu("stSchedMenu", info.schedulers || [], SCHED_NAMES, () => S.scheduler, (v) => { S.scheduler = v; });
     fillLoras();
@@ -232,6 +302,9 @@ const Studio = (() => {
   // ------------------------------------------------------------------ formats
   const IMG_ASPECTS = [["1:1", 1, 1], ["4:5", 4, 5], ["3:4", 3, 4], ["2:3", 2, 3], ["9:16", 9, 16], ["5:4", 5, 4], ["4:3", 4, 3], ["3:2", 3, 2], ["16:9", 16, 9], ["21:9", 21, 9]];
   const LIKE = "Come la foto"; // the shape of the picture you gave
+  const LEVEL_NAMES = { low: "Bassa", medium: "Media", high: "Alta", xhigh: "Molto alta", max: "Massima", standard: "Normale", hd: "HD" };
+  /** The lengths a model makes, when they are not all the ones in between. */
+  const steps = () => { const l = info.caps.seconds_list; return l?.length && l[l.length - 1] - l[0] + 1 !== l.length ? l : null; };
   let sizeTable = []; // [{aspect, tier, w, h, native, over, slow}]
   function ratioName(w, h) {
     const r = w / h;
@@ -328,6 +401,7 @@ const Studio = (() => {
     const tb = el("stTier");
     const of = like ? (exact ? an : "1:1") : exact ? an : sizeTable.some((x) => x.aspect === an) ? an : sizeTable[0]?.aspect;
     const tiers = sizeTable.filter((z) => z.aspect === of);
+    tb.hidden = !!info.api && tiers.length < 2; // it makes them in one size
     const photo = S.pics[0];
     const label = (z) => { const [w, h] = like && photo?.w ? fitted(photo.w, photo.h, z.w * z.h) : [z.w, z.h]; return `${w}×${h}`; };
     const sig = tiers.map((z) => `${z.tier}${label(z)}`).join("|");
@@ -346,11 +420,17 @@ const Studio = (() => {
     el("stRatioCustom").classList.toggle("on", !exact && !like);
     el("stRatioCustom").hidden = (info.caps || {}).custom_size === false || like;
     const flipped = sizeTable.find((z) => z.w === S.h && z.h === S.w);
-    el("stSwap").hidden = vid() || like; // the upright formats of videos are in the row above
+    el("stSwap").hidden = vid() || like || !!info.api; // the upright formats are in the row above
     el("stSwap").disabled = S.w === S.h || (vid() && !flipped);
     const box = el("stSizeInfo");
     box.textContent = "";
     const line = (text, cls) => { const x = document.createElement("span"); if (cls) x.className = cls; x.textContent = text; box.appendChild(x); };
+    if (info.api) { // the provider decides the exact pixels
+      if (!like) line(`circa ${S.w} × ${S.h} px${vid() && info.caps.seconds ? ` · ${+S.seconds} s` : ""}`);
+      const cost = expected();
+      if (cost) line(`Costa circa ${Makers.money(cost)}`, "st-max");
+      return exact;
+    }
     if (vid()) {
       const fps = S.fps, sec = +S.seconds || 4, time = estimate();
       line(`${S.w} × ${S.h} px · ${sec} s · ${sec * fps} fotogrammi${time ? ` · circa ${fmt(time)}` : ""}`);
@@ -367,6 +447,14 @@ const Studio = (() => {
       line(kName(...big) === "4K" && name !== "4K" ? `Da solo questo modello arriva a ${size} su questa GPU, ingrandito fino a 4K.` : `Da solo questo modello arriva a ${size} su questa GPU.`, "st-max");
     }
     return exact;
+  }
+
+  /** Dollars for what is asked now: from the price of the provider, else from what the last one like it cost. */
+  function expected() {
+    const n = vid() ? +S.seconds || 0 : +S.batch || 1, unit = Makers.price(info.price, currentTier());
+    if (unit && n) return unit * n;
+    const last = gallery.find((g) => g.cost > 0 && g.family === info.family && (g.opts?.tier || "") === (currentTier() || ""));
+    return last ? (last.cost / (vid() ? last.opts?.seconds || n : 1)) * n : 0;
   }
 
   // How long it will take, from the last video made with this model on this GPU (pixels × seconds × steps)
@@ -578,7 +666,7 @@ const Studio = (() => {
     renderPics();
 
     // size: the painted part keeps the photo as it is
-    el("stSizeWrap").hidden = m === "inpaint";
+    el("stSizeWrap").hidden = m === "inpaint" || (c.api && c.shape === false); // some make them in their own way only
     const exact = syncSizes();
     el("stCustom").hidden = !!exact || likePhoto() || c.custom_size === false;
     if (document.activeElement !== el("stW")) el("stW").value = S.w;
@@ -596,10 +684,12 @@ const Studio = (() => {
     if (c.seconds) {
       const paces = c.fps_choices || [c.fps || 24];
       if (!paces.includes(+S.fps)) S.fps = c.fps || paces[0];
-      const [lo, hi, usual] = c.seconds_at?.[S.fps] || c.seconds;
-      el("stDur").min = lo; el("stDur").max = hi;
+      const [lo, hi, usual] = c.seconds_at?.[S.fps] || c.seconds, l = steps();
       S.seconds = Math.max(lo, Math.min(hi, +S.seconds || usual));
-      el("stDur").value = S.seconds;
+      if (l) { // only some lengths: the slider goes from one to the next
+        S.seconds = l.reduce((a, n) => (Math.abs(n - S.seconds) < Math.abs(a - S.seconds) ? n : a));
+        el("stDur").min = 0; el("stDur").max = l.length - 1; el("stDur").value = l.indexOf(S.seconds);
+      } else { el("stDur").min = lo; el("stDur").max = hi; el("stDur").value = S.seconds; }
       el("stDur").setAttribute("aria-valuetext", `${S.seconds} s`);
       el("stDurV").textContent = `${S.seconds} s`;
       el("stDurHint").textContent = `fino a ${hi} s${c.audio ? " · con audio" : ""}`;
@@ -608,6 +698,14 @@ const Studio = (() => {
       el("stSmoothWrap").hidden = !c.smooth;
       choices("stSmooth", (c.smooth || [1]).map((k) => [k, k === 1 ? "No" : `${S.fps * k} fps`]), () => S.smooth, (v) => { S.smooth = +v; });
     } else el("stFpsWrap").hidden = el("stSmoothWrap").hidden = true;
+
+    // what only some providers let choose
+    el("stAudioWrap").hidden = !c.audio_choice;
+    choices("stAudio", [["1", "Sì"], ["0", "No"]], () => (S.audio === false ? "0" : "1"), (v) => { S.audio = v === "1"; });
+    const levels = c.api ? c.quality || [] : [];
+    el("stLevelWrap").hidden = levels.length < 2;
+    if (!levels.includes(S.level)) S.level = "";
+    choices("stLevel", [["", "Auto"], ...levels.map((l) => [l, LEVEL_NAMES[l] || l])], () => S.level, (v) => { S.level = v; });
 
     el("stBatchWrap").hidden = !(c.batch > 1);
     if (S.batch > (c.batch || 1)) S.batch = c.batch || 1;
@@ -710,10 +808,12 @@ const Studio = (() => {
     aim = null;
     renderPics();
     const tile = el("stPics").querySelector(`[data-key="${key}"]`), busy = document.createElement("div");
-    busy.className = "st-busy"; busy.textContent = "La mando alla GPU…";
+    busy.className = "st-busy"; busy.textContent = byKey() ? "La preparo…" : "La mando alla GPU…";
     tile?.appendChild(busy);
     try {
       const size = await sizeOf(url);
+      // a service wants light photos: 2048 px are more than any of them looks at
+      if (byKey() && (Math.max(...size) > 2048 || b64.length > 5e6)) { url = await shrinkDataUrl(url, 2048); b64 = url.split(",")[1]; }
       const r = await api("upload", { name, data_base64: b64 });
       large.set(r.name, url);
       if (large.size > 6) large.delete(large.keys().next().value);
@@ -808,8 +908,16 @@ const Studio = (() => {
     if (c.shift) body.shift = S.shift;
     if (S.enlarge > 1 && m !== "inpaint") body.enlarge = S.enlarge;
     if (first && withPhoto()) body.image = first.name;
+    if (info.api) { // in the words of the provider: a shape and a size by name
+      if (!likePhoto()) { body.aspect = c.shape ? currentAspect() : ""; }
+      body.tier = currentTier();
+      if (S.level) body.quality = S.level;
+      if (c.audio_choice) body.audio = S.audio !== false;
+      if (!c.seconds && vid()) { delete body.seconds; }
+    }
     if (vid()) {
-      body.seconds = S.seconds; body.fps = S.fps;
+      if (c.seconds) body.seconds = S.seconds;
+      body.fps = S.fps;
       if (S.smooth > 1) body.smooth = S.smooth;
       if (m === "i2v" && S.end && c.last_frame) body.last_image = S.end.name;
       if (m === "i2v" && S.cont) { body.continue_from = S.cont.name; body.join = S.join !== false; }
@@ -821,6 +929,18 @@ const Studio = (() => {
       if (m === "inpaint") { body.denoise = S.repaint; body.mask = S.mask.name; }
     }
     return body;
+  }
+
+  /** A service refused the photos because they are heavy: half as big, and asked again. */
+  async function lighter() {
+    const all = [...S.pics, S.end].filter(Boolean);
+    if (!all.length || all.some((p) => p.light || !large.get(p.name))) return false;
+    for (const p of all) {
+      const u = await shrinkDataUrl(large.get(p.name), 1024), r = await api("upload", { name: "photo.jpg", data_base64: u.split(",")[1] });
+      large.set(r.name, u); p.name = r.name; p.light = true;
+    }
+    saveSettings();
+    return send(request());
   }
 
   /** Another GPU has none of the pictures: the ones of the gallery go up again by themselves. */
@@ -899,6 +1019,7 @@ const Studio = (() => {
       return;
     }
     stopPolling();
+    if (byKey() && p.job_id === myJob && p.info?.state === "error" && /troppo grandi/.test(p.info.title) && await lighter().catch(() => false)) return;
     const fresh = (p.items || []).filter((it) => !handled.has(it.name));
     if (fresh.length) await collect(fresh, p.job_id === myJob);
     if (p.job_id === myJob) {
@@ -917,7 +1038,9 @@ const Studio = (() => {
 
   async function collect(items, show) {
     const saved = [];
-    for (const it of items) {
+    // a provider's work is in the gallery already: only its small picture is missing
+    if (byKey()) for (const it of items) { markHandled(it.name); saved.push(it.name); await makeThumb(it.name).catch(() => {}); }
+    else for (const it of items) {
       try {
         const meta = { ...it, model: info?.name || "", gpu: info?.gpu || "" };
         await invoke("media_save_result", { name: it.name, meta });
@@ -928,7 +1051,11 @@ const Studio = (() => {
       }
     }
     await refreshGallery();
-    if (saved.length && (show || !lastShown.length)) showResults(saved);
+    if (saved.length && (show || !lastShown.length)) {
+      showResults(saved);
+      // one column: what was made is under the form
+      if (show && el("stProg").offsetLeft === document.querySelector(".studio-form").offsetLeft && !document.hidden) el("stProg").scrollIntoView({ block: "start", behavior: "smooth" });
+    }
   }
 
   function setProgMeta(text) { el("stProgMeta").textContent = text; }
@@ -943,9 +1070,10 @@ const Studio = (() => {
     const running = !!p.running;
     // "Rifinitura" only when the work has it
     if (i.phase === "finish") card.dataset.finish = "1"; else if (!running || i.phase === "queue") delete card.dataset.finish;
-    const phases = PHASES.filter(([k]) => k !== "finish" || card.dataset.finish || (running && (S?.enlarge > 1 || S?.smooth > 1)));
+    const phases = byKey() ? [["queue", "Richiesta"], ["sample", "Generazione"], ["save", "Salvataggio"]] : PHASES.filter(([k]) => k !== "finish" || card.dataset.finish || (running && (S?.enlarge > 1 || S?.smooth > 1)));
     el("stGo").hidden = running;
     el("stStop").hidden = !running;
+    el("stStop").textContent = running && i.pct > 0 ? `Ferma · ${Math.round(i.pct)}%` : "Ferma"; // on the phone the bar is further down
     el("stProgTitle").textContent = st === "idle" ? "Pronto · scrivi un prompt e premi Genera" : (i.title || "");
     el("stProgPct").textContent = running || st === "done" ? `${Math.round(i.pct || 0)}%` : "";
     el("stBarFill").style.width = `${running || st === "done" ? Math.max(2, i.pct || 0) : 0}%`;
@@ -956,6 +1084,8 @@ const Studio = (() => {
     const meta = [];
     if (i.elapsed != null && st !== "idle") meta.push(`Tempo ${fmt(i.elapsed)}`);
     if (i.detail) meta.push(i.detail);
+    const cost = st === "done" ? (p.items || []).reduce((a, x) => a + (+x.cost || 0), 0) : 0;
+    if (cost) meta.push(`costo ${Makers.money(cost)}`);
     if (i.eta != null && running) meta.push(`circa ${fmt(i.eta)} rimanenti`);
     el("stProgMeta").textContent = meta.join(" · ");
   }
@@ -963,10 +1093,40 @@ const Studio = (() => {
   // ---------- results / gallery ----------
   async function thumbUrl(name) {
     if (thumbs.has(name)) return thumbs.get(name);
-    const b64 = await invoke("media_local_read", { name, thumb: true });
-    const u = b64url(b64, "image/jpeg");
+    const b64 = await invoke("media_local_read", { name, thumb: true }).catch((e) => { if (!isVidName(name)) throw e; return ""; });
+    const u = b64 ? b64url(b64, "image/jpeg") : await makeThumb(name);
     thumbs.set(name, u);
     return u;
+  }
+  /** The small picture of a file that has none: the first moment of a film, or the picture itself but light. */
+  const making = new Map();
+  function makeThumb(name) {
+    if (!making.has(name)) making.set(name, (async () => {
+      const full = mediaUrl(name, await invoke("media_local_read", { name, thumb: false }));
+      let u;
+      try { u = isVidName(name) ? await firstFrame(full) : await shrinkDataUrl(full, 512); } finally { dropUrl(full); }
+      if (!/^data:image\/jpeg/.test(u)) throw new Error("anteprima non riuscita");
+      await invoke("studio_thumb", { name, dataBase64: u.split(",")[1] }).catch(() => {});
+      thumbs.set(name, u);
+      return u;
+    })().finally(() => making.delete(name)));
+    return making.get(name);
+  }
+  function firstFrame(u) {
+    return new Promise((ok, no) => {
+      const v = document.createElement("video"), end = setTimeout(() => no(new Error("il video non si apre")), 12000);
+      v.muted = true; v.playsInline = true; v.preload = "auto";
+      v.onerror = () => { clearTimeout(end); no(new Error("il video non si apre")); };
+      v.onloadeddata = () => { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); };
+      v.onseeked = () => {
+        clearTimeout(end);
+        const k = Math.min(1, 512 / Math.max(v.videoWidth, v.videoHeight)), cv = document.createElement("canvas");
+        cv.width = Math.round(v.videoWidth * k); cv.height = Math.round(v.videoHeight * k);
+        cv.getContext("2d").drawImage(v, 0, 0, cv.width, cv.height);
+        ok(cv.toDataURL("image/jpeg", 0.85));
+      };
+      v.src = u;
+    });
   }
 
   async function showResults(names) {
@@ -1055,7 +1215,8 @@ const Studio = (() => {
     if (o.sampler) tech.push(SAMPLER_NAMES[o.sampler] || o.sampler);
     if (o.lora) tech.push(`LoRA ${o.lora}`);
     if (o.batch > 1) tech.push(`immagine ${(it.batch_index || 0) + 1} di ${o.batch}`);
-    if (it.model) tech.push(it.model);
+    if (it.model) tech.push(it.api ? `${it.model} (${it.gpu})` : it.model);
+    if (it.cost > 0) tech.push(`costo ${Makers.money(it.cost)}`);
     rows.push(esc(tech.join(" · ")));
     el("stViewerInfo").innerHTML = rows.join("<br>");
     const here = mode === "native" && !!info, c = info?.caps || {}, show = (id, on) => { el(id).hidden = !on; };
@@ -1176,13 +1337,16 @@ const Studio = (() => {
         : "Descrivi soggetto, ambiente, luce, stile e inquadratura.")
         + "<br>Puoi scrivere in italiano: viene tradotto in inglese prima dell'invio." + rec("frasi concrete e visive, 1–3 righe."),
       quality: "Sceglie gli step in base a quelli consigliati per questo modello: <b>Veloce</b> per provare le idee, <b>Bilanciata</b> per l'uso normale, <b>Qualità</b> per il risultato finale (circa il doppio del tempo).",
-      format: "Prima le proporzioni, poi la misura. Ci sono solo quelle che questo modello sa fare da solo su questa GPU: più grande vuol dire più dettaglio, ma anche più tempo." + (withPhoto() && !vid() ? "<br>«Foto» tiene le proporzioni della tua immagine." : "") + rec(c.default_size ? `${c.default_size[0]}×${c.default_size[1]}, al massimo ${top.w}×${top.h}` : ""),
+      format: info?.api ? "Prima le proporzioni, poi la misura: ci sono solo quelle che questo modello accetta. Più grande vuol dire più dettaglio, ma di solito costa di più." + (withPhoto() && !vid() ? "<br>«Foto» tiene le proporzioni della tua immagine." : "")
+        : "Prima le proporzioni, poi la misura. Ci sono solo quelle che questo modello sa fare da solo su questa GPU: più grande vuol dire più dettaglio, ma anche più tempo." + (withPhoto() && !vid() ? "<br>«Foto» tiene le proporzioni della tua immagine." : "") + rec(c.default_size ? `${c.default_size[0]}×${c.default_size[1]}, al massimo ${top.w}×${top.h}` : ""),
       enlarge: "Alla fine il risultato viene ingrandito con Real-ESRGAN, che ricostruisce i dettagli fini invece di sfocare. Funziona con ogni modello, fino a 4K." + rec(vid() ? "No per provare, 2× per il video finale." : "No per provare, 2× o 4× per stampare."),
       seconds: "Lunghezza del video. Il tempo di generazione cresce più o meno in proporzione." + rec(c.seconds ? `${c.seconds[2]} s` : "5 s"),
       fps: "Quanti fotogrammi al secondo fa il modello: 24 è il passo del cinema, 48 e 50 danno movimenti molto fluidi ma il doppio del lavoro." + rec(String(c.fps || 24)),
       smooth: "Alla fine aggiunge un fotogramma tra uno e l'altro (RIFE): movimento più fluido senza rifare il video. Costa pochi secondi." + rec("2× se il video va a scatti."),
       join: "«Unisci»: alla fine hai un video solo, con quello di prima e la continuazione. «Tieni separato»: solo la parte nuova." + rec("Unisci"),
-      batch: "Quante immagini generare in una volta, con seed diversi: utile per scegliere la migliore. Il tempo cresce quasi in proporzione." + rec("1 per provare, 2–4 per scegliere."),
+      audio: "Il video esce con i suoni e le parole che descrivi. Senza audio di solito costa meno.",
+      level: "Quanto lavora il modello: più qualità vuol dire più tempo e più spesa. «Auto» lascia scegliere a lui.",
+      batch: info?.api ? "Quante immagini generare in una volta. Ognuna si paga." : "Quante immagini generare in una volta, con seed diversi: utile per scegliere la migliore. Il tempo cresce quasi in proporzione." + rec("1 per provare, 2–4 per scegliere."),
       negative: "Cose da evitare nel risultato (es. sfocato, deformato, testo)." + rec("lascia il testo predefinito."),
       steps: "Quante volte il modello ripassa il risultato. Più step = più dettaglio e pulizia, ma più tempo; oltre un certo punto non migliora."
         + rec(c.steps ? `${c.steps[2]}` : "il valore predefinito"),
@@ -1275,6 +1439,19 @@ const Studio = (() => {
   // ---------- events ----------
   function wire() {
     wireTips();
+    for (const b of el("mediaKind").children) b.addEventListener("click", () => { SoundFX.click(); setKind(b.dataset.kind); });
+    el("mediaMaker").addEventListener("click", pickMaker);
+    el("mediaEmpty").addEventListener("click", (e) => {
+      const act = e.target.closest("[data-do]")?.dataset.do;
+      if (!act) return;
+      SoundFX.click();
+      if (act === "pick") pickMaker();
+      else if (act === "add") Providers.openSheet();
+      else if (act === "again") { url = ""; attach(); }
+      else switchToTab(act);
+    });
+    window.addEventListener("maker-chosen", (e) => { first = e.detail.target ? "" : gpu?.url || ""; if (e.detail.video !== film()) setKind(e.detail.video ? "video" : "image", true); attach(); });
+    window.addEventListener("makers-changed", () => { if (mode !== "off" || !src) paintHead(); });
     el("btnMediaWeb").addEventListener("click", () => {
       forceWeb = !forceWeb;
       SoundFX.click();
@@ -1307,7 +1484,7 @@ const Studio = (() => {
     const range = (id, key, num = parseFloat) => el(id).addEventListener("input", () => { S[key] = num(el(id).value); syncForm(); saveSettings(); });
     range("stSteps", "steps", (v) => parseInt(v, 10));
     range("stCfg", "cfg"); range("stShift", "shift"); range("stLoraStr", "lora_strength");
-    range("stDur", "seconds", (v) => parseInt(v, 10));
+    range("stDur", "seconds", (v) => { const n = parseInt(v, 10); return steps()?.[n] ?? n; });
     el("stDenoise").addEventListener("input", () => { S[S.mode === "inpaint" ? "repaint" : "denoise"] = parseFloat(el("stDenoise").value); syncForm(); saveSettings(); });
     el("stSeed").addEventListener("change", () => {
       const v = el("stSeed").value.trim();
@@ -1465,6 +1642,8 @@ const Studio = (() => {
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
+  /** What is being made with a key, for who keeps the app awake. */
+  const busy = () => (byKey() && el("stGo").hidden ? (vid() ? "Creo un video" : "Creo le immagini") : "");
   function reload() {
     if (!url) return;
     SoundFX.click();
@@ -1483,5 +1662,5 @@ const Studio = (() => {
     if (!it) { await refreshGallery(); it = gallery.find((g) => g.name === name); }
     if (it) openViewer(it);
   };
-  return { onSnapshot, reload, reloadLoras, openViewer: openByName, refreshGallery, thumbUrl };
+  return { onSnapshot, shown, reload, busy, reloadLoras, openViewer: openByName, refreshGallery, thumbUrl };
 })();

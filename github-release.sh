@@ -18,6 +18,9 @@ for f in "${FILES[@]}"; do
   [ -s "${f%%#*}" ] || { echo "missing: ${f%%#*}"; exit 1; }
   ! grep -qaiF -e "$HOME" -e "$(id -un)" "${f%%#*}" || { echo "STOP: ${f%%#*} holds the folders or the name of who builds"; exit 1; }
 done
+# with another key it would not install over the app of who has it
+"$(ls -d "$HOME"/Android/Sdk/build-tools/* | tail -1)/apksigner" verify --print-certs "$OUT/$N-android.apk" 2>/dev/null | grep -q 'CN=Daemon$' \
+  || { echo "STOP: the APK is not signed with the key of the app"; exit 1; }
 NOTES="$(git log -1 --grep="^Daemon beta ${V//./\\.}" --format=%b | sed '/^Co-Authored-By:/d')
 
 ## Download

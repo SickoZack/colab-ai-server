@@ -1,10 +1,13 @@
 """A pretend llama-server for the tests of the whole app (run.sh, windows.yml): a few places, and answers that depend
 on the first words of the chat.   python server.py <port> [places]"""
+import base64
 import json
 import re
+import struct
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -47,8 +50,107 @@ OLD = """<!doctype html><title>Old site</title><style>body{margin:0;width:1100px
 <script>let n=0;const say=(t)=>{said.textContent=t;document.title=t}</script>"""
 
 
+def picture(w, h):
+    """A real PNG, all of one colour."""
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + b"\xf0\x60\x20" * w) * h)) + part(b"IEND", b"")
+
+
+class Flame:
+    """/flame: a provider nobody knows, with an address, words and refusals all its own (makers.js). Its key is "flame-key-12345"."""
+    asked, looks = [], 0
+
+    @classmethod
+    def get(cls, path, head):
+        if path == "/flame/ai/v3/models":
+            if head.get("x-api-key") != "flame-key-12345":
+                return 401, {"error": "who are you?"}
+            return 200, {"catalog": [{"slug": "flame-talk", "windowSize": "1M", "capabilities": {"reasoning": {"effort": ["low", "high"]}}, "task": "chat"},
+                                     {"slug": "flame-draw", "task": "text-to-image"}, {"slug": "flame-film", "task": "text-to-video"}, {"slug": "flame-find", "task": "embedding"}]}
+        if path == "/flame/ai/v3/work/f1":
+            cls.looks += 1
+            return 200, {"work": {"state": "rendering", "percent": 50}} if cls.looks < 3 else {"work": {"state": "finished", "result": {"file_url": f"http://127.0.0.1:{PORT}/flame/files/f1"}}}
+        if path == "/flame/files/f1":
+            return (200, (Path(__file__).parent / "film.webm").read_bytes()) if head.get("Authorization") == "Bearer flame-key-12345" else (403, {"error": "no"})
+        if path.startswith("/flame/asked"):  # as wide as the requests it got, 2 tall when the last one was good: all a page may read of another site
+            return 200, picture(len(cls.asked) + 1, 2 if cls.asked and cls.asked[-1].get("size") == "1280x720" else 1)
+        return 404, b"<h1>nothing here</h1>"
+
+    @classmethod
+    def post(cls, path, head, body):
+        if not path.startswith("/flame/ai/v3/"):
+            return 404, b"<h1>nothing here</h1>"
+        if head.get("Authorization") != "Bearer flame-key-12345":
+            return 401, {"error": "who are you?"}
+        what = path[len("/flame/ai/v3/"):]
+        if what == "chat/completions" and not isinstance(body.get("messages"), list):
+            return 422, {"detail": "messages: not a list"}
+        if what == "chat/completions":
+            piece = lambda delta, end=None: "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]}) + "\n\n"
+            return 200, (piece({"content": "hello from the flame"}) + piece({}, "stop") + "data: [DONE]\n\n").encode()
+        if what in ("images/generations", "videos/generate") and body.get("prompt") == 0:
+            return 400, {"reason": "prompt has to be a text"}
+        if what in ("images/generations", "videos/generate"):
+            cls.asked.append(body)
+        if what == "images/generations":
+            if body.get("size") not in ("1024x1024", "1280x720"):
+                return 400, {"reason": f"'{body.get('size')}' cannot be made. Valid sizes are 1024x1024, 1280x720"}
+            return 200, {"pictures": [base64.b64encode(picture(*map(int, body["size"].split("x")))).decode()], "cost_usd": 0.03}
+        if what == "videos/generate":
+            if "duration" in body and body["duration"] not in (4, 8):
+                return 400, {"reason": "duration must be 4 or 8"}
+            return 202, {"job_id": "f1", "links": {"status_url": f"http://127.0.0.1:{PORT}/flame/ai/v3/work/f1"}}
+        return 404, b"<h1>nothing here</h1>"
+
+
+class Forge:
+    """/forge: it makes pictures and nothing else: nobody to talk to, no list of models, a place for each one, a key shown in a
+    header of its own. All of it is written in the description it publishes, in YAML."""
+    PAPER = """openapi: 3.1.0
+info: { title: Forge }
+servers: [{ url: SITE }]
+components: { securitySchemes: { Key: { type: apiKey, in: header, name: X-Forge-Key } } }
+paths:
+  /v1/credits: { get: { responses: {} } }
+  /v1/get_result: { get: { parameters: [{ name: id, in: query, required: true }] } }
+  /v1/forge-2-image-pro:
+    post: &draw
+      requestBody: { content: { application/json: { schema: { type: object, required: [prompt], properties: { prompt: { type: string }, shape: { type: string, enum: ["1:1", "16:9"] }, input_image: { type: string }, input_image_2: { type: string } } } } } }
+  /v1/forge-2-image-flash: { post: *draw }
+  /v1/image-tools/erase: { post: *draw }
+"""
+
+    @classmethod
+    def answer(cls, method, path, head):
+        site = f"http://127.0.0.1:{PORT}/forge"
+        if path == "/forge/openapi.yaml":
+            return 200, cls.PAPER.replace("SITE", site).encode()
+        if path == "/forge/files/1":
+            return 200, picture(1280, 720)
+        if not path.startswith("/forge/v1/"):
+            return 404, b"<h1>nothing here</h1>"
+        if head.get("X-Forge-Key") != "forge-key-6789":
+            return 403, {"detail": "Not authenticated"}
+        if path == "/forge/v1/credits":
+            return 200, {"credits": 3}
+        if path == "/forge/v1/get_result?id=j1":
+            return 200, {"id": "j1", "status": "Ready", "result": {"sample": f"{site}/files/1"}}
+        if method == "POST" and path == "/forge/v1/forge-2-image-pro":
+            return 200, {"id": "j1", "cost": 0.05}
+        return 404, {"detail": "Not Found"}
+
+
 class Server(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def flame(self, answer):
+        code, data = answer
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html" if body[:1] == b"<" else "application/json" if not isinstance(data, bytes) else "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *a):
         pass
@@ -62,7 +164,17 @@ class Server(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/props":
+        if self.path.startswith("/seen"):  # a page that writes in its console whether it is on the screen
+            self.flame((200, b"<!doctype html><title>Seen</title><h1>Here I am</h1><script>const say=()=>console.log('page '+document.visibilityState+' '+innerWidth);say();document.addEventListener('visibilitychange',say)</script>"))
+        elif self.path.startswith("/glide"):  # it writes where the mouse of the agent is, at every frame in which it has moved
+            self.flame((200, b"<!doctype html><title>Glide</title><style>button{position:fixed;padding:14px}</style><button style='left:20px;top:20px'>First</button><button style='right:20px;bottom:20px'>Second</button>"
+                             b"<script>let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
+                             b"(function look(){const m=document.querySelector('#__daemon_mouse > div');if(m){const r=m.getBoundingClientRect(),n=Math.round(r.left)+','+Math.round(r.top);if(n!==was){was=n;console.log('at '+n)}}requestAnimationFrame(look)})()</script>"))
+        elif self.path.startswith("/forge"):
+            self.flame(Forge.answer("GET", self.path, self.headers))
+        elif self.path.startswith("/flame"):
+            self.flame(Flame.get(self.path.split("?")[0], self.headers))
+        elif self.path == "/props":
             self.reply({"default_generation_settings": {"n_ctx": 60000}, "total_slots": PLACES, "build_info": "b13045-test", "chat_template": "enable_thinking"})
         elif self.path == "/v1/models":
             # one that lists its levels, one that does not reason, one that says nothing
@@ -87,15 +199,23 @@ class Server(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/forge"):
+            return self.flame(Forge.answer("POST", self.path, self.headers))
+        if self.path.startswith("/flame"):
+            return self.flame(Flame.post(self.path, self.headers, body))
         if not self.path.endswith("/chat/completions"):
             return self.reply({"success": True})
         self.close_connection = True
+        if not isinstance(body.get("messages"), list):  # the app looks whether there is somebody, and whether the key is good
+            return self.refuse(400, "'messages' has to be a list")
         self.model = body.get("model", "")
         # a model that is never there: its job has to go to another one
         if self.model == "beta" and any(m["role"] == "user" and str(m["content"]).startswith("fail") for m in body["messages"]):
             return self.send_error(400, "beta is not here")
         if self.model == "poor":  # its credit is over
             return self.refuse(402, "Insufficient credits. Add more on the site.")
+        if self.model == "worn":  # what it gives in a day is over
+            return self.refuse(429, "Rate limit exceeded: free-models-per-day.")
         if self.model == "picky" and body.get("reasoning_effort") not in ("medium", "high"):
             return self.refuse(400, "Unsupported value. Supported values are: 'medium' and 'high'.", param="reasoning_effort")
         self.body = body

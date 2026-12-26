@@ -135,10 +135,11 @@
     if (!editing("tempRange")) el("tempRange").value = String(chatTemperature || 0);
     showTemperature();
     on("setCompact", autoCompactOn);
-    const pics = window.Providers?.imageModels?.() || [];
-    fill("setImgModel", [["", t("GPU Colab")], ...pics.map((m) => [m.target, `${m.model.split("/").pop()} · ${m.provider}`])], window.Providers?.imageTarget?.() || "");
-    el("setImgModel").disabled = !pics.length;
-    say("setImgSub", t(pics.length ? "Chi le crea quando le chiedi" : "Con un provider API può farle anche un altro modello"));
+    for (const [id, video] of [["setImgModel", false], ["setVidModel", true]]) {
+      const name = window.Providers?.makerName?.(video) || "";
+      say(id, name ? name.split(" · ")[0] : t("GPU Colab"));
+      el(id).title = name;
+    }
     // agent
     const folder = activeWorkspaceDir || "", name = folder.split(/[\\/]/).filter(Boolean).pop() || "";
     say("setFolder", folder);
@@ -230,7 +231,8 @@
       setChoice("autoCompact", autoCompactOn);
       if (el("ctxAutoChk")) el("ctxAutoChk").checked = autoCompactOn;
     });
-    change("setImgModel", (x) => window.Providers?.setImageTarget?.(x.value));
+    for (const id of ["setImgModel", "setVidModel"]) el(id).addEventListener("click", (e) => Picker.open({ anchor: e.currentTarget, mode: e.currentTarget.dataset.maker, only: true }));
+    addEventListener("maker-chosen", () => sync());
     all('input[name="setPerm"]').forEach((r) => r.addEventListener("change", async () => { await pickPerm(r.value); sync(); }));
     change("setSites", (x) => setAgentSites(!x.checked));
     change("setIdle", (x) => { const s = el("selectIdleShutdown"); s.value = x.value; s.dispatchEvent(new Event("change", { bubbles: true })); });
@@ -254,6 +256,7 @@
       case "addons": return window.Addons?.open();
       case "team": return Team.open();
       case "refresh": return press("btnRefresh");
+      case "drive": return invoke("drive_folder_link").then(openExternal).catch((e) => notify(errText(e)));
       case "github": return openExternal(GITHUB);
       case "issue": return openExternal(`${GITHUB}/issues/new`);
       case "third": return showThird();

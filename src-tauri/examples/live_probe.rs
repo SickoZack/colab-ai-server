@@ -316,7 +316,7 @@ async fn main() {
             }
             println!("picture here: {:?} bytes", std::fs::metadata(ws.join("grafico.png")).map(|m| m.len()).ok());
             let t = std::time::Instant::now();
-            machine::off(&dir, &api).await;
+            machine::off(&dir, api).await;
             println!("off in {:.1}s, still on: {:?}", t.elapsed().as_secs_f32(), api.list_machines().await.map(|l| l.len()).ok());
             println!("USAGE: {}", api.get_usage().await.map(|u| format!("{u:?}")).unwrap_or_default().chars().take(160).collect::<String>());
         }

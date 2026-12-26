@@ -74,7 +74,8 @@ mod programs {
         c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]
         c.creation_flags(crate::CREATE_NO_WINDOW);
-        let o = tokio::time::timeout(Duration::from_secs(6), c.output()).await.ok()?.ok()?;
+        // a computer of the tests can take long to start a program the first time
+        let o = tokio::time::timeout(Duration::from_secs(if cfg!(test) { 60 } else { 6 }), c.output()).await.ok()?.ok()?;
         Some((o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
     }
 
