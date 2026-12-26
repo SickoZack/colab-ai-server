@@ -24,7 +24,10 @@
     setPerm("full"); startNewChat();
     $("chatInput").value = `calls ${JSON.stringify([["browser_open", { url: `${snap.activeUrl}/glide` }], ["browser_click", { press: "First" }], ["browser_click", { press: "Second" }]])}`;
     await sendChat(); const chat = currentChatId;
-    ok("opened by the agent, the page is on the panel", await till(() => bpOpen && !bpWaiting, 15000) && await invoke("agent_browser_bounds", (() => { const r = $("bpSlot").getBoundingClientRect(); return { x: r.left + 7, y: r.top + 7, w: r.width - 14, h: r.height - 14, visible: true }; })()), [bpOpen, bpWaiting]);
+    // the panel opens before the page exists, and the app asks again until the page is there: nobody helps it, and it stays so.
+    // (While the agent works a page put aside is kept awake, so here it is the app that knows, not the page.)
+    const there = async () => bpOpen && !bpWaiting && (await said()).some((t) => t.startsWith("page visible"));
+    ok("opened by the agent, the page is on the panel", await till(async () => { for (let i = 0; i < 6; i++) { if (!await there()) return false; await wait(100); } return true; }, 15000), [bpOpen, bpWaiting, await said()]);
     let log = []; await till(async () => { const l = await said(); if (l.length > log.length) log = l; return !last(chat).isStreaming && /RESULTS/.test(last(chat).content || ""); }, 40000);
     const clicks = log.map((t, i) => (t.startsWith("click") ? i : -1)).filter((i) => i >= 0);
     ok("both buttons are pressed", clicks.length === 2 && /First/.test(log[clicks[0]]) && /Second/.test(log[clicks[1]]), log.slice(-12));

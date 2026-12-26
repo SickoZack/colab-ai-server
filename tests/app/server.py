@@ -168,7 +168,7 @@ class Server(BaseHTTPRequestHandler):
             self.flame((200, b"<!doctype html><title>Seen</title><h1>Here I am</h1><script>const say=()=>console.log('page '+document.visibilityState+' '+innerWidth);say();document.addEventListener('visibilitychange',say)</script>"))
         elif self.path.startswith("/glide"):  # it writes where the mouse of the agent is, at every frame in which it has moved
             self.flame((200, b"<!doctype html><title>Glide</title><style>button{position:fixed;padding:14px}</style><button style='left:20px;top:20px'>First</button><button style='right:20px;bottom:20px'>Second</button>"
-                             b"<script>if(matchMedia('(prefers-reduced-motion: reduce)').matches)console.log('calm');let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
+                             b"<script>if(matchMedia('(prefers-reduced-motion: reduce)').matches)console.log('calm');const say=()=>console.log('page '+document.visibilityState);say();document.addEventListener('visibilitychange',say);let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
                              b"(function look(){const m=document.querySelector('#__daemon_mouse > div');if(m){const r=m.getBoundingClientRect(),n=Math.round(r.left)+','+Math.round(r.top);if(n!==was){was=n;console.log('at '+n)}}requestAnimationFrame(look)})()</script>"))
         elif self.path.startswith("/forge"):
             self.flame(Forge.answer("GET", self.path, self.headers))
