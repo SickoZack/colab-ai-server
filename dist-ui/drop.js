@@ -23,6 +23,8 @@ const Drop = (() => {
     const box = rectOf(anchor) || rectOf(trigger && !el.contains(trigger) ? trigger : null);
     return box ? { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2, box, round: 14 } : null;
   }
+  /** The drop of the press is drawn over everything: once a window comes or goes it would stay in the air, without its button. */
+  const dry = (delay = 0) => document.querySelectorAll(".drop-press").forEach((e) => e.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 110, delay, fill: "forwards" }));
   // Grow `el` out of the point that was touched
   function open(el, anchor) {
     if (!el) return;
@@ -31,7 +33,7 @@ const Drop = (() => {
     if (!el.offsetWidth || !el.offsetHeight) { if (!el.__dropRetry) { el.__dropRetry = 1; requestAnimationFrame(() => { open(el, anchor); el.__dropRetry = 0; }); } return; }
     const from = birth(el, anchor), whole = el.offsetWidth >= innerWidth - 1 && el.offsetHeight >= innerHeight * .96;
     const aim = () => {
-      const r = layout(el), ox = from ? Math.max(-24, Math.min(r.width + 24, from.x - r.left)) : r.width / 2, oy = from ? Math.max(-40, Math.min(r.height + 40, from.y - r.top)) : r.height / 2;
+      const r = layout(el), far = el.matches(".sv-card") ? innerHeight : 0, ox = from ? Math.max(-24 - far, Math.min(r.width + 24 + far, from.x - r.left)) : r.width / 2, oy = from ? Math.max(-40 - far, Math.min(r.height + 40 + far, from.y - r.top)) : r.height / 2; // a sheet at the bottom comes from the button, however high it is
       el.style.setProperty("transform-origin", `${ox}px ${oy}px`, "important");
       if (whole) { // the whole screen: it is the button that widens up to the edges
         const b = from?.box || { left: r.left + ox, right: r.left + ox, top: r.top + oy, bottom: r.top + oy }, pc = (v, all) => `${Math.max(0, Math.min(100, v / all * 100)).toFixed(3)}%`;
@@ -39,10 +41,10 @@ const Drop = (() => {
       }
     };
     el.__shut?.forEach((a) => a.cancel()); el.__shut = null;
-    aim(); el.dataset.dropping = "1"; el.classList.remove("drop-in", "grow-in"); void el.offsetWidth; el.classList.add(whole ? "grow-in" : "drop-in");
+    dry(60); aim(); el.dataset.dropping = "1"; el.classList.remove("drop-in", "grow-in"); void el.offsetWidth; el.classList.add(whole ? "grow-in" : "drop-in");
     if (whole) for (const c of el.children) c.animate([{ opacity: 0, transform: "none" }, { opacity: 0, transform: "none", offset: .42 }, { opacity: 1, transform: "none" }], { duration: 440 }); // the words when there is room to read them
     const watch = new ResizeObserver(aim); watch.observe(el); // what arrives later makes it grow: it is still born there
-    const done = (ev) => { if (ev && (ev.target !== el || !/^(dropIn|growIn)$/.test(ev.animationName))) return; delete el.dataset.dropping; watch.disconnect(); el.removeEventListener("animationend", done); };
+    const done = (ev) => { if (ev && (ev.target !== el || !/^(dropIn|growIn|svIn)$/.test(ev.animationName))) return; delete el.dataset.dropping; watch.disconnect(); el.removeEventListener("animationend", done); };
     el.addEventListener("animationend", done); setTimeout(done, 700);
   }
 
@@ -72,7 +74,7 @@ const Drop = (() => {
   }
   // handled in the observer itself (before the browser paints), so a panel never shows one frame of its old fade-in
   let chatBox = null;
-  const MOVED = ".main-area, .topbar, .tab-panel, .nav-drop, .sky, .sky *, .seat *, .logo *";
+  const MOVED = ".main-area, .topbar, .tab-panel, .nav-drop, .sky, .sky *, .seat *, .logo *, .sv *, .sv-ghost";
   const mo = new MutationObserver((recs) => {
     const q = new Set();
     chatBox = chatBox?.isConnected ? chatBox : document.getElementById("chatMessages");
@@ -113,5 +115,5 @@ const Drop = (() => {
     setTimeout(() => layer.remove(), 600);
   }, true);
 
-  return { open, /** The last touch, if it is recent. */ point: () => (press && performance.now() - press.at < 1500 ? { x: press.x, y: press.y } : null) };
+  return { open, dry, /** The last touch, if it is recent. */ point: () => (press && performance.now() - press.at < 1500 ? { x: press.x, y: press.y } : null) };
 })();

@@ -10,6 +10,7 @@ const CHOICES = {
   smoothText: () => {},
   reasoningEffort: () => tellEffort(),
   recentModels: () => {},
+  modelView: () => window.ModelSettings?.look(),
 };
 /** Changed here by the user: saved, and sent to the other devices. */
 function setChoice(name, value) {

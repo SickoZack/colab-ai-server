@@ -19,7 +19,7 @@
   const arch = new Map();  // "model|quant|gpu" -> promise of LLM facts
   let seq = 0;
 
-  const fmt = (g) => (g >= 10 ? g.toFixed(0) : g.toFixed(1)).replace(".", ",");
+  const fmt = (g) => figures(g >= 10 ? g.toFixed(0) : g.toFixed(1));
   const kfmt = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(n % 1048576 ? 1 : 0).replace(".", ",")}M` : `${Math.round(n / 1024)}k`);
   const modelId = () => el("selectModel")?.value || "";
   const model = () => (catalog?.models || []).find((m) => m.id === modelId());
@@ -42,27 +42,6 @@
     try { saved = await invoke("model_settings_get"); } catch (_) { saved = []; }
     updateState();
   }
-  function summary(s) {
-    const p = [];
-    if (s.quant) p.push(s.quant);
-    if (s.file) p.push(s.file.split("/").pop().replace(/\.(safetensors|gguf)$/i, ""));
-    if (s.ctx) p.push(`contesto ${kfmt(s.ctx)}`);
-    if (s.engine === "freetoken" || s.engine === "strata") p.push(ENGINE[s.engine]);
-    else if (s.engine === "gpu") p.push("solo GPU");
-    else if (s.cpuMoe) p.push(`${s.cpuMoe} esperti su CPU`);
-    else if (s.engine === "ram" || s.useRam) p.push("GPU + RAM");
-    if (s.kvK || s.kvV) p.push(`cache ${s.kvK || "auto"}/${s.kvV || "auto"}`);
-    if (s.slots) p.push(`${s.slots} chat`);
-    if (s.loops) p.push(`cicli: ${s.loops}`);
-    if (s.arch) p.push(s.arch);
-    if (s.backend) p.push(s.backend);
-    if (s.precision) p.push(s.precision.toUpperCase());
-    if (s.cpuOffload) p.push(s.cpuOffload === "cpu" ? "offload CPU" : "encoder GPU");
-    if (s.vaeTiling !== undefined) p.push(s.vaeTiling ? "VAE tiling ON" : "VAE tiling OFF");
-    if (s.defaultSteps) p.push(`${s.defaultSteps} step`);
-    if (s.defaultCfg) p.push(`CFG ${s.defaultCfg}`);
-    return p.join(" · ") || "personalizzate";
-  }
   const prefetched = new Set();
   function prefetch() {
     const id = modelId();
@@ -72,16 +51,12 @@
   }
   function updateState() {
     prefetch();
-    const b = el("btnModelSettings");
-    if (!b) return;
-    const ok = isLlm() || isMedia();
+    const b = el("btnModelSettings"), ok = isLlm() || isMedia(), c = current(), k = c ? choice(c) : "auto";
     // written only when it changes: this runs every 2 s and every write wakes the page watchers
     if (b.hidden !== !ok) b.hidden = !ok;
-    if (el("msetState").hidden !== !ok) el("msetState").hidden = !ok;
-    const s = current();
-    const txt = s ? `Tue impostazioni: ${summary(s)}` : "Automatiche";
-    if (el("msetState").textContent !== txt) el("msetState").textContent = txt;
-    el("msetState").classList.toggle("on", !!s);
+    if (el("svToTune").hidden !== !ok) el("svToTune").hidden = !ok;
+    say("msetState", k === "auto" ? "" : k ? NAMES[k] : "Regolato a mano");
+    say("svTuneSub", k === "auto" ? "Ora automatico" : k ? NAMES[k] : "Regolato a mano");
   }
 
   // ------------------------------------------------------------------ LLM model facts
@@ -229,160 +204,171 @@
     };
   }
 
-  /** What fills the memory of the GPU: in its box, and in the strip that stays in sight when the box is scrolled away. */
+  // ------------------------------------------------------------------ the window
+  // Two ways of looking at the same settings, remembered on every device: "Semplice", if it fits and four ready choices;
+  // "Esperto", every number and every control. What is computed is the same.
+  const card = () => el("msetSheet").firstElementChild, pro = () => localStorage.getItem("modelView") === "pro";
+  const span = (t) => { const x = document.createElement("span"); x.textContent = t; return x; };
+  const say = (id, t) => { const e = el(id); if (e && e.textContent !== t) e.textContent = t; };
+  let shape = ""; // of the pairs, on a wide window
+
+  const tenth = (g) => figures(Math.round(g * 10) / 10);
+  /** What fills the memory of the GPU: [name, GB] of the model, of what it has in mind, of the system. */
   function drawMemory(parts, used, vram, fits) {
-    const total = Math.max(vram, used);
-    for (const id of ["msMem", "msTop"]) {
-      const bar = el(`${id}Bar`);
-      parts.forEach(([, gb], k) => { bar.children[k].style.width = `${(gb / total) * 100}%`; });
-      bar.style.setProperty("--limit", `${(vram / total) * 100}%`);
-    }
-    const tot = `<span class="tot">${fmt(used)} di ${fmt(vram)} GB</span>`;
-    el("msMemLegend").innerHTML = parts.map(([name, gb], k) => `<span><i class="${"wcs"[k]}"></i>${name} ${fmt(gb)} GB</span>`).join("") + tot;
-    // on one line: on a small screen the last one is left out, never cut
-    el("msTopLegend").innerHTML = `<div>${parts.map(([name, gb], k) => `<span><i class="${"wcs"[k]}"></i><b>${name}</b> ${fmt(gb)}</span>`).join("")}</div>${tot}`;
-    el("msTop").classList.toggle("no", !fits);
+    Cells.set(el("msMemBar"), ...parts.map(([, gb]) => gb / Math.max(vram, used)));
+    say("msTotal", `${tenth(used)} di ${tenth(vram)} GB`);
+    el("msMemLegend").replaceChildren(...[...parts, ["Liberi", Math.max(0, vram - used)]].map(([name, gb], k) => { const x = document.createElement("span"), i = document.createElement("i"); i.className = "wcsf"[k]; x.append(i, span(name), span(fmt(gb))); return x; }));
+    el("msFit").classList.toggle("no", !fits);
   }
   /** A slider full up to its handle; after `fits` (0-1) the choice does not fit in the memory. */
   function paintSlide(x, fits = 1) {
-    x.style.setProperty("--v", String((x.value - x.min) / Math.max(1, x.max - x.min)));
-    x.style.setProperty("--fits", String(fits < 1 ? fits : 2)); // 2 = past the end: no stripes at all
+    x.parentNode.style.setProperty("--v", String((x.value - x.min) / Math.max(1, x.max - x.min)));
+    x.parentNode.style.setProperty("--fits", String(Math.max(0, Math.min(1, fits))));
+  }
+  /** What it uses, one line each: [name, value]. */
+  function facts(list) {
+    const l = list.filter((x) => x && x[1] !== undefined && x[1] !== "");
+    el("msFacts").replaceChildren(...l.map(([n, v]) => { const x = document.createElement("span"), a = document.createElement("small"), b = document.createElement("b"); a.textContent = n; b.textContent = v; x.append(a, b); return x; }));
+  }
+  const fits = (g, sub, ok) => { const b = document.createElement("button"); b.type = "button"; b.dataset.v = g; b.innerHTML = "<b></b><small></small><small></small>"; b.children[0].textContent = g; b.children[1].textContent = `${tenth(vramOf(g))} GB`; b.children[2].textContent = sub; b.classList.toggle("no", ok === false); b.setAttribute("aria-pressed", String(g === plan)); b.addEventListener("click", () => { SoundFX.click(); plan = g; render(); }); return b; };
+  /** One tile for each GPU. In the simple view only those of the account, without the numbers. */
+  function drawGpus(list) {
+    el("msetGpu").replaceChildren(...list.map((x) => fits(x.g, x.ok == null ? "…" : x.ok ? x.say : "Non ci sta", x.ok)));
+    const mine = everyGpu().map((g) => String(g).toUpperCase()), some = list.filter((x) => mine.includes(x.g)), few = some.length ? some : list.filter((x) => /^(T4|L4|A100|G4)$/.test(x.g));
+    el("msGpuEasy").replaceChildren(...few.map((x) => { const b = fits(x.g, "", x.ok); b.lastChild.remove(); b.lastChild.textContent = x.ok == null ? "…" : x.ok ? "Ci sta" : "No"; return b; }));
+    for (const r of [el("msetGpu"), el("msGpuEasy")]) r.style.setProperty("--k", r.children.length <= 4 ? r.children.length : 3);
   }
 
-  // ------------------------------------------------------------------ rendering (LLM)
   let ctxMax = 1048576;
   const MIN_CTX = 4096;
-  function buildSteps(train) {
-    ctxMax = Math.max(8192, Math.floor(train || 1048576));
-    el("msCtxMax").textContent = kfmt(ctxMax);
-    el("msCtxNum").max = String(Math.floor(ctxMax / 1024));
-  }
   const toSlider = (ctx) => Math.round((Math.log(Math.max(MIN_CTX, ctx) / MIN_CTX) / Math.log(ctxMax / MIN_CTX)) * 1000);
   const fromSlider = (v) => Math.min(ctxMax, Math.max(MIN_CTX, Math.round((MIN_CTX * Math.pow(ctxMax / MIN_CTX, v / 1000)) / 1024) * 1024));
   const floorK = (n) => Math.max(MIN_CTX, Math.floor(n / 1024) * 1024);
   const exact = (n) => n.toLocaleString(I18N.locale);
+  function buildSteps(train) { ctxMax = Math.max(8192, Math.floor(train || 1048576)); el("msCtxNum").max = String(Math.floor(ctxMax / 1024)); }
 
+  // ------------------------------------------------------------------ the ready choices
+  const EASY = { auto: {}, ctx: { kvK: "q8_0", kvV: "q4_0", slots: 1 }, quality: { kvK: "f16", kvV: "f16", slots: 1 }, fast: { slots: 1, ctx: 32768 } };
+  const EASY_MEDIA = { auto: {}, quality: { precision: "bf16", cpuOffload: "gpu", vaeTiling: false }, vram: { precision: "fp8", cpuOffload: "cpu", vaeTiling: true }, safe: { precision: "fp8", cpuOffload: "cpu", vaeTiling: true, cacheNone: true } };
+  const clean = (o) => { const e = {}; for (const k of Object.keys(o || {}).sort()) if (!["id", "updatedAt", "deleted", "quantFiles", "useRam"].includes(k) && o[k] !== undefined && o[k] !== "" && o[k] !== 0 && !(k === "vision" && o[k] === "auto") && !(Array.isArray(o[k]) && !o[k].length)) e[k] = o[k]; return e; };
+  const same = (a, b) => JSON.stringify(clean(a)) === JSON.stringify(clean(b));
+  /** Which of the ready choices these settings are: "" if somebody has changed something by hand. The longest context depends on the GPU. */
+  function choice(s, media = isMedia()) {
+    const c = clean(s);
+    for (const [k, v] of Object.entries(media ? EASY_MEDIA : EASY)) if (same(k === "ctx" || k === "quality" ? (media ? c : { ...c, ctx: undefined }) : c, v) && (media || k === "auto" || k === "fast" || c.ctx)) return k;
+    return "";
+  }
+  const NAMES = { auto: "Automatico", ctx: "Più contesto", quality: "Più qualità", fast: "Più veloce", vram: "Più leggero", safe: "Prudente" };
+  async function applyPreset(p) {
+    if (isMedia()) { st = { ...EASY_MEDIA[p] }; fillFields(); return render(); }
+    st = { ...EASY[p] };
+    if (p === "ctx" || p === "quality") {
+      const a = await factsFor(plan, st.quant);
+      if (!a.error) st.ctx = floorK(full(a, vramOf(plan), { ...st, ctx: 0 }).fit);
+    }
+    await render();
+  }
+
+  // ------------------------------------------------------------------ the controls
+  const pressed = (box, v) => box?.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.v || "") === v)));
   function paintControls() {
-    el("msetGpu").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === plan));
+    el("msMode").querySelectorAll("button").forEach((b) => b.classList.toggle("on", (b.dataset.mode === "pro") === pro()));
+    const now = choice(st);
+    el(isMedia() ? "msMediaPresets" : "msPresets").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.preset || b.dataset.mpreset) === now)));
     if (isMedia()) {
-      for (const k of MEDIA_SEG_KEYS) {
-        const g = document.querySelector(`#msetMediaBody .seg[data-mkey="${k}"]`);
-        const raw = st[k];
-        const v = raw === undefined ? "" : String(raw);
-        g?.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+      for (const k of MEDIA_SEG_KEYS) pressed(document.querySelector(`#msetMediaBody [data-mkey="${k}"]`), st[k] === undefined ? "" : String(st[k]));
+      pressed(el("msMediaVars"), st.file || "");
+    } else {
+      for (const k of KEYS) pressed(document.querySelector(`#msetLlmBody [data-key="${k}"]`), String(st[k] ?? (k === "vision" ? "auto" : "")));
+      pressed(el("msQuant"), st.quant || ""); pressed(el("msFall"), st.fallback ? "1" : "");
+      el("msCtxAuto").setAttribute("aria-pressed", String(!st.ctx));
+      if (st.ctx) { el("msCtx").value = String(toSlider(st.ctx)); if (document.activeElement !== el("msCtxNum")) el("msCtxNum").value = String(Math.round(st.ctx / 1024)); }
+      el("msMoe").value = String(st.cpuMoe || 0);
+    }
+    dirty();
+  }
+  /** The value of a setting, beside its name: chosen by hand it is orange. */
+  function value(id, t, mine) { say(id, t); el(id)?.classList.toggle("mine", !!mine); }
+  function dirty() { const y = !same(entry(), current()); if (el("msetSave").hidden === y) { el("msetSave").hidden = !y; if (y && !matchMedia("(prefers-reduced-motion: reduce)").matches) el("msetSave").animate([{ opacity: 0, transform: "scale(.92)" }, { opacity: 1, transform: "none" }], { duration: 260, easing: "cubic-bezier(.05, .7, .1, 1)" }); } }
+
+  /** On a wide window the settings stand in pairs as tall as each other; one that has no partner takes the whole line. */
+  function pairs() {
+    const box = isMedia() ? el("msetMediaBody") : el("msetLlmBody"), wide = getComputedStyle(box).gridTemplateColumns.split(" ").length > 1;
+    const list = [...box.children].filter((e) => !e.hidden), key = `${wide}|${box.clientWidth}|${list.map((e) => e.id + e.querySelectorAll("button, input").length)}|${window.I18N?.lang}`;
+    if (key === shape || !pro()) return;
+    shape = key;
+    list.forEach((e) => { e.classList.remove("alone"); e.style.order = ""; });
+    if (!wide) return;
+    let n = 0;
+    const alone = [];
+    for (const h of [...new Set(list.map((e) => e.dataset.h))]) {
+      const l = list.filter((e) => e.dataset.h === h);
+      if (h === "wide") { alone.push(...l); continue; }
+      while (l.length > 1) {
+        const [a, b] = l.splice(0, 2);
+        a.style.order = b.style.order = String(++n);
+        if (Math.abs(a.scrollHeight - b.scrollHeight) > 28) { a.classList.add("alone"); b.classList.add("alone"); } // too different: one after the other
       }
-      if (el("msMediaArch")) el("msMediaArch").value = st.arch || "";
-      el("msMediaVarVal").textContent = st.file ? st.file.split("/").pop() : "Auto";
-      document.querySelectorAll("#msMediaVars .mset-chip").forEach((c) => c.classList.toggle("on", (c.dataset.v || "") === (st.file || "")));
-      return;
+      alone.push(...l);
     }
-    for (const k of KEYS) {
-      const g = document.querySelector(`#msetSheet .seg[data-key="${k}"]`);
-      const v = String(st[k] ?? (k === "vision" ? "auto" : ""));
-      g?.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+    // those left over from different groups keep company to each other, if they are as tall
+    while (alone.length) {
+      const a = alone.shift(), k = a.dataset.h === "wide" ? -1 : alone.findIndex((b) => b.dataset.h !== "wide" && Math.abs(a.scrollHeight - b.scrollHeight) <= 28);
+      a.style.order = String(++n);
+      if (k < 0) a.classList.add("alone"); else alone.splice(k, 1)[0].style.order = String(n);
     }
-    const auto = !st.ctx;
-    el("msCtxAuto").classList.toggle("on", auto);
-    if (!auto) {
-      el("msCtx").value = String(toSlider(st.ctx));
-      if (document.activeElement !== el("msCtxNum")) el("msCtxNum").value = String(Math.round(st.ctx / 1024));
-    }
-    el("msQuantVal").textContent = st.quant || "Auto";
-    document.querySelectorAll("#msQuant .mset-chip").forEach((c) => c.classList.toggle("on", (c.dataset.v || "") === (st.quant || "")));
-    el("msMoe").value = String(st.cpuMoe || 0);
-    el("msFallback").checked = !!st.fallback;
   }
 
   function renderMedia() {
     paintControls();
     if (!mediaProf) return;
-    const vram = vramOf(plan);
-    const e = estimateMedia(mediaProf, vram, st);
-    const effArch = st.arch || mediaProf.arch;
-    el("msetVersion").textContent = `${mediaProf.archLabel || effArch}${mediaProf.builtin ? " · integrato" : " · dalla scheda Modelli"} · motore ${e.backend.toUpperCase()}`;
-
-    // Highlight auto-picked buttons in orange
-    const pick = {
-      backend: e.backend,
-      precision: e.autoFp8 ? "fp8" : "bf16",
-      cpuOffload: e.autoOff ? "cpu" : "gpu",
-      vaeTiling: e.autoTile ? "true" : "false",
-      cacheNone: vram < 20 ? "true" : "",
-    };
-    for (const k of MEDIA_SEG_KEYS) {
-      const g = document.querySelector(`#msetMediaBody .seg[data-mkey="${k}"]`);
-      g?.querySelectorAll("button").forEach((b) => b.classList.toggle("auto-pick", st[k] === undefined && b.dataset.v !== "" && b.dataset.v === pick[k]));
-    }
-    document.querySelectorAll("#msMediaVars .mset-chip").forEach((c) => c.classList.toggle("auto-pick", !st.file && c.dataset.v === e.variantFile));
-
-    const used = [
-      e.variantName,
-      e.useFp8 ? "FP8" : "BF16/FP16",
-      e.cpuOff ? "encoder su CPU" : "tutto in GPU",
-      e.tiling ? "VAE tiling ON" : "VAE diretto",
-    ];
-    el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
-
-    drawMemory([["Modello", e.denoiser], ["Encoder/VAE", e.aux], ["Buffer", e.act]], e.used, vram, e.fits);
-
-    const free = vram - e.used;
-    let msg;
-    if (e.fits) {
-      msg = `✓ Entra su ${plan}: restano ${fmt(Math.max(0, free))} GB liberi.`;
-    } else {
-      const tips = [];
-      if (!e.useFp8) tips.push("precisione FP8");
-      if (!e.cpuOff) tips.push("Offload CPU");
-      if (!e.tiling) tips.push("VAE Tiling attivo");
-      msg = `✗ Non entra su ${plan}: servono ~${fmt(e.used)} GB su ${fmt(vram)} GB.${tips.length ? ` Prova: ${tips.join(", ")}, oppure una GPU più grande.` : " Usa una GPU con più VRAM (A100 / H100 / G4)."}`;
-    }
-    if (e.ram > 3.0) msg += ` In RAM host: ~${fmt(e.ram)} GB.`;
-    el("msMemStatus").textContent = msg;
-    el("msMemStatus").className = `mset-mem-status ${e.fits ? "ok" : "no"}`;
-
-    el("msMemOther").innerHTML = "Con queste impostazioni: " + GPUS.map(([g, v]) => {
-      const x = estimateMedia(mediaProf, v, st);
-      return `<button class="fit-chip ${x.fits ? "ok" : "no"}${g === plan ? " sel" : ""}" data-gpu="${g}" title="~${fmt(x.used)} di ${fmt(v)} GB">${g} ${x.fits ? "✓" : "✗"}</button>`;
-    }).join("");
-    el("msMemOther").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { plan = b.dataset.gpu; renderMedia(); }));
+    const vram = vramOf(plan), e = estimateMedia(mediaProf, vram, st), y = (x, a, b) => (x ? a : b);
+    const auto = (mine, t) => (mine ? t : `Auto, ${t}`);
+    value("msMediaVarVal", auto(st.file, e.variantName), st.file);
+    value("msPrecVal", auto(st.precision, y(e.useFp8, "FP8", "BF16")), st.precision);
+    value("msOffVal", auto(st.cpuOffload, y(e.cpuOff, "CPU", "GPU")), st.cpuOffload);
+    value("msTileVal", auto(st.vaeTiling !== undefined, y(e.tiling, "Sì", "No")), st.vaeTiling !== undefined);
+    value("msCacheVal", y(st.cacheNone, "Senza", "Auto"), st.cacheNone);
+    value("msBackVal", auto(st.backend, y(e.backend === "diffusers", "Diffusers", "ComfyUI")), st.backend);
+    value("msArchVal", "", st.arch);
+    drawMemory([["Modello", e.denoiser], ["Encoder", e.aux], ["Lavoro", e.act]], e.used, vram, e.fits);
+    say("msWord", e.fits ? `Ci sta sulla ${plan}` : `Non ci sta sulla ${plan}`);
+    const tips = [];
+    if (!e.useFp8) tips.push("precisione FP8");
+    if (!e.cpuOff) tips.push("lettura della richiesta sulla CPU");
+    if (!e.tiling) tips.push("disegno a pezzi");
+    say("msLine", e.fits ? `${e.variantName}, ${y(e.useFp8, "FP8", "BF16")}` : tips.length ? `Prova: ${tips.map((x) => I18N.t(x)).join(", ")}, oppure una GPU più grande.` : "Serve una GPU con più memoria.");
+    facts([["Architettura", mediaProf.archLabel || e.variantName], ["Motore", y(e.backend === "diffusers", "Diffusers", "ComfyUI")], ["File", e.variantName], ["Precisione", y(e.useFp8, "FP8", "BF16")], ["Lettura della richiesta", y(e.cpuOff, "Sulla CPU", "Sulla GPU")], ["Disegno a pezzi", y(e.tiling, "Sì", "No")], ["Cache", y(st.cacheNone, "Senza", "In RAM")], ["RAM del computer", `${fmt(e.ram)} GB`], ["Origine", y(mediaProf.builtin, "Dell'app", "Pagina Modelli")]]);
+    el("msMemStatus").replaceChildren();
+    drawGpus(GPUS.map(([g, v]) => { const x = estimateMedia(mediaProf, v, st); return { g, ok: x.fits, say: "Ci sta" }; }));
+    pairs();
   }
 
   async function render() {
     if (isMedia()) { renderMedia(); return; }
     paintControls();
-    const my = ++seq;
-    const vram = vramOf(plan);
-    const a = await factsFor(plan, st.quant);
+    const my = ++seq, vram = vramOf(plan), a = await factsFor(plan, st.quant);
     if (my !== seq) return;
+    el("msFit").classList.remove("busy");
     if (a.error) {
-      el("msMemStatus").textContent = `Calcolo non disponibile: ${a.error}`;
-      el("msMemStatus").className = "mset-mem-status";
+      say("msWord", "Calcolo non disponibile"); say("msLine", String(a.error)); say("msTotal", ""); el("msMemStatus").textContent = String(a.error); el("msMemLegend").replaceChildren(); facts([]);
+      drawGpus(GPUS.map(([g]) => ({ g, ok: null }))); pairs();
       return;
     }
     if (ctxMax !== Math.floor(a.trainCtx)) buildSteps(a.trainCtx);
-    const moeTxt = a.expertCount > 0 ? ` · MoE ${a.expertUsed || "?"}/${a.expertCount} esperti attivi` : "";
-    el("msetVersion").textContent = `Versione ${a.version}${a.builtin ? "" : " · dalla scheda Modelli"} · contesto massimo ${kfmt(a.trainCtx)}${moeTxt}`;
-    const eng = st.engine || a.engine || "gpu";
-    const compat = ftCompat(a), stOk = stCompat(a);
+    const eng = st.engine || a.engine || "gpu", compat = ftCompat(a), stOk = stCompat(a);
     const ft = eng === "freetoken" && compat !== false; // not compatible: llama.cpp runs, its settings stay
-    const st1 = eng === "strata" && stOk !== false;
-    const nemo = st1 && a.arch === "nemochonk"; // files of its own, one conversation at a time
+    const st1 = eng === "strata" && stOk !== false, nemo = st1 && a.arch === "nemochonk"; // files of its own, one conversation at a time
     el("msMoeSec").hidden = !a.moeLayers || eng === "freetoken" || st1;
     el("msMoe").max = String(a.moeLayers || 0);
-    el("msMoeMax").textContent = String(a.moeLayers || 0);
     el("msEngramSec").hidden = !a.engram || st1;
     el("msLoopsSec").hidden = !a.loops || st1;
-    document.querySelectorAll('#msLoopsSec .seg button').forEach((b) => { b.hidden = Number(b.dataset.v) > a.maxLoops; });
+    document.querySelectorAll("#msLoopsSec .sv-chips button").forEach((b) => { b.hidden = Number(b.dataset.v) > a.maxLoops; });
     el("msKvSec").hidden = el("msBatchSec").hidden = ft || st1;
     el("msSpecSec").hidden = ft;
     el("msSlotsSec").hidden = nemo;
-    el("msFtVal").replaceChildren(...[["FreeToken", compat], ["Strata", stOk]].map(([name, ok]) => {
-      const x = document.createElement("span");
-      x.className = ok ? "ok" : ok === false ? "no" : "maybe";
-      x.title = ok ? "compatibile" : ok === false ? "non compatibile" : "si scopre al primo avvio: se non lo conosce, parte llama.cpp";
-      x.textContent = `${name} ${ok ? "✓" : ok === false ? "✗" : "?"}`;
-      return x;
-    }));
+    // can they start it? It is found out by trying, and remembered (engines.rs)
+    for (const [k, ok] of [["freetoken", compat], ["strata", stOk]]) { const x = document.querySelector(`#msFtSec [data-v="${k}"] small`), t = ok ? "Lo conosce" : ok === false ? "Non lo conosce" : "Si scopre"; if (x.textContent !== t) x.textContent = t; }
     const why = {
       gpu: a.moeLayers ? "il modello entra tutto nella GPU, la scelta più veloce." : "il modello non è MoE: nella RAM andrebbe a circa 1 token al secondo.",
       ram: "il modello non entra nella GPU: gli esperti che avanzano vanno nella RAM.",
@@ -407,56 +393,36 @@
     }
     if (eng === "ram" && !a.moeLayers) notes.push("Solo per modelli MoE: un modello normale nella RAM andrebbe a circa 1 token al secondo.");
     else if (eng === "ram") notes.push(`Su ${plan}: fino a ~${fmt(ramBudget(plan))} GB di esperti nella RAM della macchina.`);
-    el("msFtNote").replaceChildren(...notes.flatMap((t, k) => { const x = document.createElement("span"); x.textContent = t; return k ? [" ", x] : [x]; }));
-    const e = full(a, vram, st);
+    el("msFtNote").replaceChildren(...notes.flatMap((t, k) => (k ? [" ", span(t)] : [span(t)])));
+    const e = full(a, vram, st), free = vram - e.used, ok = e.fits, inRam = e.autoMoe || e.ft || (e.st && e.moeOff > 0);
     if (e.autoMoe && !st.cpuMoe) el("msMoe").value = String(e.autoMoe);
-    paintSlide(el("msMoe"));
-
-    el("msCtx").classList.toggle("is-auto", !st.ctx);
-    if (!st.ctx) {
-      el("msCtx").value = String(toSlider(e.ctx));
-      if (document.activeElement !== el("msCtxNum")) el("msCtxNum").value = String(Math.round(e.ctx / 1024));
-    }
-    paintSlide(el("msCtx"), e.fit >= MIN_CTX ? Math.min(1, toSlider(e.fit) / 1000) : 0);
-    // nothing fits (e.g. "Solo GPU" with a model bigger than the GPU): no context to pick, say what to do instead
+    paintSlide(el("msMoe")); say("msMoeNum", el("msMoe").value);
+    // the context: up to where it fits. Nothing fits (e.g. "Solo GPU" with a model bigger than the GPU): it says what to do instead
     const none = e.fit < MIN_CTX;
-    el("msCtx").closest(".mset-slide").classList.toggle("none", none);
-    el("msCtx").disabled = none;
-    el("msCtxNum").disabled = none;
-    if (none && !st.ctx) el("msCtxNum").value = "";
-    el("msCtxVal").textContent = none ? "non entra" : st.ctx ? `${exact(st.ctx)} token` : `Auto · ${exact(e.ctx)} token`;
-    el("msCtxFit").textContent = !none ? `su ${plan} entra fino a ${exact(floorK(e.fit))} token`
-      : a.moeLayers && eng === "gpu" ? `con Solo GPU il modello non entra su ${plan}: scegli Automatico, GPU + RAM, FreeToken o Strata`
-      : `su ${plan} non resta spazio per il contesto: scegli una versione più piccola o una GPU più grande`;
-    const slotsAuto = vram < 19.5 ? 2 : vram < 29.3 ? 3 : 4;
-    const pick = {
-      kvK: e.kK, kvV: e.kV, slots: st1 ? "" : String(slotsAuto), // Strata finds the number right for the GPU
-      vision: st1 ? "" : vram >= 30 ? "gpu" : "cpu", spec: "", batch: vram >= 37 ? "2048" : "1024", ubatch: "512",
-      engram: vram < 20 ? "disk" : "ram",
-      engine: eng, loops: String(a.loops || ""),
-    };
-    for (const k of KEYS) {
-      const g = document.querySelector(`#msetSheet .seg[data-key="${k}"]`);
-      g?.querySelectorAll("button").forEach((b) => b.classList.toggle("auto-pick", st[k] === undefined && b.dataset.v !== "" && b.dataset.v !== "auto" && b.dataset.v === pick[k]));
-    }
-    document.querySelectorAll("#msQuant .mset-chip").forEach((c) => c.classList.toggle("auto-pick", !st.quant && c.dataset.v === a.version));
-    const used = [
-      `motore ${ENGINE[eng] || eng}`,
-      `versione ${nemo && a.stNemo ? a.stNemo.name : st.quant || a.version}`, `contesto ${kfmt(e.ctx)}`,
-      ...(st1 ? [] : [`cache ${e.kK}/${e.kV}`]),
-      ...(st1 && (nemo || !st.slots) ? [] : [`${st.slots || slotsAuto} chat`]),
-      ...(st1 && !st.vision ? [] : [`immagini su ${(st.vision || pick.vision) === "off" ? "—" : (st.vision || pick.vision).toUpperCase()}`]),
-    ];
-    if (a.loops && !st1) used.push(`cicli: ${st.loops || a.loops}`);
-    if (a.engram && !st1) used.push(`Engram in ${(st.engram || pick.engram) === "disk" ? "disco" : "RAM"}`);
-    el("msAutoLine").innerHTML = `<b>${Object.keys(st).some((k) => st[k] !== undefined) ? "Configurazione" : "Auto usa"}:</b> ${used.join(" · ")}`;
-    el("msMoeVal").textContent = st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati · libera ${fmt(e.moeOff)} GB`
-      : e.autoMoe ? `Auto (RAM): ${e.autoMoe} di ${a.moeLayers} strati · ${fmt(e.moeOff)} GB in RAM` : "nessuno (tutto in GPU)";
+    if (!st.ctx) { el("msCtx").value = String(toSlider(e.ctx)); if (document.activeElement !== el("msCtxNum")) el("msCtxNum").value = none ? "" : String(Math.round(e.ctx / 1024)); }
+    paintSlide(el("msCtx"), none ? 0 : Math.min(1, toSlider(e.fit) / 1000));
+    el("msCtxSec").classList.toggle("none", none); el("msCtx").disabled = el("msCtxNum").disabled = none;
+    say("msCtxFit", !none ? `Sulla ${plan} ci sta fino a ${exact(floorK(e.fit))} token, il modello arriva a ${kfmt(a.trainCtx)}`
+      : a.moeLayers && eng === "gpu" ? `Con Solo GPU il modello non ci sta sulla ${plan}: scegli Automatico, GPU + RAM, FreeToken o Strata`
+      : `Sulla ${plan} non resta spazio per il contesto: scegli una versione più piccola o una GPU più grande`);
+    const slotsAuto = vram < 19.5 ? 2 : vram < 29.3 ? 3 : 4, V = { auto: vram >= 30 ? "gpu" : "cpu" }, vis = st.vision || V.auto, bat = [st.batch || (vram >= 37 ? 2048 : 1024), st.ubatch || 512], egr = st.engram || (vram < 20 ? "disk" : "ram");
+    const auto = (mine, t) => (mine ? t : `Auto, ${t}`), VIS = { gpu: "GPU", cpu: "CPU", off: "Spenta" }, version = nemo && a.stNemo ? a.stNemo.name : st.quant || a.version;
+    value("msFtVal", auto(st.engine, ENGINE[eng] || eng), st.engine);
+    value("msQuantVal", auto(st.quant, version), st.quant);
+    value("msCtxVal", none ? "Non ci sta" : auto(st.ctx, `${exact(e.ctx)} token`), st.ctx);
+    value("msMoeVal", st.cpuMoe ? `${st.cpuMoe} di ${a.moeLayers} strati` : e.autoMoe ? `Auto, ${e.autoMoe} di ${a.moeLayers} strati` : "Nessuno", st.cpuMoe);
+    say("msMoeUnder", e.moeOff > .05 ? `Libera ${fmt(e.moeOff)} GB, ma scrive più piano` : "Tutto sulla GPU");
+    value("msKvVal", auto(st.kvK || st.kvV, e.kK === e.kV ? e.kK : `${e.kK}/${e.kV}`), st.kvK || st.kvV);
+    value("msSlotsVal", st1 && !st.slots ? "Auto" : auto(st.slots, String(slotsAuto)), st.slots);
+    value("msVisVal", st1 && !st.vision ? "Auto" : auto(st.vision, VIS[vis] || vis), st.vision);
+    value("msEngramVal", auto(st.engram, egr === "disk" ? "Disco" : "RAM"), st.engram);
+    value("msLoopsVal", auto(st.loops, String(a.loops || "")), st.loops);
+    value("msSpecVal", st.spec ? "Spenta" : "Auto", st.spec);
+    value("msBatchVal", auto(st.batch || st.ubatch, `${bat[0]}/${bat[1]}`), st.batch || st.ubatch);
+    value("msFallVal", st.fallback ? "Lo accorcia" : "Si ferma", st.fallback);
 
-    drawMemory([["Modello", e.weights], ["Contesto", e.context], ["Sistema", e.system]], e.used, vram, e.fits);
-    const free = vram - e.used;
-    const ok = e.fits;
-    // one sentence per piece: each is translated on its own (i18n.js)
+    drawMemory([["Modello", e.weights], ["Contesto", e.context], ["Sistema", e.system]], e.used, vram, ok);
+    say("msWord", !ok ? `Non ci sta sulla ${plan}` : inRam ? `Ci sta su ${plan} + RAM` : `Ci sta sulla ${plan}`);
     const parts = [];
     if (e.ftNoRam) {
       parts.push(`FreeToken su ${plan}: gli esperti (${fmt(e.ftNeed)} GB) non entrano nella RAM (~${fmt(e.ftHave)} GB liberi), quindi partirà llama.cpp con la RAM.`);
@@ -491,273 +457,161 @@
       const label = gpuNote ? `${a.fitLabel}${gpuNote}` : a.fitLabel;
       parts.push(`· Stima ~${a.estTps} tok/s (${label}).`);
     }
-    const span = (t) => { const x = document.createElement("span"); x.textContent = t; return x; };
-    el("msMemStatus").replaceChildren(...parts.flatMap((p, k) => [
-      ...(k ? [" "] : []),
-      ...(Array.isArray(p) ? p.flatMap((t, m) => (m && t !== "." && t !== ", oppure" ? [" ", span(t)] : [span(t)])) : [span(p)]),
-    ]));
-    el("msMemStatus").className = `mset-mem-status ${ok ? "ok" : "no"}`;
-
-    document.querySelectorAll("#msQuant .mset-chip").forEach((c) => {
+    const flat = (p) => (Array.isArray(p) ? p.flatMap((t, m) => (m && t !== "." && t !== ", oppure" ? [" ", span(t)] : [span(t)])) : [span(p)]);
+    el("msMemStatus").replaceChildren(...parts.flatMap((p, k) => [...(k ? [" "] : []), ...flat(p)]));
+    if (ok) say("msLine", [version, `contesto ${kfmt(e.ctx)}`, a.estTps > 0 && !e.st ? `circa ${a.estTps} token/s` : ""].filter(Boolean).join(", "));
+    else el("msLine").replaceChildren(...flat(parts[parts.length - (e.ram > .5 && parts.length > 1 && /RAM/.test(String(parts[parts.length - 1])) ? 2 : 1)]));
+    facts([
+      ["Motore", eng === "gpu" ? "llama.cpp, solo GPU" : eng === "ram" ? "llama.cpp, GPU + RAM" : ENGINE[eng] || eng],
+      ["Versione", version], ["Contesto", none ? "—" : `${exact(e.ctx)} token`],
+      !st1 && ["Cache K e V", `${e.kK} e ${e.kV}`], !(st1 && (nemo || !st.slots)) && ["Chat insieme", String(st.slots || slotsAuto)],
+      model()?.supportsVision && !(st1 && !st.vision) && ["Immagini", { gpu: "Sulla GPU", cpu: "Sulla CPU", off: "Spenta" }[vis]],
+      a.expertCount > 0 && ["Esperti attivi", `${a.expertUsed || "?"} di ${a.expertCount}`], a.moeLayers && ["Esperti in RAM", `${fmt(e.moeOff)} GB`],
+      a.engram && !st1 && ["Memoria Engram", egr === "disk" ? "Su disco" : "In RAM"], a.loops && !st1 && ["Cicli di ragionamento", String(st.loops || a.loops)],
+      !ft && !st1 && ["Batch e micro", `${bat[0]} e ${bat[1]}`], ["RAM del computer", `${fmt(e.ram)} di ${fmt(HOST_RAM[plan] || 12.7)} GB`],
+      ["Contesto massimo", kfmt(a.trainCtx)], a.estTps > 0 && !e.st && ["Velocità stimata", `${a.estTps} token/s`],
+    ]);
+    // a version that does not fit even alone
+    document.querySelectorAll("#msQuant button").forEach((c) => {
       const q = quants.find((x) => x.name === c.dataset.v);
       let onGpu = q ? q.size / GIB - a.cpuGiB - a.tokEmbdGiB : 0;
-      if (q && eng !== "gpu" && a.moeLayers && a.weightsGiB > 0) {
-        // experts of this version (scaled from the analysed one) may go to RAM, up to the machine's budget
-        onGpu -= Math.min(a.expertsGiB * (q.size / GIB) / a.weightsGiB, ramBudget(plan));
-      }
-      c.classList.toggle("big", !!q && onGpu > vram * 0.92);
+      if (q && eng !== "gpu" && a.moeLayers && a.weightsGiB > 0) onGpu -= Math.min(a.expertsGiB * (q.size / GIB) / a.weightsGiB, ramBudget(plan)); // its experts may go to the RAM
+      c.classList.toggle("no", !!q && onGpu > vram * 0.92);
     });
-
+    pairs();
+    if (!el("msetGpu").children.length) drawGpus(GPUS.map(([g]) => ({ g, ok: null })));
     const others = await Promise.all(GPUS.map(async ([g, v]) => [g, v, await factsFor(g, st.quant)]));
     if (my !== seq) return;
-    el("msMemOther").innerHTML = "Con queste impostazioni: " + others.map(([g, v, f]) => {
-      if (f.error) return "";
-      const x = full(f, v, st);
-      const fits = x.fits;
-      const inRam = x.autoMoe || x.ft || (x.st && x.moeOff > 0);
-      const tip = `${fmt(x.used)} di ${fmt(v)} GB${inRam ? ` + ${fmt(x.moeOff)} GB in RAM` : ""}`;
-      return `<button class="fit-chip ${fits ? "ok" : "no"}${g === plan ? " sel" : ""}" data-gpu="${g}" title="${tip}">${g} ${fits ? (inRam ? "✓ RAM" : "✓") : "✗"}</button>`;
-    }).join("");
-    el("msMemOther").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { plan = b.dataset.gpu; render(); }));
+    drawGpus(others.map(([g, v, f]) => { if (f.error) return { g, ok: null }; const x = full(f, v, st); return { g, ok: x.fits, say: f.estTps > 0 && !x.st ? `${f.estTps} token/s` : x.autoMoe || x.ft || (x.st && x.moeOff > 0) ? "Con la RAM" : "Ci sta" }; }));
   }
 
-  function buildQuants() {
-    const box = el("msQuant");
-    box.innerHTML = "";
-    const add = (v, label, sub) => {
-      const b = document.createElement("button");
-      b.className = "mset-chip";
-      b.dataset.v = v;
-      b.innerHTML = `${label}${sub ? `<small>${sub}</small>` : ""}`;
-      b.addEventListener("click", () => { st.quant = v || undefined; render(); });
-      box.appendChild(b);
-    };
-    add("", "Auto", "la migliore per la GPU");
-    for (const q of quants) add(q.name, q.name, `${fmt(q.size / GIB)} GB`);
-  }
-
+  // ------------------------------------------------------------------ lists that depend on the model
+  function chips(box, list, pick) { box.replaceChildren(...list.map(([v, t, sub]) => { const b = document.createElement("button"); b.type = "button"; b.dataset.v = v; b.append(t); if (sub) { const x = document.createElement("small"); x.textContent = sub; b.append(x); } b.addEventListener("click", () => { SoundFX.click(); pick(v || undefined); render(); }); return b; })); }
+  const buildQuants = () => chips(el("msQuant"), [["", "Auto"], ...quants.map((q) => [q.name, q.name, `${fmt(q.size / GIB)} GB`])], (v) => { st.quant = v; });
   function buildMediaVars() {
-    const box = el("msMediaVars");
     const vars = mediaProf?.variants || [];
     el("msMediaVarSec").hidden = vars.length <= 1;
-    box.innerHTML = "";
-    if (vars.length <= 1) return;
-    const add = (v, label, sub) => {
-      const b = document.createElement("button");
-      b.className = "mset-chip";
-      b.dataset.v = v;
-      b.innerHTML = `${label}${sub ? `<small>${sub}</small>` : ""}`;
-      b.addEventListener("click", () => { st.file = v || undefined; renderMedia(); });
-      box.appendChild(b);
-    };
-    add("", "Auto", "migliore per GPU");
-    for (const v of vars) add(v.file, v.name, `${fmt(v.size / GIB)} GB${v.incompatibleQuant ? " ⚠" : ""}`);
+    chips(el("msMediaVars"), [["", "Auto"], ...vars.map((v) => [v.file, v.name, `${fmt(v.size / GIB)} GB${v.incompatibleQuant ? " ⚠" : ""}`])], (v) => { st.file = v; });
+  }
+  const FIELDS = { msMediaEnc: "customEncoder", msMediaVae: "customVae", msDefSteps: "defaultSteps", msDefCfg: "defaultCfg", msDefSampler: "defaultSampler", msDefSched: "defaultScheduler", msDefShift: "defaultShift", msDefFps: "defaultFps", msDefTriggers: "triggerWords" };
+  function fillFields() { for (const [id, k] of Object.entries(FIELDS)) el(id).value = Array.isArray(st[k]) ? st[k].join(", ") : st[k] ?? ""; const a = el("msMediaArch"); if (a.options.length) a.value = st.arch || ""; }
+  function readField(id) {
+    const k = FIELDS[id], t = el(id).value.trim(), n = parseFloat(t);
+    st[k] = !t ? undefined : el(id).type === "number" ? (Number.isFinite(n) && n > 0 ? n : undefined) : k === "triggerWords" ? t.split(",").map((x) => x.trim()).filter(Boolean) : t;
+    paintControls();
   }
 
-  async function open() {
+  /** The way of looking at it, chosen here or on another device. */
+  function look() { card().classList.toggle("is-pro", pro()); shape = ""; if (!el("msetSheet").hidden) { paintControls(); pairs(); } }
+  async function open(from) {
     st = { ...(current() || {}) };
     if (st.useRam && !st.engine) st.engine = "ram"; // settings saved by older versions
     delete st.useRam;
     for (const k of ["id", "updatedAt", "deleted", "quantFiles"]) delete st[k];
-    const wanted = acceptedGpus(gpuOption());
-    const hw = (snap?.activeHardware || "").toUpperCase();
-    plan = (wanted.length === 1 && GPUS.find(([n]) => n === wanted[0].toUpperCase())?.[0])
-      || GPUS.find(([n]) => hw.includes(n))?.[0]
-      || "L4";
-    el("msetGpu").innerHTML = GPUS.map(([n, v]) => `<button data-v="${n}">${n}<small> ${Math.round(v)} GB</small></button>`).join("");
-    el("msetGpu").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { plan = b.dataset.v; render(); }));
-    el("msetName").textContent = (model()?.label || modelId()).replace(/^(LLM|Immagini|Video) · /, "");
-    el("msetVersion").textContent = "";
-    el("msMemOther").innerHTML = "";
+    const wanted = acceptedGpus(gpuOption()), hw = (snap?.activeHardware || "").toUpperCase();
+    plan = (wanted.length === 1 && GPUS.find(([n]) => n === wanted[0].toUpperCase())?.[0]) || GPUS.find(([n]) => hw.includes(n))?.[0] || "L4";
+    say("msetName", ServerPage.title(model()?.label || modelId()).name);
     document.querySelectorAll("#msetSheet .mset-help").forEach((h) => (h.hidden = true));
-    document.querySelectorAll("#msetSheet .mset-q").forEach((q) => q.classList.remove("on"));
-    document.querySelectorAll("#msPresets .btn-chip, #msMediaPresets .btn-chip").forEach((b) => b.classList.remove("on"));
-
-    const mediaMode = isMedia();
-    el("msetLlmBody").hidden = mediaMode;
-    el("msetMediaBody").hidden = !mediaMode;
-    el("msetSheet").hidden = false;
-    el("msetScroll").scrollTop = 0;
-
-    if (mediaMode) {
-      mediaProf = null;
-      el("msMemStatus").textContent = "Carico il profilo memoria del modello…";
-      el("msMemStatus").className = "mset-mem-status";
-      try {
-        mediaProf = await invoke("media_model_profile", { modelId: modelId() });
-        isBuiltin = !!mediaProf.builtin;
-        el("msMediaArchSec").hidden = isBuiltin;
-        el("msMediaCompSec").hidden = isBuiltin;
-        if (!isBuiltin) {
-          const sel = el("msMediaArch");
-          sel.innerHTML = `<option value="">Auto (${mediaProf.archLabel || mediaProf.arch})</option>` +
-            (mediaProf.supportedArchs || []).map((a) => `<option value="${a.id}">${a.label} (${a.kind === "video" ? "Video" : "Immagini"})</option>`).join("");
-          sel.value = st.arch || "";
-          const comps = (mediaProf.companions || []).map((c) => `${c.role.toUpperCase()}: ${c.file.split("/").pop()}`).join(" · ");
-          el("msMediaCompInfo").textContent = comps ? `Abbinati in automatico: ${comps}` : "Nessun componente esterno obbligatorio (checkpoint completo o Diffusers).";
-          el("msMediaEnc").value = st.customEncoder || "";
-          el("msMediaVae").value = st.customVae || "";
-        }
-        el("msDefSteps").value = st.defaultSteps ?? "";
-        el("msDefCfg").value = st.defaultCfg ?? "";
-        el("msDefSampler").value = st.defaultSampler || "";
-        el("msDefSched").value = st.defaultScheduler || "";
-        el("msDefShift").value = st.defaultShift ?? "";
-        el("msDefFps").value = st.defaultFps ?? "";
-        el("msDefFpsWrap").hidden = mediaProf.kind !== "video";
-        el("msDefTriggers").value = Array.isArray(st.triggerWords) ? st.triggerWords.join(", ") : (st.triggerWords || "");
-        buildMediaVars();
-        renderMedia();
-      } catch (e) {
-        el("msMemStatus").textContent = `Profilo non disponibile: ${errText(e)}`;
-      }
-      return;
-    }
-
-    if (el("msVisSec")) el("msVisSec").hidden = !model()?.supportsVision;
-    el("msMemStatus").textContent = "Leggo la struttura del modello da Hugging Face… la prima volta può volerci fino a un minuto, poi è immediato.";
-    el("msMemStatus").className = "mset-mem-status";
-    buildSteps(1048576);
-    el("msCtxNum").value = "";
-    quants = [];
-    buildQuants();
+    document.querySelectorAll("#msetSheet .mset-q").forEach((q) => q.setAttribute("aria-expanded", "false"));
+    document.querySelector("#msetSheet .sv-back").hidden = !from;
+    const media = isMedia();
+    el("msetLlmBody").hidden = el("msPresets").hidden = media; el("msetMediaBody").hidden = el("msMediaPresets").hidden = !media;
+    look();
+    // the shape it will have, at once: nothing jumps when the numbers come
+    say("msWord", "Calcolo…"); say("msTotal", ""); say("msLine", ""); el("msFit").classList.add("busy"); el("msFit").classList.remove("no"); Cells.set(el("msMemBar"), 0, 0, 0);
+    el("msMemStatus").replaceChildren(); el("msMemLegend").replaceChildren(); facts([]); drawGpus(GPUS.map(([g]) => ({ g, ok: null })));
+    if (!media) { el("msVisSec").hidden = !model()?.supportsVision; buildSteps(1048576); el("msCtxNum").value = ""; quants = []; buildQuants(); } else mediaProf = null;
     paintControls();
+    if (from) Sheet.swap("msetSheet"); else Sheet.open("msetSheet");
+    el("msetScroll").scrollTop = 0; pairs();
+    const id = modelId(), here = () => !el("msetSheet").hidden && modelId() === id, slow = setTimeout(() => here() && el("msFit").classList.contains("busy") && say("msLine", media ? "Carico il profilo del modello…" : "Leggo il modello da Hugging Face: la prima volta può volerci un minuto, poi è immediato."), 700);
     try {
-      const r = await invoke("model_quants", { modelId: modelId() });
-      quants = r.quants || [];
-      isBuiltin = !!r.builtin;
-      buildQuants();
-    } catch (e) {
-      el("msMemStatus").textContent = `Calcolo non disponibile: ${errText(e)}`;
-    }
-    render();
-  }
-  const close = () => { el("msetSheet").hidden = true; };
-
-  async function applyPreset(p) {
-    document.querySelectorAll("#msPresets .btn-chip").forEach((b) => b.classList.toggle("on", b.dataset.preset === p));
-    const keep = { quant: st.quant, engram: st.engram, cpuMoe: st.cpuMoe, engine: st.engine, loops: st.loops };
-    if (p === "auto") st = st.engine ? { engine: st.engine } : {};
-    else if (p === "fast") st = { ...keep, slots: 1, ctx: 32768 };
-    else {
-      st = p === "ctx" ? { ...keep, kvK: "q8_0", kvV: "q4_0", slots: 1 } : { ...keep, kvK: "f16", kvV: "f16", slots: 1 };
-      const a = await factsFor(plan, st.quant);
-      if (!a.error) {
-        const e = full(a, vramOf(plan), { ...st, ctx: 0 });
-        st.ctx = floorK(e.fit);
+      if (media) {
+        const p = await invoke("media_model_profile", { modelId: id });
+        if (!here()) return;
+        mediaProf = p; isBuiltin = !!p.builtin;
+        el("msMediaArchSec").hidden = el("msMediaCompSec").hidden = el("msBackSec").hidden = isBuiltin;
+        if (!isBuiltin) {
+          el("msMediaArch").replaceChildren(...[["", `Auto (${p.archLabel || p.arch})`], ...(p.supportedArchs || []).map((a) => [a.id, `${a.label} (${a.kind === "video" ? "Video" : "Immagini"})`])].map(([v, t]) => new Option(t, v)));
+          const comps = (p.companions || []).map((c) => `${c.role.toUpperCase()}: ${c.file.split("/").pop()}`).join(" · ");
+          say("msMediaCompInfo", comps ? `Abbinati in automatico: ${comps}` : "Nessun componente esterno obbligatorio (checkpoint completo o Diffusers).");
+        }
+        fillFields(); el("msDefFpsWrap").hidden = p.kind !== "video"; buildMediaVars(); el("msFit").classList.remove("busy"); shape = "";
+        renderMedia();
+      } else {
+        try { const r = await invoke("model_quants", { modelId: id }); if (!here()) return; quants = r.quants || []; isBuiltin = !!r.builtin; buildQuants(); shape = ""; } catch (_) {} // what is wrong is said by the numbers
+        await render();
       }
-    }
-    await render();
+    } catch (e) { if (here()) { el("msFit").classList.remove("busy"); say("msWord", "Calcolo non disponibile"); say("msLine", errText(e)); el("msMemStatus").textContent = errText(e); } } finally { clearTimeout(slow); }
   }
-
-  function applyMediaPreset(p) {
-    document.querySelectorAll("#msMediaPresets .btn-chip").forEach((b) => b.classList.toggle("on", b.dataset.mpreset === p));
-    if (p === "auto") st = {};
-    else if (p === "quality") st = { ...st, precision: "bf16", cpuOffload: "gpu", vaeTiling: false, cacheNone: undefined };
-    else if (p === "vram") st = { ...st, precision: "fp8", cpuOffload: "cpu", vaeTiling: true };
-    else if (p === "safe") st = { ...st, precision: "fp8", cpuOffload: "cpu", vaeTiling: true, cacheNone: true };
-    renderMedia();
-  }
+  const close = () => Sheet.close(el("msetSheet"));
 
   async function put(entry) {
     await invoke("model_settings_put", { entry });
     await reload();
     try { scheduleSync(800); } catch (_) {}
   }
+  /** What would be saved. `useRam`: older versions on the other devices read only that. */
+  function entry() {
+    const e = { id: modelId(), ...clean(st) };
+    if (isMedia()) { if (isBuiltin) { delete e.customEncoder; delete e.customVae; } return e; }
+    if (st.engine === "ram") e.useRam = true;
+    if (e.quant && isBuiltin) e.quantFiles = (quants.find((q) => q.name === e.quant) || {}).files;
+    return e;
+  }
   async function save() {
-    let e;
-    if (isMedia()) {
-      const numOrUndef = (id) => { const v = parseFloat(el(id)?.value); return Number.isFinite(v) && v > 0 ? v : undefined; };
-      const strOrUndef = (id) => { const v = el(id)?.value?.trim(); return v || undefined; };
-      const trig = strOrUndef("msDefTriggers");
-      e = {
-        id: modelId(),
-        ...st,
-        arch: strOrUndef("msMediaArch"),
-        customEncoder: isBuiltin ? undefined : strOrUndef("msMediaEnc"),
-        customVae: isBuiltin ? undefined : strOrUndef("msMediaVae"),
-        defaultSteps: numOrUndef("msDefSteps"),
-        defaultCfg: numOrUndef("msDefCfg"),
-        defaultSampler: strOrUndef("msDefSampler"),
-        defaultScheduler: strOrUndef("msDefSched"),
-        defaultShift: numOrUndef("msDefShift"),
-        defaultFps: numOrUndef("msDefFps"),
-        triggerWords: trig ? trig.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
-      };
-      for (const k of Object.keys(e)) if (e[k] === undefined || e[k] === "") delete e[k];
-    } else {
-      // useRam: older app versions on the other devices read only that
-      e = { id: modelId(), ...st, fallback: el("msFallback").checked || undefined, useRam: st.engine === "ram" || undefined };
-      if (e.vision === "auto") delete e.vision;
-      for (const k of Object.keys(e)) if (e[k] === undefined || e[k] === "" || e[k] === 0) delete e[k];
-      if (e.quant && isBuiltin) e.quantFiles = (quants.find((q) => q.name === e.quant) || {}).files;
-    }
-    const manual = Object.keys(e).some((k) => k !== "id");
+    const e = entry(), manual = Object.keys(clean(e)).length > 0;
     try {
       await put(manual ? e : { id: e.id, deleted: true });
-      notify(manual ? "Impostazioni salvate: valgono dal prossimo avvio del server." : "Torni alle impostazioni automatiche.", "ok", 3500);
+      const on = snap?.isRunning && snap.activeModelId === e.id;
+      notify(!manual ? "Torni alle impostazioni automatiche." : on ? "Impostazioni salvate: valgono quando riavvii il modello." : "Impostazioni salvate: valgono dal prossimo avvio del server.", "ok", 3500);
+      if (on) ServerPage.changed();
       close();
     } catch (err) { notify(errText(err)); }
   }
-  async function reset() {
-    try { await put({ id: modelId(), deleted: true }); notify("Torni alle impostazioni automatiche.", "ok", 3000); close(); } catch (err) { notify(errText(err)); }
-  }
 
   function wire() {
-    el("btnModelSettings")?.addEventListener("click", async () => { await reload(); open(); });
-    el("msetClose")?.addEventListener("click", close);
-    el("msetSheet")?.addEventListener("click", (e) => { if (e.target === el("msetSheet")) close(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("msetSheet").hidden) close(); });
-    el("msetSave")?.addEventListener("click", save);
-    // the memory stays in sight while the settings that change it are further down
-    if (el("msTop")) {
-      new IntersectionObserver(([x]) => el("msTop").classList.toggle("on", !x.isIntersecting && x.boundingClientRect.top < x.rootBounds?.top), { root: el("msetScroll") }).observe(el("msMemLegend"));
-      el("msTop").addEventListener("click", () => el("msetScroll").scrollTo({ top: 0, behavior: "smooth" }));
-    }
-    el("msetReset")?.addEventListener("click", reset);
-    el("msFallback")?.addEventListener("change", () => { st.fallback = el("msFallback").checked || undefined; });
-    el("msGuide")?.addEventListener("click", () => {
-      const hs = [...document.querySelectorAll("#msetSheet .mset-help")];
-      const show = hs.some((h) => h.hidden);
-      hs.forEach((h) => (h.hidden = !show));
-      document.querySelectorAll("#msetSheet .mset-q").forEach((q) => q.classList.toggle("on", show));
+    const click = (e, f) => e?.addEventListener("click", f);
+    click(el("btnModelSettings"), async () => { SoundFX.click(); await reload(); open(); });
+    click(el("msetSave"), save);
+    click(el("msetReset"), () => { SoundFX.click(); applyPreset("auto"); });
+    click(el("msMode"), (e) => {
+      const m = e.target.closest("button")?.dataset.mode;
+      if (!m || (m === "pro") === pro()) return;
+      SoundFX.click();
+      Sheet.reshape(card(), () => { setChoice("modelView", m); look(); el("msetScroll").scrollTop = 0; }, ":not(.sv-head, .sv-keep)");
     });
-    document.querySelectorAll("#msetSheet .mset-q").forEach((q) => q.addEventListener("click", () => {
-      const h = document.querySelector(`#msetSheet .mset-help[data-for="${q.dataset.help}"]`);
-      if (h) { h.hidden = !h.hidden; q.classList.toggle("on", !h.hidden); }
-    }));
-    document.querySelectorAll("#msPresets .btn-chip").forEach((b) => b.addEventListener("click", () => applyPreset(b.dataset.preset)));
-    document.querySelectorAll("#msMediaPresets .btn-chip").forEach((b) => b.addEventListener("click", () => applyMediaPreset(b.dataset.mpreset)));
-    document.querySelectorAll("#msetSheet .seg[data-key]").forEach((g) => g.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-      const k = g.dataset.key;
-      const v = b.dataset.v;
+    const helps = () => [...document.querySelectorAll("#msetSheet .sv-set:not([hidden]) .mset-help")];
+    const show = (h, y) => { h.hidden = !y; const q = h.parentNode.querySelector(".mset-q"); q.setAttribute("aria-expanded", String(y)); if (y && !matchMedia("(prefers-reduced-motion: reduce)").matches) h.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 220, easing: "cubic-bezier(.05, .7, .1, 1)" }); };
+    click(el("msGuide"), () => { SoundFX.click(); const hs = helps().filter((h) => h.offsetParent || h.hidden), y = hs.some((h) => h.hidden); hs.forEach((h) => show(h, y)); });
+    document.querySelectorAll("#msetSheet .mset-q").forEach((q) => { const h = document.querySelector(`#msetSheet .mset-help[data-for="${q.dataset.help}"]`); q.setAttribute("aria-expanded", "false"); click(q, () => { SoundFX.click(); show(h, h.hidden); }); });
+    document.querySelectorAll("#msPresets button, #msMediaPresets button").forEach((b) => click(b, () => { SoundFX.click(); applyPreset(b.dataset.preset || b.dataset.mpreset); }));
+    document.querySelectorAll("#msetLlmBody [data-key]").forEach((g) => g.querySelectorAll("button").forEach((b) => click(b, () => {
+      const k = g.dataset.key, v = b.dataset.v;
+      SoundFX.click();
       st[k] = v === "" || (k === "vision" && v === "auto") ? undefined : NUM_KEYS.includes(k) ? parseInt(v, 10) : v;
-      document.querySelectorAll("#msPresets .btn-chip").forEach((x) => x.classList.remove("on"));
       render();
     })));
-    document.querySelectorAll("#msetMediaBody .seg[data-mkey]").forEach((g) => g.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-      const k = g.dataset.mkey;
-      const v = b.dataset.v;
-      if (v === "") st[k] = undefined;
-      else if (k === "vaeTiling" || k === "cacheNone") st[k] = v === "true";
-      else st[k] = v;
-      document.querySelectorAll("#msMediaPresets .btn-chip").forEach((x) => x.classList.remove("on"));
+    document.querySelectorAll("#msetMediaBody [data-mkey]").forEach((g) => g.querySelectorAll("button").forEach((b) => click(b, () => {
+      const k = g.dataset.mkey, v = b.dataset.v;
+      SoundFX.click();
+      st[k] = v === "" ? undefined : k === "vaeTiling" || k === "cacheNone" ? v === "true" : v;
       renderMedia();
     })));
-    el("msMediaArch")?.addEventListener("change", () => { st.arch = el("msMediaArch").value || undefined; renderMedia(); });
-    el("msCtxAuto")?.addEventListener("click", () => { st.ctx = undefined; render(); });
-    el("msCtx")?.addEventListener("input", () => { st.ctx = fromSlider(parseInt(el("msCtx").value, 10)); render(); });
-    el("msCtxNum")?.addEventListener("change", () => {
-      const k = parseInt(el("msCtxNum").value, 10);
-      if (Number.isFinite(k) && k > 0) st.ctx = Math.min(ctxMax, Math.max(MIN_CTX, k * 1024));
-      render();
-    });
-    el("msMoe")?.addEventListener("input", () => { st.cpuMoe = parseInt(el("msMoe").value, 10) || undefined; render(); });
-    el("selectModel")?.addEventListener("change", updateState);
+    el("msFall").querySelectorAll("button").forEach((b) => click(b, () => { SoundFX.click(); st.fallback = !!b.dataset.v || undefined; render(); }));
+    el("msMediaArch").addEventListener("change", () => { st.arch = el("msMediaArch").value || undefined; renderMedia(); });
+    for (const id of Object.keys(FIELDS)) el(id).addEventListener("input", () => readField(id));
+    click(el("msCtxAuto"), () => { SoundFX.click(); st.ctx = undefined; render(); });
+    el("msCtx").addEventListener("input", () => { st.ctx = fromSlider(parseInt(el("msCtx").value, 10)); render(); });
+    el("msCtxNum").addEventListener("change", () => { const k = parseInt(el("msCtxNum").value, 10); if (Number.isFinite(k) && k > 0) st.ctx = Math.min(ctxMax, Math.max(MIN_CTX, k * 1024)); render(); });
+    el("msMoe").addEventListener("input", () => { st.cpuMoe = parseInt(el("msMoe").value, 10) || undefined; render(); });
+    el("selectModel").addEventListener("change", updateState);
+    addEventListener("resize", () => { if (!el("msetSheet").hidden) pairs(); });
     setTimeout(reload, 1500);
     setInterval(() => { if (!document.hidden) reload(); }, 60000);
     setInterval(() => { if (!document.hidden) updateState(); }, 2000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
+  window.ModelSettings = { open: async (from) => { await reload(); open(from); }, look };
 })();

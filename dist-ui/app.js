@@ -104,6 +104,17 @@ function keepOnScreen(menu) {
   const shift = left < 8 ? 8 - left : right > window.innerWidth - 8 ? window.innerWidth - 8 - right : 0;
   if (shift) menu.style.translate = `${Math.round(shift)}px 0`;
 }
+/** As tall as the room there is, over or under its button: the end of a list is never beyond the screen. */
+function fitInHeight(menu, btn) {
+  if (menu.matches(".dd-up")) return;
+  menu.style.maxHeight = ""; menu.classList.remove("dd-flip");
+  const r = btn.getBoundingClientRect(), k = r.width / btn.offsetWidth || 1, nav = document.querySelector(".bottom-nav")?.getBoundingClientRect();
+  const foot = nav?.width > window.innerWidth / 2 && nav.top > r.top ? nav.top : window.innerHeight, head = document.querySelector(".topbar")?.getBoundingClientRect().bottom || 0;
+  const under = foot - r.bottom - 16, over = r.top - head - 16, want = Math.min(menu.scrollHeight * k, parseFloat(getComputedStyle(menu).maxHeight) * k || Infinity);
+  const flip = under < want && over > under;
+  menu.classList.toggle("dd-flip", flip);
+  if ((flip ? over : under) < want) menu.style.maxHeight = `${Math.max(150, Math.floor((flip ? over : under) / k))}px`;
+}
 let openDropdown = null;
 function closeDropdown() {
   if (!openDropdown) return;
@@ -123,7 +134,7 @@ function setupDropdown(btnId, menuId, onOpen) {
     if (wasOpen) return;
     if (onOpen) onOpen();
     menu.classList.add("open");
-    keepOnScreen(menu);
+    keepOnScreen(menu); fitInHeight(menu, btn);
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("is-open");
     openDropdown = { btn, menu };
@@ -396,7 +407,7 @@ function setModelHidden(id, hide) {
       sel.dispatchEvent(new Event("change"));
     }
   }
-  buildSelectMenu("selectModel", "ddModelMenu", true);
+  syncCustomSelects();
   if (typeof fillMediaSelectors === "function") fillMediaSelectors();
 }
 // after a sync: the models hidden on any device, and the custom models added elsewhere
@@ -419,11 +430,11 @@ async function applySyncedPrefs() {
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
       const m = String(Number(idle.minutes || 0));
-      if ([...idleSel.options].some((o) => o.value === m)) idleSel.value = m;
+      if ([...idleSel.options].some((o) => o.value === m)) { idleSel.value = m; ServerPage.idle(); }
     }
     const fresh = await invoke("get_catalog");
     if (fresh?.models && JSON.stringify(fresh.models) !== JSON.stringify(catalog?.models || [])) applyCatalogModels(fresh.models);
-    else buildSelectMenu("selectModel", "ddModelMenu", true);
+    else syncCustomSelects();
   } catch (_) {}
 }
 window.applySyncedPrefs = applySyncedPrefs;
@@ -527,7 +538,7 @@ async function loadTsPref() {
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
       const m = String(Number(idle.minutes || 0));
-      if ([...idleSel.options].some((o) => o.value === m)) idleSel.value = m;
+      if ([...idleSel.options].some((o) => o.value === m)) { idleSel.value = m; ServerPage.idle(); }
     }
   } catch (_) {}
   renderTsUi();
@@ -573,67 +584,7 @@ function wireTailscale() {
   document.addEventListener("visibilitychange", () => { if (!document.hidden && tsPref.enabled) refreshTsDevice(); });
   loadTsPref().then(() => { if (tsPref.enabled) refreshTsDevice(); });
 }
-function buildSelectMenu(selectId, menuId, grouped) {
-  const sel = $(selectId);
-  const menu = $(menuId);
-  if (!sel || !menu) return;
-  menu.innerHTML = "";
-  let lastTag = null;
-  const hidden = grouped ? hiddenModels() : new Set();
-  for (const opt of sel.options) {
-    if (hidden.has(opt.value) && opt.value !== sel.value) continue;
-    const { tag, name } = grouped ? splitModelLabel(opt.textContent) : { tag: "", name: opt.textContent };
-    if (grouped && tag !== lastTag) {
-      const h = document.createElement("div");
-      h.className = "dd-title";
-      h.textContent = tag === "LLM" ? "Chat (LLM)" : tag || "Altro";
-      menu.appendChild(h);
-      lastTag = tag;
-    }
-    const it = document.createElement("button");
-    it.className = "dd-item";
-    it.setAttribute("role", "option");
-    it.dataset.value = opt.value;
-    const disabled = !!opt.disabled;
-    if (disabled) {
-      it.disabled = true;
-      it.classList.add("dd-disabled");
-      it.setAttribute("aria-disabled", "true");
-    }
-    // "… · ⚠ LoRA per X, non avviabile": the warning goes on its own line, in amber
-    const [plain, warnTxt] = String(name).split(" · ⚠ ");
-    const t = document.createElement("span");
-    t.textContent = plain;
-    it.appendChild(t);
-    if (warnTxt) {
-      it.classList.add("is-warn");
-      const w = document.createElement("small");
-      w.className = "dd-warn";
-      w.textContent = `⚠ ${warnTxt}`;
-      t.appendChild(document.createElement("br"));
-      t.appendChild(w);
-    }
-    if (disabled && opt.dataset.planBadge) {
-      const b = document.createElement("small");
-      b.className = "dd-plan-badge";
-      b.textContent = opt.dataset.planBadge;
-      it.appendChild(b);
-    }
-    it.addEventListener("click", () => {
-      if (it.disabled) return;
-      closeDropdown();
-      if (sel.value !== opt.value) {
-        sel.value = opt.value;
-        sel.dispatchEvent(new Event("change"));
-      }
-      syncCustomSelects();
-      SoundFX.click();
-    });
-    menu.appendChild(it);
-  }
-  syncCustomSelects();
-}
-// Called by hub.js when the user adds or removes a model: rebuilds the model menu, keeping the selection.
+// Called by hub.js when the user adds or removes a model: the list again, keeping the selection.
 function applyCatalogModels(models) {
   catalog.models = models;
   const sel = $("selectModel");
@@ -648,7 +599,7 @@ function applyCatalogModels(models) {
   const hidden = hiddenModels();
   const fallback = models.find((m) => !hidden.has(m.id)) || models[0];
   sel.value = models.some((m) => m.id === cur) ? cur : (fallback?.id || "");
-  buildSelectMenu("selectModel", "ddModelMenu", true);
+  syncCustomSelects();
   if (typeof fillMediaSelectors === "function") fillMediaSelectors();
 }
 let lastGpuEligKey = "";
@@ -684,7 +635,7 @@ function applyGpuEligibility(eligibleList) {
     sg.value = "0";
     invoke("set_selected_gpu", { index: 0 }).catch((e) => notify(errText(e), "warn"));
   }
-  buildSelectMenu("selectGpu", "ddGpuMenu", false);
+  syncCustomSelects();
   if (typeof updateMediaGpuEligibility === "function") updateMediaGpuEligibility(elig);
 }
 window.applyGpuEligibility = applyGpuEligibility;
@@ -692,16 +643,13 @@ window.applyGpuEligibility = applyGpuEligibility;
 function syncCustomSelects() {
   const sm = $("selectModel");
   if (sm && sm.selectedIndex >= 0) {
-    const { tag, name } = splitModelLabel(sm.options[sm.selectedIndex].textContent);
-    if ($("ddModelTxt")) $("ddModelTxt").textContent = name;
-    $("ddModelBtn")?.classList.toggle("is-warn", name.includes(" · ⚠ "));
-    if ($("ddModelTag")) { $("ddModelTag").textContent = tag || "—"; $("ddModelTag").style.display = tag ? "" : "none"; }
-    document.querySelectorAll("#ddModelMenu .dd-item").forEach((it) => it.classList.toggle("selected", it.dataset.value === sm.value));
+    const { name } = splitModelLabel(sm.options[sm.selectedIndex].textContent);
+    $("ddModelTxt").textContent = ServerPage.title(sm.options[sm.selectedIndex].textContent).name;
+    $("ddModelBtn").classList.toggle("is-warn", name.includes(" · ⚠ "));
   }
   const sg = $("selectGpu");
   if (sg && sg.selectedIndex >= 0) {
-    if ($("ddGpuTxt")) $("ddGpuTxt").textContent = sg.options[sg.selectedIndex].textContent;
-    document.querySelectorAll("#ddGpuMenu .dd-item").forEach((it) => it.classList.toggle("selected", it.dataset.value === sg.value));
+    $("ddGpuTxt").textContent = gpuSaid(snap);
     renderGpuChoice();
   }
 }
@@ -1115,11 +1063,18 @@ const STATES = [
   [/^AVVIO (.+) SU (.+?)\.*$/, (m, g) => ["Avvio in corso…", m, g]],
   [/^CAMBIO MODELLO → (.+?)\.*$/, (m) => ["Cambio modello…", m]],
   [/^IN CODA (.+?) \(#(\d+)\)\.*$/, (g, n) => ["In coda…", g, `tentativo ${n}`]],
-  [/^CERCO UNA GPU \(GIRO (\d+)\)\.*$/, (n) => ["Cerco una GPU…", `giro ${n}`]],
+  [/^SERVER SPENTO.*INATTIVIT.*$/i, () => ["Server spento", "Per inattività"]],
+  [/^(?:SERVER SPENTO|LOGIN GOOGLE).*$/i, () => ["Server spento"]],
+  [/^MODELLO TERMINATO.*$/, () => ["Modello fermo", "Premi «Avvia»"]],
+  [/^SPEGNIMENTO.*$/, () => ["Spegnimento…"]],
+  [/^CONTROLLO.*$/, () => ["Controllo…"]],
+  [/^RICHIESTA GPU.*$/, () => ["Cerco una GPU…"]],
+  [/^È ARRIVATA UNA (.+?): SCEGLI$/, (g) => ["Scegli la GPU", `È arrivata una ${g}`]],
+  [/^CERCO UNA GPU \(GIRO (\d+)\)\.*$/, (n) => ["Cerco una GPU…", `Giro ${n}`]],
 ];
 function stateOf(badge) {
   const raw = String(badge || "").replace(/^●\s*/, "").trim(), hit = STATES.find(([re]) => re.test(raw));
-  const said = (x) => { const it = x === "PREMI AVVIA SERVER" ? "Premi «Avvia server»" : prettyStatus(x), t = I18N.t(it); if (t !== it || I18N.lang === "it") return t; const all = I18N.t(`● ${x}`); return all.startsWith("● " + x) ? it : prettyStatus(all); };
+  const said = (x) => { const it = x === "PREMI AVVIA SERVER" ? "Premi «Avvia»" : prettyStatus(x), t = I18N.t(it); if (t !== it || I18N.lang === "it") return t; const all = I18N.t(`● ${x}`); return all.startsWith("● " + x) ? it : prettyStatus(all); };
   const [title, ...rest] = (hit ? hit[1](...raw.match(hit[0]).slice(1)) : raw.split(" · ")).filter(Boolean).map((x) => said(x.replace(/^LLM · /, "")));
   return [title || "", rest.join(" · ")];
 }
@@ -1131,13 +1086,15 @@ function modelById(id) {
 // A new line is added at the end, without rewriting the whole log. It follows the newest line only while
 // you are already at the bottom: scrolled up to read, it stays where you are (and so does the page).
 const LOG_MAX_LINES = 2000;
-function appendLogLine(line) {
+/** `aside`: a notice of the app, not what the server is doing. */
+function appendLogLine(line, aside = false) {
   const box = $("logBox");
   if (!box) return;
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
   box.appendChild(document.createTextNode((box.firstChild ? "\n" : "") + line));
   while (box.childNodes.length > LOG_MAX_LINES) box.firstChild.remove();
   if (atEnd) box.scrollTop = box.scrollHeight;
+  ServerPage.note(line, aside);
 }
 
 // Visible notices: errors used to land only in the Server tab console (invisible from the chat) or be
@@ -1181,7 +1138,7 @@ window.addEventListener("resize", () => placeToastHost());
 /** `act`: what a tap on it does, or { label, run } for a button of its own. */
 function notify(message, level = "error", ms = null, act = null) {
   const icon = { error: "⚠", warn: "⚠", info: "ℹ", ok: "✓" }[level] || "ℹ";
-  appendLogLine(`${icon} ${message}`);
+  appendLogLine(`${icon} ${message}`, true);
   // a sign-in is needed: a window that offers to do it, instead of a notice that goes away
   if ((level === "error" || level === "warn") && Access.fromMessage(message, /^Avvio non riuscito/.test(message) ? () => $("btnStart").click() : null)) return;
   let host = $("toastHost");
@@ -1247,7 +1204,7 @@ function updateKeepAlive(s) {
 }
 
 function renderSnapshot(s) {
-  if (!Details.server(s, drawSnapshot)) drawSnapshot(s);
+  ServerPage.around(s, () => drawSnapshot(s));
 }
 function drawSnapshot(s) {
   updateKeepAlive(s);
@@ -1277,8 +1234,8 @@ function drawSnapshot(s) {
   if (hf) hf.textContent = s.hasHfToken ? "Hugging Face · token salvato" : "Hugging Face · aggiungi token";
 
   // DeepSeek Harness button & embedded tab (Linux PCs with ~/.local/bin/dsh only)
-  $("dshRowServer").style.display = s.hasDsh ? "flex" : "none";
-  if ($("dshInstallRow")) $("dshInstallRow").style.display = !s.hasDsh && (s.platform || "linux") === "linux" ? "flex" : "none";
+  $("dshRowServer").hidden = !s.hasDsh;
+  $("dshInstallRow").hidden = !!s.hasDsh || (s.platform || "linux") !== "linux";
   $("btnOpenDshChat").style.display = s.hasDsh ? "inline-block" : "none";
   $("navDsh").style.display = s.hasDsh ? "inline-block" : "none";
 
@@ -1286,36 +1243,13 @@ function drawSnapshot(s) {
   const badge = $("statusBadge");
   const [state, more] = stateOf(s.badgeText);
   Details.say(badge, state, true);
-  $("statusMore").hidden = !more; $("statusMore").textContent = more;
+  $("statusMore").hidden = !more; $("statusMore").textContent = more.replace(/ · /g, "\u00a0· ");
   badge.className = `badge ${s.badgeStyle}`;
-  // the whole status tile changes colour when the server is ready, so it is noticed at a glance
-  const stCard = badge.closest(".status-card, .card");
-  if (stCard) {
-    const ready = String(s.badgeStyle).toLowerCase() === "running";
-    if (ready && !stCard.classList.contains("is-ready") && stCard.dataset.wasReady === "0") stCard.classList.add("just-ready");
-    stCard.classList.toggle("is-ready", ready);
-    stCard.classList.toggle("is-warn", String(s.badgeStyle).toLowerCase() === "warn");
-    stCard.dataset.wasReady = ready ? "1" : "0";
-    if (ready) setTimeout(() => stCard.classList.remove("just-ready"), 1600);
-  }
   $("usageText").textContent = figures(s.usageSummary || "N/D");
 
-  // Session row
-  if (s.sessionCostText || s.activeHardware) {
-    $("sessionRow").style.display = "flex";
-    $("sessionCostText").textContent = figures(s.sessionCostText || "");
-    $("activeHwText").textContent = more.includes(s.activeHardware || "-") ? "" : s.activeHardware || ""; // told once is enough
-  } else {
-    $("sessionRow").style.display = "none";
-  }
-
-  // URL row
-  if (s.activeUrl) {
-    $("urlRow").style.display = "flex";
-    $("activeUrlText").textContent = s.activeUrl;
-  } else {
-    $("urlRow").style.display = "none";
-  }
+  $("sessionCostText").textContent = figures((s.sessionCostText || "").replace(/^[^:]*:\s*/, ""));
+  $("activeHwText").textContent = s.activeHardware || "";
+  $("activeUrlText").textContent = s.activeUrl || "";
 
   // Selectors (never fight the user while a dropdown is open or a choice is being sent)
   const selBusy = Date.now() < selectionLockUntil
@@ -1336,35 +1270,16 @@ function drawSnapshot(s) {
   }
   if (!openDropdown) syncCustomSelects();
   renderGpuSearch();
-  const uiModelId = $("selectModel").value || s.selectedModelId;
-
-  // Buttons
-  const btnStart = $("btnStart");
-  const btnStop = $("btnStop");
-  btnStart.disabled = !s.isSignedIn || s.isStarting || s.isStopping;
-  if (s.isStarting) {
-    btnStart.textContent = s.gpuSearch ? "Cerco una GPU…" : "Avvio in corso…";
-  } else if (s.isRunning && uiModelId !== s.activeModelId) {
-    btnStart.textContent = "Cambia modello";
-    btnStart.title = "Cambia modello (stessa GPU)";
-  } else if (s.isRunning) {
-    btnStart.textContent = "Riavvia modello";
-  } else {
-    btnStart.textContent = "Avvia server";
-  }
-  btnStart.classList.toggle("busy", !!s.isStarting);
-
-  btnStop.textContent = s.isStopping ? "Spegnimento…" : "Spegni";
-  btnStop.title = s.stopBtnLabel || "Spegni la GPU (0 crediti)";
-  btnStop.disabled = s.isStopping || (!s.isRunning && !s.isStarting && !s.activeEndpoint);
+  ServerPage.paint(s);
 
   // Metrics: percentage in large, the detail on its own fixed line, so the tiles never change height
   const m = s.metrics || {};
   const gauge = (id, pct, sub = "") => {
-    const p = pct == null ? null : Math.max(0, Math.min(100, Math.round(pct)));
+    const p = pct == null ? null : Math.max(0, Math.min(100, Math.round(pct))), bar = $(`${id}Bar`);
     $(`${id}Text`).textContent = p == null ? "—" : `${p}%`;
     $(`${id}Sub`).textContent = p == null ? "" : figures(sub);
-    $(`${id}Bar`).style.width = `${p || 0}%`;
+    Cells.set(bar.parentNode, (p || 0) / 100);
+    bar.dataset.level = p >= 90 ? "hot" : p >= 70 ? "warm" : ""; // orange from 70%
   };
   const vram = m.vramUsedMb != null && m.vramTotalMb;
   gauge("mVram", vram ? (m.vramUsedMb / m.vramTotalMb) * 100 : null, vram ? `${(m.vramUsedMb / 1024).toFixed(1)} / ${(m.vramTotalMb / 1024).toFixed(1)} GB` : "");
@@ -1380,14 +1295,7 @@ function drawSnapshot(s) {
 
   const eta = m.genEtaSec != null ? ` · ETA ${m.genEtaSec}s` : "";
   $("mGenText").textContent = m.genActive ? `${m.genStage && m.genStage !== "Generazione" ? `${m.genStage} ` : ""}${m.genPct}%${eta}` : (m.genStage || "In attesa");
-  $("mGenBar").style.width = m.genActive ? `${Math.min(100, m.genPct)}%` : "0%";
-  // resource bars take a colour from how full they are: calm, then amber from 70%, red from 90%
-  for (const id of ["mVramBar", "mGpuBar", "mCpuBar", "mRamBar", "mIoBar", "mSsdBar"]) {
-    const b = $(id);
-    if (!b) continue;
-    const p = parseFloat(b.style.width) || 0;
-    b.dataset.level = p >= 90 ? "hot" : p >= 70 ? "warm" : p > 0 ? "ok" : "";
-  }
+  Cells.set($("mGenBar").parentNode, m.genActive ? Math.min(100, m.genPct) / 100 : 0);
 
   // Chat tab state
   const activeModel = modelById(s.activeModelId);
@@ -3424,8 +3332,6 @@ async function init() {
     SoundFX.click();
   });
   setupDropdown("btnMoreMenu", "moreMenu");
-  setupDropdown("ddModelBtn", "ddModelMenu");
-  setupDropdown("ddGpuBtn", "ddGpuMenu");
   setupDropdown("effortBtn", "effortMenu");
   setupDropdown("permBtn", "permMenu");
   document.querySelectorAll("#permMenu .dd-item[data-perm]").forEach((c) => c.addEventListener("click", () => { closeDropdown(); SoundFX.click(); pickPerm(c.dataset.perm); }));
@@ -3462,8 +3368,7 @@ async function init() {
   setupDropdown("ctxPill", "ctxPop", () => updateContextMeter());
   $("ctxChange").addEventListener("click", changeCtx);
   for (const id of ["btnRefresh", "btnCivitai", "btnHf", "btnSearchKey"]) $(id)?.addEventListener("click", () => closeDropdown());
-  buildSelectMenu("selectModel", "ddModelMenu", true);
-  buildSelectMenu("selectGpu", "ddGpuMenu", false);
+  syncCustomSelects();
   $("btnSoundToggle")?.addEventListener("click", () => {
     soundEnabled = !soundEnabled;
     setChoice("soundEnabled", soundEnabled);
@@ -3551,6 +3456,7 @@ async function init() {
   });
 
   $("btnStart").addEventListener("click", async () => {
+    if (!snap?.isSignedIn) return $("btnAuth").click();
     // Send exactly what the user sees in the selectors: the backend must never start a stale model
     const modelId = selModel.value;
     const gpuIndex = Number(selGpu.value);

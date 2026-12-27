@@ -37,7 +37,7 @@
   notify("A word that passes over it", "info", 1200); await W(80); bad = await seen(async () => { go("hub"); await W(500); go("server"); await W(200); go("hub"); await W(120); go("server"); });
   ok("a toast over its seat is not a panel: it jumps as always", !bad.length && Mascot.where === "server" && !Mascot.el.closest(".sky"), [bad.slice(0, 4), Mascot.where]);
   go("server"); await W(60); go("hub"); await W(40); go("chat"); ok("pages in a hurry: the last one, and nothing left over", await until(() => Mascot.where === "chat" && Mascot.el.closest(at.chat)) && !document.querySelector(".page-copy") && !$1(".main-area").style.transform, [Mascot.where, document.querySelectorAll(".page-copy").length]);
-  for (const [name, tab, button, panel] of [["GPU", "server", "#ddGpuBtn", "#ddGpuMenu"], ["model", "server", "#ddModelBtn", "#ddModelMenu"], ["thinking", "chat", "#effortBtn", "#effortMenu"], ["tools", "chat", "#btnTools", "#toolsPop"]]) {
+  for (const [name, tab, button, panel] of [["GPU", "server", "#ddGpuBtn", "#svGpu > .sv-card"], ["model", "server", "#ddModelBtn", "#svModel > .sv-card"], ["thinking", "chat", "#effortBtn", "#effortMenu"], ["tools", "chat", "#btnTools", "#toolsPop"]]) {
     go(tab); await W(900);
     const b = $1(button);
     if (!b?.getClientRects().length) { ok(`${name}: no button here`, true); continue; }
@@ -45,7 +45,7 @@
     b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x, clientY: y })); b.click(); await W(900);
     const p = $1(panel), q = p?.getBoundingClientRect(), [ox, oy] = p ? getComputedStyle(p).transformOrigin.split(" ").map(parseFloat) : [];
     ok(`${name}: the window is born under the finger`, q?.width && (still || (Math.abs(q.left + ox - x) < 26 && Math.abs(q.top + oy - y) < 42)), q && [q.left + ox, x, q.top + oy, y]);
-    document.body.click(); await W(300);
+    if (Sheet.front) Sheet.close(); else document.body.click(); await W(300);
   }
   // a page is found again where it was left, and the one mascot is still one
   go("server"); await W(900);

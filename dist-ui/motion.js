@@ -78,7 +78,7 @@ const Motion = (() => {
 // alone keeps the whole window awake at every frame of the screen, 144 times a second on some. In the style sheets they are
 // "paused": one clock moves them all, ten times a second, and only while there is one.
 (() => {
-  const SLOW = new Set(["activityShimmer", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "stBlink", "stflow", "streamDot", "v2sweep"]);
+  const SLOW = new Set(["activityShimmer", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "stBlink", "stflow", "streamDot", "svBusy", "svRun", "v2sweep"]);
   setInterval(() => {
     if (document.hidden) return;
     const now = performance.now();

@@ -281,11 +281,11 @@
       case "github": return openExternal(GITHUB);
       case "issue": return openExternal(`${GITHUB}/issues/new`);
       case "third": return showThird();
-      // it has a card of its own, next to the GPU
+      // it has a window of its own, in the page of the GPU
       case "tailscale": {
         close();
         switchToTab("server");
-        setTimeout(() => el("tsCard")?.scrollIntoView({ behavior: "smooth", block: "center" }), 250);
+        setTimeout(() => Sheet.open("svTs"), 420);
       }
     }
   }

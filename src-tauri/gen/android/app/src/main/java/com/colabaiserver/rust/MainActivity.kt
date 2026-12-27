@@ -712,7 +712,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     val onSel = col(if (dark) "#1d1a19" else "#ffffff")
     val text = col(if (dark) "#f3ece8" else "#1d1a19")
     val muted = col(if (dark) "#a39893" else "#7a7372")
-    val orange = col(if (dark) "#f2a48c" else "#f4511e")
+    val orange = col(if (dark) "#ff6a3d" else "#f4511e")
     panel?.setBackgroundColor(canvas)
     headView?.background = round(tile, 18)
     cardView?.background = round(tile, 18)

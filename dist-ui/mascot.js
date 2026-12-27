@@ -35,7 +35,7 @@ const Mascot = (() => {
   /** How high it is over the message box: what comes and goes between the two lifts it and lets it down. */
   const height = (e) => (e?.id === "seatChat" ? $1(".composer-card").offsetTop - e.offsetTop : 0);
   function spot(e) { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.bottom, w: r.width }; }
-  const from = (e) => { const ready = e?.closest(".card.is-ready"); return { ...spot(e), hide: cover(e), ink: ready ? "var(--on-selected)" : "var(--text)", eye: ready ? "var(--selected)" : e.closest(".card, .welcome-top") ? "var(--surface)" : "var(--bg)" }; };
+  const from = (e) => ({ ...spot(e), hide: cover(e), ink: "var(--text)", eye: e.closest(".card, .welcome-top") ? "var(--surface)" : "var(--bg)" });
   /** Beyond the side of the screen (1 the right, -1 the left), as high and as big as `q`. */
   const beyond = (side, q) => ({ ...q, x: side > 0 ? VW + q.w : -q.w, hide: null, box: null, slip: 0 });
   /** Is a window or a panel over this point? The same rule as the drawing: what has a higher place than the sky. Nobody would see it go.
@@ -139,6 +139,18 @@ const Mascot = (() => {
     // another page meanwhile: it turns to its seat from where it is. Already in the air, or on its way out, it does not crouch first
     const turned = () => { const n = seatOf(page()); if (!n || n === to || (to !== OUT && shown(to))) return false; hop(n, drawn); return true; };
     jump(() => (a?.isConnected && a.getClientRects().length ? inView(from(a)) : A), B, ms, 0, () => arrive(to, side), performance.now() - (air || to === OUT ? .07 * ms : 0), turned);
+  }
+  /** `change` moves its seat to another place of the same page, or makes it bigger or smaller: it jumps there from where it was. */
+  function reseat(change) {
+    const s = seat, A = s && s !== OUT && me.parentNode === s && page() === where && !trip && !fly && !Pages.moving && !still() ? inView(from(s)) : null;
+    change();
+    const to = A && !covered(A) ? seatOf(page()) : null;
+    if (!to || to === OUT) return settle();
+    const b = spot(to);
+    if (Math.hypot(b.x - A.x, b.y - A.y) < 3 && Math.abs(b.w - A.w) < 2) return;
+    A.hide = null; takeOff(); hold = null; // it starts exactly from there, not from where the page has already put it
+    const turned = () => { const n = seatOf(page()); if (!n || n === to || shown(to)) return false; hop(n, drawn); return true; };
+    jump(() => A, () => inView(from(to)), Math.min(620, 440 + Math.hypot(b.x - A.x, b.y - A.y) * .25), 0, () => arrive(to, 1), performance.now(), turned);
   }
   let later = 0;
   /** To the seat of the page one is on, if it is not there. */
@@ -368,7 +380,7 @@ const Mascot = (() => {
     if (!root) return null;
     const words = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), g = document.createRange();
     while (words.nextNode()) { const n = words.currentNode; if (!n.nodeValue.trim() || !shown(n.parentElement)) continue; g.selectNodeContents(n); full.push(...g.getClientRects()); }
-    for (const e of root.querySelectorAll("svg, img, video, input, textarea, button:not(.starter-card, .set-tile), .set-line")) if (shown(e)) full.push(e.getBoundingClientRect());
+    for (const e of root.querySelectorAll("svg, img, video, input, textarea, button:not(.starter-card, .set-tile, .sv-tile), .set-line")) if (shown(e)) full.push(e.getBoundingClientRect());
     for (const e of root.querySelectorAll(".card, .starter-card, .set-tile, .bot-ideas button")) {
       const r = e.getBoundingClientRect(), s = getComputedStyle(e);
       if (r.width < 90 || r.top < 110 || r.top > innerHeight - 180 || s.overflow !== "visible" || /paint|content|strict/.test(s.contain) || s.contentVisibility === "auto" || e === seat?.closest(".card")) continue;
@@ -406,6 +418,6 @@ const Mascot = (() => {
   function moving() { if (me.isConnected && me.parentNode !== sky && page() === where) last = spot(me.parentNode); queueMicrotask(settle); }
   addEventListener("resize", () => settle());
   sit(seatOf(page()));
-  return { lift, aim, ride, near, land, bump, settle, moving, theme, happy, watch, perform, get where() { return where; }, get el() { return me; } };
+  return { lift, aim, ride, near, land, bump, settle, moving, reseat, theme, happy, watch, perform, get where() { return where; }, get el() { return me; } };
 })();
 window.Mascot = Mascot;

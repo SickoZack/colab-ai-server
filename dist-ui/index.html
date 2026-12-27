@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="fonts.css" />
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="server.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -41,165 +42,52 @@
 
     <!-- Tab Content -->
     <main class="main-area">
-      <!-- TAB 1: SERVER GPU -->
+      <!-- TAB 1: SERVER GPU: what one needs to turn it on; the rest opens with a touch (server.js) -->
       <section class="tab-panel" id="tab-server">
-        <div class="card status-card">
-          <div class="logo" aria-hidden="true"></div>
-          <div class="st-main">
-            <div class="badge idle" id="statusBadge">Controllo in corso…</div>
-            <div class="st-more" id="statusMore" data-no-i18n hidden></div>
-            <div class="st-meta">
-              <span class="usage-text" id="usageText">N/D</span>
-              <span class="session-row" id="sessionRow" style="display:none"><span id="sessionCostText"></span><span id="activeHwText"></span></span>
-            </div>
+        <div class="sv" id="sv" data-now="off">
+          <div class="sv-left">
+            <section class="card status-card">
+              <div class="logo" aria-hidden="true"></div>
+              <div class="st-main">
+                <div class="badge idle" id="statusBadge">Controllo in corso…</div>
+                <div class="st-more" id="statusMore" data-no-i18n hidden></div>
+              </div>
+              <div class="sv-run" aria-hidden="true"><i></i></div>
+              <div class="st-line" id="svLine" role="status"></div>
+              <button type="button" class="sv-go" id="btnSvInfo" aria-haspopup="dialog" aria-label="Indirizzo e crediti"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+            </section>
+            <section class="card sv-met" id="svMet" aria-label="Parametri del server">
+              <div class="sv-m"><span class="sv-m-top"><span>VRAM</span><b id="mVramText">—</b></span><span class="bar"><span class="bar-fill" id="mVramBar"></span></span><small id="mVramSub"></small></div>
+              <div class="sv-m"><span class="sv-m-top"><span>RAM</span><b id="mRamText">—</b></span><span class="bar"><span class="bar-fill" id="mRamBar"></span></span><small id="mRamSub"></small></div>
+              <div class="sv-m"><span class="sv-m-top"><span>GPU</span><b id="mGpuText">—</b></span><span class="bar"><span class="bar-fill" id="mGpuBar"></span></span><small id="mGpuSub"></small></div>
+              <div class="sv-m"><span class="sv-m-top"><span>CPU</span><b id="mCpuText">—</b></span><span class="bar"><span class="bar-fill" id="mCpuBar"></span></span><small id="mCpuSub"></small></div>
+              <div class="sv-m"><span class="sv-m-top"><span>Disco</span><b id="mIoText">—</b></span><span class="bar"><span class="bar-fill" id="mIoBar"></span></span><small id="mIoSub"></small></div>
+              <div class="sv-m"><span class="sv-m-top"><span>Spazio disco</span><b id="mSsdText">—</b></span><span class="bar"><span class="bar-fill" id="mSsdBar"></span></span><small id="mSsdSub"></small></div>
+              <div class="sv-m full"><span class="sv-m-top"><span>Generazione</span><b id="mGenText">In attesa</b></span><span class="bar"><span class="bar-fill pink" id="mGenBar"></span></span></div>
+            </section>
           </div>
-          <div class="url-row" id="urlRow" style="display:none">
-            <code id="activeUrlText"></code>
-            <div class="url-actions">
-              <button class="btn-mini" id="btnCopyUrl">Copia</button>
-              <button class="btn-mini" id="btnOpenUrl">Apri</button>
+          <div class="sv-side">
+            <section class="card gpu-search" id="gpuSearch" hidden></section>
+            <section class="card sv-pick">
+              <div class="sv-row"><button type="button" class="sv-open" id="ddModelBtn" aria-haspopup="dialog"><small><span>Modello</span><span id="msetState"></span></small><b id="ddModelTxt">—</b></button><button type="button" class="sv-go" id="btnModelSettings" aria-haspopup="dialog" aria-label="Impostazioni del modello" title="Versione, contesto e memoria del modello"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button></div>
+              <button type="button" class="sv-row sv-open" id="ddGpuBtn" aria-haspopup="dialog"><small>GPU</small><b id="ddGpuTxt">—</b><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+              <div class="sv-act"><button type="button" class="sv-btn" id="btnStart">Avvia</button><button type="button" class="sv-btn main" id="btnStop" hidden>Spegni</button></div>
+            </section>
+            <div class="sv-tiles">
+              <button type="button" class="card sv-tile" id="btnSvTs" aria-haspopup="dialog"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 7v5M12 12l-5.500 5.500M12 12l5.500 5.500"/></svg><b>Tailscale</b><small id="svTsSub">Spento</small></button>
+              <button type="button" class="card sv-tile" id="btnSvIdle" aria-haspopup="dialog"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/></svg><b>Spegnimento</b><small id="svIdleSub">Mai</small></button>
+              <button type="button" class="card sv-tile" id="btnSvLog" aria-haspopup="dialog"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h8"/></svg><b>Registro</b><small id="svLogSub">Tutto bene</small></button>
             </div>
           </div>
         </div>
-
-        <div class="card controls-card">
-          <div class="field">
-            <span class="field-label" id="lblModel">Modello</span>
-            <select id="selectModel" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
-            <div class="dd-wrap full">
-              <button class="select-btn" id="ddModelBtn" aria-labelledby="lblModel" aria-haspopup="listbox" aria-expanded="false"><span class="tag" id="ddModelTag">LLM</span><span class="select-txt" id="ddModelTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-              <div class="dd-menu dd-full" id="ddModelMenu" role="listbox"></div>
-            </div>
-          </div>
-          <div class="field">
-            <span class="field-label" id="lblGpu">GPU</span>
-            <select id="selectGpu" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
-            <div class="dd-wrap full">
-              <button class="select-btn" id="ddGpuBtn" aria-labelledby="lblGpu" aria-haspopup="listbox" aria-expanded="false"><span class="select-txt" id="ddGpuTxt">—</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-              <div class="dd-menu dd-full" id="ddGpuMenu" role="listbox"></div>
-            </div>
-            <div class="gpu-accept" id="gpuAccept" hidden>
-              <div class="gpu-accept-row" role="group" aria-label="GPU che accetti"></div>
-              <small></small>
-            </div>
-            <div class="gpu-search" id="gpuSearch" hidden></div>
-          </div>
-          <div class="mset-row">
-            <button class="set-line" id="btnModelSettings" title="Versione, contesto e memoria del modello"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Impostazioni del modello</span><small id="msetState">Automatiche</small><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
-            <div class="set-line idle-wrap" title="Spegne automaticamente la GPU Colab dopo questo tempo senza richieste, azzerando il consumo di crediti">
-              <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/></svg><label for="selectIdleShutdown" class="idle-label">Spegnimento automatico</label>
-              <select id="selectIdleShutdown" class="idle-select" aria-label="Spegnimento automatico per inattività">
-                <option value="0">Spento</option>
+        <select id="selectModel" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
+        <select id="selectGpu" class="native-hidden" aria-hidden="true" tabindex="-1"></select>
+        <select id="selectIdleShutdown" class="native-hidden" aria-hidden="true" tabindex="-1">
+          <option value="0">Spento</option>
                 <option value="15">15 min</option>
                 <option value="30">30 min</option>
                 <option value="60">60 min</option>
-              </select>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button class="btn-primary" id="btnStart">Avvia server</button>
-            <button class="btn-danger" id="btnStop">Spegni</button>
-          </div>
-          <div class="btn-row" id="dshInstallRow" style="display:none">
-            <button class="btn-chip full-w" id="btnInstallDsh" title="Scarica e configura DeepSeek Harness (serve Node.js)">Installa DeepSeek Harness</button>
-          </div>
-          <div class="btn-row" id="dshRowServer" style="display:none">
-            <button class="btn-chip accent full-w" id="btnOpenDshServer">Apri DeepSeek Harness</button>
-          </div>
-        </div>
-
-        <div class="card ts-card" id="tsCard">
-          <div class="ms-head">
-            <div><div class="card-title">Collegamento Tailscale</div><div class="ms-sub">Rete privata tra la GPU e i tuoi dispositivi: più veloce e stabile di Cloudflare, che resta di riserva.</div></div>
-            <span class="ms-badge" id="tsState">Spento</span>
-          </div>
-          <label class="set-line ts-switch"><span>Usa Tailscale</span><input type="checkbox" id="chkTailscale" aria-label="Usa Tailscale" /></label>
-          <div class="ts-steps" id="tsSteps" hidden>
-            <div class="ts-step" id="tsStepDevice">
-              <span class="ts-num">1</span>
-              <div class="ts-step-txt"><b>Tailscale su questo dispositivo</b><small id="tsDeviceInfo">Controllo…</small></div>
-              <button class="btn-mini" id="btnTsDevice" hidden>Scarica</button>
-            </div>
-            <div class="ts-step" id="tsStepKey">
-              <span class="ts-num">2</span>
-              <div class="ts-step-txt"><b>Chiave (facoltativa)</b><small id="tsKeyInfo">Apri la pagina, accedi, premi “Generate auth key”, attiva <b>Reusable</b> ed <b>Ephemeral</b>, poi copia la chiave e incollala qui sotto.</small></div>
-              <button class="btn-mini" id="btnTsKeys">Apri pagina chiavi</button>
-            </div>
-            <div class="ts-key-row" id="tsKeyField">
-              <input type="password" id="tsKeyInput" placeholder="tskey-auth-…" autocomplete="off" spellcheck="false" aria-label="Chiave Tailscale" />
-              <button class="btn-mini" id="btnTsPaste">Incolla</button>
-              <button class="btn-chip accent" id="btnTsKeySave">Salva</button>
-            </div>
-            <div class="ts-step" id="tsStepReady">
-              <span class="ts-num">3</span>
-              <div class="ts-step-txt"><b>Collegamento</b><small id="tsReadyInfo">—</small></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card media-session" id="mediaSession">
-          <div class="ms-head">
-            <div><div class="card-title">Seconda sessione</div><div class="ms-sub">Un'altra GPU in parallelo, es. immagini o video mentre l'LLM resta in chat. La chat la usa da sola.</div></div>
-            <span class="ms-badge" id="msBadge">Spenta</span>
-          </div>
-          <div class="ms-row">
-            <select id="msModel" aria-label="Modello della seconda sessione"></select>
-            <select id="msGpu" aria-label="GPU della seconda sessione"></select>
-            <button class="btn-chip accent" id="msStart">Avvia</button>
-            <button class="btn-chip st-danger" id="msStop" hidden>Spegni</button>
-          </div>
-        </div>
-
-        <div class="card telemetry-card">
-          <div class="card-title">Risorse in tempo reale</div>
-          <div class="metrics-grid">
-            <div class="metric-item">
-              <div class="metric-head"><span>VRAM</span><b id="mVramText">—</b></div>
-              <small id="mVramSub"></small>
-              <div class="bar"><div class="bar-fill" id="mVramBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item">
-              <div class="metric-head"><span>GPU</span><b id="mGpuText">—</b></div>
-              <small id="mGpuSub"></small>
-              <div class="bar"><div class="bar-fill" id="mGpuBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item">
-              <div class="metric-head"><span>CPU</span><b id="mCpuText">—</b></div>
-              <small id="mCpuSub"></small>
-              <div class="bar"><div class="bar-fill" id="mCpuBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item">
-              <div class="metric-head"><span>RAM</span><b id="mRamText">—</b></div>
-              <small id="mRamSub"></small>
-              <div class="bar"><div class="bar-fill" id="mRamBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item">
-              <div class="metric-head"><span>Disco</span><b id="mIoText">—</b></div>
-              <small id="mIoSub"></small>
-              <div class="bar"><div class="bar-fill" id="mIoBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item">
-              <div class="metric-head"><span>Spazio disco</span><b id="mSsdText">—</b></div>
-              <small id="mSsdSub"></small>
-              <div class="bar"><div class="bar-fill" id="mSsdBar" style="width:0%"></div></div>
-            </div>
-            <div class="metric-item full">
-              <div class="metric-head"><span>Generazione</span><b id="mGenText">In attesa</b></div>
-              <div class="bar"><div class="bar-fill pink" id="mGenBar" style="width:0%"></div></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card log-card">
-          <div class="log-head">
-            <span class="card-title">Registro</span>
-            <div class="log-head-actions">
-              <button class="btn-mini" id="btnCopyDiagLogs" title="Copia il log diagnostico completo (app.log)">Copia log</button>
-              <button class="btn-mini" id="btnClearLogs">Pulisci</button>
-            </div>
-          </div>
-          <pre class="log-box" id="logBox"></pre>
-        </div>
+        </select>
       </section>
 
       <!-- TAB 2: CHAT LLM (ChatGPT / Claude / Harness Style) -->
@@ -815,6 +703,8 @@
           <div class="set-group"><div class="set-box">
             <div class="set-row set-tall" data-k="workspace cartella file documenti folder"><span class="set-row-main"><b>Cartella di lavoro</b><small>Qui legge, crea e modifica i file</small></span><div class="set-path" id="setFolder" data-no-i18n></div><div class="set-acts"><button type="button" class="btn-chip" id="setFolderPick">Cambia</button><button type="button" class="btn-chip" id="btnOpenWorkspace">Apri</button><button type="button" class="btn-chip" id="btnPickFolder" hidden>Scegli una cartella</button><button type="button" class="btn-chip" id="btnAppFolder" hidden>Usa quella dell'app</button></div></div>
             <button type="button" class="set-row" data-act="addons" data-k="mcp skill plugin strumenti"><span class="set-row-main"><b>Skill e plugin</b><small>Guide e strumenti in più</small></span><span class="set-row-val" id="setAddVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <div class="set-row" id="dshInstallRow" hidden data-k="deepseek harness dsh programma codice node"><span class="set-row-main"><b>DeepSeek Harness</b><small>Un altro agente per programmare (serve Node.js)</small></span><button type="button" class="btn-chip" id="btnInstallDsh">Installa</button></div>
+            <div class="set-row" id="dshRowServer" hidden data-k="deepseek harness dsh programma codice"><span class="set-row-main"><b>DeepSeek Harness</b><small>Un altro agente per programmare</small></span><button type="button" class="btn-chip" id="btnOpenDshServer">Apri</button></div>
             <button type="button" class="set-row" data-act="team" data-k="orchestratore modelli team"><span class="set-row-main"><b>Squadra</b><small>Un modello comanda, gli altri lavorano</small></span><span class="set-row-val" id="setTeamVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
             <label class="set-row" data-k="sotto-agenti subagents swarm"><span class="set-row-main"><b>Aiutanti</b><small>Affida parti del lavoro a copie di sé, con la mente libera</small></span><input type="checkbox" role="switch" id="chkSubagents"/></label>
             <label class="set-row" data-k="adblock pubblicità annunci browser"><span class="set-row-main"><b>Blocca la pubblicità</b><small>Nel browser dell'agente. <span id="adblockCount"></span></small></span><input type="checkbox" role="switch" id="chkAdblock" checked/></label>
@@ -894,182 +784,145 @@
   </div>
 
 
-        <div class="hub-sheet" id="msetSheet" hidden>
-          <div class="card hub-sheet-card mset-card">
-            <div class="mset-top" id="msTop" aria-hidden="true">
-              <div class="mset-mem-bar" id="msTopBar"><i class="w"></i><i class="c"></i><i class="s"></i></div>
-              <div class="mset-mem-legend" id="msTopLegend"></div>
-            </div>
-            <div class="mset-scroll" id="msetScroll">
-            <div class="hub-sheet-head">
-              <div><div class="hub-sheet-name" id="msetName"></div><div class="hub-sheet-repo" id="msetVersion"></div></div>
-              <div class="mset-head-btns"><button class="btn-mini" id="msGuide">Guida</button><button class="btn-mini" id="msetClose">Chiudi</button></div>
-            </div>
-
-            <div class="mset-lab"><b>Calcola per la GPU</b><button class="mset-q" data-help="gpu" aria-label="Spiegazione">?</button></div>
-            <div class="mset-help" data-for="gpu" hidden>Scegli su quale GPU vuoi far girare il modello: il calcolo qui sotto mostra quanta memoria serve su quella. Le impostazioni che salvi valgono per qualsiasi GPU; se su una GPU non entrano te lo dice prima dell'avvio.</div>
-            <div class="seg small" id="msetGpu"></div>
-
-            <div class="mset-mem" id="msMem">
-              <div class="mset-mem-bar" id="msMemBar"><i class="w"></i><i class="c"></i><i class="s"></i></div>
-              <div class="mset-mem-legend" id="msMemLegend"></div>
-              <div class="mset-mem-auto" id="msAutoLine"></div>
-              <div class="mset-mem-status" id="msMemStatus">Leggo la struttura del modello…</div>
-              <div class="mset-mem-other" id="msMemOther"></div>
-            </div>
-
-            <div id="msetLlmBody">
-            <div class="mset-lab"><b>Consigli rapidi</b><button class="mset-q" data-help="presets" aria-label="Spiegazione">?</button></div>
-            <div class="mset-help" data-for="presets" hidden>Un clic imposta tutto per te. <b>Automatico</b>: decide l'app (consigliato). <b>Più contesto</b>: il contesto più lungo che entra, con la cache compressa. <b>Più qualità</b>: cache alla massima precisione, contesto un po' più corto. <b>Più veloce</b>: una sola chat e 32k di contesto, per risposte rapide.</div>
-            <div class="mset-presets" id="msPresets">
-              <button class="btn-chip" data-preset="auto"><b>Automatico</b><small>consigliato</small></button>
-              <button class="btn-chip" data-preset="ctx"><b>Più contesto</b><small>il massimo che entra</small></button>
-              <button class="btn-chip" data-preset="quality"><b>Più qualità</b><small>cache f16</small></button>
-              <button class="btn-chip" data-preset="fast"><b>Più veloce</b><small>1 chat · 32k</small></button>
-            </div>
-
-            <div class="mset-sec mset-ft" id="msFtSec">
-              <div class="mset-lab"><b>Motore</b><button class="mset-q" data-help="ft" aria-label="Spiegazione">?</button><span class="mset-val" id="msFtVal"></span></div>
-              <div class="mset-help" data-for="ft" hidden><b>Automatico</b> (consigliato): usa Solo GPU, il più veloce, se il modello entra nella GPU; se non entra, FreeToken (o GPU + RAM se FreeToken non supporta il modello). <b>Solo GPU</b>: llama.cpp con tutto il modello sulla GPU, il più veloce, ma su GPU piccole entra solo una versione più compressa. <b>GPU + RAM</b>: llama.cpp; gli «esperti» dei modelli MoE che non entrano nella GPU vanno nella RAM della macchina Colab, così entrano versioni e contesti più grandi, ma è più lento. <b>FreeToken</b> (github.com/FlashML-org/FreeToken): motore fatto per i modelli MoE; tiene tutti gli esperti nella RAM e sulla GPU quelli usati più spesso, di solito più veloce di GPU + RAM. <b>Strata</b> (github.com/Niko1221/Strata): motore per grandi modelli MoE; riempie la GPU il più possibile e tiene il resto nella RAM. Per NemoChonk usa una versione preparata dai suoi autori, che legge anche le immagini. FreeToken e Strata si installano al primo avvio su ogni macchina (qualche minuto in più); se non partono, l'app torna da sola a llama.cpp.</div>
-              <div class="seg small" data-key="engine"><button data-v="">Automatico</button><button data-v="gpu">Solo GPU</button><button data-v="ram">GPU + RAM</button><button data-v="freetoken">FreeToken</button><button data-v="strata">Strata</button></div>
-              <div class="mset-note" id="msFtNote"></div>
-            </div>
-
-            <div class="mset-sec">
-              <div class="mset-lab"><b>Contesto</b><button class="mset-q" data-help="ctx" aria-label="Spiegazione">?</button><span class="mset-val" id="msCtxVal"></span></div>
-              <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta fuori dalla parte a righe entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div>
-              <div class="mset-slide"><button class="seg-pill" id="msCtxAuto">Auto</button><input type="range" id="msCtx" aria-label="Contesto" min="0" max="1000" step="1" value="0"><label class="mset-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric">k</label></div>
-              <div class="mset-scale"><span>4k</span><span id="msCtxFit"></span><span id="msCtxMax"></span></div>
-            </div>
-
-            <div class="mset-sec">
-              <div class="mset-lab"><b>Versione del modello</b><button class="mset-q" data-help="quant" aria-label="Spiegazione">?</button><span class="mset-val" id="msQuantVal"></span></div>
-              <div class="mset-help" data-for="quant" hidden>La stessa IA in versioni più o meno compresse (quantizzazione). Più grande = risposte più precise ma più memoria. Q8 è quasi identica all'originale, Q4/Q5 sono un ottimo compromesso, Q3 e Q2/IQ2 sono molto compresse e sbagliano di più. <b>Consigliato:</b> Auto, che sceglie la più precisa adatta alla GPU. Le versioni barrate non entrano nella GPU scelta.</div>
-              <div class="mset-chips" id="msQuant"></div>
-            </div>
-
-            <div class="mset-sec" id="msMoeSec" hidden>
-              <div class="mset-lab"><b>Esperti sulla CPU</b><button class="mset-q" data-help="moe" aria-label="Spiegazione">?</button><span class="mset-val" id="msMoeVal"></span></div>
-              <div class="mset-help" data-for="moe" hidden>Questo modello è fatto di tanti «esperti» e ne usa pochi per volta. Puoi spostarne una parte nella RAM della macchina: libera VRAM per una versione più precisa o per più contesto, ma la generazione diventa più lenta. <b>Consigliato:</b> 0 (tutto sulla GPU) se entra; alzalo solo se ti serve spazio.</div>
-              <div class="mset-slide"><span class="mset-min">0</span><input type="range" id="msMoe" aria-label="Esperti sulla CPU" min="0" max="40" step="1" value="0"><span class="mset-min" id="msMoeMax"></span></div>
-            </div>
-
-            <div class="mset-sec" id="msKvSec">
-              <div class="mset-lab"><b>Precisione della memoria del contesto</b><button class="mset-q" data-help="kv" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="kv" hidden>È la «cache KV», dove il modello salva il testo già letto. <b>f16</b> è la massima qualità, <b>q8_0</b> è praticamente uguale e occupa la metà, <b>q4_0</b> occupa ancora meno ma può confondere dettagli in conversazioni lunghissime. K e V sono le due metà della cache: V sopporta meglio la compressione. <b>Consigliato:</b> Auto.</div>
-              <div class="mset-two"><span>Chiavi (K)</span><div class="seg small" data-key="kvK"><button data-v="">Auto</button><button data-v="f16">f16</button><button data-v="q8_0">q8_0</button><button data-v="q4_0">q4_0</button></div></div>
-              <div class="mset-two"><span>Valori (V)</span><div class="seg small" data-key="kvV"><button data-v="">Auto</button><button data-v="f16">f16</button><button data-v="q8_0">q8_0</button><button data-v="q4_0">q4_0</button></div></div>
-            </div>
-
-            <div class="mset-sec" id="msSlotsSec">
-              <div class="mset-lab"><b>Chat in contemporanea</b><button class="mset-q" data-help="slots" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="slots" hidden>Quante chat possono ricevere risposta nello stesso momento: più chat aperte insieme nell'app, oppure telefono e computer. Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre lavorano. <b>Consigliato:</b> Auto.</div>
-              <div class="seg small" data-key="slots"><button data-v="">Auto</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
-            </div>
-
-            <div class="mset-sec" id="msVisSec">
-              <div class="mset-lab"><b>Lettura delle immagini</b><button class="mset-q" data-help="vision" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="vision" hidden>Il modulo che permette di allegare immagini e documenti fotografati in chat. Sulla GPU è più veloce (circa 0,9 GB di VRAM), sulla CPU risparmia quella memoria ma impiega qualche secondo in più per immagine. Spento se non ti serve. <b>Consigliato:</b> Auto.</div>
-              <div class="seg small" data-key="vision"><button data-v="auto">Auto</button><button data-v="gpu">GPU</button><button data-v="cpu">CPU</button><button data-v="off">Spenta</button></div>
-            </div>
-
-            <div class="mset-sec" id="msEngramSec" hidden>
-              <div class="mset-lab"><b>Memoria Engram</b><button class="mset-q" data-help="engram" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="engram" hidden>Qwen4 ha una grande tabella extra (circa 10,7 GB) che non sta mai in VRAM. <b>RAM</b>: viene caricata tutta all'avvio, poi ogni risposta è veloce (serve una macchina con molta RAM). <b>Disco</b>: si legge dall'SSD solo quando serve, avvio più rapido ma i primi messaggi sono più lenti. <b>Consigliato:</b> Auto (RAM se la macchina ne ha abbastanza, altrimenti disco).</div>
-              <div class="seg small" data-key="engram"><button data-v="">Auto</button><button data-v="ram">RAM</button><button data-v="disk">Disco (SSD)</button></div>
-            </div>
-
-            <div class="mset-sec" id="msLoopsSec" hidden>
-              <div class="mset-lab"><b>Cicli di ragionamento</b><button class="mset-q" data-help="loops" aria-label="Spiegazione">?</button></div>
-              <div class="mset-help" data-for="loops" hidden>Il modello ripassa più volte la sua parte centrale prima di scrivere ogni parola. <b>Più cicli</b>: risposte più accurate e ragionamenti più corti, ma ogni parola costa di più e serve più memoria. <b>Meno cicli</b>: più veloce. <b>Consigliato:</b> Auto (il valore del modello); prova 2 se vuoi più velocità.</div>
-              <div class="seg small" data-key="loops"><button data-v="">Auto</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
-            </div>
-
-            <details class="mset-adv">
-              <summary>Impostazioni avanzate</summary>
-              <div class="mset-sec" id="msSpecSec">
-                <div class="mset-lab"><b>Generazione veloce (speculativa)</b><button class="mset-q" data-help="spec" aria-label="Spiegazione">?</button></div>
-                <div class="mset-help" data-for="spec" hidden>Il modello prova a indovinare più parole alla volta e poi le controlla: scrive più in fretta senza cambiare le risposte. Usa un po' di memoria in più. <b>Consigliato:</b> Auto.</div>
-                <div class="seg small" data-key="spec"><button data-v="">Auto</button><button data-v="off">Spenta</button></div>
-              </div>
-              <div class="mset-sec" id="msBatchSec">
-                <div class="mset-lab"><b>Lettura del prompt</b><button class="mset-q" data-help="batch" aria-label="Spiegazione">?</button></div>
-                <div class="mset-help" data-for="batch" hidden>Quanti pezzi di testo elabora alla volta quando legge un messaggio lungo o un file. Valori più alti leggono più in fretta ma usano più memoria temporanea. <b>Consigliato:</b> Auto.</div>
-                <div class="mset-two"><span>Batch</span><div class="seg small" data-key="batch"><button data-v="">Auto</button><button data-v="512">512</button><button data-v="1024">1024</button><button data-v="2048">2048</button><button data-v="4096">4096</button></div></div>
-                <div class="mset-two"><span>Micro</span><div class="seg small" data-key="ubatch"><button data-v="">Auto</button><button data-v="256">256</button><button data-v="512">512</button><button data-v="1024">1024</button></div></div>
-              </div>
-              <label class="mset-check"><input type="checkbox" id="msFallback"> Se il contesto scelto non entra, riducilo da solo invece di fermare l'avvio</label>
-            </details>
-            </div>
-
-            <div id="msetMediaBody" hidden>
-              <div class="mset-lab"><b>Consigli rapidi</b></div>
-              <div class="mset-presets" id="msMediaPresets">
-                <button class="btn-chip" data-mpreset="auto"><b>Automatico</b><small>consigliato</small></button>
-                <button class="btn-chip" data-mpreset="quality"><b>Qualità max</b><small>BF16 / FP16</small></button>
-                <button class="btn-chip" data-mpreset="vram"><b>Risparmio VRAM</b><small>FP8 + Offload</small></button>
-                <button class="btn-chip" data-mpreset="safe"><b>Sicuro T4/L4</b><small>Tiling + No cache</small></button>
-              </div>
-
-              <div class="mset-sec" id="msMediaVarSec" hidden>
-                <div class="mset-lab"><b>File / Variante pesi</b><span class="mset-val" id="msMediaVarVal"></span></div>
-                <div class="mset-chips" id="msMediaVars"></div>
-              </div>
-
-              <div class="mset-sec" id="msMediaArchSec" hidden>
-                <div class="mset-lab"><b>Architettura e motore</b></div>
-                <div class="mset-grid-2">
-                  <select class="mset-select" id="msMediaArch"></select>
-                  <div class="seg small" data-mkey="backend"><button data-v="">Auto</button><button data-v="comfyui">ComfyUI</button><button data-v="diffusers">Diffusers</button></div>
-                </div>
-              </div>
-
-              <div class="mset-sec">
-                <div class="mset-lab"><b>Memoria e precisione</b></div>
-                <div class="mset-two"><span>Precisione pesi</span><div class="seg small" data-mkey="precision"><button data-v="">Auto</button><button data-v="bf16">BF16/FP16</button><button data-v="fp8">FP8</button></div></div>
-                <div class="mset-two"><span>Encoder / Offload</span><div class="seg small" data-mkey="cpuOffload"><button data-v="">Auto</button><button data-v="cpu">Offload CPU</button><button data-v="gpu">In GPU</button></div></div>
-                <div class="mset-two"><span>VAE Tiling</span><div class="seg small" data-mkey="vaeTiling"><button data-v="">Auto</button><button data-v="true">Attivo</button><button data-v="false">Spento</button></div></div>
-                <div class="mset-two"><span>Cache RAM</span><div class="seg small" data-mkey="cacheNone"><button data-v="">Auto</button><button data-v="true">Senza cache</button></div></div>
-              </div>
-
-              <details class="mset-adv" id="msMediaCompSec" hidden>
-                <summary>Componenti esterni (Text Encoder e VAE)</summary>
-                <div class="hub-note" id="msMediaCompInfo"></div>
-                <div class="mset-sec">
-                  <div class="mset-lab"><b>Text Encoder personalizzato</b></div>
-                  <input class="mset-input" type="text" id="msMediaEnc" placeholder="Auto (oppure autore/repo/file.safetensors)" autocomplete="off">
-                </div>
-                <div class="mset-sec">
-                  <div class="mset-lab"><b>VAE personalizzato</b></div>
-                  <input class="mset-input" type="text" id="msMediaVae" placeholder="Auto (oppure autore/repo/vae.safetensors)" autocomplete="off">
-                </div>
-              </details>
-
-              <details class="mset-adv">
-                <summary>Parametri predefiniti nello Studio</summary>
-                <div class="mset-grid-2">
-                  <label class="mset-field"><span>Step default</span><input class="mset-input" type="number" id="msDefSteps" min="1" max="80" placeholder="Auto"></label>
-                  <label class="mset-field"><span>CFG / Guidance</span><input class="mset-input" type="number" id="msDefCfg" min="1" max="20" step="0.5" placeholder="Auto"></label>
-                  <label class="mset-field"><span>Sampler</span><input class="mset-input" type="text" id="msDefSampler" placeholder="Auto (es. euler, dpmpp_2m)"></label>
-                  <label class="mset-field"><span>Scheduler</span><input class="mset-input" type="text" id="msDefSched" placeholder="Auto (es. simple, karras, beta)"></label>
-                  <label class="mset-field"><span>Shift</span><input class="mset-input" type="number" id="msDefShift" min="0.5" max="12" step="0.1" placeholder="Auto"></label>
-                  <label class="mset-field" id="msDefFpsWrap"><span>FPS Video</span><input class="mset-input" type="number" id="msDefFps" min="8" max="60" placeholder="Auto"></label>
-                </div>
-                <div class="mset-sec">
-                  <div class="mset-lab"><b>Trigger words automatiche</b></div>
-                  <input class="mset-input" type="text" id="msDefTriggers" placeholder="Separate da virgola (vuoto = nessuna)" autocomplete="off">
-                </div>
-              </details>
-            </div>
-
-            </div>
-            <div class="st-actions">
-              <button class="btn-chip" id="msetReset">Torna ad automatico</button>
-              <button class="btn-primary" id="msetSave">Salva</button>
-            </div>
-          </div>
+  <!-- The windows of the page Server: each one is born from what opens it (drop.js, server.js) -->
+  <div class="hub-sheet sv-sheet" id="svModel" hidden role="dialog" aria-modal="true" aria-labelledby="svModelT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svModelT">Modello</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <div class="sv-seg" id="svKinds" role="group" aria-label="Che modello"></div>
+      <div class="sv-list" id="svModels" role="listbox" aria-label="Modello"></div>
+      <div class="sv-half"><button type="button" class="sv-soft" id="svToTune"><b>Impostazioni</b><small id="svTuneSub">Ora automatico</small></button><button type="button" class="sv-soft" id="svToHub"><b>Cercane altri</b><small>Pagina Modelli</small></button></div>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svGpu" hidden role="dialog" aria-modal="true" aria-labelledby="svGpuT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svGpuT">GPU</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <div class="sv-list" id="svWays" role="listbox" aria-label="Come chiederla"></div>
+      <div class="gpu-accept" id="gpuAccept" hidden>
+        <small class="sv-cap2">Quali vanno bene</small>
+        <div class="gpu-accept-row" role="group" aria-label="GPU che accetti"></div>
+        <div class="sv-chips" id="gpuVariant" hidden></div>
+        <small class="gpu-hint"></small>
+      </div>
+      <button type="button" class="sv-line-btn" id="svToSecond"><span><b>Seconda GPU</b><small id="svSecondSub">Per immagini e video</small></span><b class="sv-link" id="svSecondDo">Aggiungi</b></button>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svSecond" hidden role="dialog" aria-modal="true" aria-labelledby="svSecondT">
+    <div class="hub-sheet-card sv-card free">
+      <header class="sv-head"><div class="sv-keep"><button type="button" class="sv-x sv-back" data-sv-back="svGpu" aria-label="Indietro"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button><h2 id="svSecondT">Seconda GPU</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <p class="sv-text">Un'altra GPU in parallelo, es. immagini o video mentre l'LLM resta in chat. La chat la usa da sola.</p>
+      <div id="mediaSession" class="sv-second">
+        <span class="ms-badge" id="msBadge">Spenta</span>
+        <select id="msModel" aria-label="Modello della seconda sessione"></select>
+        <select id="msGpu" aria-label="GPU della seconda sessione"></select>
+      </div>
+      <div class="sv-act"><button type="button" class="sv-btn main" id="msStart">Avvia</button><button type="button" class="sv-btn main" id="msStop" hidden>Spegni</button></div>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svTs" hidden role="dialog" aria-modal="true" aria-labelledby="svTsT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svTsT">Tailscale</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <label class="sv-switch"><span><b id="tsState">Spento</b><small id="svTsHow">Ora passa da Cloudflare</small></span><input type="checkbox" id="chkTailscale" aria-label="Usa Tailscale" /></label>
+      <p class="sv-text">Rete privata tra la GPU e i tuoi dispositivi: più veloce e stabile di Cloudflare, che resta di riserva.</p>
+      <div class="ts-steps" id="tsSteps" hidden>
+        <div class="ts-step" id="tsStepDevice"><i aria-hidden="true"></i><div class="ts-step-txt"><b>Tailscale su questo dispositivo</b><small id="tsDeviceInfo">Controllo…</small></div><button type="button" class="sv-mini" id="btnTsDevice" hidden>Scarica</button></div>
+        <div class="ts-step" id="tsStepKey"><i aria-hidden="true"></i><div class="ts-step-txt"><b>Chiave (facoltativa)</b><small id="tsKeyInfo"></small></div>
+          <div class="ts-key-row" id="tsKeyField"><input type="password" id="tsKeyInput" placeholder="tskey-auth-…" autocomplete="off" spellcheck="false" aria-label="Chiave Tailscale" /><button type="button" class="sv-mini" id="btnTsKeys">Apri pagina chiavi</button><button type="button" class="sv-mini" id="btnTsPaste">Incolla</button><button type="button" class="sv-mini main" id="btnTsKeySave">Salva</button></div></div>
+        <div class="ts-step" id="tsStepReady"><i aria-hidden="true"></i><div class="ts-step-txt"><b>Collegamento</b><small id="tsReadyInfo">—</small></div></div>
+      </div>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svIdle" hidden role="dialog" aria-modal="true" aria-labelledby="svIdleT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svIdleT">Spegnimento</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <p class="sv-text">Se non la usi per un po', la GPU si spegne da sola e non consuma crediti.</p>
+      <div class="sv-gpus" id="svIdleRow" role="group" aria-label="Spegnimento automatico per inattività"></div>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svLog" hidden role="dialog" aria-modal="true" aria-labelledby="svLogT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svLogT">Registro</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <pre class="log-box" id="logBox" tabindex="0" role="log" aria-label="Registro"></pre>
+      <div class="sv-act"><button type="button" class="sv-btn main" id="btnCopyDiagLogs" title="Copia il log diagnostico completo (app.log)">Copia</button><button type="button" class="sv-btn" id="btnClearLogs">Pulisci</button></div>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="svInfo" hidden role="dialog" aria-modal="true" aria-labelledby="svInfoT">
+    <div class="hub-sheet-card sv-card">
+      <header class="sv-head"><div class="sv-keep"><h2 id="svInfoT">Indirizzo e crediti</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <div class="sv-soft" id="urlRow" hidden><b id="activeUrlText" data-no-i18n></b><small id="svVia"></small></div>
+      <div class="sv-act" id="urlActs" hidden><button type="button" class="sv-btn main" id="btnCopyUrl">Copia</button><button type="button" class="sv-btn" id="btnOpenUrl">Apri</button></div>
+      <div class="sv-facts" id="svFacts"><span><small>Crediti</small><b id="usageText">N/D</b></span><span id="sessionRow" hidden><small>Questa sessione</small><b id="sessionCostText"></b></span><span id="svHwRow" hidden><small>GPU</small><b id="activeHwText"></b></span></div>
+      <button type="button" class="sv-line-btn" id="btnSvRestart" hidden><span><b>Riavvia modello</b><small>Sulla stessa GPU, se qualcosa si è bloccato</small></span></button>
+    </div>
+  </div>
+  <div class="hub-sheet sv-sheet" id="msetSheet" hidden role="dialog" aria-modal="true" aria-labelledby="msetName">
+    <div class="hub-sheet-card sv-card sv-tune">
+      <header class="sv-head"><div class="sv-keep"><button type="button" class="sv-x sv-back" data-sv-back="svModel" aria-label="Indietro"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button><h2 id="msetName">Modello</h2></div><button type="button" class="sv-x" data-sv-close aria-label="Chiudi"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <div class="sv-seg sv-keep" id="msMode" role="group" aria-label="Quante cose vedere"><button type="button" data-mode="easy">Semplice</button><button type="button" data-mode="pro">Esperto</button></div>
+      <div class="sv-fit" id="msFit">
+        <span class="sv-fit-top"><b id="msWord">Calcolo…</b><small id="msTotal"></small></span>
+        <span class="sv-mem" id="msMemBar"><i class="w"></i><i class="c"></i><i class="s"></i></span>
+        <span class="sv-legend" id="msMemLegend"></span>
+        <p class="sv-line" id="msLine" role="status"></p>
+        <div class="sv-gpus" id="msGpuEasy"></div>
+      </div>
+      <div class="sv-scroll" id="msetScroll">
+        <section class="sv-block pro"><b class="sv-cap">GPU</b><div class="sv-gpus" id="msetGpu"></div></section>
+        <section class="sv-block pro"><b class="sv-cap">Cosa usa</b><div class="sv-facts" id="msFacts"></div><p class="sv-note" id="msMemStatus"></p></section>
+        <section class="sv-block"><b class="sv-cap pro">Parti da</b><div class="sv-presets" id="msPresets"><button type="button" data-preset="auto"><b>Automatico</b><small>Decide l'app</small></button><button type="button" data-preset="ctx"><b>Più contesto</b><small>Ricorda di più</small></button><button type="button" data-preset="quality"><b>Più qualità</b><small>Il più preciso</small></button><button type="button" data-preset="fast"><b>Più veloce</b><small>Una chat, 32k</small></button></div><div class="sv-presets" id="msMediaPresets" hidden><button type="button" data-mpreset="auto"><b>Automatico</b><small>Decide l'app</small></button><button type="button" data-mpreset="quality"><b>Più qualità</b><small>Il più preciso</small></button><button type="button" data-mpreset="vram"><b>Più leggero</b><small>Occupa la metà</small></button><button type="button" data-mpreset="safe"><b>Prudente</b><small>Per T4 e L4</small></button></div></section>
+        <div class="sv-sets pro" id="msetLlmBody">
+          <section class="sv-set" id="msFtSec" data-h="chips"><div class="sv-lab"><b>Motore</b><button type="button" class="mset-q" data-help="ft" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msFtVal"></span></div>
+            <div class="mset-help" data-for="ft" hidden><b>Automatico</b> (consigliato): usa Solo GPU, il più veloce, se il modello entra nella GPU; se non entra, FreeToken (o GPU + RAM se FreeToken non supporta il modello). <b>Solo GPU</b>: llama.cpp con tutto il modello sulla GPU, il più veloce, ma su GPU piccole entra solo una versione più compressa. <b>GPU + RAM</b>: llama.cpp; gli «esperti» dei modelli MoE che non entrano nella GPU vanno nella RAM della macchina Colab, così entrano versioni e contesti più grandi, ma è più lento. <b>FreeToken</b> (github.com/FlashML-org/FreeToken): motore fatto per i modelli MoE; tiene tutti gli esperti nella RAM e sulla GPU quelli usati più spesso, di solito più veloce di GPU + RAM. <b>Strata</b> (github.com/Niko1221/Strata): motore per grandi modelli MoE; riempie la GPU il più possibile e tiene il resto nella RAM. Per NemoChonk usa una versione preparata dai suoi autori, che legge anche le immagini. FreeToken e Strata si installano al primo avvio su ogni macchina (qualche minuto in più); se non partono, l'app torna da sola a llama.cpp.</div><div class="sv-chips" data-key="engine"><button type="button" data-v="">Automatico</button><button type="button" data-v="gpu">Solo GPU</button><button type="button" data-v="ram">GPU + RAM</button><button type="button" data-v="freetoken">FreeToken<small></small></button><button type="button" data-v="strata">Strata<small></small></button></div><p class="sv-note" id="msFtNote"></p></section>
+          <section class="sv-set" id="msQuantSec" data-h="chips"><div class="sv-lab"><b>Versione</b><button type="button" class="mset-q" data-help="quant" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msQuantVal"></span></div>
+            <div class="mset-help" data-for="quant" hidden>La stessa IA in versioni più o meno compresse (quantizzazione). Più grande = risposte più precise ma più memoria. Q8 è quasi identica all'originale, Q4/Q5 sono un ottimo compromesso, Q3 e Q2/IQ2 sono molto compresse e sbagliano di più. <b>Consigliato:</b> Auto, che sceglie la più precisa adatta alla GPU. Le versioni barrate non entrano nella GPU scelta.</div><div class="sv-chips" id="msQuant"></div></section>
+          <section class="sv-set" id="msCtxSec" data-h="slide"><div class="sv-lab"><b>Contesto</b><button type="button" class="mset-q" data-help="ctx" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msCtxVal"></span></div>
+            <div class="mset-help" data-for="ctx" hidden>Quanto testo il modello tiene a mente insieme: conversazione, file allegati e ragionamento. Più è lungo, più memoria occupa. Trascina il cursore: finché resta fuori dalla parte a righe entra nella GPU scelta. <b>Consigliato:</b> Auto, che usa il massimo sicuro.</div><div class="sv-slide"><button type="button" id="msCtxAuto">Auto</button><span class="sv-range"><input type="range" id="msCtx" aria-label="Contesto" min="0" max="1000" step="1" value="0"></span><label class="sv-num"><input type="number" id="msCtxNum" min="4" step="1" inputmode="numeric" aria-label="Contesto, in migliaia di token">k</label></div><small class="sv-under" id="msCtxFit"></small></section>
+          <section class="sv-set" id="msMoeSec" data-h="slide" hidden><div class="sv-lab"><b>Esperti sulla CPU</b><button type="button" class="mset-q" data-help="moe" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msMoeVal"></span></div>
+            <div class="mset-help" data-for="moe" hidden>Questo modello è fatto di tanti «esperti» e ne usa pochi per volta. Puoi spostarne una parte nella RAM della macchina: libera VRAM per una versione più precisa o per più contesto, ma la generazione diventa più lenta. <b>Consigliato:</b> 0 (tutto sulla GPU) se entra; alzalo solo se ti serve spazio.</div><div class="sv-slide"><span class="sv-range"><input type="range" id="msMoe" aria-label="Esperti sulla CPU" min="0" max="40" step="1" value="0"></span><b class="sv-num" id="msMoeNum">0</b></div><small class="sv-under" id="msMoeUnder"></small></section>
+          <section class="sv-set" id="msKvSec" data-h="two"><div class="sv-lab"><b>Precisione del contesto</b><button type="button" class="mset-q" data-help="kv" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msKvVal"></span></div>
+            <div class="mset-help" data-for="kv" hidden>È la «cache KV», dove il modello salva il testo già letto. <b>f16</b> è la massima qualità, <b>q8_0</b> è praticamente uguale e occupa la metà, <b>q4_0</b> occupa ancora meno ma può confondere dettagli in conversazioni lunghissime. K e V sono le due metà della cache: V sopporta meglio la compressione. <b>Consigliato:</b> Auto.</div><div class="sv-pair"><small>Chiavi (K)</small><div class="sv-chips" data-key="kvK"><button type="button" data-v="">Auto</button><button type="button" data-v="f16">f16</button><button type="button" data-v="q8_0">q8_0</button><button type="button" data-v="q4_0">q4_0</button></div></div><div class="sv-pair"><small>Valori (V)</small><div class="sv-chips" data-key="kvV"><button type="button" data-v="">Auto</button><button type="button" data-v="f16">f16</button><button type="button" data-v="q8_0">q8_0</button><button type="button" data-v="q4_0">q4_0</button></div></div></section>
+          <section class="sv-set" id="msBatchSec" data-h="two"><div class="sv-lab"><b>Lettura dei testi lunghi</b><button type="button" class="mset-q" data-help="batch" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msBatchVal"></span></div>
+            <div class="mset-help" data-for="batch" hidden>Quanti pezzi di testo elabora alla volta quando legge un messaggio lungo o un file. Valori più alti leggono più in fretta ma usano più memoria temporanea. <b>Consigliato:</b> Auto.</div><div class="sv-pair"><small>Batch</small><div class="sv-chips" data-key="batch"><button type="button" data-v="">Auto</button><button type="button" data-v="512">512</button><button type="button" data-v="1024">1024</button><button type="button" data-v="2048">2048</button><button type="button" data-v="4096">4096</button></div></div><div class="sv-pair"><small>Micro</small><div class="sv-chips" data-key="ubatch"><button type="button" data-v="">Auto</button><button type="button" data-v="256">256</button><button type="button" data-v="512">512</button><button type="button" data-v="1024">1024</button></div></div></section>
+          <section class="sv-set" id="msSlotsSec" data-h="one"><div class="sv-lab"><b>Chat insieme</b><button type="button" class="mset-q" data-help="slots" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msSlotsVal"></span></div>
+            <div class="mset-help" data-for="slots" hidden>Quante chat possono ricevere risposta nello stesso momento: più chat aperte insieme nell'app, oppure telefono e computer. Il contesto è condiviso tra loro e ognuna in più rallenta le altre mentre lavorano. <b>Consigliato:</b> Auto.</div><div class="sv-chips" data-key="slots"><button type="button" data-v="">Auto</button><button type="button" data-v="1">1</button><button type="button" data-v="2">2</button><button type="button" data-v="3">3</button><button type="button" data-v="4">4</button></div></section>
+          <section class="sv-set" id="msVisSec" data-h="one"><div class="sv-lab"><b>Lettura delle immagini</b><button type="button" class="mset-q" data-help="vision" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msVisVal"></span></div>
+            <div class="mset-help" data-for="vision" hidden>Il modulo che permette di allegare immagini e documenti fotografati in chat. Sulla GPU è più veloce (circa 0,9 GB di VRAM), sulla CPU risparmia quella memoria ma impiega qualche secondo in più per immagine. Spento se non ti serve. <b>Consigliato:</b> Auto.</div><div class="sv-chips" data-key="vision"><button type="button" data-v="auto">Auto</button><button type="button" data-v="gpu">GPU</button><button type="button" data-v="cpu">CPU</button><button type="button" data-v="off">Spenta</button></div></section>
+          <section class="sv-set" id="msEngramSec" data-h="one" hidden><div class="sv-lab"><b>Memoria Engram</b><button type="button" class="mset-q" data-help="engram" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msEngramVal"></span></div>
+            <div class="mset-help" data-for="engram" hidden>Qwen4 ha una grande tabella extra (circa 10,7 GB) che non sta mai in VRAM. <b>RAM</b>: viene caricata tutta all'avvio, poi ogni risposta è veloce (serve una macchina con molta RAM). <b>Disco</b>: si legge dall'SSD solo quando serve, avvio più rapido ma i primi messaggi sono più lenti. <b>Consigliato:</b> Auto (RAM se la macchina ne ha abbastanza, altrimenti disco).</div><div class="sv-chips" data-key="engram"><button type="button" data-v="">Auto</button><button type="button" data-v="ram">RAM</button><button type="button" data-v="disk">Disco</button></div></section>
+          <section class="sv-set" id="msLoopsSec" data-h="one" hidden><div class="sv-lab"><b>Cicli di ragionamento</b><button type="button" class="mset-q" data-help="loops" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msLoopsVal"></span></div>
+            <div class="mset-help" data-for="loops" hidden>Il modello ripassa più volte la sua parte centrale prima di scrivere ogni parola. <b>Più cicli</b>: risposte più accurate e ragionamenti più corti, ma ogni parola costa di più e serve più memoria. <b>Meno cicli</b>: più veloce. <b>Consigliato:</b> Auto (il valore del modello); prova 2 se vuoi più velocità.</div><div class="sv-chips" data-key="loops"><button type="button" data-v="">Auto</button><button type="button" data-v="1">1</button><button type="button" data-v="2">2</button><button type="button" data-v="3">3</button><button type="button" data-v="4">4</button></div></section>
+          <section class="sv-set" id="msSpecSec" data-h="one"><div class="sv-lab"><b>Scrittura veloce</b><button type="button" class="mset-q" data-help="spec" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msSpecVal"></span></div>
+            <div class="mset-help" data-for="spec" hidden>Il modello prova a indovinare più parole alla volta e poi le controlla: scrive più in fretta senza cambiare le risposte. Usa un po' di memoria in più. <b>Consigliato:</b> Auto.</div><div class="sv-chips" data-key="spec"><button type="button" data-v="">Auto</button><button type="button" data-v="off">Spenta</button></div></section>
+          <section class="sv-set" id="msFallSec" data-h="one"><div class="sv-lab"><b>Se il contesto non ci sta</b><button type="button" class="mset-q" data-help="fall" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msFallVal"></span></div>
+            <div class="mset-help" data-for="fall" hidden>Se il contesto che hai scelto non entra nella GPU, l'avvio si ferma e te lo dice. Oppure lo accorcia da solo quanto basta e parte lo stesso.</div><div class="sv-chips" id="msFall"><button type="button" data-v="">Si ferma</button><button type="button" data-v="1">Lo accorcia</button></div></section>
         </div>
-        <div class="hub-sheet" id="hubSheet" hidden>
+        <div class="sv-sets pro" id="msetMediaBody" hidden>
+          <section class="sv-set" id="msMediaVarSec" data-h="chips" hidden><div class="sv-lab"><b>File dei pesi</b><button type="button" class="mset-q" data-help="mfile" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msMediaVarVal"></span></div>
+            <div class="mset-help" data-for="mfile" hidden>Se il modello ne ha più di uno: più è grande, più è preciso.</div><div class="sv-chips" id="msMediaVars"></div></section>
+          <section class="sv-set" id="msPrecSec" data-h="one"><div class="sv-lab"><b>Precisione</b><button type="button" class="mset-q" data-help="mprec" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msPrecVal"></span></div>
+            <div class="mset-help" data-for="mprec" hidden>BF16 è la qualità piena, FP8 occupa circa la metà della memoria. <b>Consigliato:</b> Auto.</div><div class="sv-chips" data-mkey="precision"><button type="button" data-v="">Auto</button><button type="button" data-v="bf16">BF16</button><button type="button" data-v="fp8">FP8</button></div></section>
+          <section class="sv-set" id="msOffSec" data-h="one"><div class="sv-lab"><b>Lettura della richiesta</b><button type="button" class="mset-q" data-help="menc" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msOffVal"></span></div>
+            <div class="mset-help" data-for="menc" hidden>La parte che capisce la richiesta: sulla CPU lascia libera la GPU, ma ci mette qualche secondo in più.</div><div class="sv-chips" data-mkey="cpuOffload"><button type="button" data-v="">Auto</button><button type="button" data-v="gpu">GPU</button><button type="button" data-v="cpu">CPU</button></div></section>
+          <section class="sv-set" id="msTileSec" data-h="one"><div class="sv-lab"><b>Disegna a pezzi</b><button type="button" class="mset-q" data-help="mtile" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msTileVal"></span></div>
+            <div class="mset-help" data-for="mtile" hidden>Compone l'immagine a riquadri: serve meno memoria nel finale. Acceso da solo per i video e sulle GPU piccole.</div><div class="sv-chips" data-mkey="vaeTiling"><button type="button" data-v="">Auto</button><button type="button" data-v="true">Sì</button><button type="button" data-v="false">No</button></div></section>
+          <section class="sv-set" id="msCacheSec" data-h="one"><div class="sv-lab"><b>Memoria tra una e l'altra</b><button type="button" class="mset-q" data-help="mcache" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msCacheVal"></span></div>
+            <div class="mset-help" data-for="mcache" hidden>Senza, a ogni immagine ricarica tutto ma occupa meno memoria del computer.</div><div class="sv-chips" data-mkey="cacheNone"><button type="button" data-v="">Auto</button><button type="button" data-v="true">Senza</button></div></section>
+          <section class="sv-set" id="msBackSec" data-h="one" hidden><div class="sv-lab"><b>Motore</b><button type="button" class="mset-q" data-help="mback" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msBackVal"></span></div>
+            <div class="mset-help" data-for="mback" hidden>Automatico sceglie il programma che conosce il modello.</div><div class="sv-chips" data-mkey="backend"><button type="button" data-v="">Auto</button><button type="button" data-v="comfyui">ComfyUI</button><button type="button" data-v="diffusers">Diffusers</button></div></section>
+          <section class="sv-set" id="msMediaArchSec" data-h="one" hidden><div class="sv-lab"><b>Architettura</b><button type="button" class="mset-q" data-help="march" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msArchVal"></span></div>
+            <div class="mset-help" data-for="march" hidden>Riconosciuta dal file. Cambiala solo se l'app ha sbagliato.</div><select id="msMediaArch" aria-label="Architettura"></select></section>
+          <section class="sv-set" id="msStartSec" data-h="wide"><div class="sv-lab"><b>Valori di partenza</b><button type="button" class="mset-q" data-help="mstart" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msStartVal"></span></div>
+            <div class="mset-help" data-for="mstart" hidden>Quelli che trovi già pronti nella pagina Immagini. Vuoto = decide l'app.</div><div class="sv-fields"><label class="sv-field"><small>Passi</small><input type="number" id="msDefSteps" placeholder="Auto" autocomplete="off" spellcheck="false" min="1" max="80"/></label><label class="sv-field"><small>Guida (CFG)</small><input type="number" id="msDefCfg" placeholder="Auto" autocomplete="off" spellcheck="false" min="1" max="20" step="0.5"/></label><label class="sv-field"><small>Sampler</small><input type="text" id="msDefSampler" placeholder="Auto" autocomplete="off" spellcheck="false" /></label><label class="sv-field"><small>Scheduler</small><input type="text" id="msDefSched" placeholder="Auto" autocomplete="off" spellcheck="false" /></label><label class="sv-field"><small>Shift</small><input type="number" id="msDefShift" placeholder="Auto" autocomplete="off" spellcheck="false" min="0.5" max="12" step="0.1"/></label><label class="sv-field" id="msDefFpsWrap"><small>Fotogrammi al secondo</small><input type="number" id="msDefFps" placeholder="Auto" autocomplete="off" spellcheck="false" min="8" max="60"/></label></div></section>
+          <section class="sv-set" id="msMediaCompSec" data-h="wide" hidden><div class="sv-lab"><b>Componenti esterni</b><button type="button" class="mset-q" data-help="mext" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msCompVal"></span></div>
+            <div class="mset-help" data-for="mext" hidden>Un file diverso per capire la richiesta o per finire l'immagine: autore/repo/file.safetensors. Vuoto = quelli abbinati al modello.</div><p class="sv-note" id="msMediaCompInfo"></p><div class="sv-fields"><label class="sv-field"><small>Text encoder</small><input type="text" id="msMediaEnc" placeholder="Auto" autocomplete="off" spellcheck="false" /></label><label class="sv-field"><small>VAE</small><input type="text" id="msMediaVae" placeholder="Auto" autocomplete="off" spellcheck="false" /></label></div></section>
+          <section class="sv-set" id="msTrigSec" data-h="wide"><div class="sv-lab"><b>Parole d'innesco</b><button type="button" class="mset-q" data-help="mtrig" aria-label="Spiegazione"><i>?</i></button><span class="sv-val" id="msTrigVal"></span></div>
+            <div class="mset-help" data-for="mtrig" hidden>Aggiunte da sole a ogni richiesta, separate da una virgola.</div><div class="sv-fields"><label class="sv-field"><input type="text" id="msDefTriggers" placeholder="Nessuna" autocomplete="off" spellcheck="false" aria-label="Parole d'innesco"/></label></div></section>
+        </div>
+      </div>
+      <div class="sv-act sv-foot"><button type="button" class="sv-btn pro" id="msGuide" aria-label="Spiegazioni"><span>Spiegazioni</span><i aria-hidden="true">?</i></button><button type="button" class="sv-btn pro" id="msetReset">Tutto auto</button><button type="button" class="sv-btn main" id="msetSave" hidden>Salva</button></div>
+    </div>
+  </div>
+
+  <div class="hub-sheet" id="hubSheet" hidden>
           <div class="card hub-sheet-card">
             <div class="hub-sheet-head">
               <div><div class="hub-sheet-name" id="hubSheetName"></div><div class="hub-sheet-repo" id="hubSheetRepo"></div></div>
@@ -1093,6 +946,7 @@
   <script src="app.js"></script>
   <script src="choices.js"></script>
   <script src="gpu-choice.js"></script>
+  <script src="server.js"></script>
   <script src="keyboard.js"></script>
   <script src="chat-live.js"></script>
   <script src="chat-remote.js"></script>

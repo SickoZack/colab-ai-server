@@ -777,7 +777,7 @@ impl AppController {
                 let what = if model.is_llm() { "Il server LLM (llama-server)" } else { "Il generatore ComfyUI/Gradio" };
                 self.append_log(
                     app,
-                    format!("⚠ {what} si è arrestato sulla GPU Colab (possibile OOM). Premi AVVIA SERVER per riavviarlo senza perdere la GPU."),
+                    format!("⚠ {what} si è arrestato sulla GPU Colab (possibile OOM). Premi «Avvia» per riavviarlo senza perdere la GPU."),
                 )
                 .await;
             }
@@ -1208,7 +1208,7 @@ impl AppController {
                         if !silent {
                             self.append_log(
                                 app,
-                                format!("GPU {hw} attiva ma nessun modello è caricato: premi AVVIA SERVER per avviarlo."),
+                                format!("GPU {hw} attiva ma nessun modello è caricato: premi «Avvia» per avviarlo."),
                             )
                             .await;
                         }

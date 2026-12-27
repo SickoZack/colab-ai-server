@@ -320,8 +320,8 @@ function fillMediaSelectors() {
   const sm = $("msModel"), sg = $("msGpu");
   if (!sm || !catalog) return;
   const cur = sm.value;
-  sm.innerHTML = catalog.models.filter((m) => !hiddenModels().has(m.id) || m.id === cur)
-    .map((m) => `<option value="${m.id}">${escapeHtml(m.label)}</option>`).join("");
+  sm.innerHTML = catalog.models.filter((m) => !hiddenModels().has(m.id) || m.id === cur).sort((a, b) => (a.category === "llm") - (b.category === "llm"))
+    .map((m) => { const t = ServerPage.title(m.label); return `<option value="${m.id}">${escapeHtml(t.warn ? `${t.name} · ⚠ ${t.warn}` : t.name)}</option>`; }).join("");
   const hasOpt = (v) => !!v && [...sm.options].some((o) => o.value === v);
   const saved = localStorage.getItem("msModel");
   const firstMedia = catalog.models.find((m) => m.category !== "llm");
@@ -474,7 +474,7 @@ async function installDsh() {
     notify(errText(e), "warn", 12000);
   } finally {
     b.disabled = false;
-    b.textContent = "Installa DeepSeek Harness";
+    b.textContent = "Installa";
   }
 }
 

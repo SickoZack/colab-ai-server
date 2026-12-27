@@ -26,7 +26,7 @@ APK for Android, `.deb` and program for Linux.
 <tr>
 <td valign="top"><img src="design/screens/question.webp" alt="A question of the agent with answers to tap"><br><b>It asks when it matters</b><br>Tap an answer, write your own, or let it decide. On Android from the notification too.</td>
 <td valign="top"><img src="design/screens/gpu.webp" alt="The live search of a Colab GPU"><br><b>Your GPU from Colab</b><br>See what is free, how often, and what it costs. You decide as each one arrives.</td>
-<td valign="top"><img src="design/screens/memory.webp" alt="The settings of a model with the memory bar"><br><b>Memory under control</b><br>The bar fills while you change context, version and engine, so you know what fits.</td>
+<td valign="top"><img src="design/screens/memory.webp" alt="The settings of a model in the expert view: the memory bar, the engine, the version, the context"><br><b>Simple, or everything</b><br>Four choices and it is ready, or the expert view with every control. The bar fills while you change, so you know what fits.</td>
 </tr>
 <tr>
 <td valign="top"><img src="design/screens/images.webp" alt="Two photos and what to do with them"><br><b>Pictures and videos</b><br>On your GPU or with a key, at any provider. Create, edit your photos with words, go on with a video: with what each model can really do.</td>
@@ -163,8 +163,14 @@ opened on the computer.
 
 ## Models and GPUs
 
+<p align="center"><img src="design/screens/server.webp" width="820" alt="The page of the server on the computer: the server is running, with the memory, the GPU and the disk, the model, the GPU and one button to shut it down"></p>
+
+**One page, one button.** Choose the model, press Start: the page says in plain words what is going on, then shows the memory, the GPU and
+the disk of the machine. Everything else (which GPUs you accept, the private network, when it turns itself off, the full log) is one tap away.
+
 - **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves. There is no list of models to bring up to date: Daemon reads what the files say of themselves, finds the parts kept in files of their own, and brings in a newer llama.cpp when a model needs it.
 - **Other engines** for big mixture-of-experts models, chosen per model: [FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0) and [Strata](https://github.com/Niko1221/Strata) (MIT). They are downloaded from their authors onto the Colab machine at the first start; if one does not start, llama.cpp takes over.
+- **Settings for everybody**: the simple view has four choices (automatic, more context, more quality, faster) and says at once if they fit; the expert view has every number and every control.
 - **API models from any provider**: see below.
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI. LoRAs are recognised and offered only with the models they fit. See below.
 - **Colab's official interface**: the GPU is asked for with Google's public API, so the stronger ones arrive when they are there.

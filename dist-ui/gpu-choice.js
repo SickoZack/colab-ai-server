@@ -1,4 +1,4 @@
-// Which GPUs an "Auto" may ask Colab for: the buttons under the selector, the same on every device (preference
+// Which GPUs may be asked for, and how: the window "GPU" of the page Server. The choice is the same on every device (preference
 // "gpus_off"). The ones switched off are kept, not the ones that are on: a GPU that Colab adds later is accepted.
 let gpusOff = new Set((() => { try { return JSON.parse(localStorage.getItem("gpusOff") || "[]"); } catch (_) { return []; } })());
 const gpuName = (g) => String(g).toUpperCase();
@@ -25,12 +25,32 @@ function setGpusOff(list, save) {
 }
 window.gpusOffFromPrefs = (list) => { if (Array.isArray(list) && JSON.stringify(list) !== JSON.stringify([...gpusOff])) setGpusOff(list, false); };
 
+const manyGpus = (o) => (o?.gpus || []).length > 1;
+/** Another line of the catalogue, as if it had been taken from a menu. */
+function takeGpuOption(i) {
+  const sel = $("selectGpu");
+  if (i < 0 || !sel?.options[i] || sel.options[i].disabled || Number(sel.value) === i) return;
+  sel.value = String(i);
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  syncCustomSelects();
+}
+/** The way there was before one GPU alone was chosen: kept by name, the place in the list changes. */
+function wayBefore() {
+  const l = catalog.gpus, id = localStorage.getItem("gpuWay"), i = l.findIndex((o) => o.id === id && manyGpus(o));
+  return i >= 0 ? i : l.findIndex((o) => o.parallel && !o.choose && manyGpus(o));
+}
+/** All those of the account: the longest line of the catalogue. */
+const everyGpu = () => planGpus((catalog?.gpus || []).reduce((a, o) => ((o.gpus || []).length > (a?.gpus || []).length ? o : a), null));
+
 function toggleGpu(g) {
-  const opt = gpuOption(), all = planGpus(opt), on = acceptedGpus(opt), was = on.includes(g);
+  const opt = gpuOption(), all = everyGpu(), on = acceptedGpus(opt), was = on.includes(g);
   if (was && on.length === 1) { notify("Almeno una GPU deve restare accesa.", "info"); return; }
   SoundFX.click();
   const next = was ? on.filter((x) => x !== g) : [...on, g];
+  // a line with one GPU only, or without this one: back to one that asks for them all
+  if (!manyGpus(opt) || next.some((x) => !(opt.gpus || []).includes(x))) takeGpuOption(wayBefore());
   setGpusOff([...[...gpusOff].filter((x) => !all.some((a) => gpuName(a) === x)), ...all.filter((x) => !next.includes(x))], true);
+  syncCustomSelects();
 }
 
 function gpuHint(opt, on) {
@@ -42,25 +62,61 @@ function gpuHint(opt, on) {
     : "Le chiede insieme e tiene la più potente. Se sono occupate, aspetta in coda.";
 }
 
+/** How much memory a GPU has, as the lines of the catalogue say it: a new one needs nothing here. */
+function gpuSize(g) {
+  const n = [...new Set((catalog?.gpus || []).filter((o) => o.gpus?.length === 1 && gpuName(o.gpus[0]) === gpuName(g)).map((o) => Number(/(\d+) ?GB/.exec(o.label)?.[1])).filter(Boolean))].sort((a, b) => a - b);
+  return n.length > 1 ? `${n[0]}–${n[n.length - 1]} GB` : n.length ? `${n[0]} GB` : "";
+}
+/** A way of asking, in two lines. */
+function gpuWay(o) {
+  if (o.choose) return ["Scelgo io", "Ti mostro quelle che si liberano"];
+  if (o.parallel) return ["Automatica", "Le chiede insieme e tiene la più potente"];
+  if ((o.gpus || []).length === Math.max(...catalog.gpus.map((x) => (x.gpus || []).length))) return ["Una alla volta", "Parte dalla più potente"];
+  return [o.label.replace(/\s*\(.*$/, ""), (o.gpus || []).join(" → ")];
+}
+/** What the page says next to "GPU": the ones that are on, or which ones it will ask for. */
+function gpuSaid(s) {
+  const short = (hw) => { const all = [...new Set((catalog?.gpus || []).flatMap((o) => o.gpus || []))]; return all.find((g) => String(hw || "").toUpperCase().includes(gpuName(g))) || String(hw || ""); };
+  const second = typeof mediaSnap !== "undefined" && mediaSnap?.isRunning ? short(mediaSnap.activeHardware) : "";
+  if (s?.activeHardware && (s.isRunning || s.isStarting || s.activeEndpoint)) return [short(s.activeHardware), second].filter(Boolean).join(" + ");
+  const opt = gpuOption();
+  if (!opt) return "—";
+  const on = acceptedGpus(opt), all = manyGpus(opt) ? planGpus(opt) : [];
+  if (!opt.choose && on.length === 1) { const w = (opt.gpus || []).length === 1 ? /\d+ ?GB/.exec(opt.label)?.[0] : ""; return twins(on[0]).length > 1 && w ? `Solo ${on[0]}, ${w}` : `Solo ${on[0]}`; }
+  return on.length < all.length ? `${gpuWay(opt)[0]}: ${on.join(", ")}` : gpuWay(opt)[0];
+}
+/** The lines that ask for this GPU alone: more than one when it exists in two sizes. */
+const twins = (g) => (catalog?.gpus || []).map((o, i) => [o, i]).filter(([o]) => o.gpus?.length === 1 && gpuName(o.gpus[0]) === gpuName(g));
+
 function renderGpuChoice() {
-  const box = $("gpuAccept");
-  if (!box) return;
-  const opt = gpuOption(), all = planGpus(opt), on = acceptedGpus(opt);
-  const shown = !!snap?.eligibleGpus?.length && (opt?.gpus || []).length > 1 && all.length > 1;
-  box.hidden = !shown;
-  const key = shown ? JSON.stringify([opt.label, all, on]) : "";
+  const box = $("gpuAccept"), opt = gpuOption(), all = everyGpu(), on = acceptedGpus(opt), here = Number($("selectGpu").value);
+  if (!opt) return;
+  if (manyGpus(opt)) localStorage.setItem("gpuWay", opt.id || "");
+  const shown = !!snap?.eligibleGpus?.length && all.length > 1, way = manyGpus(opt) ? here : wayBefore();
+  const key = JSON.stringify([shown, here, way, all, on, window.I18N?.lang]);
   if (box.dataset.key === key) return;
-  box.dataset.key = key;
+  box.dataset.key = key; box.hidden = !shown;
+  const pressed = (e, x) => { e.type = "button"; e.setAttribute("aria-pressed", String(x)); return e; }, make = (html) => { const b = document.createElement("button"); b.innerHTML = html; return b; };
+  // how to ask for them
+  const ways = $("svWays"), l = catalog.gpus.map((o, i) => [o, i]).filter(([o]) => manyGpus(o)).sort(([a], [b]) => !!b.parallel - !!a.parallel || !!a.choose - !!b.choose);
+  const list = l.filter(([, i]) => !$("selectGpu").options[i]?.disabled).map(([o, i]) => { const b = make('<span><b></b><small></small></span><i aria-hidden="true"></i>'), [n, t] = gpuWay(o); b.type = "button"; b.setAttribute("role", "option"); b.setAttribute("aria-selected", String(i === way)); b.querySelector("b").textContent = n; b.querySelector("small").textContent = t; b.addEventListener("click", () => { SoundFX.click(); takeGpuOption(i); }); return b; });
+  again(ways, list);
   if (!shown) return;
-  box.querySelector(".gpu-accept-row").replaceChildren(...all.map((g) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = g;
-    b.setAttribute("aria-pressed", String(on.includes(g)));
-    b.addEventListener("click", () => toggleGpu(g));
-    return b;
-  }));
-  box.querySelector("small").textContent = gpuHint(opt, on);
+  // which ones are fine
+  const row = box.querySelector(".gpu-accept-row");
+  row.style.setProperty("--k", all.length <= 4 ? all.length : Math.ceil(all.length / 2));
+  again(row, all.map((g) => { const b = pressed(make("<b></b><small></small>"), on.some((x) => gpuName(x) === gpuName(g))); b.firstChild.textContent = g; b.lastChild.textContent = gpuSize(g); b.addEventListener("click", () => toggleGpu(g)); return b; }));
+  // only one, and it exists in two sizes: any, or exactly this
+  const two = on.length === 1 ? twins(on[0]) : [], pick = $("gpuVariant");
+  pick.hidden = two.length < 2;
+  if (two.length > 1) pick.replaceChildren(...[["Qualsiasi", way, manyGpus(opt)], ...two.map(([o, i]) => [/\d+ ?GB/.exec(o.label)?.[0] || o.label, i, i === here])].map(([t, i, y]) => { const b = pressed(document.createElement("button"), y); b.textContent = t; b.classList.toggle("on", y); b.addEventListener("click", () => { SoundFX.click(); takeGpuOption(i); }); return b; }));
+  box.querySelector(".gpu-hint").textContent = gpuHint(opt, on);
+}
+/** The same tiles as before when they say the same things: what changes, changes colour and shape under the finger. */
+function again(box, list) {
+  const old = [...box.children];
+  if (old.length === list.length && old.every((e, i) => e.textContent === list[i].textContent)) old.forEach((e, i) => { for (const a of ["aria-pressed", "aria-selected"]) if (list[i].hasAttribute(a)) e.setAttribute(a, list[i].getAttribute(a)); });
+  else box.replaceChildren(...list);
 }
 
 // ---------------------------------------------------------------- "Scelgo io": the search as it goes
@@ -108,7 +164,6 @@ function renderGpuSearch(again = false) {
   const box = $("gpuSearch"), s = snap?.isStarting ? snap.gpuSearch : null;
   if (!box) return;
   box.hidden = !s;
-  if ($("gpuAccept") && s) $("gpuAccept").hidden = true;
   if (!s) {
     clearInterval(searchClock);
     searchClock = null;
@@ -158,7 +213,7 @@ function tickGpuSearch() {
     bar.innerHTML = '<span class="gpu-say"><b></b><small></small></span><button type="button"></button><button type="button" class="use"></button>';
     const [see, use] = bar.querySelectorAll("button");
     see.textContent = "Vedi";
-    see.addEventListener("click", () => { SoundFX.click(); document.querySelector('nav [data-tab="server"], [data-tab="server"]')?.click(); tickGpuSearch(); $("gpuSearch")?.scrollIntoView({ block: "center" }); });
+    see.addEventListener("click", () => { SoundFX.click(); document.querySelector('nav [data-tab="server"], [data-tab="server"]')?.click(); Sheet.close(); tickGpuSearch(); $("gpuSearch")?.scrollIntoView({ block: "center" }); });
     use.addEventListener("click", () => pickGpu("use"));
     document.body.appendChild(bar);
   }

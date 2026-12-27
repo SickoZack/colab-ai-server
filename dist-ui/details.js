@@ -103,27 +103,6 @@ const Details = (() => {
       t.finished.finally(() => { if (mine === waves) root.classList.remove("wave", "to-light"); });
     };
   }
-  /** One tile changes state: the new colour is born from the small square and fills it, what is below slides as it grows. */
-  function fill(box, from, change) {
-    const b = box.getBoundingClientRect(), f = from.getBoundingClientRect(), next = [];
-    circle(f.left - b.left, f.top - b.top + f.height / 2, b.width, b.height);
-    for (let e = box.nextElementSibling; e; e = e.nextElementSibling) if (e.offsetHeight) next.push([e, e.getBoundingClientRect()]);
-    box.style.viewTransitionName = "one-tile"; root.classList.add("wave-tile");
-    const t = document.startViewTransition(() => { root.classList.add("theme-now"); change(); void root.offsetWidth; });
-    t.ready.then(() => { for (const [e, was] of next) { const r = e.getBoundingClientRect(), x = was.left - r.left, y = was.top - r.top; if (Math.abs(x) + Math.abs(y) > .5) run(e, [{ transform: `translate(${x}px, ${y}px)` }, { transform: "none" }], 460, "cubic-bezier(.3, 0, .1, 1)"); } }, () => {});
-    t.finished.finally(() => { box.style.viewTransitionName = ""; root.classList.remove("wave-tile", "theme-now"); if (box.classList.contains("is-ready")) window.Mascot?.happy(); });
-  }
-  let coming = null; // what to draw when the screen has been photographed: always the last state that came
-  /** The server gets ready, or goes off, while one looks at it. True: this one draws it. */
-  function server(s, drawIt) {
-    if (coming) { coming.s = s; return true; }
-    const card = document.querySelector(".status-card"), on = String(s?.badgeStyle).toLowerCase() === "running";
-    if (!card || on === card.classList.contains("is-ready") || still() || !document.startViewTransition || !card.offsetParent || card.closest(".near")) return false; // its place is asked last: it makes the browser order the whole page
-    const c = coming = { s };
-    fill(card, document.querySelector("#statusBadge"), () => { coming = null; drawIt(c.s); });
-    return true;
-  }
-
   // --- words that turn: the pixel letters by whole squares, like a display, the numbers smoothly. Every letter turns in a cell of
   // its own, so a long text goes on two lines exactly as it will stay. The old letters are only drawn (css content): the text of
   // the element is always the new one
@@ -210,6 +189,6 @@ const Details = (() => {
   area.addEventListener("scroll", (e) => edge(e.target), { capture: true, passive: true });
   new MutationObserver(() => requestAnimationFrame(() => { const p = area.querySelector(":scope > .tab-panel.active"), y = !!p && (window.Pages ? Pages.topOf(p) : p.scrollTop) > 3; if (y !== under) top.classList.toggle("over", under = y); })).observe(nav, { subtree: true, attributes: true, attributeFilter: ["class"] });
 
-  return { bar, theme, server, say, swap, copied, reveal };
+  return { bar, theme, say, swap, copied, reveal };
 })();
 window.Details = Details;

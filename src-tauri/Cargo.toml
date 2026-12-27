@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.1.21"
+version = "1.1.23"
 description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
 authors = ["SickoZack"]
 license = "Apache-2.0"
