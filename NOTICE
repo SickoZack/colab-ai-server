@@ -1,0 +1,13 @@
+Daemon
+Copyright 2026 SickoZack
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes parts that come from moltis and nanobot (MIT License), pdf.js (Apache License 2.0), and the fonts Google Sans Flex
+and Silkscreen (SIL Open Font License 1.1). Their notices are in dist-ui/third-party.txt, dist-ui/vendor and dist-ui/fonts.
+
+The name "Daemon" and "Cornetti", the small horned demon that is the icon and the mascot of the app (design/, src-tauri/icons and
+the drawing in dist-ui/mascot.js), are not covered by the licence. They may stay in copies of this app that are not changed. A
+version of your own needs a name and a face of its own.
+
+The versions up to beta 1.1.17 were published under the MIT License, and stay under it.

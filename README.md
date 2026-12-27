@@ -7,7 +7,7 @@
 and it finds the rest by itself. Chats, settings, memory and pictures are the same on all your devices: start on the computer,
 go on from the phone.
 
-**[Download the beta](https://github.com/SickoZack/colab-ai-server/releases/latest)**: installer for Windows,
+**[Download the beta](https://github.com/SickoZack/daemon/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and program for Linux.
 
 <p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>
@@ -273,7 +273,7 @@ The Windows installer is also built and tested on a real Windows machine by the 
 installer there too, then `github-release.sh` publishes them all on the downloads page. The APK is signed with the key in the
 folder of `DAEMON_KEYS`; without it, with the debug key of your computer, and it does not install over the published one.
 
-The app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
+The project was called Colab AI Server: the app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
 updating from an older version keeps your chats and settings.
 
 ## Layout
@@ -289,5 +289,9 @@ updating from an older version keeps your chats and settings.
 
 ## License
 
-Daemon is under the [MIT License](LICENSE), the icon included: use it, change it and share it, keeping the notice.
+Daemon is under the [Apache License 2.0](LICENSE): use it, change it and share it, also in a product you sell. Keep the licence and
+the [notice](NOTICE), and say which files you have changed. The name Daemon and Cornetti, its icon and mascot, are not part of the
+licence: a version of your own needs a name and a face of its own. The versions up to beta 1.1.17 were published under the MIT
+License, and stay under it.
+
 The parts that come from other projects keep their own licences, listed in [`dist-ui/third-party.txt`](dist-ui/third-party.txt).
