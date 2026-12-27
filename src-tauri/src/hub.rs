@@ -177,14 +177,6 @@ pub fn pick_quant_freetoken(quants: &[Quant], vram_gib: f64, ram_gib: f64) -> Op
     quants.iter().find(|q| q.name == best)
 }
 
-/// GGUF architectures FreeToken can serve (freetoken/models/gguf/config.py, GGUF_ARCH_TO_REGISTRY, 0.2.5 nightly).
-/// Same list as model-settings.js.
-pub const FT_ARCHS: &[&str] = &["flint", "deepseek4", "deepseek41", "gemma4", "gpt-oss", "glm4moe", "glm5-next", "glm5next", "llama",
-    "minimax-m2", "minimax-m3", "muse-glimmer", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3vl", "qwen3vlmoe", "qwen4exp", "ricursive"];
-
-/// GGUF architectures Strata (github.com/Niko1221/Strata) can start. Same list as remote_start.py and model-settings.js.
-/// "Automatico" never picks it: it is there to be chosen by hand.
-pub const ST_ARCHS: &[&str] = &["nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop"];
 /// NemoChonk for Strata: files prepared by its authors, never the GGUF. Best first, GiB; same table as remote_start.py.
 const ST_NEMO: &[(&str, f64)] = &[("Ultra", 47.22), ("Compact", 35.53)];
 
@@ -204,7 +196,7 @@ pub fn auto_engine(quants: &[Quant], gpu_quants: &[Quant], vram_gib: f64, ram_gi
     if !moe || pick_quant(gpu_quants, vram_gib).is_some() {
         return "gpu"; // a dense model in RAM runs at ~1 token/s
     }
-    if FT_ARCHS.contains(&arch) && pick_quant_freetoken(quants, vram_gib, ram_gib).is_some() {
+    if crate::engines::freetoken_reads(arch) && pick_quant_freetoken(quants, vram_gib, ram_gib).is_some() {
         return "freetoken";
     }
     if pick_quant_ram(quants, vram_gib, ram_gib).is_some() { "ram" } else { "gpu" }
@@ -584,6 +576,10 @@ fn drop_helpers(quants: &mut Vec<Quant>) -> bool {
         low.split(['-', '_', '.', ' ']).filter(|w| HELPERS.contains(w)).map(String::from).collect()
     };
     let before = quants.len();
+    // the Engram tables that all the versions share (DeepSeek-V4.1): as big as a version, and alone they are nothing.
+    // remote_start.py finds them by itself
+    let tables = |q: &Quant| q.files.first().is_some_and(|f| f.rsplit('/').next().unwrap_or("").to_ascii_lowercase().split(['-', '_', '.', ' ']).any(|w| w == "engram"));
+    if quants.iter().any(|q| !tables(q)) { quants.retain(|q| !tables(q)); }
     if let Some(big) = quants.iter().max_by_key(|q| q.size) {
         // a word the model itself has in its name ("…-MTP-Q8_0.gguf") does not make its small versions helpers;
         // below 1/25 of the full size not even a 1-bit version is possible, whatever the name says
@@ -2958,7 +2954,6 @@ mod tests {
         assert_eq!(strata_nemo(22.5, host_ram_gib("L4")), Some(("Ultra", 47.22)));
         assert_eq!(strata_nemo(22.5, 32.0), Some(("Compact", 35.53)));
         assert_eq!(strata_nemo(15.0, 12.7), None);
-        assert!(ST_ARCHS.iter().all(|a| LLAMA_ARCHS.contains(a)), "llama.cpp must be able to take over");
         // with its 10.7 GB of Engram in RAM, the 2-bit versions fit the L4 and the T4: all on the GPU first
         let less = vec![q("IQ2_XXS", 10.9), q("IQ3_S", 18.3), q("Q4_K_M", 23.0), q("Q6_K", 32.4), q("Q8_0", 36.0)];
         assert_eq!(auto_engine(&qwen, &less, 22.5, host_ram_gib("L4"), true, "qwen4exp"), "gpu");
@@ -3120,6 +3115,10 @@ mod tests {
         assert_eq!(q.len(), 2, "{q:?}");
         let (q, _) = group_files(&[f("M-Q2_K.gguf", 35.0), f("mtp-M-Q4_0.gguf", 2.0), f("DFlash2/M-DFlash2-Q4_K_M.gguf", 0.6)]);
         assert_eq!(q.len(), 1, "{q:?}");
+        // the Engram tables beside the versions are not one of them, however big; a model with that name stays
+        let (q, _) = group_files(&[f("D-IQ1_S-00001-of-00002.gguf", 0.1), f("D-IQ1_S-00002-of-00002.gguf", 97.0), f("D-Engram-IQ4_NL.gguf", 103.0), f("dspark-D-MXFP4.gguf", 8.0)]);
+        assert_eq!(q.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["IQ1_S"]);
+        assert_eq!(group_files(&[f("X-Engram-Q4_K_M.gguf", 9.0), f("X-Engram-Q8_0.gguf", 16.0)]).0.len(), 2);
         // the last part is the table shared by all versions
         let shared = vec![
             f("M-IQ2_S-00001-of-00002.gguf", 12.0),

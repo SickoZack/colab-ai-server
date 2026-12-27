@@ -560,6 +560,15 @@ mod desktop {
         });
     }
 
+    /// A link that wants a window of its own (`target=_blank`, `window.open`) opens here: there is one page.
+    fn another(app: &AppHandle, url: tauri::Url) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+        if matches!(url.scheme(), "http" | "https") {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { if let Some(w) = app.get_webview(LABEL) { let _ = w.navigate(url); } });
+        }
+        tauri::webview::NewWindowResponse::Deny
+    }
+
     async fn build_window(app: &AppHandle, url: tauri::Url) -> Result<(), String> {
         let app2 = app.clone();
         let (tx, rx) = oneshot::channel();
@@ -567,6 +576,7 @@ mod desktop {
             let r = WebviewWindowBuilder::new(&app2, LABEL, WebviewUrl::External(url))
                 .initialization_script(super::HOOK_JS)
                 .on_download(on_download)
+                .on_new_window({ let app = app2.clone(); move |url, _| another(&app, url) })
                 .title("Browser dell'agente · Colab AI")
                 .inner_size(1180.0, 860.0)
                 .build()
@@ -592,13 +602,27 @@ mod desktop {
         *ZOOM.lock().unwrap_or_else(|e| e.into_inner()) = 1.0; // a new view
         let ((x, y, w, h), z) = if hidden { (parked(app), 1.0) } else { placed(rect(app), *VIEW.lock().unwrap_or_else(|e| e.into_inner())) };
         let win = app.get_window("main").ok_or("Finestra principale non trovata")?;
+        let app2 = app.clone();
         tokio::task::spawn_blocking(move || {
-            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).initialization_script(super::HOOK_JS).on_download(on_download), LogicalPosition::new(x, y), LogicalSize::new(w, h))
+            win.add_child(WebviewBuilder::new(LABEL, WebviewUrl::External(url)).initialization_script(super::HOOK_JS).on_download(on_download).on_new_window(move |url, _| another(&app2, url)), LogicalPosition::new(x, y), LogicalSize::new(w, h))
                 .map(|wv| put(&wv, (x, y, w, h), z))
                 .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    /// The same as `another`, asked to WebKit itself: for a view inside a window `on_new_window` is not called.
+    #[cfg(target_os = "linux")]
+    fn here(view: &webkit2gtk::WebView) {
+        use webkit2gtk::{glib::object::Cast, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, URIRequestExt, WebViewExt};
+        view.connect_decide_policy(|v, d, kind| {
+            if kind != PolicyDecisionType::NewWindowAction { return false; }
+            let url = d.downcast_ref::<webkit2gtk::NavigationPolicyDecision>().and_then(|n| n.navigation_action()).and_then(|a| a.request()).and_then(|r| r.uri());
+            d.ignore();
+            if let Some(u) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) { v.load_uri(&u); }
+            true
+        });
     }
 
     /// Every new browser view, in the panel or in its own window: ads and trackers blocked (the first time the
@@ -610,6 +634,7 @@ mod desktop {
             {
                 crate::adblock::apply_webkit(&pv.inner());
                 track_downloads(&pv.inner());
+                here(&pv.inner());
             }
             #[cfg(windows)]
             {
@@ -685,6 +710,24 @@ mod desktop {
             Ok(Ok(r)) => r,
             _ => Err("Il browser non ha risposto.".into()),
         }
+    }
+
+    pub fn go(app: &AppHandle, what: &str) -> Result<(), String> {
+        let w = app.get_webview(LABEL).ok_or("Il browser non è aperto: usa prima browser_open.")?;
+        let what = what.to_string();
+        w.with_webview(move |pv| {
+            #[cfg(target_os = "linux")]
+            {
+                use webkit2gtk::WebViewExt;
+                let v = pv.inner();
+                match what.as_str() { "back" => v.go_back(), "forward" => v.go_forward(), "stop" => v.stop_loading(), _ => v.reload() }
+            }
+            #[cfg(windows)]
+            unsafe {
+                if let Ok(c) = pv.controller().CoreWebView2() { let _ = match what.as_str() { "back" => c.GoBack(), "forward" => c.GoForward(), "stop" => c.Stop(), _ => c.Reload() }; }
+            }
+        })
+        .map_err(|e| e.to_string())
     }
 
     #[cfg(target_os = "linux")]
@@ -1040,6 +1083,14 @@ async fn b_eval(app: &Ui, js: &str) -> Result<String, String> {
     {
         via_ui(app, "eval", js).await
     }
+}
+
+/// "back", "forward", "reload", "stop": with the history of the browser. The one a page can ask for skips what it wants.
+async fn b_go(app: &Ui, what: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", windows))]
+    { desktop::go(app.app()?, what) }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { via_ui(app, "go", what).await.map(|_| ()) }
 }
 
 /// Picture pixels per CSS pixel of the last screenshot, and the point of the page in its corner (the model clicks on
@@ -1478,6 +1529,46 @@ fn web_address(u: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// What a person writes in the bar of a browser: an address, also without its beginning, or words to look for.
+fn asked_for(text: &str) -> Result<String, String> {
+    let t = text.trim();
+    if t.is_empty() { return Err("Scrivi un indirizzo o qualcosa da cercare.".into()); }
+    let host = t.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).map_or((host, false), |(n, _)| (n, true));
+    // "example.com" is a site; "3.14", "main.rs?" and "hello" are not. A last part that is only letters makes a name of the web
+    let site = name.contains('.') && !name.starts_with('.') && !name.contains("..") && name.rsplit('.').next().is_some_and(|l| l.chars().count() >= 2 && l.chars().all(char::is_alphabetic) || l.starts_with("xn--"));
+    let number = name.parse::<std::net::Ipv4Addr>().is_ok();
+    let scheme = t.split_once(':').map(|(s, _)| s.to_lowercase()).unwrap_or_default();
+    if !t.contains(char::is_whitespace) {
+        if matches!(scheme.as_str(), "http" | "https") { return web_address(t); }
+        // these are not words to look for: they are refused, and it is said why
+        if t.contains("://") || matches!(scheme.as_str(), "file" | "javascript" | "data" | "blob" | "about" | "chrome" | "view-source") { return web_address(&if t.contains("://") { t.to_string() } else { format!("{scheme}://x") }); }
+        if name == "localhost" || name.ends_with(".localhost") || site || number { return web_address(&if port && !site || number { format!("http://{t}") } else { t.to_string() }); }
+    }
+    let mut u = url::Url::parse("https://duckduckgo.com/").expect("an address");
+    u.query_pairs_mut().append_pair("q", t);
+    Ok(u.to_string())
+}
+
+/// The bar of the browser, used by the user. The address it leads to comes back (Android opens it in its own view).
+#[tauri::command]
+pub async fn agent_browser_type(text: String, open: bool, app: AppHandle) -> Result<String, String> {
+    let url = asked_for(&text)?;
+    if open {
+        #[cfg(any(target_os = "linux", windows))]
+        desktop::unhide(&app);
+        b_open(&Ui::from(&app), &url).await?;
+    }
+    Ok(url)
+}
+
+/// Where the browser is now: the bar follows the pages, also the ones that change address by themselves.
+#[tauri::command]
+pub async fn agent_browser_where(app: AppHandle) -> Result<Value, String> {
+    let raw = b_eval(&Ui::from(&app), "JSON.stringify({url:location.href,title:document.title.slice(0,200),loading:document.readyState==='loading'})").await?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
 /// A file of this device given as the address of a page ("/home/x/a.html", "file:///…").
 pub(crate) fn local_file(u: &str) -> Option<std::path::PathBuf> {
     let u = u.trim();
@@ -1898,7 +1989,7 @@ async fn act(app: &Ui, ctrl: &Arc<AppController>, ws: &std::path::Path, name: &s
             observe(app, "").await
         }
         "browser_back" => {
-            b_eval(app, "(function(){history.back();return 'ok'})()").await?;
+            b_go(app, "back").await?;
             wait_loaded(app).await;
             observe(app, "").await
         }
@@ -2328,10 +2419,10 @@ pub async fn agent_browser_view(kind: String, app: AppHandle) {
     view(&Ui::from(&app), &kind).await;
 }
 
-/// The buttons of the panel: the page again, the one before.
+/// The buttons of the panel: the page again, the one before, the one after, enough of this one.
 #[tauri::command]
 pub async fn agent_browser_go(what: String, app: AppHandle) -> Result<(), String> {
-    b_eval(&Ui::from(&app), if what == "back" { "history.back();'ok'" } else { "location.reload();'ok'" }).await.map(|_| ())
+    b_go(&Ui::from(&app), &what).await
 }
 
 /// What the console of a page of this device has said: [{n, kind, text, times}]. null = it is a site, nothing is kept.

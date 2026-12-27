@@ -114,7 +114,8 @@ const Mascot = (() => {
     if (deg === earsAt) return; earsAt = deg; horns.forEach((h, i) => { h.style.rotate = deg ? `${(i ? 1 : -1) * deg}deg` : ""; }); };
   const dye = (ink, eye) => { if (ink + eye === dyeAt) return; dyeAt = ink + eye; me.style.setProperty("--ink", ink); me.style.setProperty("--eye", eye); };
   // its movements are kept here: asking the browser for them makes it look at the styles of the whole page
-  const acts = new Set(), keep = (a) => { if (a) { acts.add(a); a.onfinish = a.oncancel = () => acts.delete(a); } return a; };
+  // (one that holds its last position is not over when it finishes: it stays here until it is taken away)
+  const acts = new Set(), keep = (a) => { if (a) { acts.add(a); a.oncancel = () => acts.delete(a); if (a.effect.getTiming().fill === "none" || a.effect.getTiming().fill === "auto") a.onfinish = a.oncancel; } return a; };
   let stepping = null;
   function clear() { delete me.dataset.face; for (const a of [...acts]) a.cancel(); acts.clear(); }
   function takeOff() { cancelAnimationFrame(fly); fly = 0; hold = seen(); gap = null; clear(); stepping?.cancel(); stepping = null; me.style.cssText = `position:absolute;left:0;top:0;width:${WIDE}px;height:${TALL}px;transform-origin:50% 100%;will-change:transform`; dyeAt = ""; sky.append(me); }
@@ -241,7 +242,8 @@ const Mascot = (() => {
   }
 
   // ---------------------------------------------------------------- the body
-  const act = (frames, ms, easing = SPRING, more) => (still() ? null : keep(body.animate(frames, { duration: ms, easing, ...more })));
+  let held = null; // the position it holds: the next movement begins from its own first one, and takes its place
+  const act = (frames, ms, easing = SPRING, more) => { if (still()) return null; const before = held, a = keep(body.animate(frames, { duration: ms, easing, ...more })); held = more?.fill ? a : null; before?.cancel(); return a; };
   const moves = (l, ms, easing) => act(l.map((transform) => ({ transform })), ms, easing);
   const flick = (deg, ms, delay = 0) => { if (!still()) horns.forEach((h, i) => h.animate([{ transform: "none" }, { transform: `rotate(${(i ? 1 : -1) * deg}deg)` }, { transform: `rotate(${(i ? -1 : 1) * deg * .4}deg)` }, { transform: "none" }], { duration: ms, delay, easing: "ease-out" })); };
   const blink = (n = 1) => { if (!still()) $1(".dm-eyes", me).animate([{ transform: "none" }, { transform: "scaleY(.12)" }, { transform: "none" }], { duration: 170, iterations: n, easing: "ease" }); };

@@ -31,14 +31,9 @@
   // Machine RAM of the Colab VM of each GPU (High-RAM, conservative; same table as hub.rs) and the part of it
   // that can hold MoE experts with "use the RAM too" (same formula as hub.rs / remote_start.py).
   const HOST_RAM = { T4: 51, L4: 53, A100: 83, "A100 80": 83, H100: 83, G4: 83 };
-  // GGUF architectures FreeToken can serve (freetoken/models/gguf/config.py, GGUF_ARCH_TO_REGISTRY, 0.2.5 nightly).
-  // The VM checks the installed FreeToken itself, so a newer FreeToken is still used even before this list is updated.
-  const FT_ARCHS = new Set(["flint", "deepseek4", "deepseek41", "gemma4", "gpt-oss", "glm4moe", "glm5-next", "glm5next", "llama",
-    "minimax-m2", "minimax-m3", "muse-glimmer", "qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3vl", "qwen3vlmoe", "qwen4exp", "ricursive"]);
-  // GGUF architectures Strata can start; same list as hub.rs and remote_start.py
-  const ST_ARCHS = ["nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop"];
-  const ftCompat = (a) => (a && a.arch ? FT_ARCHS.has(String(a.arch)) : null); // null = architecture unknown
-  const stCompat = (a) => (a && a.arch ? ST_ARCHS.includes(String(a.arch)) : null);
+  // Can they start it? true, false (tried, it said no) or null: it is found out at the first start (engines.rs). No list here.
+  const ftCompat = (a) => a?.freetoken ?? null;
+  const stCompat = (a) => (a?.arch === "nemochonk" ? true : a?.strata ?? null);
   const ENGINE = { gpu: "Solo GPU", ram: "GPU + RAM", freetoken: "FreeToken", strata: "Strata" };
   const ramBudget = (g) => Math.max(0, (HOST_RAM[g] || 12.7) - 7); // same formula as hub.rs / remote_start.py
 
@@ -381,11 +376,11 @@
     el("msKvSec").hidden = el("msBatchSec").hidden = ft || st1;
     el("msSpecSec").hidden = ft;
     el("msSlotsSec").hidden = nemo;
-    el("msFtVal").replaceChildren(...[["FreeToken", compat], ["Strata", stOk]].filter((x) => x[1] !== null).map(([name, ok]) => {
+    el("msFtVal").replaceChildren(...[["FreeToken", compat], ["Strata", stOk]].map(([name, ok]) => {
       const x = document.createElement("span");
-      x.className = ok ? "ok" : "no";
-      x.title = ok ? "compatibile" : "non compatibile";
-      x.textContent = `${name} ${ok ? "✓" : "✗"}`;
+      x.className = ok ? "ok" : ok === false ? "no" : "maybe";
+      x.title = ok ? "compatibile" : ok === false ? "non compatibile" : "si scopre al primo avvio: se non lo conosce, parte llama.cpp";
+      x.textContent = `${name} ${ok ? "✓" : ok === false ? "✗" : "?"}`;
       return x;
     }));
     const why = {
@@ -396,12 +391,14 @@
     const notes = [];
     if (!st.engine) notes.push(`Automatico su ${plan}: ${ENGINE[eng] || eng}, perché ${why[eng] || ""}`);
     if (eng === "freetoken" && compat === false) notes.push(`FreeToken non supporta ancora l'architettura «${a.arch}» di questo modello: partirà llama.cpp con GPU + RAM.`);
+    else if (eng === "freetoken" && compat === null) notes.push("FreeToken non ha ancora provato questo modello: se non lo conosce, parte llama.cpp con GPU + RAM.");
     else if (eng === "freetoken" && a.moeLayers) {
       notes.push(`Su ${plan}: esperti nella RAM (fino a ~${fmt(ramBudget(plan))} GB), i più usati in cache sulla GPU.`);
       if (plan === "T4") notes.push("Sulla T4 non è garantito: se non parte, torna a llama.cpp.");
     } else if (eng === "freetoken") notes.push("Questo modello non è MoE: FreeToken lo tiene tutto sulla GPU, come llama.cpp.");
     if (eng === "strata") {
-      if (stOk === false) notes.push(`Strata non supporta ancora l'architettura «${a.arch}» di questo modello: partirà llama.cpp con GPU + RAM.`);
+      if (stOk === false) notes.push("L'ultima volta Strata non conosceva questo modello: se è ancora così, parte llama.cpp con GPU + RAM.");
+      else if (stOk === null) notes.push("Strata non ha ancora provato questo modello: se non lo conosce, parte llama.cpp con GPU + RAM.");
       else if (nemo) {
         if (a.stNemo) notes.push(`Strata usa una versione di NemoChonk preparata dai suoi autori (${a.stNemo.name}, ${fmt(a.stNemo.gib)} GB), non i file GGUF della lista.`);
         notes.push("Una conversazione alla volta.");

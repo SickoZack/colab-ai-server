@@ -49,11 +49,11 @@ const NOTHING: &str = "NOTHING_NEW";
 const TOO_LATE: i64 = 6 * 3_600_000;
 const PAUSE: i64 = 10 * 60_000;
 /// The longest job, with the time the user takes to say yes
-const LONGEST: Duration = Duration::from_secs(25 * 60);
+const LONGEST: Duration = Duration::from_secs(40 * 60);
 /// Something the user has asked for, and is waiting for
 const LONGEST_ASKED: Duration = Duration::from_secs(3 * 3600);
 /// Longer than the longest job
-const LEASE: i64 = 30 * 60_000;
+const LEASE: i64 = 45 * 60_000;
 /// Where the bot does not live: when to look at what its home has done, and when to do it here if the home is off
 const LOOK: i64 = 3 * 60_000;
 const INSTEAD: i64 = 10 * 60_000;

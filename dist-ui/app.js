@@ -1041,6 +1041,13 @@ function openExternal(url) {
     window.open(url, "_blank");
   }
 }
+// the links of the answers, of the sources, of the pages of the app: they open outside, never in its place
+document.addEventListener("click", (e) => {
+  const a = e.defaultPrevented || e.button ? null : e.target.closest?.("a[href]");
+  if (!a || !/^(https?|mailto):/i.test(a.getAttribute("href"))) return;
+  e.preventDefault();
+  openExternal(a.href);
+});
 
 // --- File actions: Android uses the native FileProvider bridge (MainActivity.kt), Linux uses xdg-open ---
 function androidBridge() {
@@ -3321,6 +3328,7 @@ async function sendChat() {
     statusNote: fileNote,
     reasoning: "",
     isStreaming: false,
+    page: pageInView(),
   }));
 
   const sent = chatHistory.at(-1).id, answer = triggerAssistantTurn();

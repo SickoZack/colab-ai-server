@@ -69,6 +69,7 @@ function showChat(chat) {
   aside.delete(chat?.id);
   const bots = window.Bot?.here();
   currentChatId = chat?.id || null;
+  AgentScreen.draw(); // each chat has its own
   $("tab-chat").classList.toggle("of-bot", !!window.Bot?.here());
   if (window.Bot && bots !== Bot.here()) Providers.refresh(); // the chat of the bot has its own model
   restoreDraft();

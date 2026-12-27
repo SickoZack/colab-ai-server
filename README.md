@@ -49,9 +49,11 @@ browser and can ask you things from a notification. The one thing Android does n
 | Create and edit files, real Word documents too, in the folder you choose | yes | yes, also a folder of the phone |
 | Find files by name and search inside them | yes | yes |
 | Use a browser like a person: open, click, type, scroll, drag, fill in forms, download, save the pictures of a page | yes | yes |
+| Share that browser with you: type an address, go back and forward, and ask about the page you are looking at | yes | yes |
 | Search the web and read the pages, with numbered sources | yes | yes |
 | Run commands and programs (PowerShell or bash), leave them in the background and follow them | yes | only the bot, on a small Linux machine of Colab |
 | Try the site or the app it has just made: press the buttons, fill in the forms, look at it as on a phone and on a computer, read the errors, repair | yes | yes |
+| Open the program with a window it has just made (a game, a desktop app) on a screen of its own, look at it and use it, while you watch and your screen is left alone | Linux | |
 | Make pictures and videos while it works | yes | yes |
 | Use your skills and your plugins (MCP) | web plugins and local programs | web plugins |
 | Remember what you tell it to, in every chat and on every device | yes | yes |
@@ -161,7 +163,7 @@ opened on the computer.
 
 ## Models and GPUs
 
-- **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves.
+- **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves. There is no list of models to bring up to date: Daemon reads what the files say of themselves, finds the parts kept in files of their own, and brings in a newer llama.cpp when a model needs it.
 - **Other engines** for big mixture-of-experts models, chosen per model: [FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0) and [Strata](https://github.com/Niko1221/Strata) (MIT). They are downloaded from their authors onto the Colab machine at the first start; if one does not start, llama.cpp takes over.
 - **API models from any provider**: see below.
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI. LoRAs are recognised and offered only with the models they fit. See below.

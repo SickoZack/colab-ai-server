@@ -143,6 +143,9 @@ mod desktop {
         pub changed: AtomicU32,
         /// what it had put where git would have run it, taken away
         undone: Mutex<Vec<String>>,
+        hidden: bool,
+        /// The model knows that it has ended
+        pub told: AtomicBool,
     }
 
     static JOBS: Mutex<Vec<Arc<Job>>> = Mutex::new(Vec::new());
@@ -266,13 +269,29 @@ mod desktop {
         d
     }
 
+    /// What else a command is started with.
+    #[derive(Default)]
+    pub struct Extra {
+        /// An empty value takes the variable away
+        pub env: Vec<(String, String)>,
+        /// An open socket of the app that goes to it
+        #[cfg(target_os = "linux")]
+        pub door: Option<std::os::fd::RawFd>,
+        /// It serves the app (the screen of the agent): it is not among the commands, and changes no file of the user
+        pub hidden: bool,
+    }
+
     /// Starts a command for a chat, as far as it may go. It belongs to the job list until it ends (or is stopped).
     pub async fn start(workspace: &Path, command: &str, chat: &str, reach: &crate::fence::Reach) -> Result<Arc<Job>, String> {
+        start_with(workspace, command, chat, reach, Extra::default()).await
+    }
+
+    pub async fn start_with(workspace: &Path, command: &str, chat: &str, reach: &crate::fence::Reach, extra: Extra) -> Result<Arc<Job>, String> {
         if command.trim().is_empty() {
             return Err("Errore: il comando è vuoto.".into());
         }
         let free = *reach == crate::fence::Reach::Free;
-        let (watch, git) = if only_reads(command) {
+        let (watch, git) = if extra.hidden || only_reads(command) {
             (None, None)
         } else {
             let (ws, answer) = (workspace.to_path_buf(), crate::journal::answer());
@@ -280,6 +299,9 @@ mod desktop {
             tokio::task::spawn_blocking(move || (Some(crate::journal::global().watch(&ws, answer)), (!free).then(|| crate::gitguard::before(&ws)))).await.unwrap_or_default()
         };
         let mut ready = shell_command(workspace, command, chat, reach)?;
+        for (k, v) in &extra.env { if v.is_empty() { ready.c.env_remove(k); } else { ready.c.env(k, v); } }
+        #[cfg(target_os = "linux")]
+        if let Some(d) = extra.door { unsafe { ready.c.pre_exec(move || if libc::fcntl(d, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }); } }
         let mut child = ready.c
             .current_dir(workspace)
             .stdin(std::process::Stdio::null())
@@ -321,6 +343,8 @@ mod desktop {
             watch: Mutex::new(watch),
             changed: AtomicU32::new(0),
             undone: Mutex::default(),
+            hidden: extra.hidden,
+            told: AtomicBool::new(false),
         });
         {
             let mut l = JOBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -478,7 +502,7 @@ mod desktop {
     /// A job of this chat; without a number (the agent forgot it) the newest one, better if still running.
     pub fn job_of(chat: &str, id: Option<u32>) -> Option<Arc<Job>> {
         let l = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut own = l.iter().rev().filter(|j| j.chat == chat);
+        let mut own = l.iter().rev().filter(|j| j.chat == chat && !j.hidden);
         match id {
             Some(n) => own.find(|j| j.id == n).cloned(),
             None => own.clone().find(|j| j.alive()).or_else(|| own.next()).cloned(),
@@ -486,7 +510,7 @@ mod desktop {
     }
 
     pub fn running() -> Vec<JobInfo> {
-        JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).map(|j| j.info()).collect()
+        JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive() && !j.hidden).map(|j| j.info()).collect()
     }
 
     /// The answer ends: the commands it leaves running are not followed any more.

@@ -828,6 +828,41 @@ async fn a_refused_level_teaches_the_ones_of_the_model() {
     }
 }
 
+/// The pictures go to the API models that look at them. Where the provider says nothing they are tried: one that refuses
+/// them goes on with the words, in the same answer, and is not sent any more.
+#[tokio::test]
+async fn pictures_go_to_the_api_models_that_see() {
+    use base64::Engine;
+    let dir = std::env::temp_dir().join(format!("daemon-providers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::providers::init(&dir);
+    let dot = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap();
+    let look = || Turn::Call("read_file", json!({ "path": "foto.png" }).to_string());
+    for (n, (says, turns, pictures, known)) in [
+        (Some(true), vec![look(), Turn::Say("fatto")], vec![0, 1], Some(true)),
+        (None, vec![look(), Turn::Say("fatto")], vec![0, 1], None),
+        (Some(false), vec![look(), Turn::Say("fatto")], vec![0, 0], Some(false)),
+        // said clearly: also against its own list
+        (None, vec![look(), Turn::Refuse(404, "No endpoints found that support image input"), look(), Turn::Say("fatto")], vec![0, 1, 0, 0], Some(false)),
+        (Some(true), vec![look(), Turn::Refuse(400, "content type 'image_url' is not supported by this model"), Turn::Say("fatto")], vec![0, 1, 0], Some(false)),
+        // not clear: without the picture it works, so it was that; where the list says that it sees, nothing is learned
+        (None, vec![look(), Turn::Refuse(400, "invalid request"), Turn::Say("fatto")], vec![0, 1, 0], Some(false)),
+        (Some(true), vec![look(), Turn::Refuse(400, "invalid request"), Turn::Say("fatto")], vec![0, 1, 0], Some(true)),
+    ].into_iter().enumerate() {
+        let r = rig(turns, false).await;
+        std::fs::write(r.root.join("ws/foto.png"), &dot).unwrap();
+        crate::providers::providers_put(json!({ "id": format!("s{n}"), "name": "prova", "base": r.url, "key": "k", "models": ["m"] })).await.unwrap();
+        let list = crate::providers::look::Look { names: vec!["m".into()], sees: says.map(|s| ("m".to_string(), json!(s))).into_iter().collect(), ..Default::default() };
+        crate::providers::remember(&format!("s{n}"), Some(&list), None, false).unwrap();
+        assert_eq!(r.send(vec![m("user", "guarda foto.png", "u1")], &format!("e2e-see-{n}")).await, "fatto", "case {n}");
+        let sent: Vec<usize> = r.seen.bodies.lock().unwrap().iter().map(|b| b["messages"].as_array().unwrap().iter().filter(|x| x["content"].as_array().is_some_and(|c| c.iter().any(|p| p["type"] == "image_url"))).count()).collect();
+        assert_eq!(sent, pictures, "case {n}");
+        assert_eq!(crate::providers::sees(&r.url, "m"), known, "case {n}");
+        let end = r.body(sent.len() - 1)["messages"].to_string();
+        assert_eq!(end.contains("does not see pictures") || end.contains("non si possono guardare"), pictures.last() == Some(&0), "a model that does not see is told so: case {n}");
+    }
+}
+
 /// FreeToken obeys the level only when nothing else about thinking is in the request.
 #[tokio::test]
 async fn freetoken_gets_the_level_alone() {

@@ -211,6 +211,7 @@
             <button class="chat-model-info chat-model-btn" id="chatModelInfo" aria-haspopup="dialog" title="Scegli il modello della chat: GPU Colab o un provider API"><span id="chatModelTxt">…</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
           </div>
           <div class="chat-header-actions">
+            <button class="icon-btn" id="btnScreen" aria-label="Schermo dell'agente" title="Schermo dell'agente" hidden><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8M12 17v4"/></svg></button>
             <button class="icon-btn" id="btnBrowser" aria-label="Browser integrato" title="Browser integrato (l'agente lo usa per siti dinamici e per provare le app)"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></button>
             <div class="dd-wrap">
               <button class="ctx-pill" id="ctxPill" aria-haspopup="dialog" aria-expanded="false" title="Contesto usato">
@@ -611,9 +612,11 @@
       <div class="bp-head">
         <div class="bp-row">
           <button class="bp-ic" id="bpBack" title="Pagina precedente" aria-label="Pagina precedente"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+          <button class="bp-ic bp-roomy" id="bpNext" title="Pagina successiva" aria-label="Pagina successiva"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
           <button class="bp-ic" id="bpReload" title="Ricarica la pagina" aria-label="Ricarica la pagina"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 4v7h-7"/></svg></button>
-          <span class="bp-url" id="bpUrl" data-no-i18n>Browser</span>
-          <button class="bp-ic" id="bpDetach" title="Apri il browser in una finestra separata" aria-label="Apri il browser in una finestra separata"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg></button>
+          <form class="bp-bar" id="bpBar" role="search"><i class="lc-mark" id="bpBusy" aria-hidden="true"></i><input class="bp-url" id="bpUrl" type="text" inputmode="url" enterkeyhint="go" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Cerca o scrivi un indirizzo" aria-label="Cerca o scrivi un indirizzo"></form>
+          <button class="bp-ic bp-ask" id="bpAsk" title="Chiedi all'agente di questa pagina" aria-label="Chiedi all'agente di questa pagina"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 14-5z"/><path d="M9 11h6M9 14h3"/></svg></button>
+          <button class="bp-ic bp-roomy" id="bpDetach" title="Apri il browser in una finestra separata" aria-label="Apri il browser in una finestra separata"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg></button>
           <button class="bp-ic" id="bpHide" title="Nascondi il browser: l'agente continua a usarlo" aria-label="Nascondi il browser: l'agente continua a usarlo"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
           <button class="bp-ic" id="bpClose" title="Chiudi il browser" aria-label="Chiudi il browser"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
@@ -630,6 +633,20 @@
       <div class="bp-log" id="bpLog" hidden>
         <div class="bp-row"><b class="bp-log-name">Console</b><button class="btn-mini" id="bpCopy">Copia</button><button class="btn-mini bp-fix" id="bpFix">Chiedi di sistemare</button></div>
         <div class="bp-log-list" id="bpLogList" role="log" aria-live="off" tabindex="0" aria-label="Messaggi della pagina"></div>
+      </div>
+    </aside>
+
+    <!-- The screen of the agent: a program with a window that it is trying (screen-panel.js) -->
+    <aside class="browser-panel" id="screenPanel" aria-label="Schermo dell'agente" hidden>
+      <div class="bp-head">
+        <div class="bp-row">
+          <span class="sp-name"><i class="lc-mark" id="spMark" aria-hidden="true"></i><b id="spTitle">Schermo dell'agente</b></span>
+          <button class="bp-ic" id="spHide" title="Nascondi lo schermo: l'agente continua a usarlo" aria-label="Nascondi lo schermo: l'agente continua a usarlo"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+          <button class="bp-ic" id="spClose" title="Chiudi il programma" aria-label="Chiudi il programma"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
+      </div>
+      <div class="bp-slot sp-slot">
+        <div class="sp-screen" id="spScreen"><canvas id="spCanvas" width="1280" height="800" tabindex="0" role="application" aria-label="Schermo dell'agente: puoi usarlo con il mouse e la tastiera"></canvas><svg class="sp-mouse" id="spMouse" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M5 3l14 8-6 1.6L9.8 19z"/></svg></div>
       </div>
     </aside>
 
@@ -1084,6 +1101,7 @@
   <script src="chat-ask.js"></script>
   <script src="chat-comfort.js"></script>
   <script src="browser-panel.js"></script>
+  <script src="screen-panel.js"></script>
   <script src="chat-extra.js"></script>
   <script src="pictures.js"></script>
   <script src="viewer.js"></script>

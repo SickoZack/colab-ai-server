@@ -90,6 +90,7 @@ pub fn is_plan_blocked(mode: Mode, name: &str, args: &Value) -> bool {
                 | "edit_file"
                 | "extract_zip"
                 | "run_shell"
+                | "use_window"
                 | "browser_click"
                 | "browser_type"
                 | "browser_key"
@@ -1073,7 +1074,7 @@ const SHOWN: usize = 24_000;
 /// Something the agent has read tried to give it orders: until the end of the answer whatever acts, or goes on the net, asks.
 pub fn wary_question(mode: Mode, name: &str, args: &Value) -> Option<Question> {
     let looks = matches!(name, "read_file" | "list_files" | "grep_search" | "glob_files" | "todo_write" | "ask_user" | "shell_job" | "web_guidance" | "browser_read" | "browser_scroll" | "browser_back" | "browser_downloads" | "skill_read")
-        || name == crate::recall::TOOL;
+        || name == crate::recall::TOOL || name == "use_window" && args["action"] == "look";
     (matches!(mode, Mode::Auto | Mode::Ask) && !looks).then(|| {
         ask_for("Un testo letto prima ha provato a dare ordini all'agente. Questa azione è quello che vuoi tu?", format!("{name}\n{}", plain(&serde_json::to_string_pretty(args).unwrap_or_default())))
     })

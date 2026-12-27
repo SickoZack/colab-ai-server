@@ -271,7 +271,7 @@ pub fn note(output: &str, ws: &Path, refused: &[String], failed: bool) -> Option
     let low = output.to_lowercase();
     let signs = ["permission denied", "eacces", "operation not permitted", "eperm", "permesso negato", "operazione non permessa", "open display", "no display", "no new privileges", "docker daemon", "no usable sandbox", "protocol not supported"];
     (failed && signs.iter().any(|s| low.contains(s))).then(|| {
-        format!("(This ran inside the fence: it writes only in {} and /tmp, reads only the system, the tools and the files that the command names, starts no window. \
+        format!("(This ran inside the fence: it writes only in {} and /tmp, reads only the system, the tools and the files that the command names. A program with a window needs `window`: true. \
                  If that is why it failed, name the file in the command, or call run_shell again with `allow` naming the folders to write in, or `outside` saying why: the user will be asked.)", ws.display())
     })
 }

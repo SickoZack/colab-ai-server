@@ -1888,8 +1888,15 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .bp-row[hidden] { display: none; }
 .bp-ic { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 12px; color: var(--muted); background: transparent; }
 @media (hover: hover) { .bp-ic:hover { background: var(--surface-2); color: var(--text); } }
-.bp-url { flex: 1; min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; color: var(--text); }
-.bp-url small { font-size: 12px; font-weight: 500; color: var(--muted); }
+.bp-bar { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 9px; padding: 0 12px; margin: 0; border-radius: 12px; background: var(--surface-2); }
+.bp-bar:focus-within { box-shadow: 0 0 0 2px var(--text); }
+.bp-bar .lc-mark { width: 7px; height: 7px; background: var(--muted); opacity: .5; }
+.bp-bar[data-state="work"] .lc-mark { background: var(--orange); opacity: 1; }
+.bp-bar input.bp-url { all: unset; flex: 1; min-width: 0; width: 0; height: 100%; padding: 0 !important; background: none !important; border: 0 !important; box-shadow: none !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: inherit; font-size: 14px; font-weight: 500; color: var(--text); cursor: text; }
+.bp-url::placeholder { color: var(--muted); }
+.bp-ask { color: var(--on-selected); background: var(--selected); }
+@media (hover: hover) { .bp-ask:hover { color: var(--on-selected); background: var(--selected); filter: brightness(1.12); } }
+.browser-panel { container-type: inline-size; } @container (max-width: 459px) { .bp-roomy { display: none; } }
 .bp-try { justify-content: space-between; }
 .bp-try .set-seg button { min-height: 28px; padding: 3px 12px; color: var(--muted); }
 .bp-try .set-seg button.selected { color: var(--on-selected); }
@@ -1916,6 +1923,16 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .bp-line span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bp-line small { font-size: 12px; color: var(--muted); }
 .bp-none { padding: 6px 7px; color: var(--muted); font-family: var(--ui-font); }
+.sp-name { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 9px; padding: 0 12px; border-radius: 12px; background: var(--surface-2); font-size: 14px; }
+.sp-name b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.sp-name .lc-mark { width: 7px; height: 7px; background: var(--orange); }
+.sp-slot { display: grid; place-items: center; padding: 7px; container-type: size; }
+.sp-screen { position: relative; width: min(100cqw, 160cqh); aspect-ratio: 8 / 5; border-radius: 14px; overflow: hidden; background: #000; }
+.sp-screen canvas { display: block; width: 100%; height: 100%; outline: none; cursor: default; touch-action: none; }
+.sp-screen:has(canvas:focus-visible) { box-shadow: 0 0 0 2px var(--text); }
+.sp-mouse { position: absolute; width: 22px; height: 22px; margin: -3px 0 0 -4px; pointer-events: none; fill: var(--orange); stroke: #fff; stroke-width: 1.6; stroke-linejoin: round; transition: left .18s var(--move), top .18s var(--move); }
+.sp-mouse[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .sp-mouse { transition: none; } }
 .bp-resize { position: absolute; left: -8px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
 .bp-resize::after { content: ""; position: absolute; left: 2px; top: calc(50% - 22px); width: 4px; height: 44px; border-radius: 4px; background: var(--muted); opacity: 0; transition: opacity var(--fast) var(--move); }
 .bp-resize.drag::after { opacity: .7; }
@@ -2196,6 +2213,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 
 #msFtVal { display: flex; gap: 10px; }
 #msFtVal .ok { color: var(--ok, var(--text)); }
+#msFtVal .maybe { color: var(--muted); }
 #msFtVal .no { color: color-mix(in srgb, var(--danger, #f85149) 78%, var(--text)); }
 
 /* ===== Modelli tab · layout B (search + Filtri sheet, Esplora ⇄ I miei) ===== */

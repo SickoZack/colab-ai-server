@@ -113,14 +113,20 @@ object Bot {
       .put("page", Page.web?.get() != null) // the app is there, with its page
     val r = try { JSONObject(run(dir(ctx), order.toString())) } catch (_: Exception) { JSONObject() }
     if (web != null) closeBrowser()
-    if (r.has("next")) { r.optLong("next").let { schedule(ctx, if (it > 0) maxOf(it, System.currentTimeMillis() + rest) else it) }; BotLook.keep(ctx, r.optBoolean("on"), r.optBoolean("away")) }
+    if (r.has("next")) { r.optLong("next").let { schedule(ctx, if (it > 0) maxOf(it, System.currentTimeMillis() + rest) else it, r.optBoolean("look")) }; BotLook.keep(ctx, r.optBoolean("on"), r.optBoolean("away")) }
     return r
   }
 
-  /** The alarm for the next thing to do; none = no alarm. */
-  fun schedule(ctx: Context, next: Long) {
+  /** Is there something new where the bot lives? What it has said and what it asks are shown. */
+  fun look(ctx: Context) {
+    val said = ask(ctx, JSONObject().put("do", "look")).optJSONArray("said")
+    for (i in 0 until (said?.length() ?: 0)) show("says", said!!.getJSONObject(i).toString())
+  }
+
+  /** The alarm for the next thing to do; none = no alarm. `look`: only to see if the bot, that lives elsewhere, has something to say. */
+  fun schedule(ctx: Context, next: Long, look: Boolean = false) {
     val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-    val ring = PendingIntent.getBroadcast(ctx, 0, Intent(ctx, BotAlarm::class.java).setAction(BotAlarm.RING), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    val ring = PendingIntent.getBroadcast(ctx, 0, Intent(ctx, BotAlarm::class.java).setAction(BotAlarm.RING).putExtra("look", look), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     if (next <= 0L) { am.cancel(ring); return }
     val at = maxOf(next, System.currentTimeMillis() + 1000)
     try {
@@ -156,6 +162,12 @@ class BotAlarm : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val ctx = context.applicationContext
     val due = JSONObject().put("do", "due")
+    // a look takes some seconds: no service, and no notification that comes and goes every time
+    if (intent.action == RING && intent.getBooleanExtra("look", false)) {
+      val wait = goAsync()
+      Thread { try { Bot.look(ctx) } finally { wait.finish() } }.start()
+      return
+    }
     // an exact alarm gives the right to start a service from behind, but not always
     if (intent.action == RING) try { Bot.start(ctx, due); return } catch (_: Exception) {}
     val wait = goAsync()
@@ -173,10 +185,7 @@ class BotLook : JobService() {
   override fun onStartJob(p: JobParameters): Boolean {
     val ctx = applicationContext
     Thread {
-      try {
-        val said = Bot.ask(ctx, JSONObject().put("do", "look")).optJSONArray("said")
-        for (i in 0 until (said?.length() ?: 0)) Bot.show("says", said!!.getJSONObject(i).toString())
-      } finally { jobFinished(p, false) }
+      try { Bot.look(ctx) } finally { jobFinished(p, false) }
     }.start()
     return true
   }

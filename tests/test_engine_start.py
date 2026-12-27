@@ -100,8 +100,13 @@ class Vm:
         osm.environ = self.env
         rs.os = osm
         sh = __import__("shutil")
-        self.free = free_gib
-        rs.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=self.free * 1024 ** 3), rmtree=lambda p, **k: sh.rmtree(here(p), **k), which=sh.which)
+        self.free, self.disk, self.files = free_gib, 236.0, []
+        rs.repo_files = lambda repo: self.files
+        # what the files of the repository say of themselves, and what the installed Strata has in its list
+        self.looks, self.known = {}, None
+        rs.repo_look = lambda repo, file, names=False: self.looks.get(file, {})
+        rs.strata_ask = lambda names: self.known if self.known and names[0] in self.known[2] else None
+        rs.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=self.free * 1024 ** 3, total=self.disk * 1024 ** 3), rmtree=lambda p, **k: sh.rmtree(here(p), **k), which=sh.which)
         done = types.SimpleNamespace(returncode=1, stdout="", stderr="")
         rs.subprocess = types.SimpleNamespace(run=lambda *a, **k: done, check_output=lambda *a, **k: "", Popen=subprocess.Popen, STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL)
         rs.run_checked = lambda cmd: gpu if "--query-gpu=name,memory.total" in cmd else "18000, 23034"
@@ -160,6 +165,15 @@ class Vm:
         return self.ready[-1]
 
 
+GIB = 1024 ** 3
+# The shape of ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF, with names that say nothing: every version is in two parts
+# and the third, bigger than a version, is once beside them. Only what the files say of themselves can tell.
+DEEP = {"repo": "a/Deep-GGUF", "name": "Deep", "alias": "custom_deep", "arch": "newarch9",
+        "quants": [{"name": "Q1", "size": 97 * GIB, "files": [f"deep-q1-0000{i}-of-00002.gguf" for i in (1, 2)]}]}
+DEEP_FILES = [{"path": "deep-q1-00001-of-00002.gguf", "size": 5_000_000}, {"path": "deep-q1-00002-of-00002.gguf", "size": 97 * GIB}, {"path": "beside-big.gguf", "size": 190 * GIB},
+              {"path": "beside.gguf", "size": 103 * GIB}, {"path": "assets/beside.png", "size": 9}, {"path": "helper.gguf", "size": 8 * GIB}, {"path": "mmproj-Q8_0.gguf", "size": GIB}]
+TABLE = {"tensors": 1, "names": ["big_table.weight"], "split.no": 2, "split.count": 3, "cut": False}
+LOOKS = {"beside-big.gguf": TABLE, "beside.gguf": TABLE, "helper.gguf": {"tensors": 90, "names": ["blk.0.a.weight", "lost.weight"], "general.architecture": "draft9", "cut": False}}
 NEMO = {"repo": "someone/NemoChonk-Nano-95B-A7B-GGUF", "name": "NemoChonk Nano", "alias": "custom_nemo", "arch": "nemochonk",
         "quants": [{"name": "Q4_K_M", "size": 58 * 1024 ** 3, "files": ["nemo-Q4_K_M.gguf"]}, {"name": "IQ2_M", "size": 34 * 1024 ** 3, "files": ["nemo-IQ2_M.gguf"]}]}
 OK = {"out": ["Starting the engine"], "serve": True}
@@ -234,6 +248,51 @@ class EngineStart(unittest.TestCase):
         v.start("custom_nemo", {"engine": "strata", "ctx": 500000, "fallback": True}, NEMO)
         self.assertEqual([opt(c, "--context") for c in v.calls()], ["500000", "262144"])
 
+    def test_a_model_that_does_not_fit_the_memory_by_little(self):
+        """DeepSeek-V4.1 on an A100 (27 December 2026): one GB too much, read from the disk at every token: 2 a second instead of 16."""
+        NEMO_ON = lambda v, **ms: v.start("custom_nemo", {"engine": "strata", **ms}, NEMO)
+        how = lambda v: [(opt(c, "--parallel"), opt(c, "--mtp")) for c in v.calls()]
+        tight = "ds4: the experts (74.5 GB) do not all fit the RAM this process can get now (73.4 GB)"
+        def saying(v, times):
+            """It does not fit for the first `times` starts. Each one has written how it was called before it is stopped."""
+            starts = []
+            def said(since):
+                if since not in starts:
+                    starts.append(since)
+                for _ in range(200):
+                    with contextlib.suppress(ValueError):
+                        if len(v.calls()) >= len(starts):
+                            break
+                    time.sleep(0.02)
+                return tight if len(starts) <= times else ""
+            return said
+        # the second way is enough
+        v = self.vm()
+        v.strata({**OK, "wait": 3}, OK)
+        v.rs.strata_said = saying(v, 1)
+        NEMO_ON(v)
+        self.assertEqual(how(v), [(None, None), ("1", None)])
+        self.assertEqual(v.rs.ENGINES_SAID, {"strata": True, "strata_light": 1})
+        self.assertTrue(any("una conversazione alla volta" in l for l in v.log), v.log)
+        # not even the third: it starts all the same, the lightest way
+        v = self.vm()
+        v.strata({**OK, "wait": 3}, {**OK, "wait": 3}, OK)
+        v.rs.strata_said = saying(v, 9)
+        NEMO_ON(v)
+        self.assertEqual(how(v), [(None, None), ("1", None), ("1", "off")])
+        # the last time is remembered
+        v = self.vm()
+        v.strata(OK)
+        v.rs.ENGINE_HINTS = {"strata_light": 2}
+        NEMO_ON(v)
+        self.assertEqual(how(v), [("1", "off")])
+        # what is chosen by hand is not touched
+        v = self.vm()
+        v.strata(OK)
+        v.rs.strata_said = saying(v, 9)
+        NEMO_ON(v, slots=4, spec="off")
+        self.assertEqual(how(v), [(None, "off")] if how(v)[0][0] is None else [("4", "off")])
+
     def test_old_messages_do_not_count(self):
         v = self.vm()
         v.strata({"out": ["strata: could not start"], "log": "out of memory", "code": 1}, {"out": ["strata: this card is not supported"], "code": 1}, OK)
@@ -264,13 +323,137 @@ class EngineStart(unittest.TestCase):
         self.assertEqual([opt(c, "--vision") for c in v.calls()], ["gpu", "off"])
         self.assertEqual([(opt(c, "--parallel"), opt(c, "--mtp"), opt(c, "--context")) for c in v.calls()], [("3", "off", "262144")] * 2)
 
-    def test_unknown_architecture(self):
+    def test_a_model_no_engine_has_heard_of(self):
+        """There is no list to bring up to date: Strata is asked, says no, and the start goes on."""
         v = self.vm()
-        v.strata()
+        v.strata({"out": ["strata: These files cannot be used as they are (this model type is not supported by the Strata engine)."], "code": 5})
         v.arch = "mistral9"
         v.start("custom_x", {"engine": "strata"}, {"repo": "a/b", "alias": "custom_x", "arch": "mistral9", "quants": [{"name": "Q4_K_M", "size": 9 * 1024 ** 3, "files": ["x-Q4_K_M.gguf"]}]})
-        self.assertEqual((v.calls(), len(v.llama)), ([], 1))
-        self.assertTrue(any("non supporta ancora l'architettura «mistral9»" in l for l in v.log))
+        self.assertEqual((len(v.calls()), len(v.llama)), (1, 1))
+        # the day Strata learns it, it starts, with nothing changed here
+        v = self.vm()
+        v.strata(OK)
+        v.arch = "mistral9"
+        v.start("custom_x", {"engine": "strata"}, {"repo": "a/b", "alias": "custom_x", "arch": "mistral9", "quants": [{"name": "Q4_K_M", "size": 9 * 1024 ** 3, "files": ["x-Q4_K_M.gguf"]}]})
+        self.assertEqual((len(v.calls()), len(v.llama)), (1, 0))
+
+    def deep(self, **k):
+        v = self.vm(gpu="NVIDIA A100-SXM4-40GB, 40960 MiB", free_gib=230.0, **k)
+        v.ram_gib, v.arch, v.shard, v.files, v.looks = 83, "newarch9", 0, DEEP_FILES, LOOKS
+        return v
+
+    def test_a_part_of_the_model_in_a_file_beside(self):
+        """DeepSeek-V4.1 stopped every engine: "tensor 'per_layer_token_embd.weight' not found" (27 December 2026)."""
+        MINE = [f"deep-q1-0000{i}-of-00002.gguf" for i in (1, 2)]
+        v = self.deep()
+        v.strata(OK)
+        v.known = ["family9", "BUILD-9", MINE]
+        ready = v.start("custom_deep", {"engine": "strata"}, DEEP)
+        self.assertEqual((ready[2], v.llama, v.downloads), (MINE[0], [], [*MINE, "beside.gguf"]))
+        # by its name in the list of Strata, with the files where Strata looks for them
+        c = v.calls()[0]
+        self.assertEqual((opt(c, "--family"), opt(c, "--model"), opt(c, "--model-path")), ("family9", "BUILD-9", None))
+        folder = v.content / "strata/data/models/family9"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([*MINE, "beside.gguf"]))
+        self.assertTrue(all(p.is_symlink() and p.exists() for p in folder.iterdir()), "links that lead somewhere, not copies")
+        # it begins to download everything again: stopped at once, then with its files as any other model, then llama.cpp.
+        # What it adds of its own (its draft) is let through
+        v = self.deep()
+        v.known = ["family9", "BUILD-9", MINE]
+        v.strata({"out": ["Downloading the model: 0.1 of 5000.0 GB"], "wait": 3, **OK, "out": ["Downloading the model: 0.1 of 5000.0 GB"]},
+                 {"out": ["strata: These files cannot be used as they are (this model type is not supported)."], "code": 5})
+        v.start("custom_deep", {"engine": "strata"}, DEEP)
+        self.assertEqual([opt(c, "--family") for c in v.calls()], ["family9", None])
+        self.assertEqual((len(v.llama), (v.content / "strata/data/models/family9").exists()), (1, False))
+        v = self.deep()
+        v.known = ["family9", "BUILD-9", MINE]
+        v.strata({**OK, "out": ["Downloading the model: 4999.9999999 of 5000.0 GB"]})
+        v.start("custom_deep", {"engine": "strata"}, DEEP)
+        self.assertEqual((len(v.calls()), v.llama), (1, []))
+        # llama.cpp, chosen or in place of the others: from the disk, never whole in RAM
+        for engine in ("ram", "freetoken"):
+            v = self.deep()
+            v.start("custom_deep", {"engine": engine}, DEEP)
+            extra = v.llama[0][1]["extra_args"]
+            self.assertTrue(extra[extra.index("--shard") + 1].endswith("/beside.gguf"), extra)
+            self.assertEqual((extra[extra.index("--load-mode") + 1], extra[extra.index("--lazy-mode") + 1]), ("mmap", "on"))
+
+    def test_a_part_already_inside(self):
+        v = self.deep()
+        inside = v.download
+        def download(repo, file, d):
+            p = inside(repo, file, d)
+            if "00002" in file:
+                with open(p, "ab") as f:
+                    f.write(b"\x10\0\0\0\0\0\0\0big_table.weight")
+            return p
+        v.rs.hf_download = download
+        v.start("custom_deep", {"engine": "ram"}, DEEP)
+        self.assertEqual(len(v.downloads), 2)
+        self.assertNotIn("--shard", v.llama[0][1]["extra_args"])
+
+    def test_a_piece_the_engine_says_is_missing(self):
+        """Nothing told that it was needed: the engine did, and another file of the repository has it."""
+        v = self.deep()
+        v.files = [f for f in DEEP_FILES if not f["path"].startswith("beside")]
+        tries = []
+        def llama(*a, **k):
+            tries.append(k["extra_args"])
+            return ("--shard" in k["extra_args"], "check_tensor_dims: tensor 'lost.weight' not found")
+        v.rs.try_launch_llama = llama
+        v.start("custom_deep", {"engine": "ram"}, DEEP)
+        self.assertEqual((len(tries), v.downloads[-1]), (2, "helper.gguf"))
+        # and when nobody has it, it is said as before
+        v = self.deep()
+        v.files = []
+        v.rs.try_launch_llama = lambda *a, **k: (False, "check_tensor_dims: tensor 'lost.weight' not found")
+        with self.assertRaisesRegex(RuntimeError, "lost.weight"):
+            v.start("custom_deep", {"engine": "ram"}, DEEP)
+
+    def test_a_part_newer_than_this_llama(self):
+        """Muse-Glimmer 1.5 on a T4 (27 December 2026) started without its eyes: "unknown projector type"."""
+        PIC = {"repo": "a/b", "alias": "custom_b", "arch": "qwen35", "mmproj": "mmproj-Q8_0.gguf", "quants": [{"name": "Q4_K_M", "size": 6 * GIB, "files": ["b-Q4_K_M.gguf"]}]}
+        def vm(helps):
+            v = self.vm()
+            v.arch, v.used = "qwen35", []
+            def llama(*a, **k):
+                v.used.append((os.path.basename(os.path.dirname(k["llama_bin"])), "--mmproj" in k["extra_args"]))
+                return ("--mmproj" not in k["extra_args"] or helps and "b99999" in k["llama_bin"], "mtmd_get_memory_usage: error: load_hparams: unknown projector type: new-eyes-9")
+            v.rs.try_launch_llama = llama
+            v.rs.install_latest_llama = lambda: ("/content/llama-b99999", "b99999")
+            v.start("custom_b", {}, PIC)
+            return v.used
+        self.assertEqual(vm(True), [("llama", True), ("llama-b99999", True)], "with its eyes")
+        used = vm(False)
+        self.assertEqual((used[1], used[-1]), (("llama-b99999", True), ("llama", False)), "it did not help: as before, without")
+
+    def test_a_piece_is_not_taken_for_a_version(self):
+        v = self.deep()
+        v.strata(OK)
+        extra = {"name": "IQ4_NL", "size": 103 * GIB, "files": ["beside.gguf"]}
+        ready = v.start("custom_deep", {"engine": "ram"}, {**DEEP, "quants": [*DEEP["quants"], extra]})
+        self.assertEqual((ready[2], v.downloads[-1]), ("deep-q1-00001-of-00002.gguf", "beside.gguf"))
+        self.assertTrue(any("non è un modello intero" in l for l in v.log), v.log)
+
+    def test_too_big_for_the_disk(self):
+        v = self.deep()
+        v.disk = 112.0
+        with self.assertRaisesRegex(RuntimeError, "non entra nel disco"):
+            v.start("custom_deep", {"engine": "strata"}, DEEP)
+        self.assertEqual(v.downloads, [], "said before, not after an hour")
+
+    def test_what_a_file_says_of_itself(self):
+        rs = self.vm().rs
+        blob = lambda **m: (gguf(Path(d) / "b.gguf", **m), (Path(d) / "b.gguf").read_bytes())[1]
+        with tempfile.TemporaryDirectory() as d:
+            whole = blob(general__architecture="llama", llama__block_count=40, split__no=0)
+            self.assertEqual((rs.gguf_look(whole)["general.architecture"], rs.gguf_look(whole)["cut"], rs.is_piece(rs.gguf_look(whole))), ("llama", False, False))
+            for piece in (blob(split__no=5, split__count=6), blob(general__architecture="clip"), blob(general__architecture="llama", split__no=2)):
+                self.assertTrue(rs.is_piece(rs.gguf_look(piece)))
+            # nothing can be said of what cannot be read, wherever it is cut
+            self.assertFalse(any(rs.is_piece(rs.gguf_look(x)) for x in (b"", b"PK\x03\x04", whole[:3])))
+            for n in range(len(whole)):
+                rs.gguf_look(whole[:n])
 
     def test_numbers_only_their_authors_can_read(self):
         """A Bonsai file stopped the start with a line of llama-server (25 December 2026)."""
@@ -401,16 +584,10 @@ class EngineStart(unittest.TestCase):
             gguf(v.content / "m-Q2_K.gguf", general__architecture="mistral3", general__sampling__temp=temp)
             self.assertEqual(v.rs.steady_args(str(v.content / "m-Q2_K.gguf"), [])[1], want)
 
-    def test_the_same_engines_everywhere(self):
+    def test_the_same_sizes_everywhere(self):
         hub = (ROOT / "src-tauri/src/hub.rs").read_text(encoding="utf-8")
-        page = (ROOT / "dist-ui/model-settings.js").read_text(encoding="utf-8")
-        rs = self.vm().rs
-        listed = hub.split("const ST_ARCHS: &[&str] = &[")[1].split("]")[0]
-        self.assertEqual(json.loads(f"[{listed}]"), list(rs.ST_ARCHS))
-        listed = page.split("const ST_ARCHS = [")[1].split("]")[0]
-        self.assertEqual(json.loads(f"[{listed}]"), list(rs.ST_ARCHS))
         sizes = re.findall(r'\("(\w+)", ([\d.]+)\)', hub.split("const ST_NEMO")[1].split(";")[0])
-        self.assertEqual([(n, float(g)) for n, g in sizes], list(rs.ST_NEMO))
+        self.assertEqual([(n, float(g)) for n, g in sizes], list(self.vm().rs.ST_NEMO))
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ impl Prompt<'_> {
         l.extend(self.more.iter().cloned());
         let mut add = |s: &str| l.push(s.to_string());
         add("- When a chart, a diagram or a small simulation explains better than words, add a ```visual block: one self-contained HTML page (CSS and JS inside, no libraries, transparent background, colours from `var(--text)`, `var(--muted)`, `var(--accent)`). The app shows it live in the answer.");
-        add("- `[Inviato: …]` at the end of a message is written by the app: on the last message it is the time now. Do not repeat it.");
+        add("- `[Inviato: …]` at the end of a message is written by the app: on the last message it is the time now. `browser: address` there is the page the user has in front of them in the browser of the app, the same you use: `browser_read` shows it to you as it is, with what they have written in it. Do not repeat it.");
         add("- Answer in the user's language, in clean Markdown: first the answer, then the details that matter. No preamble.");
         if !self.goal.is_empty() {
             add(&format!("- GOAL OF THIS SESSION, set by the user: {}. Work until it is reached and checked, and say at the end if it is.", self.goal));
@@ -184,11 +184,23 @@ pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool, team: &
             "timeout": { "type": "integer", "description": "Seconds to wait, default 120, at most 600. After that it goes on in the background" },
             "background": { "type": "boolean", "description": "true for programs that stay open, like a server" }
         }), &["command"]));
+        if cfg!(target_os = "linux") {
+            v.last_mut().unwrap()["function"]["parameters"]["properties"]["window"] = json!({ "type": "boolean", "description": "For a program with a window, to try it: it opens on your own screen, go on with `use_window`" });
+        }
         if crate::fence::available() {
             let f = &mut v.last_mut().unwrap()["function"];
-            f["description"] = json!(format!("{} It is inside a fence: it writes only in the work folder and /tmp, reads only the system and the files it names, connects only to its own servers, the sites it names and those of packages, has no screen.", f["description"].as_str().unwrap_or("")));
+            f["description"] = json!(format!("{} It is inside a fence: it writes only in the work folder and /tmp, reads only the system and the files it names, connects only to its own servers, the sites it names and those of packages, cannot reach the user's screen.", f["description"].as_str().unwrap_or("")));
             f["parameters"]["properties"]["allow"] = json!({ "type": "array", "items": { "type": "string" }, "description": "Only after the fence stopped it: folders to write in, sites or `localhost:port` to connect to. The user is asked" });
             f["parameters"]["properties"]["outside"] = text("Only when `allow` is not enough: why it must leave the fence. The user is asked");
+        }
+        if cfg!(target_os = "linux") {
+            v.push(tool("use_window", "Use the program opened with `window`, by pixels of its picture.", json!({
+                "action": { "type": "string", "enum": ["look", "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "close"] },
+                "x": { "type": "integer" }, "y": { "type": "integer" },
+                "to_x": { "type": "integer" }, "to_y": { "type": "integer" },
+                "text": text("Or the key: `Enter`, `ctrl+s`"),
+                "amount": { "type": "integer", "description": "Notches down, or seconds before `look`" }
+            }), &["action"]));
         }
         v.push(tool("shell_job", "Follow a command left in the background.", json!({
             "action": { "type": "string", "enum": ["wait", "status", "stop", "list"] },
@@ -234,9 +246,9 @@ mod tests {
         let ws = std::env::temp_dir().join("daemon-prompt-none");
         let words = prompt(&ws).system().len();
         let defs = json!(tools(false, true, true, false, &[])).to_string().len();
-        // about 4 characters per token: 700 tokens of instructions, 1300 of tools
+        // about 4 characters per token: 700 tokens of instructions, 1500 of tools
         assert!(words < 3400, "{words}");
-        assert!(defs < 5800, "{defs}");
+        assert!(defs < if cfg!(target_os = "linux") { 6400 } else { 5800 }, "{defs}"); // Linux has the screen of the agent
         let plain = Prompt { agent: false, ..prompt(&ws) }.system();
         assert!(plain.len() < 1100 && !plain.contains("tools, until"), "{} {plain}", plain.len());
     }

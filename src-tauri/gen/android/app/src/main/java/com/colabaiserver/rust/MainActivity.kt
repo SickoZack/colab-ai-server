@@ -674,6 +674,12 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   private var hideBtn: TextView? = null
   private var againBtn: TextView? = null
   private var errorsBtn: TextView? = null
+  private var prevBtn: TextView? = null
+  private var nextBtn: TextView? = null
+  private var askBtn: TextView? = null
+  private var writeView: android.widget.EditText? = null
+  private var textsView: View? = null
+  @Volatile private var loading = false
   private var cardView: FrameLayout? = null
   // the browser is on screen only when the user asks (globe button); the agent works on it while it is
   // hidden: then it stays full size *behind* the app (screenshots and touches need a laid-out page)
@@ -685,8 +691,21 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   private fun col(hex: String) = Color.parseColor(hex)
   private fun round(color: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
 
-  /** Colours of the app theme (Blockit style): canvas, tiles, selected, orange, text, muted. */
+  /** The words of the bar in the language of the app, that only its page knows. */
+  private var words = JSONObject()
+  private fun say(it: String): String = words.optString(it).ifEmpty { it }
+
+  @JavascriptInterface
+  fun setWords(json: String) {
+    ui.post { words = try { JSONObject(json) } catch (_: Exception) { JSONObject() }; applyTheme() }
+  }
+
+  /** Colours of the app theme (Blockit style): canvas, tiles, selected, orange, text, muted. And its words. */
   private fun applyTheme() {
+    hideBtn?.text = say("Nascondi")
+    askBtn?.text = say("Chiedi all'agente")
+    writeView?.hint = say("Cerca o scrivi un indirizzo")
+    for ((v, s) in listOf(prevBtn to "Pagina precedente", nextBtn to "Pagina successiva", askBtn to "Chiedi all'agente di questa pagina", textsView to "Scrivi un indirizzo")) v?.contentDescription = say(s)
     val canvas = col(if (dark) "#1d1a19" else "#e9e9e9")
     val tile = col(if (dark) "#2b2726" else "#ffffff")
     val sel = col(if (dark) "#bfb3af" else "#4a4545")
@@ -699,17 +718,25 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     cardView?.background = round(tile, 18)
     titleView?.setTextColor(text)
     hostView?.setTextColor(muted)
-    hideBtn?.background = round(sel, 12)
-    hideBtn?.setTextColor(onSel)
+    hideBtn?.background = round(tile, 16)
+    hideBtn?.setTextColor(text)
     againBtn?.background = round(canvas, 12)
     againBtn?.setTextColor(text)
+    for (b in listOf(prevBtn, nextBtn)) { b?.background = round(canvas, 12); b?.setTextColor(text) }
+    askBtn?.background = round(sel, 16)
+    askBtn?.setTextColor(onSel)
+    writeView?.apply { background = round(canvas, 12); setTextColor(text); setHintTextColor(muted); highlightColor = Color.argb(90, Color.red(orange), Color.green(orange), Color.blue(orange)) }
+    prevBtn?.alpha = if (web?.canGoBack() == true) 1f else .35f
+    nextBtn?.visibility = if (web?.canGoForward() == true) View.VISIBLE else View.GONE
+    againBtn?.text = if (loading) "✕" else "↻"
+    againBtn?.contentDescription = say(if (loading) "Ferma il caricamento" else "Ricarica la pagina")
     errorsBtn?.background = round(orange, 12)
     errorsBtn?.setTextColor(col(if (dark) "#1d1a19" else "#ffffff"))
     dotView?.background = android.graphics.drawable.GradientDrawable().apply {
       shape = android.graphics.drawable.GradientDrawable.OVAL
       setColor(if (busy) orange else muted)
     }
-    hostView?.text = (if (busy) "L'agente sta navigando · " else "In pausa · ") + (web?.url?.let { android.net.Uri.parse(it).host } ?: "")
+    hostView?.text = (if (busy) say("L'agente sta navigando") + " · " else "") + (web?.url?.let { android.net.Uri.parse(it).host } ?: "")
   }
 
   /** Front (user wants to see it) or behind the app (hidden, still usable by the agent). */
@@ -732,7 +759,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       web?.evaluateJavascript("window.__daemon?window.__daemon.log.filter(function(x){return x.kind==='error'}).length:0") { r ->
         val n = r?.toIntOrNull() ?: 0
         errorsBtn?.visibility = if (n > 0) View.VISIBLE else View.GONE
-        errorsBtn?.text = if (n == 1) "1 errore" else "$n errori"
+        errorsBtn?.text = if (n == 1) say("1 errore") else say("{0} errori").replace("{0}", "$n")
       }
       ui.postDelayed(this, 1500)
     }
@@ -770,7 +797,10 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     }
     w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     w.webViewClient = object : WebViewClient() {
-      override fun onPageFinished(view: WebView?, url: String?) { titleView?.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }
+      override fun onPageStarted(view: WebView?, url: String?, icon: Bitmap?) { loading = true; applyTheme() }
+      // also the pages that change address without being loaded again: the message to the agent says which one is in view
+      override fun doUpdateVisitedHistory(view: WebView?, url: String?, again: Boolean) { applyTheme(); at(url) }
+      override fun onPageFinished(view: WebView?, url: String?) { loading = false; titleView?.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }
       override fun shouldInterceptRequest(view: WebView?, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
         if (request != null && isBlocked(request.url?.host)) {
           return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
@@ -800,6 +830,35 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       }
     }
     return w
+  }
+
+  private fun at(url: String?) { if (url != null) appView?.evaluateJavascript("window.__abAt && window.__abAt(" + JSONObject.quote(url) + ")", null) }
+
+  /** The title gives its place to the address, whole and chosen: to be copied or written over. */
+  private fun write(on: Boolean) {
+    val e = writeView ?: return
+    val keys = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+    e.visibility = if (on) View.VISIBLE else View.GONE
+    textsView?.visibility = if (on) View.GONE else View.VISIBLE
+    if (on) { e.setText(web?.url?.takeIf { it.startsWith("http") } ?: ""); e.requestFocus(); e.selectAll(); keys.showSoftInput(e, 0) }
+    else { keys.hideSoftInputFromWindow(e.windowToken, 0); if (e.hasFocus()) web?.requestFocus() }
+  }
+
+  /** The page of the app has understood what was written in the bar (asked_for in agent_tools.rs): an address, or a search. */
+  @JavascriptInterface
+  fun load(url: String) {
+    ui.post { if (url.startsWith("https://") || url.startsWith("http://")) ensure().loadUrl(url) }
+  }
+
+  /** "back", "forward", "reload", "stop". */
+  @JavascriptInterface
+  fun go(req: Long, what: String) {
+    ui.post {
+      val w = web
+      if (w == null) { reply(req, false, "Il browser non è aperto: usa prima browser_open."); return@post }
+      when (what) { "back" -> w.goBack(); "forward" -> w.goForward(); "stop" -> w.stopLoading(); else -> w.reload() }
+      reply(req, true, "ok")
+    }
   }
 
   /** The bars of the system are over the app: here is how much of it they take. */
@@ -840,7 +899,27 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     }
     texts.addView(t)
     texts.addView(host)
-    bar.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    texts.isClickable = true
+    texts.setOnClickListener { write(true) }
+    bar.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+    val field = android.widget.EditText(activity).apply {
+      setSingleLine()
+      textSize = 14f
+      inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+      imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+      setPadding(dp(12), dp(9), dp(12), dp(9))
+      visibility = View.GONE
+      setOnEditorActionListener { v, _, _ ->
+        val said = v.text.toString().trim()
+        write(false)
+        if (said.isNotEmpty()) appView?.evaluateJavascript("window.__abTyped && window.__abTyped(" + JSONObject.quote(said) + ")", null)
+        true
+      }
+      setOnFocusChangeListener { _, has -> if (!has) write(false) }
+    }
+    writeView = field
+    textsView = texts
+    bar.addView(field, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
     val close = TextView(activity).apply {
       text = "Nascondi"
       textSize = 13f
@@ -860,11 +939,18 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       isClickable = true
       setOnClickListener { tap() }
     }
-    val gap = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) } }
+    // a sign, not a word: as big as a finger wants it
+    fun sign(what: String, size: Float, tap: () -> Unit) = small(what, tap).apply { textSize = size; includeFontPadding = false; setPadding(0, 0, 0, 0) }
+    val gap = { LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(6) } }
     // the errors go to the chat, where the agent can repair them
-    errorsBtn = small("") { userShown = false; applyMode(); appView?.evaluateJavascript("window.__abErrors && window.__abErrors()", null) }.also { it.visibility = View.GONE; bar.addView(it, gap()) }
-    againBtn = small("↻") { web?.reload() }.also { it.contentDescription = "Ricarica la pagina"; bar.addView(it, gap()) }
-    bar.addView(close)
+    errorsBtn = small("") { userShown = false; applyMode(); appView?.evaluateJavascript("window.__abErrors && window.__abErrors()", null) }.also { it.visibility = View.GONE }
+    prevBtn = sign("‹", 26f) { web?.goBack() }.also { bar.addView(it, 0, gap()) }
+    nextBtn = sign("›", 26f) { web?.goForward() }.also { bar.addView(it, 1, gap()) }
+    againBtn = sign("↻", 20f) { if (loading) web?.stopLoading() else web?.reload() }.also { bar.addView(it, LinearLayout.LayoutParams(dp(40), dp(40))) }
+    askBtn = small("Chiedi all'agente") { userShown = false; applyMode(); appView?.evaluateJavascript("window.__abAsk && window.__abAsk()", null) }
+    // what is not about moving from a page to another is at the bottom, where the thumb is
+    val foot = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+    for ((i, b) in listOf(close, errorsBtn, askBtn).withIndex()) foot.addView(b, LinearLayout.LayoutParams(0, dp(48), if (i == 1) .7f else 1f).apply { if (i > 0) leftMargin = dp(8) })
     // the page sits in a rounded tile like the rest of the app
     val card = FrameLayout(activity).apply {
       clipToOutline = true
@@ -875,6 +961,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     card.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ -> if (r - l != or - ol && trial != null) card.post { fit() } }
     box.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
+    box.addView(foot, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     panel = box
     room(Page.top, Page.bottom)
@@ -1168,9 +1255,11 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     }
   }
 
-  /** Back button while the browser is in front: hide it (true = handled). */
+  /** Back button while the browser is in front: the page before, as in any browser; with none it goes behind (true = handled). */
   fun hideIfShown(): Boolean {
     if (!userShown || panel == null) return false
+    if (writeView?.visibility == View.VISIBLE) { write(false); return true }
+    if (web?.canGoBack() == true) { web?.goBack(); return true }
     userShown = false
     applyMode()
     return true

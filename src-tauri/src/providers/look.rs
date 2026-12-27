@@ -19,6 +19,8 @@ pub struct Look {
     pub ctx_known: Map<String, Value>,
     pub think: Map<String, Value>,
     pub cost: Map<String, Value>,
+    /// Who looks at pictures, and who does not
+    pub sees: Map<String, Value>,
     pub img: Vec<String>,
     pub vid: Vec<String>,
     /// The descriptions of the ones that make pictures or films (`true`), for `makers`
@@ -32,7 +34,7 @@ pub struct Look {
 impl Look {
     /// Saved with the provider, so that the other devices have it too.
     pub fn save(&self, p: &mut Value) {
-        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("cost", json!(self.cost)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
+        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("cost", json!(self.cost)), ("sees", json!(self.sees)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
     }
 }
 
@@ -91,6 +93,7 @@ pub async fn look(http: &reqwest::Client, base: &str, key: &str) -> Result<Look,
         out.names.push(id.clone());
         match l.iter().find_map(facts::ctx_of) { Some(n) => { out.ctx.insert(id.clone(), json!(n)); } None if k.0 > 0 => { out.ctx_known.insert(id.clone(), json!(k.0)); } None => {} }
         if let Some(t) = l.iter().find_map(|m| super::thinking_of_model(m, id)).or(Some(k.1).filter(|t| !t.is_empty())) { out.think.insert(id.clone(), json!(t)); }
+        if let Some(s) = l.iter().find_map(facts::sees_of).or(k.4) { out.sees.insert(id.clone(), json!(s)); }
         if let Some(c) = l.iter().find_map(facts::cost_of).or(Some(k.3).filter(|c| !c.is_empty())) { out.cost.insert(id.clone(), json!(c)); }
     }
     if !dated { out.names.sort_by(|a, b| super::version(b).total_cmp(&super::version(a)).then_with(|| a.cmp(b))); }

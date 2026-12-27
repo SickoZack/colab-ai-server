@@ -454,6 +454,7 @@ async fn quants_for_raw(model_id: &str, token: &str) -> Result<(String, Vec<hub:
 #[tauri::command]
 pub async fn model_quants(model_id: String, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     let _ = CACHE_FILE.set(ctrl.data_dir.join("gguf_cache.json"));
+    crate::engines::refresh(&ctrl.data_dir).await;
     let token = ctrl.auth.get_hf_token().await;
     let (_, mut q, builtin) = quants_for(&model_id, &token).await?;
     q.sort_by_key(|x| std::cmp::Reverse(x.size));
@@ -507,6 +508,7 @@ pub struct StartFacts {
 
 pub async fn start_facts(data_dir: &std::path::Path, model_id: &str, gpu: &str, token: &str) -> Option<StartFacts> {
     let _ = CACHE_FILE.set(data_dir.join("gguf_cache.json"));
+    crate::engines::refresh(data_dir).await;
     let (repo, quants, builtin) = quants_for(model_id, token).await.ok()?;
     if builtin {
         return None;
@@ -620,6 +622,10 @@ pub async fn model_arch(
     };
     let (eng, q_engram) = eng;
     v["engine"] = json!(eng);
+    // which other engines can start it: what is known of its kind, and how it went the last time with this very model
+    let arch = v["arch"].as_str().unwrap_or("").to_string();
+    v["freetoken"] = json!(crate::engines::said(&ctrl.data_dir, "freetoken", &model_id).or(crate::engines::freetoken_reads(&arch).then_some(true)));
+    v["strata"] = json!(crate::engines::said(&ctrl.data_dir, "strata", &model_id));
     if eng == "strata" && v["arch"] == "nemochonk" {
         v["stNemo"] = json!(hub::strata_nemo(vram, hub::host_ram_gib(gpu)).map(|(name, gib)| json!({ "name": name, "gib": gib })));
     }

@@ -481,11 +481,32 @@ fn attached(history: &[WireMessage]) -> String {
     t.split_once("\n\n--- File: ").map(|(_, files)| files.to_string()).unwrap_or_default()
 }
 const SHOT_TAG: &str = "[Foto della pagina del browser]";
+const WINDOW_TAG: &str = "[Foto dello schermo dell'agente]";
+const FILE_TAG: &str = "[Immagine del file ";
+
+/// The model has refused the pictures: the ones the agent has taken go away, the ones of the user stay. False = there were none.
+fn drop_pictures(messages: &mut [Value]) -> bool {
+    let mut any = false;
+    for m in messages.iter_mut() {
+        let ours = m["content"].as_array().is_some_and(|a| a.len() == 2 && a[1]["type"] == "image_url" && a[0]["text"].as_str().is_some_and(|t| [SHOT_TAG, WINDOW_TAG, FILE_TAG].iter().any(|x| t.starts_with(x))));
+        if ours {
+            m["content"] = json!("[Picture taken away: this model does not see pictures. Go by the text, and tell the user that you have not seen how it looks.]");
+            any = true;
+        }
+    }
+    any
+}
+
+/// A refusal that is about pictures: "No endpoints found that support image input", "content type 'image_url' is not supported".
+fn refuses_pictures(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.starts_with("http 4") && ["image", "vision", "multimodal", "multi-modal", "modalit"].iter().any(|w| e.contains(w))
+}
 
 /// Only the newest browser screenshot stays in the conversation (each one costs ~1000+ tokens).
 fn drop_old_screenshots(messages: &mut [Value]) {
     for m in messages.iter_mut() {
-        let is_shot = m["content"].as_array().map(|a| a.iter().any(|p| p["text"].as_str().map(|t| t.starts_with(SHOT_TAG)).unwrap_or(false))).unwrap_or(false);
+        let is_shot = m["content"].as_array().map(|a| a.iter().any(|p| p["text"].as_str().map(|t| t.starts_with(SHOT_TAG) || t.starts_with(WINDOW_TAG)).unwrap_or(false))).unwrap_or(false);
         if is_shot {
             m["content"] = json!("[Foto precedente della pagina: tolta, vale quella più recente]");
         }
@@ -499,9 +520,10 @@ pub fn parse_ctx_size(props: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// The model in use reads pictures (known for the Colab server; API models: the list of the provider does not
-/// say it reliably, so they are not sent any).
+/// The model in use looks at pictures. Known for the Colab server; an API model does what its provider says of it, and one
+/// of which nothing is said is tried: if it refuses, it is remembered (`refuses_pictures`).
 fn sees_pictures(base_url: &str, model_alias: &str) -> bool {
+    if crate::providers::is_external(base_url) { return crate::providers::sees(base_url, model_alias).unwrap_or(true); }
     VISION.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{}|{model_alias}", base_url.trim_end_matches('/'))).copied().unwrap_or(false)
 }
 
@@ -4255,6 +4277,7 @@ impl LlmChatClient {
         }
 
         let mut full = false; // the server refused the last request: too long
+        let mut blind: Option<bool> = None; // the same request goes again without the pictures; true = if it works, they were what it refused
         let mut own_number = None; // of this answer among the messages of the chat
         let mut turn = 0usize;
         while turn <= max_tool_rounds {
@@ -4339,7 +4362,15 @@ impl LlmChatClient {
                 cancelled = true;
                 break;
             }
+            if res.fatal_error.is_none() && blind.take() == Some(true) { crate::providers::learn_blind(base_url, model_alias); }
             if let Some(err) = res.fatal_error {
+                // pictures refused: said clearly, or by a server that only says that the request is wrong
+                let clear = refuses_pictures(&err);
+                let maybe = ["HTTP 400", "HTTP 404", "HTTP 415", "HTTP 422"].iter().any(|c| err.starts_with(c)) && !is_context_overflow(&err);
+                if blind.is_none() && crate::providers::is_external(base_url) && (clear || maybe) && drop_pictures(&mut messages) {
+                    blind = Some(clear || crate::providers::sees(base_url, model_alias).is_none());
+                    continue; // the same turn again
+                }
                 if is_context_overflow(&err) && compactions < MAX_STEPS {
                     // the provider says how much it holds: remembered, for this answer and for the next ones
                     if let Some(n) = crate::providers::known::size_in(&err).filter(|_| crate::providers::is_external(base_url)) {
@@ -4918,6 +4949,28 @@ impl LlmChatClient {
                         collected_tool_notes.push(format!("### Estrazione ZIP `{zp}`\n{out}"));
                         out
                     }
+                    #[cfg(target_os = "linux")]
+                    crate::screen::TOOL => {
+                        use crate::screen;
+                        let label = screen::label(&call.arguments);
+                        on_event(step_event(&message_id, &step_id, "window", label.clone(), None, false, None));
+                        let sees = sees_pictures(base_url, model_alias);
+                        let work = async {
+                            let s = screen::of(&opts.chat).ok_or("Error: no program with a window is open. Open one with run_shell and `window`: true.")?;
+                            s.act(&call.arguments).await?;
+                            Ok::<_, String>(s.look(sees).await)
+                        };
+                        tokio::pin!(work);
+                        let r = loop {
+                            tokio::select! {
+                                r = &mut work => break r,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => if self.stop_asked(&rx) { break Err("Stopped by the user.".into()); }
+                            }
+                        };
+                        let (out, ok) = match r { Ok((t, img)) => { pending_image = img; (t, true) } Err(e) => (e, false) };
+                        on_event(step_event(&message_id, &step_id, "window", if ok { label } else { format!("{label}: non riuscito") }, Some(out.clone()), true, None));
+                        out
+                    }
                     #[cfg(any(target_os = "linux", windows))]
                     "run_shell" | "shell_job" => {
                         use crate::shell;
@@ -4925,8 +4978,27 @@ impl LlmChatClient {
                         let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("status").to_string();
                         let new = call.name == "run_shell";
                         let cmd = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        #[cfg(target_os = "linux")]
+                        let mut on_screen: Option<std::sync::Arc<crate::screen::Screen>> = None;
                         let job = if new {
                             let reach = crate::permissions::reach(cur_mode, &call.arguments, &workspace_dir, asked);
+                            #[cfg(target_os = "linux")]
+                            if call.arguments.get("window").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                on_event(step_event(&message_id, &step_id, "window", "Preparo lo schermo dell'agente".into(), None, false, None));
+                                match crate::screen::open(&workspace_dir, &opts.chat).await {
+                                    Ok(s) => {
+                                        let extra = shell::Extra { env: s.env(matches!(reach, crate::fence::Reach::Fence { .. })), ..Default::default() };
+                                        let j = shell::start_with(&workspace_dir, &cmd, &opts.chat, &reach, extra).await;
+                                        if let Ok(j) = &j { s.add(j.clone()); }
+                                        on_screen = Some(s);
+                                        j
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                shell::start(&workspace_dir, &cmd, &opts.chat, &reach).await
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             shell::start(&workspace_dir, &cmd, &opts.chat, &reach).await
                         } else {
                             shell::job_of(&opts.chat, int("id").map(|n| n as u32)).ok_or_else(|| "Errore: nessun comando con questo numero. Usa action \"list\".".to_string())
@@ -4951,6 +5023,9 @@ impl LlmChatClient {
                                     on_event(step_event(&message_id, &step_id, "shell", format!("{label}: {short}"), Some(screen(&job)), false, None));
                                     // a server only needs a moment, to see if it starts or fails at once
                                     let max = match (new, action.as_str()) {
+                                        // the window is waited for, as long as it takes to build the program
+                                        #[cfg(target_os = "linux")]
+                                        (true, _) if on_screen.is_some() => int("timeout").unwrap_or(shell::DEFAULT_WAIT).clamp(1, shell::MAX_WAIT),
                                         (true, _) if call.arguments.get("background").and_then(|v| v.as_bool()).unwrap_or(false) => 4,
                                         (true, _) => int("timeout").unwrap_or(shell::DEFAULT_WAIT).clamp(1, shell::MAX_WAIT),
                                         (_, "wait") => int("seconds").unwrap_or(shell::DEFAULT_WAIT).clamp(1, shell::MAX_WAIT),
@@ -4961,6 +5036,8 @@ impl LlmChatClient {
                                     let mut last = String::new();
                                     while !job.ended() && std::time::Instant::now() < end {
                                         if self.stop_asked(&rx) { job.stop().await; break; }
+                                        #[cfg(target_os = "linux")]
+                                        if let Some(s) = &on_screen { if s.shows().await { break; } }
                                         job.wait(Duration::from_millis(400).min(end.saturating_duration_since(std::time::Instant::now()))).await;
                                         let now = screen(&job);
                                         if now != last && !job.ended() {
@@ -4968,7 +5045,15 @@ impl LlmChatClient {
                                             last = now;
                                         }
                                     }
-                                    let r = job.report();
+                                    #[allow(unused_mut)]
+                                    let mut r = job.report();
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(s) = &on_screen {
+                                        s.known(&job);
+                                        let (t, img) = s.look(sees_pictures(base_url, model_alias)).await;
+                                        r = format!("{r}\n\n{t}");
+                                        pending_image = img;
+                                    }
                                     if !job.ended() { job.note_files(true).await; }
                                     let label = if r.starts_with("Exit code: 0") { "Eseguito" } else if r.starts_with("Exit code") { "Comando non riuscito" } else if r.contains("fermato dopo") { "Comando fermato" } else { "Continua in background" };
                                     on_event(step_event(&message_id, &step_id, "shell", format!("{label}: {short}"), Some(screen(&job)), true, None));
@@ -5081,10 +5166,10 @@ impl LlmChatClient {
                 };
                 // the browser screenshot reaches models that read images, right after the tool result
                 let vision = sees_pictures(base_url, model_alias);
-                let from_file = call.name == "read_file";
+                let (from_file, from_browser) = (call.name == "read_file", call.name.starts_with("browser_"));
                 if let Some(m) = pending_image.take().filter(|_| vision).map(|img| {
                     json!({ "role": "user", "content": [
-                        { "type": "text", "text": if from_file { format!("[Immagine del file {}]", call.arguments["path"].as_str().unwrap_or("")) } else { format!("{SHOT_TAG} dopo `{}`: i riquadri arancioni con il numero sono gli elementi cliccabili.", call.name) } },
+                        { "type": "text", "text": if from_file { format!("{FILE_TAG}{}]", call.arguments["path"].as_str().unwrap_or("")) } else if from_browser { format!("{SHOT_TAG} dopo `{}`: i riquadri arancioni con il numero sono gli elementi cliccabili.", call.name) } else { format!("{WINDOW_TAG} dopo `{}`. `x` e `y` di use_window sono i pixel di questa immagine.", call.name) } },
                         { "type": "image_url", "image_url": { "url": img } }
                     ] })
                 }) {

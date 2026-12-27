@@ -1,3 +1,4 @@
+import glob
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 API_KEY = os.environ.get("COLAB_API_KEY", "")  # per-user key, sent by the app at launch
@@ -177,8 +179,9 @@ def try_prebuilt_llama(official_dir: str) -> str | None:
 def llama_objects(llama_bin: str, env: dict, model_path: str) -> str:
     """Why llama.cpp cannot read this model: "" = it can, "arch" = an architecture it does not know, "type 143" = numbers
     written in a way it does not know. It says so right after reading the GGUF header (< 1 s), before any weight is
-    loaded: start it on the CPU and stop it as soon as it is past that point."""
-    proc = subprocess.Popen([llama_bin, "-m", model_path, "-ngl", "0", "-c", "256", "--host", "127.0.0.1", "--port", "11499"],
+    loaded: start it on the CPU and stop it as soon as it is past that point. (`-lv 4`: the new ones do not write those
+    lines by themselves, and every start waited here for a minute)"""
+    proc = subprocess.Popen([llama_bin, "-m", model_path, "-ngl", "0", "-c", "256", "-lv", "4", "--host", "127.0.0.1", "--port", "11499"],
                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             errors="replace", start_new_session=True)
     why = [""]
@@ -577,9 +580,8 @@ ST_PATTERN = "/content/strata/"  # every Strata process (supervisor, server, eng
 # the signed list of the release.
 ST_INSTALL = "https://github.com/Niko1221/Strata/releases/download/v0.2.41/install.sh"
 ST_INSTALL_SHA256 = "78dcd25f3263436f9af8b0cd19734859097610f586d0557b7b489f56e74a61dc"
-# GGUF architectures Strata can start (same list as hub.rs and model-settings.js). It says no by itself to a file it
-# does not know: the start then goes on with llama.cpp.
-ST_ARCHS = ("nemochonk", "qwen4exp", "qwen35moe", "inkling2", "inkling2_loop")
+# There is no list here of what Strata can start: it is asked (strata_by_name, then the files themselves). It says no by
+# itself to what it does not know, in two seconds: the start then goes on with llama.cpp.
 # NemoChonk: Strata reads only the files its authors prepared, never the GGUF. Best first, GiB (same table as hub.rs)
 ST_NEMO = (("Ultra", 47.22), ("Compact", 35.53))
 # Qwen4-35B files Strata knows by name, with the GB of the first one: any other version starts as the closest of these
@@ -587,6 +589,14 @@ ST_QWEN4 = (("GSQ-RCO-IQ2_S", 13.4), ("UD-IQ3_XXS", 17.2), ("UD-IQ4_XS", 20.5), 
             ("UD-Q4_K_XL", 24.7), ("UD-Q5_K_XL", 27.8), ("UD-Q6_K_XL", 30.5), ("UD-Q8_K_XL", 40.5))
 ST_MEMORY = (r"out of memory|not enough (free |graphics |gpu |video )?memory|cudaErrorMemoryAllocation|"
              r"cannot allocate memory|allocation failed|too full for this start|requests at once do not fit")
+
+
+# Does an engine know the model of this start? Told to the app with the end of the start, that shows it in the settings.
+ENGINES_SAID: dict = {}
+try:
+    ENGINE_HINTS: dict = json.loads(os.environ.get("ENGINE_HINTS") or "{}")  # and what it had said the last time
+except ValueError:
+    ENGINE_HINTS = {}
 
 
 def strata_env() -> dict:
@@ -673,6 +683,65 @@ def strata_folder(alias: str, model_path: str, mmproj: str) -> str:
     return f"{d}/{os.path.basename(model_path)}"
 
 
+# Asked to the Strata that is installed: which of its models are these files? Every family has a module with its versions
+# and the names of their files.
+ST_ASK = """
+import importlib, json, pkgutil, sys
+import strata_control
+mine, best = sys.argv[1:], None
+for m in pkgutil.iter_modules(strata_control.__path__):
+    if not m.name.endswith("_family"):
+        continue
+    try:
+        x = importlib.import_module("strata_control." + m.name)
+        builds = list(getattr(x, "ALL_BUILDS", None) or getattr(x, "BUILDS", None) or getattr(x, "MODEL_FILES", None) or ())
+    except Exception:
+        continue
+    for b in builds:
+        names = set()
+        try:
+            names |= {str(n).rsplit("/", 1)[-1] for n in x.files_of(b)}
+        except Exception:
+            pass
+        main = (getattr(x, "MODEL_FILES", None) or {}).get(b)
+        names |= {str(main).rsplit("/", 1)[-1]} if isinstance(main, str) else set()
+        n = len(names & set(mine)) if mine[0] in names else 0
+        if n and (best is None or n > best[2]):
+            best = [x.FAMILY, b, n]
+print("LIST=" + json.dumps(best))
+"""
+
+
+def strata_ask(names: list[str]) -> list | None:
+    """[family, version] of the model with these files in the list of the installed Strata, or None."""
+    py = sorted(glob.glob(f"{ST_HOME}/share/strata/terminal/*/python/bin/python3"))
+    if not py:
+        return None
+    r = subprocess.run([py[-1], "-c", ST_ASK, *names], cwd=py[-1].split("/python/bin/")[0], env=strata_env(), capture_output=True, text=True, timeout=180)
+    m = re.search(r"^LIST=(\[.*\])$", r.stdout or "", re.M)
+    return json.loads(m.group(1))[:2] if m else None
+
+
+def strata_by_name(files: list[str]) -> list[list[str]]:
+    """A model of Strata's own list is asked for by its name, and its files are looked for in Strata's folder: the ones
+    already here are put there (links, not copies), and it downloads what is missing (its draft). The list is the one of
+    the Strata installed, that grows with every release: nothing to write here for a new model."""
+    ensure_strata()
+    known = strata_ask([os.path.basename(f) for f in files])
+    if not known:
+        return []
+    d = f"{ST_HOME}/data/models/{known[0]}"
+    os.makedirs(d, exist_ok=True)
+    for src in files:
+        at = f"{d}/{os.path.basename(src)}"
+        if os.path.islink(at):
+            os.remove(at)
+        if not os.path.exists(at):
+            os.symlink(os.path.realpath(src), at)
+    log(f"Strata conosce questo modello ({known[1]}): uso i file già scaricati.")
+    return [["--family", known[0], "--model", known[1]]]
+
+
 def strata_sources(arch: str, model_path: str, label: str) -> list[list[str]]:
     """How to name the user's own files to Strata: by themselves (it knows the published versions), then, for a
     Qwen4-35B it has never seen, as a custom build of the closest version."""
@@ -751,9 +820,26 @@ def strata_running(asked_ctx: int) -> tuple[int, int]:
         return asked_ctx, 1
 
 
-def try_launch_strata(st: str, source: list[str], alias: str, ctx: int, slots: int, vision: str, draft: bool, wait_s: float) -> tuple[bool, str]:
+# What does not fit the RAM is read from the disk at every token: five times slower (DeepSeek-V4.1 on an A100: 2 tokens a
+# second instead of 9, for one GB). These give memory back, the least painful first.
+ST_LIGHTER = ({}, {"slots": 1}, {"slots": 1, "draft": False})
+ST_NO_ROOM = r"do not all fit the RAM"
+
+
+def strata_said(since: float) -> str:
+    """What the engine has written since then: it says at once how it shares out the memory."""
+    logs = [p for p in glob.glob(f"{ST_HOME}/state/strata/launch/*.engine.log") if os.path.getmtime(p) >= since]
+    if not logs:
+        return ""
+    with open(max(logs, key=os.path.getmtime), encoding="utf-8", errors="replace") as f:
+        return f.read().split("engine started")[-1]
+
+
+def try_launch_strata(st: str, source: list[str], alias: str, ctx: int, slots: int, vision: str, draft: bool, wait_s: float, picky: bool = False, own_gb: float = 0.0) -> tuple[bool, str]:
     """`strata launch` on PORT (it downloads what is missing, starts and returns); ok once a first answer is generated.
-    `slots` = requests at the same time, 0 = as many as Strata finds right for this GPU."""
+    `slots` = requests at the same time, 0 = as many as Strata finds right for this GPU. `picky`: a model that does not
+    all fit the memory is not waited for, there is a lighter way to try. `own_gb`: the files of the model that are here
+    already; if it begins to download them again it is stopped."""
     for pat in ("llama-server", FT_PATTERN, ST_PATTERN):
         force_kill_pattern(pat, wait_s=3.0)
     env = strata_env()
@@ -781,6 +867,13 @@ def try_launch_strata(st: str, source: list[str], alias: str, ctx: int, slots: i
             if now and time.time() - last_said >= pause:
                 log(f"Strata: {now}...")
                 said, last_said = now, time.time()
+            again = re.search(r"scarico il modello: ([\d,]+) di ([\d,]+) GB", now) if own_gb else None
+            if again and float(again[2].replace(",", ".")) - float(again[1].replace(",", ".")) > own_gb / 2:
+                force_kill_pattern(ST_PATTERN, wait_s=5.0)
+                return False, "strata: not these files"
+            if picky and re.search(ST_NO_ROOM, strata_said(t0)):
+                force_kill_pattern(ST_PATTERN, wait_s=5.0)
+                return False, "strata: no room"
             time.sleep(2)
     err = ""
     if proc.poll() is None:
@@ -817,17 +910,32 @@ def try_launch_strata(st: str, source: list[str], alias: str, ctx: int, slots: i
     return False, text
 
 
-def run_strata(sources: list[list[str]], alias: str, ctxs: list[int], slots: int, vision: str, manual: bool, draft: bool) -> tuple[int, int] | None:
+def run_strata(sources: list[list[str]], alias: str, ctxs: list[int], slots: int, vision: str, manual: bool, draft: bool, own_gb: float = 0.0) -> tuple[int, int] | None:
     """Starts Strata with the first of `sources` it accepts and the first of `ctxs` that fits (`manual`: only the one
     chosen by hand). Gives back (context, requests at the same time), or None: the caller goes on with llama.cpp."""
     t_end = time.time() + 3000
     sources, ctxs = list(sources), list(ctxs[:1] if manual else ctxs)
+    # what was chosen by hand stays; and the last time on this GPU says from where to begin
+    lighter = [x for x in ST_LIGHTER if not ("slots" in x and slots) and not ("draft" in x and not draft)]
+    lighter = lighter[min(ENGINE_HINTS.get("strata_light", 0), len(lighter) - 1):]
     try:
         st = ensure_strata()
         while time.time() < t_end:
-            ok, err = try_launch_strata(st, sources[0], alias, ctxs[0], slots, vision, draft, max(300.0, t_end - time.time()))
+            light = lighter[0]
+            ok, err = try_launch_strata(st, sources[0], alias, ctxs[0], light.get("slots", slots), vision, light.get("draft", draft), max(300.0, t_end - time.time()), len(lighter) > 1, own_gb if len(sources) > 1 else 0.0)
+            if err == "strata: not these files":
+                log("Strata vuole riscaricare il modello da capo: gli do i file che ci sono già in un altro modo.")
+                shutil.rmtree(f"{ST_HOME}/data/models/{sources.pop(0)[1]}", ignore_errors=True)
+                continue
+            if err == "strata: no room":
+                lighter.pop(0)
+                log("Per poco il modello non entra tutto in memoria, e leggerlo dal disco lo renderebbe molto lento: riprovo " +
+                    ("senza il modello aiutante." if "draft" in lighter[0] else "con una conversazione alla volta."))
+                continue
             if ok:
+                ENGINES_SAID["strata_light"] = ST_LIGHTER.index(light)
                 ctx, n = strata_running(ctxs[0])
+                ENGINES_SAID["strata"] = True
                 log(f"Avviato con successo con Strata a contesto={ctx} token{f' · {n} conversazioni in parallelo' if n > 1 else ''}!")
                 return ctx, n
             why = strata_error_line(err)[:300]
@@ -840,6 +948,8 @@ def run_strata(sources: list[list[str]], alias: str, ctxs: list[int], slots: int
             elif len(ctxs) > 1 and re.search(ST_MEMORY, err, re.I):
                 log(f"Strata non parte a contesto={ctxs.pop(0)} ({why}): riprovo con {ctxs[0]}.")
             else:
+                if "cannot be used as they are" in err:
+                    ENGINES_SAID["strata"] = False
                 log(f"Strata non partito: {why} (log completo in /content/strata_error.log)")
                 if manual and re.search(ST_MEMORY, err, re.I):
                     log("Contesto scelto a mano: non lo riduco. Abbassalo nelle impostazioni del modello o attiva «Se il contesto scelto non entra, riducilo da solo».")
@@ -856,6 +966,127 @@ def gguf_parts(model_path: str) -> list[str]:
         return [model_path]
     parts = [f"{model_path[: m.start()]}-{i:05d}-of-{m.group(1)}.gguf" for i in range(1, int(m.group(1)) + 1)]
     return [p for p in parts if os.path.exists(p)]
+
+
+def gguf_look(head: bytes) -> dict:
+    """What a GGUF says of itself at its beginning, as far as `head` goes: {"tensors": how many, "names": the ones read,
+    "cut": there is more, key: number or text}. Empty = it is not a GGUF."""
+    import struct
+    if head[:4] != b"GGUF":
+        return {}
+    size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    form = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    at = 24
+    out: dict = {"names": [], "cut": True}
+
+    def num(f):
+        nonlocal at
+        v = struct.unpack_from(f, head, at)[0]
+        at += struct.calcsize(f)
+        return v
+
+    def text():
+        nonlocal at
+        n = num("<Q")
+        if at + n > len(head):
+            raise struct.error("cut")
+        at += n
+        return head[at - n:at].decode("utf-8", "replace")
+
+    try:
+        out["tensors"], n_kv = struct.unpack_from("<QQ", head, 8)
+        for _ in range(n_kv):
+            key, t = text(), num("<I")
+            if t == 8:
+                out[key] = text()
+            elif t == 9:
+                et, n = num("<I"), num("<Q")
+                if et == 8:
+                    for _ in range(n):
+                        text()
+                else:
+                    at += size[et] * n
+            else:
+                out[key] = num(form[t])
+        for _ in range(out["tensors"]):
+            name, dims = text(), num("<I")
+            at += 8 * dims + 12
+            out["names"].append(name)
+        out["cut"] = False
+    except (struct.error, KeyError, IndexError):
+        pass
+    return out
+
+
+def repo_look(repo_id: str, file: str, names: bool = False) -> dict:
+    """`gguf_look` of a file that is still in its repository: only its beginning is read (`names`: until all its tensors)."""
+    head = {"Authorization": f"Bearer {os.environ['HF_TOKEN']}"} if os.environ.get("HF_TOKEN") else {}
+    look: dict = {}
+    for size in (1 << 20, 16 << 20, 96 << 20):
+        try:
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(file)}"
+            with urllib.request.urlopen(urllib.request.Request(url, headers={**head, "Range": f"bytes=0-{size - 1}"}), timeout=60) as r:
+                look = gguf_look(r.read(size))
+        except Exception:  # noqa: BLE001
+            return look
+        if not (names and look.get("cut")):
+            break
+    return look
+
+
+def is_piece(look: dict) -> bool:
+    """A file that is not a model by itself, whatever its name: a part of one, or something that goes with it."""
+    return bool(look) and (int(look.get("split.no") or 0) > 0 or look.get("general.architecture", "") in ("", "clip", "imatrix", "adapter", "controlvector"))
+
+
+def other_files(repo_id: str, files: list, versions: list) -> list[tuple[str, int, dict]]:
+    """The GGUF files of the repository that are no version of the model: (file, bytes, what each says of itself)."""
+    from concurrent.futures import ThreadPoolExecutor
+    taken = {f for q in versions for f in q["files"]}
+    rest = [(str(f.get("path")), int(f.get("size") or 0)) for f in files]
+    rest = [(p, n) for p, n in rest if p.lower().endswith(".gguf") and p not in taken and not re.search(r"-\d{5}-of-\d{5}\.gguf$", p, re.I) and "mmproj" not in p.lower()]
+    rest = sorted(rest, key=lambda x: x[1])[:24]
+    with ThreadPoolExecutor(8) as pool:
+        return [(p, n, look) for (p, n), look in zip(rest, pool.map(lambda x: repo_look(repo_id, x[0]), rest))]
+
+
+def next_part(others: list, model_file: str) -> tuple[str, int, dict] | None:
+    """The part that comes after the ones of this version, kept once for all of them beside them (the Engram tables of
+    DeepSeek-V4.1 say "I am number 6 of 6"). More than one that can be it: the smallest."""
+    m = re.search(r"-of-(\d{5})\.gguf$", model_file)
+    mine = int(m.group(1)) if m else 1
+    found = [o for o in others if int(o[2].get("split.no") or 0) >= mine]
+    return min(found, key=lambda o: o[1]) if found else None
+
+
+def part_with(repo_id: str, others: list, tensor: str) -> tuple[str, int, dict] | None:
+    """The file that holds a tensor the engine has not found in the model."""
+    for p, n, look in others:
+        if look.get("cut"):
+            look = repo_look(repo_id, p, names=True)
+        if tensor in look.get("names", []):
+            return p, n, look
+    return None
+
+
+def gguf_has(paths: list[str], tensor: str) -> bool:
+    """Is this tensor in one of the files? Their names are at the beginning, before the weights."""
+    for p in paths:
+        with open(p, "rb") as f:
+            if tensor.encode() in f.read(96 * 1024 * 1024):
+                return True
+    return False
+
+
+def repo_files(repo_id: str) -> list:
+    """The files of a repository with their size; empty when Hugging Face does not answer."""
+    head = {"Authorization": f"Bearer {os.environ['HF_TOKEN']}"} if os.environ.get("HF_TOKEN") else {}
+    try:
+        req = urllib.request.Request(f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true", headers=head)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return [f for f in json.load(r) if isinstance(f, dict)]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def gguf_total_gib(model_path: str) -> float:
@@ -1328,9 +1559,6 @@ def main() -> None:
         repo_id = spec["repo"]
         engram_map = spec.get("engram") or {}
         st_arch = str(spec.get("arch") or ("nemochonk" if "nemochonk" in repo_id.lower() else ""))
-        if engine == "strata" and st_arch and st_arch not in ST_ARCHS:
-            log(f"Strata non supporta ancora l'architettura «{st_arch}» di questo modello: uso llama.cpp con GPU e RAM.")
-            engine = ""
         if engine == "strata" and st_arch == "nemochonk":
             st_nemo = strata_nemo_build(f"{repo_id} {spec.get('name', '')}", vram_mb, host_ram_gb)
             if not st_nemo[2]:
@@ -1349,6 +1577,11 @@ def main() -> None:
             log(f"FreeToken: gli esperti di {quant['name']} (~{quant['size'] * 0.9 / 1024 ** 3:.0f} GB) non entrano nella RAM di questa macchina "
                 f"(~{ram_offload_budget_gib(host_ram_gb):.0f} GB liberi): uso llama.cpp con la RAM, che tiene in RAM solo gli esperti che non entrano nella GPU.")
             engine = ""
+        # a file that is not a whole model can look like one from outside, and even be the biggest that fits: it is asked
+        while quant and not MS.get("quant") and len(spec["quants"]) > 1 and not re.search(r"-00001-of-\d{5}\.gguf$", quant["files"][0]) and is_piece(repo_look(repo_id, quant["files"][0])):
+            log(f"{os.path.basename(quant['files'][0])} non è un modello intero, è un pezzo che va con gli altri: scelgo un'altra versione.")
+            spec["quants"] = [q for q in spec["quants"] if q is not quant]
+            quant = custom_pick_quant(spec["quants"], vram_mb, host_ram_gb if use_ram else 0.0, engine == "freetoken", engram_map) or min(spec["quants"], key=lambda q: q["size"])
         if not quant and engine == "strata" and st_nemo[2] and spec.get("quants"):
             quant = min(spec["quants"], key=lambda q: q["size"])  # only if Strata, which has its own files, does not start
         if not quant:
@@ -1449,6 +1682,8 @@ fi
         mmproj_filename = str(MS["customMmproj"]).strip()
     if mmproj_filename:
         keep_names.add(os.path.basename(mmproj_filename.split("|")[-1]))
+    others = other_files(repo_id, repo_files(repo_id), spec.get("quants") or []) if llm_model.startswith("custom_") else []
+    beside = next_part(others, filename)
     min_free_gb = 62.0 if llm_model == "qwen4" else 35.0
     if llm_model.startswith("custom_"):
         min_free_gb = max(min_free_gb, custom_quant["size"] / 1024 ** 3 + 12.0)
@@ -1460,6 +1695,14 @@ fi
             min_free_gb = 104.0 if vram_mb >= 70000 else 62.0
         else:
             min_free_gb = max(min_free_gb, 2 * custom_quant["size"] / 1024 ** 3 + 12.0)
+    if beside:
+        keep_names.add(os.path.basename(beside[0]))
+    if llm_model.startswith("custom_") and not st_nemo[2]:
+        # what it cannot do without; the room for what an engine prepares is asked for only as far as the disk goes
+        whole, must = shutil.disk_usage("/content").total / 1024 ** 3, (custom_quant["size"] + (beside[1] if beside else 0)) / 1024 ** 3
+        if must + 8.0 > whole:
+            raise RuntimeError(f"Questo modello non entra nel disco della macchina: occupa {must:.0f} GB, il disco è di {whole:.0f} GB. Scegli una GPU con un disco più grande (A100) o una versione più piccola.")
+        min_free_gb = min(min_free_gb + (beside[1] / 1024 ** 3 if beside else 0), max(must + 8.0, whole * 0.93))
     min_free_gb = strata_room(f"{llm_model} {st_nemo[0]} {filename}" if engine == "strata" else "", min_free_gb)
     free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
     if free_gb < min_free_gb:
@@ -1496,7 +1739,7 @@ fi
         if freed_bytes > 0:
             log(f"Spazio disco liberato per LLM ({free_gb:.1f} GB liberi → +{freed_bytes / (1024**3):.1f} GB)")
 
-    keep_names = {os.path.basename(f) for f in files_to_download}
+    keep_names = {os.path.basename(f) for f in [*files_to_download, *([beside[0]] if beside else [])]}
     if mmproj_filename:
         keep_names.add(os.path.basename(mmproj_filename.split("|")[-1]))
     _lru_evict_models(min_free_gb=26.0, keep_basenames=keep_names)
@@ -1529,6 +1772,22 @@ fi
             if os.path.islink(last):
                 os.remove(last)  # link to a file freed from the disk
             os.symlink(shared[0], last)
+    more_parts: list[str] = []
+
+    def add_part(part: tuple[str, int, dict]) -> None:
+        """A part of the model that is in a file of its own: downloaded, and given to llama.cpp with the others."""
+        nonlocal extra_args
+        gib = part[1] / 1024 ** 3
+        log(f"Una parte di questo modello sta in un file a sé ({os.path.basename(part[0])}, {gib:.0f} GB): scarico anche quello...")
+        more_parts.append(hf_download(repo_id, part[0], "/content/models"))
+        # too big for the RAM that is left: read a row at a time from the disk, that needs the files mapped
+        room = ram_offload_budget_gib(host_ram_gb) - max(0.0, custom_quant["size"] / 1024 ** 3 - vram_mb / 1024.0)
+        if gib > max(2.0, room) and "--load-mode" not in extra_args:
+            extra_args = [*extra_args, "--load-mode", "mmap", "--lazy-mode", "on"]
+        extra_args = [*extra_args, "--shard", more_parts[-1]]
+
+    if beside and not any(gguf_has(gguf_parts(model_path), n) for n in beside[2].get("names", [])[:1]):
+        add_part(beside)
     if draft_filename and len(downloaded_paths) > 1 and os.path.basename(downloaded_paths[-1]) == os.path.basename(draft_filename):
         spec_args = [
             "-md", downloaded_paths[-1],
@@ -1640,7 +1899,7 @@ fi
         if _i("cpuMoe"):
             extra_args = [*extra_args, "--n-cpu-moe", str(_i("cpuMoe"))]
         lazy = ["--load-mode", "mmap", "--lazy-mode", "on"]
-        if MS.get("engram") == "ram":
+        if MS.get("engram") == "ram" and not more_parts:
             for a in lazy:
                 if a in extra_args:
                     extra_args.remove(a)
@@ -1674,16 +1933,22 @@ fi
                 st_arch = str(read_gguf_meta(model_path).get("general.architecture") or "")
             except Exception:  # noqa: BLE001
                 st_arch = ""
-        if st_arch not in ST_ARCHS or st_arch == "nemochonk":
-            log(f"Strata non può usare questo file (architettura «{st_arch or '?'}»).")
+        if st_arch == "nemochonk":
+            log("Strata non può usare questo file di NemoChonk.")  # its own ones did not start (above)
         else:
             mm = mmproj_args[1] if len(mmproj_args) > 1 else ""
             vis = "off" if not mm else MS.get("vision") if MS.get("vision") in ("cpu", "gpu") else "on"
             try:
-                own = strata_folder(model_alias, model_path, mm)
                 ctxs = sorted({c[0] if MS.get("ctx") else min(c[0], ctx_cap) for c in candidates}, reverse=True)
                 label = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", os.path.basename(filename))
-                served = run_strata(strata_sources(st_arch, own, label), model_alias, ctxs, int(MS.get("slots") or 0), vis, manual_ctx, MS.get("spec") != "off")
+                try:
+                    ours = [*gguf_parts(model_path), *more_parts, *([mm] if mm else [])]
+                    named = strata_by_name(ours)
+                except Exception as exc:  # noqa: BLE001
+                    named = []
+                    log(f"Elenco di Strata non leggibile ({str(exc)[:160]}): provo con i file.")
+                sources = [*named, *strata_sources(st_arch, strata_folder(model_alias, model_path, mm), label)]
+                served = run_strata(sources, model_alias, ctxs, int(MS.get("slots") or 0), vis, manual_ctx, MS.get("spec") != "off", sum(map(os.path.getsize, gguf_parts(model_path))) / 1e9 if named else 0.0)
             except OSError as exc:
                 log(f"Strata: non riesco a preparare i file ({exc}).")
         if served:
@@ -1703,6 +1968,8 @@ fi
                     [f"{FT_VENV}/bin/python", "-c", "from freetoken.models.gguf.config import GGUF_ARCH_TO_REGISTRY as R; print(' '.join(R))"],
                     capture_output=True, text=True, timeout=180,
                 ).stdout.split()
+                if known:
+                    ENGINES_SAID["freetoken"] = gguf_arch in known
                 if known and gguf_arch not in known:
                     raise RuntimeError(f"FreeToken non supporta ancora l'architettura «{gguf_arch}» di questo modello")
             mm_path = mmproj_args[1] if len(mmproj_args) > 1 and mmproj_args[0] == "--mmproj" else ""
@@ -1757,6 +2024,42 @@ fi
 
     if MS and MS.get("vision", "auto") in ("off", "cpu", "gpu"):
         combo_attempts = [(mmproj_args, spec_args)]
+
+    newest: tuple[str, dict] | None = None
+
+    def start_llama(*a, **k) -> tuple[bool, str]:
+        """`try_launch_llama`, and what can be put right by itself is: a part of the model (or its picture reader) that this
+        llama.cpp is too old for, a piece that another file of the repository has."""
+        nonlocal newest
+        if newest:
+            a, k["llama_bin"] = (a[0], newest[1], *a[2:]), newest[0]
+        ok, err = try_launch_llama(*a, **k)
+        new = None if ok or newest or not llm_model.startswith("custom_") else re.search(r"unknown (projector type|model architecture|pre-tokenizer type)[^\n]{0,60}|invalid ggml type", err or "")
+        if new:
+            try:
+                log(f"Una parte di questo modello è più nuova della llama.cpp di base ({new.group(0).strip()}): passo all'ultima versione di llama.cpp.")
+                new_dir, new_tag = install_latest_llama()
+                newest = (f"{new_dir}/llama-server", cuda_lib_env(new_dir))
+                ok, err2 = try_launch_llama(a[0], newest[1], *a[2:], **{**k, "llama_bin": newest[0]})
+                if ok or re.search(r"tensor '[^']+' not found", err2):
+                    a, k["llama_bin"], err = (a[0], newest[1], *a[2:]), newest[0], err2
+                    log(f"✓ llama.cpp {new_tag} la legge.")
+                else:
+                    newest = None  # it did not help: the base one, that has the kernels made for this GPU
+            except Exception as exc:  # noqa: BLE001
+                newest = None
+                log(f"Ultima versione di llama.cpp non disponibile ({str(exc)[:160]}).")
+        lacks = re.search(r"tensor '([^']+)' not found", err or "")
+        if ok or not lacks or not llm_model.startswith("custom_"):
+            return ok, err
+        part = part_with(repo_id, [o for o in others if not any(os.path.basename(o[0]) == os.path.basename(p) for p in more_parts)], lacks.group(1))
+        if not part:
+            return ok, err
+        before = list(extra_args)
+        add_part(part)
+        k["extra_args"] = [*k["extra_args"], *extra_args[len(before):]]
+        return try_launch_llama(*a, **k)
+
     if served:
         combo_attempts = []  # FreeToken or Strata is serving: llama.cpp is not started
     for active_mmproj, active_spec in combo_attempts:
@@ -1777,7 +2080,7 @@ fi
                 variants.sort(key=lambda v: 0 if (v[0], "--no-mmproj-offload" in v[1]) == want else 1)
             for slots, mm in variants:
                 run_extra = [*extra_args, *mm, *active_spec]
-                ok, err_tail = try_launch_llama(
+                ok, err_tail = start_llama(
                     model_path,
                     ldd_env,
                     ctx,
@@ -1830,7 +2133,7 @@ fi
             _idx += 1
         fit_mm = mmproj_args if mmproj_args else []
         for fit_ctx in (65536, 32768, 16384, 8192):
-            ok, err_tail = try_launch_llama(
+            ok, err_tail = start_llama(
                 model_path,
                 ldd_env,
                 fit_ctx,
@@ -1853,7 +2156,7 @@ fi
             last_err = err_tail
             if fit_mm:
                 # Retry once without mmproj if vision pushed it over
-                ok2, err_tail2 = try_launch_llama(
+                ok2, err_tail2 = start_llama(
                     model_path,
                     ldd_env,
                     fit_ctx,
@@ -1875,10 +2178,49 @@ fi
                     break
                 last_err = err_tail2
 
+    if use_ram and chosen_ctx is not None:
+        say_speed()
     if chosen_ctx is None:
         log("Ultime righe di llama-server:\n" + "\n".join(last_err.strip().splitlines()[-8:]))
         raise RuntimeError(f"Il modello non parte: {failure_reason(last_err)}")
     publish_server(llm_model, gpu_name, filename, chosen_ctx, chosen_slots, chosen_mm_cpu, _stop_metrics)
+
+
+def engine_reads() -> int:
+    """The bytes the engine at work has read from the disk until now."""
+    n = 0
+    for pat in ("llama-server", FT_PATTERN, ST_PATTERN):
+        for pid in (subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True).stdout or "").split():
+            try:
+                with open(f"/proc/{pid}/io", encoding="utf-8") as f:
+                    n += int(re.search(r"^read_bytes: (\d+)", f.read(), re.M).group(1))
+            except (OSError, AttributeError, ValueError):
+                pass
+    return n
+
+
+def say_speed() -> None:
+    """For a model that is not all on the GPU: how fast it writes, and if it is because it does not fit the memory. The same
+    question for every engine and every model: does it go on reading the disk while it writes?"""
+    body = json.dumps({"messages": [{"role": "user", "content": "Count from 1 to 30."}], "max_tokens": 48, "temperature": 0.0, "stream": True}).encode()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+        had, t0 = engine_reads(), time.time()
+        n, first = 0, 0.0
+        with urllib.request.urlopen(req, timeout=90) as r:
+            for line in r:  # one piece of the answer in each: the time to read the question is another thing
+                if re.search(rb'"(reasoning_)?content": ?"[^"]', line):
+                    n, first = n + 1, first or time.time()
+        took = max(0.1, time.time() - (first or t0))
+        mbs = (engine_reads() - had) / max(0.1, time.time() - t0) / 1e6
+    except Exception:  # noqa: BLE001
+        return
+    if n < 8:
+        return
+    log(f"Velocità di prova: circa {n / took:.1f} token al secondo (dopo le prime risposte sale).")
+    if mbs > 60:
+        log("Il modello non entra tutto nella memoria di questa macchina: una parte la rilegge dal disco mentre scrive, e per questo va piano. "
+            "Per andare più veloce: una versione più piccola, un contesto più corto o una GPU con più memoria.")
 
 
 def publish_server(llm_model: str, gpu_name: str, filename: str, chosen_ctx: int, chosen_slots: int, chosen_mm_cpu: bool, _stop_metrics) -> None:
@@ -1969,6 +2311,7 @@ def publish_server(llm_model: str, gpu_name: str, filename: str, chosen_ctx: int
         "model_file": filename,
         "slots": chosen_slots,
         "mm_cpu": chosen_mm_cpu,
+        "engines": ENGINES_SAID,
     }
     for k in ("gpu_util", "gpu_temp_c", "cpu_pct", "ram_used_gb", "ram_total_gb", "disk_used_gb", "disk_total_gb", "disk_pct", "disk_read_mbs", "disk_write_mbs", "disk_busy_pct"):
         if k in hw:

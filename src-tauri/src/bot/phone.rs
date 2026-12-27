@@ -106,7 +106,8 @@ pub async fn order(dir: &Path, o: &Value) -> Value {
     let mut r = carry_out(dir, o, Some(hands)).await;
     said.extend(meet(dir, hands).await);
     if let Some(l) = r["said"].as_array_mut() { for s in said { l.push(json!(s)); } }
-    r["next"] = json!(next_look(dir, hands).await);
+    let (next, look) = next_look(dir, hands).await;
+    (r["next"], r["look"]) = (json!(next), json!(look));
     // the program may sleep, or end, from here on
     if let Some(a) = &alone { machine::off(dir, &a.ctrl.api).await; }
     r
@@ -119,17 +120,26 @@ async fn meet(dir: &Path, hands: &dyn Hands) -> Vec<Said> {
     match tokio::time::timeout(Duration::from_secs(25), link::meet(dir, &access)).await { Ok(Ok(m)) => news(dir, &m.news), _ => vec![] }
 }
 
-/// When to wake up. The bot is at work where it lives: it may ask something, or be about to end.
-async fn next_look(dir: &Path, hands: &dyn Hands) -> i64 {
+/// How often a phone looks at a bot that lives elsewhere: while it is at work, now and then, and when it is night or the battery is low.
+const WORKING: i64 = 60_000;
+const OFTEN: i64 = 5 * 60_000;
+const SELDOM: i64 = 15 * 60_000;
+
+/// When to wake up, and if it is only to look: what the bot asks or finds where it lives has to be told while it is still of
+/// use, also with the phone asleep. The jobs of the system for this (BotLook) can be put off for hours.
+async fn next_look(dir: &Path, hands: &dyn Hands) -> (i64, bool) {
     let next = next_at(dir).unwrap_or(0);
-    if is_home(dir) || !link::home_on() { return next; }
-    let Some(access) = drive(hands).await else { return next };
+    if is_home(dir) || !settings(dir).on || !link::home_on() { return (next, false); }
     let home = home_of(dir);
-    let Some((v, age)) = link::live(&access, &home).await else { return next };
-    let busy = age < 100_000 && v["chats"].as_array().is_some_and(|l| l.iter().any(|c| c["chat"]["id"].as_str().is_some_and(is_chat) && c["state"]["done"] == false));
-    questions(&v, &home, hands, &mut lock(&SHOWN));
-    let soon = chrono::Utc::now().timestamp_millis() + 90_000;
-    if !busy { next } else if next == 0 { soon } else { next.min(soon) }
+    let live = match drive(hands).await { Some(a) => link::live(&a, &home).await, None => None };
+    let busy = live.as_ref().is_some_and(|(v, age)| *age < 100_000 && v["chats"].as_array().is_some_and(|l| l.iter().any(|c| c["chat"]["id"].as_str().is_some_and(is_chat) && c["state"]["done"] == false)));
+    if let Some((v, _)) = &live { questions(v, &home, hands, &mut lock(&SHOWN)); }
+    sooner(next, chrono::Utc::now().timestamp_millis(), busy, hands.tired() || settings(dir).hushed(Local::now()))
+}
+/// (when, only to look)
+pub(super) fn sooner(next: i64, now: i64, busy: bool, slowly: bool) -> (i64, bool) {
+    let look = now + if busy { WORKING } else if slowly { SELDOM } else { OFTEN };
+    if next > 0 && next <= look { (next, false) } else { (look, true) }
 }
 /// The questions of another device shown here
 static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());

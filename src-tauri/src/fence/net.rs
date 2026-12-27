@@ -123,7 +123,8 @@ impl Net {
     /// A socket that is a file: only the ones its own programs have made.
     fn to_program(&self, sock: &OwnedFd, pid: u32, name: &[u8]) -> io::Result<()> {
         let no = || io::Error::from_raw_os_error(libc::EACCES);
-        let name = name.split(|b| *b == 0).next().filter(|n| !n.is_empty()).ok_or_else(no)?;
+        // one with no file: nobody is there. (Who draws windows asks there first, and only after this answer tries the file)
+        let name = name.split(|b| *b == 0).next().filter(|n| !n.is_empty()).ok_or_else(|| io::Error::from_raw_os_error(libc::ECONNREFUSED))?;
         let p = Path::new(std::ffi::OsStr::from_bytes(name));
         let p = if p.is_absolute() { p.to_path_buf() } else { std::fs::read_link(format!("/proc/{pid}/cwd"))?.join(p) };
         let real = self.tmp.as_ref().and_then(|t| super::inside_tmp(&p, t)).unwrap_or(p).canonicalize()?;

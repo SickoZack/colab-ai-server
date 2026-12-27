@@ -294,7 +294,8 @@ function sentAt(m) {
   const t = +(String(m.id || "").match(/^u-(\d{12,})/) || [])[1];
   if (!t) return undefined;
   const d = new Date(t), p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  const time = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return m.page ? `${time} · browser: ${String(m.page).replace(/[\s[\]]+/g, "")}` : time; // only the address: what a page says of itself is not for here
 }
 
 // ---------------------------------------------------------------- "Rispondi subito"

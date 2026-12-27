@@ -23,6 +23,9 @@ TRY = [("write_file", {"path": f"shop/{f.name}", "content": f.read_text()}) for 
     ("preview_app", {"path": "shop/index.html", "size": "desktop"}), ("browser_click", {"press": "Count"}), ("browser_scroll", {"direction": "down"}),
     ("browser_open", {"url": "javascript:alert(1)"}), ("preview_app", {"path": "shop/data.json"}), ("preview_app", {"path": "shop", "size": "phone"}),
     ("browser_click", {"press": "the whole story"})]
+WINDOW = [("write_file", {"path": "rubrica.py", "content": (Path(__file__).parent / "window_app.py").read_text()}), ("run_shell", {"command": "python3 rubrica.py", "window": True}),
+    ("use_window", {"action": "look", "amount": 1}), ("use_window", {"action": "type", "at": "campo", "text": "Lina Verdi"}), ("use_window", {"action": "click", "at": "salva"}),
+    ("use_window", {"action": "fly"}), ("use_window", {"action": "look", "amount": 4}), ("run_shell", {"command": "cat salvato.txt; echo DISPLAY=$DISPLAY"}), ("shell_job", {"action": "stop"})]
 PORT, PLACES = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 2
 places = threading.Semaphore(PLACES)
 MEMORY = """## Obiettivo
@@ -243,6 +246,9 @@ class Server(BaseHTTPRequestHandler):
             n = self.path[6:]
             self.reply(f"<!doctype html><title>Page {n}</title><h1>PAGE-{n}</h1><button onclick=\"this.textContent='CLICK-{n}'\">Press {n}</button>"
                        f"<script>parent.postMessage({{ test: ['page {n}'] }}, '*')</script>", "text/html")
+        elif self.path.startswith("/walk"):  # links as sites have them: a normal one, one that wants a window of its own, one that changes only the address
+            self.reply("<!doctype html><title>Walk</title><a id=blank target=_blank href=/walk/two>In a new window</a> <a id=same href=/walk/three>Here</a> "
+                       "<button id=quiet onclick=\"history.pushState({},'','/walk/quiet')\">Only the address</button><input id=mine aria-label=Mine><p>" + self.path + "</p>", "text/html")
         elif self.path == "/old":  # a site made for computers, before phones: wider than the screen, long, with things to drag and to download
             self.reply(OLD, "text/html")
         elif self.path == "/shop":
@@ -389,6 +395,14 @@ class Server(BaseHTTPRequestHandler):
                 self.call(name, **args)
             else:
                 self.say(content="RESULTS" + json.dumps([r[:3000] for r in results]))
+        elif words[0] == "window" and step < len(WINDOW):  # writes a program with a window, opens it, uses it (window.js)
+            name, args = WINDOW[step]
+            if "at" in args:
+                n = re.findall(rf"dove {args['at']} (\d+) (\d+)", "\n".join(results))
+                args = {**{k: v for k, v in args.items() if k != "at"}, "x": int(n[-1][0]) if n else 9999, "y": int(n[-1][1]) if n else 0}
+            self.call(name, **args)
+        elif words[0] == "window":
+            self.say(content="RESULTS" + json.dumps(results[1:]))
         elif words[0] == "tryapp" and step < len(TRY):  # writes the app of site/, opens it, uses it; at the end tells all it got
             name, args = TRY[step]
             if "press" in args:

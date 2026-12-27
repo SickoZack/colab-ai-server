@@ -522,6 +522,7 @@ function wireChatExtras() {
   }
   wireAdblock();
   wireAgentBrowser();
+  AgentScreen.wire();
   wireMediaSession();
   const sc = $("chkSyncChats");
   if (sc) {

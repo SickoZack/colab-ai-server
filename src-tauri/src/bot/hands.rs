@@ -9,7 +9,7 @@ static DOING: Mutex<(String, String)> = Mutex::new((String::new(), String::new()
 /// Something has changed here: the other devices have to know (`together`)
 static LINK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// How long a question waits for the user
-pub(super) const PATIENCE: Duration = Duration::from_secs(600);
+pub(super) const PATIENCE: Duration = Duration::from_secs(25 * 60);
 
 pub(super) struct App(pub AppHandle, pub Arc<AppController>);
 

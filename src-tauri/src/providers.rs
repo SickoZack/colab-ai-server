@@ -198,6 +198,18 @@ pub fn learn_size(url: &str, model: &str, n: u64) -> bool {
     write_in(&p["id"], |p| p["ctxSeen"][model] = json!(n)).is_ok()
 }
 
+/// Does an API model look at pictures? What it has refused counts more than its list. None = not known: it is tried.
+pub fn sees(url: &str, model: &str) -> Option<bool> {
+    let p = provider_for(url)?;
+    ["seesSeen", "sees"].iter().find_map(|k| p[*k][model].as_bool())
+}
+
+/// A model has refused the pictures.
+pub fn learn_blind(url: &str, model: &str) {
+    let Some(p) = provider_for(url).filter(|p| p["seesSeen"][model].is_null()) else { return };
+    let _ = write_in(&p["id"], |p| p["seesSeen"][model] = json!(false));
+}
+
 /// Changes one provider, without making it "newer" for the sync.
 fn write_in(id: &Value, change: impl Fn(&mut Value)) -> Result<Value, String> {
     update_entry(false, |e| e["providers"].as_array_mut().into_iter().flatten().filter(|p| p["id"] == *id).for_each(change))
@@ -426,7 +438,7 @@ pub fn remember(id: &str, chat: Option<&look::Look>, made: Option<&crate::makers
         for q in e["providers"].as_array_mut().into_iter().flatten().filter(|q| q["id"] == id) {
             if let Some(l) = chat { l.save(q); }
             (q["img"], q["vid"]) = (names(false), names(true));
-            if asked { for k in ["learned", "ctxSeen"] { q[k] = json!({}); } } // asked by hand: what the refusals taught is learned again
+            if asked { for k in ["learned", "ctxSeen", "seesSeen"] { q[k] = json!({}); } } // asked by hand: what the refusals taught is learned again
         }
     })
 }
@@ -560,7 +572,7 @@ pub async fn providers_catalogue() -> Result<Vec<Value>, String> {
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     vec![
         ("providers::urls", |s| { api_url(s, "models"); normalize_base(s); normalize_base(&door::tidy(s)); door::same_house(s, "https://x.dev"); let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); thinking_of_model(&v, s); public_view(&v); }),
-        ("providers::facts", |s| { let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); facts::list_of(&v); facts::ctx_of(&v); facts::think_of(&v); facts::cost_of(&v); facts::makes_of(&v).settle(s, s); known::size_in(s); }),
+        ("providers::facts", |s| { let v: Value = serde_json::from_str(s).unwrap_or(Value::String(s.into())); facts::list_of(&v); facts::ctx_of(&v); facts::think_of(&v); facts::cost_of(&v); facts::sees_of(&v); facts::makes_of(&v).settle(s, s); known::size_in(s); }),
     ]
 }
 

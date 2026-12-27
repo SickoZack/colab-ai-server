@@ -15,9 +15,9 @@ const CATALOGUE: &str = "https://models.dev/api.json";
 const TWINS: [(&str, bool); 2] = [("https://openrouter.ai/api/v1/images/models", false), ("https://openrouter.ai/api/v1/videos/models", true)];
 const FILE: &str = "known_models.json";
 
-/// What is known of a model: context, how it reasons, what it makes ("t", "i", "v"), its price.
+/// What is known of a model: context, how it reasons, what it makes ("t", "i", "v"), its price, whether it looks at pictures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Known(pub u64, pub String, pub String, pub String);
+pub struct Known(pub u64, pub String, pub String, pub String, #[serde(default)] pub Option<bool>);
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Shop { pub id: String, pub name: String, pub api: String, /** Where its guide is */ #[serde(default)] pub doc: String, pub models: HashMap<String, Known> }
@@ -66,7 +66,7 @@ impl Book {
             models: p["models"].as_object().into_iter().flatten().map(|(id, m)| {
                 let k = facts::makes_of(m);
                 let outs: String = [(k.text, 't'), (k.image, 'i'), (k.video, 'v')].into_iter().filter(|x| x.0).map(|x| x.1).chain(k.mute().then_some('-')).collect();
-                (id.clone(), Known(facts::ctx_of(m).unwrap_or(0), facts::think_of(m).unwrap_or_default(), outs, facts::cost_of(m).unwrap_or_default()))
+                (id.clone(), Known(facts::ctx_of(m).unwrap_or(0), facts::think_of(m).unwrap_or_default(), outs, facts::cost_of(m).unwrap_or_default(), facts::sees_of(m)))
             }).collect(),
         }).collect();
         Book { at: chrono::Utc::now().timestamp(), shops, ..Default::default() }.ready()
@@ -101,7 +101,7 @@ impl Book {
         let everywhere = |all: Vec<&Known>| (!all.is_empty()).then(|| Known(
             most(all.iter().map(|k| k.0).filter(|n| *n > 0)).unwrap_or(0),
             most(all.iter().map(|k| k.1.clone()).filter(|t| !t.is_empty())).unwrap_or_default(),
-            most(all.iter().map(|k| k.2.clone()).filter(|t| !t.is_empty())).unwrap_or_default(), String::new()));
+            most(all.iter().map(|k| k.2.clone()).filter(|t| !t.is_empty())).unwrap_or_default(), String::new(), most(all.iter().filter_map(|k| k.4))));
         let same: Vec<&Known> = self.index.get(&name).into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).collect();
         everywhere(same).or_else(|| everywhere(self.index.values().flatten().filter(|(_, m)| loose(m) == bare).filter_map(|(i, m)| self.shops[*i].models.get(m)).collect()))
     }
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!((k.0, k.1.as_str(), k.2.as_str(), k.3.as_str()), (1048576, "low high none", "t", ""));
         assert_eq!(b.find("https://integrate.api.nvidia.com", "qwen/qwen-image").unwrap().2, "i");
         // no address in the catalogue: the name of the site is enough
-        assert_eq!(b.find("https://api.groq.com/openai", "openai/gpt-oss-120b").unwrap(), Known(131072, String::new(), String::new(), "0.15/0.6".into()));
+        assert_eq!(b.find("https://api.groq.com/openai", "openai/gpt-oss-120b").unwrap(), Known(131072, String::new(), String::new(), "0.15/0.6".into(), None));
         assert_eq!(b.find("https://api.x.ai", "grok-4.7").unwrap().0, 2000000);
         // a provider nobody knows: what most of the others say, without their price
         assert_eq!(b.find("https://mai-visto.example/v1", "meta-llama/Llama-9-70B").unwrap().0, 262144);

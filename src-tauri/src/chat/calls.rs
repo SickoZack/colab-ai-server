@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 /// Names other harnesses use → ours.
 const NAMES: &[(&str, &[&str])] = &[
     ("run_shell", &["bash", "shell", "sh", "exec", "terminal", "command", "powershell", "executecommand", "runcommand", "runshellcommand", "runterminalcmd", "runterminalcommand", "executebash", "shellcommand", "execcommand", "runbash"]),
+    ("use_window", &["computer", "computeruse", "windowaction", "usecomputer", "desktop", "clickwindow"]),
     ("shell_job", &["bashoutput", "killshell", "writestdin", "job", "jobs"]),
     ("read_file", &["read", "view", "cat", "openfile", "viewfile", "readfiles", "fileread", "getfile"]),
     ("write_file", &["write", "create", "createfile", "filewrite", "writetofile", "savefile", "newfile"]),

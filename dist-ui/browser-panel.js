@@ -55,8 +55,17 @@ window.__abShown = (v) => {
   updateBrowserBtn();
   invoke("agent_browser_seen", { on: brShown }).catch(() => {}); // the mouse moves slowly only for who is looking
 };
+// the bar of the Android browser: what was written in it, the page it is on, "Chiedi"
+window.__abTyped = (text) => { invoke("agent_browser_type", { text, open: false }).then((u) => window.AndroidAgentBrowser.load(u), (e) => notify(errText(e), "warn")); };
+window.__abAt = (url) => { bpAt = String(url || ""); };
+window.__abAsk = () => askAboutPage();
 // "2 errori" in the bar of the Android browser
 window.__abErrors = () => { askToRepair(); };
+// ... and speaks the language of the app
+const BAR_WORDS = ["Nascondi", "Chiedi all'agente", "Cerca o scrivi un indirizzo", "Pagina precedente", "Pagina successiva", "Chiedi all'agente di questa pagina", "Scrivi un indirizzo", "Ferma il caricamento", "Ricarica la pagina", "L'agente sta navigando", "1 errore", "{0} errori"];
+function syncBrowserWords() {
+  try { window.AndroidAgentBrowser?.setWords?.(JSON.stringify(Object.fromEntries(BAR_WORDS.map((w) => [w, I18N.t(w)])))); } catch (_) {}
+}
 // the native Android browser follows the app's light / dark theme
 function syncBrowserTheme() {
   try { window.AndroidAgentBrowser?.setTheme?.(document.documentElement.dataset.theme !== "light"); } catch (_) {}
@@ -74,13 +83,17 @@ function wireAgentBrowser() {
       if (op === "open") br.open(req, arg);
       else if (op === "eval") br.eval(req, arg);
       // screenshot, real touches, keys, downloads: same (req, arg) shape in MainActivity.kt
-      else if (["shot", "click", "scroll", "drag", "key", "downloads", "view"].includes(op) && typeof br[op] === "function") br[op](req, String(arg ?? ""));
+      else if (["shot", "click", "scroll", "drag", "key", "downloads", "view", "go"].includes(op) && typeof br[op] === "function") br[op](req, String(arg ?? ""));
       else window.__abDone(req, false, "operazione non disponibile: aggiorna l'app");
     } catch (e) { window.__abDone(req, false, String(e)); }
   });
   $("btnBrowser")?.addEventListener("click", async () => {
     const br = window.AndroidAgentBrowser;
-    if (br) { br.show(!brShown); return; } // the globe shows the browser, or hides it when it is in front
+    if (br) { // the globe shows the browser, or hides it when it is in front; the first time it has a page to begin from
+      if (!brOpened && !brShown) br.load("https://duckduckgo.com/");
+      br.show(!brShown);
+      return;
+    }
     try {
       if (bpOpen) await invoke("agent_browser_dock", { action: "hide" }); // the page stays: the globe brings it back
       else if (bpDetached) { bpDetached = false; await invoke("agent_browser_dock", { action: "attach" }); }
@@ -90,6 +103,8 @@ function wireAgentBrowser() {
   wireBrowserPanel();
   if (window.AndroidAgentBrowser?.setHook) invoke("agent_page_hook").then((js) => window.AndroidAgentBrowser.setHook(js)).catch(() => {});
   syncBrowserTheme();
+  syncBrowserWords();
+  window.addEventListener("langchange", syncBrowserWords);
   new MutationObserver(syncBrowserTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   updateBrowserBtn();
 }
@@ -114,13 +129,15 @@ function bpNarrow() {
   document.querySelector(".app-shell")?.classList.toggle("main-narrow", bpOpen && !!main && main.clientWidth < 720);
 }
 function setBrowserOpen(open, url) {
+  if (open) AgentScreen.hide(); // one panel at a time
   bpOpen = open;
   if (open) brOpened = true;
   clearInterval(bpWatch);
   if (open) bpWatch = setInterval(bpCheckCovered, 400);
+  setTimeout(bpWatchPage, 0);
   setTimeout(updateBrowserBtn, 0);
   $("browserPanel").hidden = !open;
-  document.querySelector(".app-shell")?.classList.toggle("browser-open", open);
+  document.querySelector(".app-shell")?.classList.toggle("browser-open", open || AgentScreen.open);
   bpNarrow();
   if (url) bpAddress(url);
   bpFollow();
@@ -206,12 +223,61 @@ const TRY_SIZE = { phone: [390, 844], tablet: [820, 1180], desktop: [1280, 800] 
 const ofThisDevice = (url) => /^https?:\/\/(127\.0\.0\.1|localhost|[\w-]+\.localhost|\[::1\])(:\d+)?(\/|$)/i.test(url || "");
 let bpPage = null, bpTimer = null; // {url, file, log} of the page being tried
 
+let bpAt = "", bpWhere = null; // the page of now, and the clock that follows it
+/** An address as people read it. */
+function bpShown(url) {
+  if (!/^https?:/.test(url)) return "";
+  const show = url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  try { return decodeURIComponent(show); } catch (_) { return show; }
+}
+/** The bar follows the pages, also the ones that change address without being loaded again. */
+function bpWatchPage() {
+  clearTimeout(bpWhere);
+  if (!bpOpen) return;
+  bpWhere = setTimeout(async () => {
+    const p = document.hidden || bpCovered ? null : await invoke("agent_browser_where").catch(() => null);
+    if (p && bpOpen) {
+      if (/^https?:/.test(p.url) && p.url !== bpAt) bpAddress(p.url);
+      bpLoading(p.loading);
+    }
+    bpWatchPage();
+  }, 700);
+}
+function bpLoading(on) {
+  const bar = $("bpBar"), again = $("bpReload"), say = on ? "Ferma il caricamento" : "Ricarica la pagina";
+  bar.dataset.state = on ? "work" : "";
+  if (again.dataset.now === say) return;
+  again.dataset.now = say; again.title = say; again.setAttribute("aria-label", say); again.classList.toggle("stops", !!on);
+  again.querySelector("svg").innerHTML = on ? '<path d="M7 7l10 10M17 7L7 17"/>' : '<path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 4v7h-7"/>';
+}
+/** What the user writes in the bar: an address or words to look for (asked_for in agent_tools.rs). */
+async function bpGo(text) {
+  try {
+    bpLoading(true);
+    bpAddress(await invoke("agent_browser_type", { text, open: true }));
+  } catch (e) { bpLoading(false); notify(errText(e), "warn"); }
+}
+/** The page goes with the message: the agent sees the same one, and can use it (sentAt in chat-branches.js). */
+let bpAsked = false; // "Chiedi": the next message is about it, also if the browser has gone behind meanwhile
+function pageInView() {
+  const there = bpAsked || bpOpen || bpDetached || brShown;
+  bpAsked = false;
+  return there && /^https?:/.test(bpAt) ? bpAt.slice(0, 300) : undefined;
+}
+function askAboutPage() {
+  bpAsked = true;
+  switchToTab("chat");
+  const box = $("chatInput");
+  if (!agentModeEnabled && !webSearchEnabled) $("btnWebSearch").click(); // without it the browser is not among its tools
+  if (!box.value.trim()) { box.value = I18N.t("Su questa pagina: "); box.dispatchEvent(new Event("input", { bubbles: true })); }
+  box.focus(); box.setSelectionRange(box.value.length, box.value.length);
+}
+
 function bpAddress(url) {
   const at = $("bpUrl"), mine = ofThisDevice(url);
   if (bpPage?.url !== url) bpPage = { url, file: "", log: [] };
-  let show = url.replace(/^https?:\/\//, "").replace(/\/$/, "");
-  try { show = decodeURIComponent(show); } catch (_) {}
-  at.textContent = show;
+  bpAt = url;
+  if (document.activeElement !== at) at.value = bpShown(url); // not under the fingers of who is writing
   at.title = url;
   $("bpTry").hidden = !mine;
   if (!mine) $("bpLog").hidden = true;
@@ -240,7 +306,7 @@ function bpDrawLog() {
   $("bpFix").disabled = !n;
   if (bpPage?.file) { // the name of the file says more than the port of a small server
     const name = bpPage.file.split(/[\\/]/).slice(-2).join("/");
-    if ($("bpUrl").textContent !== name) { $("bpUrl").textContent = name; $("bpUrl").title = bpPage.file; }
+    if (document.activeElement !== $("bpUrl") && $("bpUrl").value !== name) { $("bpUrl").value = name; $("bpUrl").title = bpPage.file; }
   }
   if ($("bpLog").hidden) return;
   const now = log.map((x) => `${x.n}`).join();
@@ -299,7 +365,14 @@ const canTry = (name) => /\.x?html?$/i.test(name || "");
 function wireTry() {
   const go = (what) => invoke("agent_browser_go", { what }).catch(() => {});
   $("bpBack").addEventListener("click", () => go("back"));
-  $("bpReload").addEventListener("click", () => go("reload"));
+  $("bpNext").addEventListener("click", () => go("forward"));
+  $("bpReload").addEventListener("click", () => go($("bpReload").classList.contains("stops") ? "stop" : "reload"));
+  $("bpAsk").addEventListener("click", askAboutPage);
+  const at = $("bpUrl");
+  at.addEventListener("focus", () => { at.value = bpAt || at.value; requestAnimationFrame(() => at.select()); }); // the whole address, ready to be copied or written over
+  at.addEventListener("blur", () => { if (bpAt) at.value = bpShown(bpAt); });
+  at.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); at.value = bpAt; at.blur(); } });
+  $("bpBar").addEventListener("submit", (e) => { e.preventDefault(); const t = at.value.trim(); at.blur(); if (t) bpGo(t); });
   $("bpSizes").addEventListener("click", (e) => {
     const b = e.target.closest("[data-size]");
     if (b) invoke("agent_browser_view", { kind: b.dataset.size === bpSize ? "" : b.dataset.size }).catch((x) => notify(errText(x)));

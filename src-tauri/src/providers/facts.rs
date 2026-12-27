@@ -66,6 +66,29 @@ fn words(v: &Value) -> Vec<String> {
     }).collect()
 }
 
+/// Does it look at pictures? None = it does not say.
+pub fn sees_of(m: &Value) -> Option<bool> {
+    let all = inside(m);
+    let picture = |w: &str| { let k = plain(w); ["image", "vision", "picture", "multimodal"].iter().any(|x| k.contains(x)) };
+    // what goes in, said as such: "input_modalities", "modalities": {"input": …}, "modality": "text+image->text"
+    for (way, v) in all.iter().filter(|(way, _)| way.len() <= 3) {
+        let (k, before) = (way.last().map(String::as_str).unwrap_or(""), way[..way.len() - 1].iter().any(|w| w.contains("modal")));
+        if k.contains("input") && (k.contains("modal") || before || k.ends_with("types")) {
+            let l = match v { Value::String(s) => s.split([',', '+', ' ']).map(str::to_lowercase).collect(), _ => words(v) };
+            if !l.is_empty() { return Some(l.iter().any(|w| picture(w))); }
+        }
+        if let Some((from, _)) = v.as_str().filter(|_| k.contains("modal")).and_then(|s| s.split_once("->")) { return Some(picture(from)); }
+        if let Some(from) = v.as_str().filter(|_| matches!(k, "pipelinetag" | "task" | "type")).and_then(|s| s.split_once("-to-")).map(|x| x.0) { if from.contains("text") { return Some(picture(from)); } }
+    }
+    for (way, v) in all.iter().filter(|(way, _)| way.len() <= 3) {
+        let k = way.last().map(String::as_str).unwrap_or("");
+        // "supports_vision": true, "capabilities": {"vision": false}; pictures made are another thing
+        if let Some(yes) = v.as_bool() { if picture(k) && !["gen", "output", "edit", "create"].iter().any(|x| k.contains(x)) { return Some(yes); } }
+        if v.is_array() && ["capabilities", "features", "supportedfeatures", "tags"].contains(&k) && words(v).iter().any(|w| { let k = plain(w); k.contains("vision") || k.contains("multimodal") || k.contains("image") && (k.contains("input") || k.contains("understand")) }) { return Some(true); }
+    }
+    None
+}
+
 /// How it reasons, in the short form saved with the provider (see `Thinking`). None = it does not say.
 pub fn think_of(m: &Value) -> Option<String> {
     let all = inside(m);
@@ -284,6 +307,24 @@ mod tests {
             (json!({ "supported_parameters": ["max_tokens", "temperature"] }), "-"),
         ] { assert_eq!(think_of(&m).as_deref(), Some(t), "{m}"); }
         assert_eq!(think_of(&json!({ "id": "a", "pricing": { "internal_reasoning": "0" } })), None);
+    }
+
+    #[test]
+    fn who_looks_at_pictures_is_told_from_the_description() {
+        for (m, sees) in [
+            (json!({ "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] } }), Some(true)),
+            (json!({ "architecture": { "modality": "text->text", "tokenizer": "x" } }), Some(false)),
+            (json!({ "architecture": { "modality": "text+image->text" } }), Some(true)),
+            (json!({ "modalities": { "input": ["text"], "output": ["text", "image"] } }), Some(false)),
+            (json!({ "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] } }), Some(true)),
+            (json!({ "pipeline_tag": "image-text-to-text" }), Some(true)),
+            (json!({ "task": "text-to-image" }), Some(false)),
+            (json!({ "capabilities": { "vision": false, "tools": true } }), Some(false)),
+            (json!({ "supports_vision": true }), Some(true)),
+            (json!({ "capabilities": ["tools", "vision"] }), Some(true)),
+            (json!({ "capabilities": { "image_generation": true } }), None),
+            (json!({ "id": "x", "context_length": 128000 }), None),
+        ] { assert_eq!(sees_of(&m), sees, "{m}"); }
     }
 
     #[test]

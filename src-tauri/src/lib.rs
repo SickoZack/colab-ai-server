@@ -30,6 +30,7 @@ pub mod media_meta;
 pub mod permissions;
 pub mod places;
 pub mod preview;
+pub mod engines;
 pub mod fence;
 pub mod gitguard;
 pub mod guard;
@@ -44,6 +45,9 @@ pub mod visuals;
 mod pretend;
 pub mod providers;
 pub mod refresh;
+#[cfg(target_os = "linux")]
+mod screen;
+mod screen_panel;
 pub mod adblock;
 pub mod compact;
 pub mod recall;
@@ -1730,7 +1734,7 @@ pub fn remote_launch_spec(
         env_vars.insert("COLAB_IMAGE_MODEL".into(), String::new());
         // The kernel keeps the variables of the previous start: with automatic settings an old MODEL_SETTINGS
         // (another model's engine, version, context) would come back. Cleared here, set again by the start.
-        for k in ["MODEL_SETTINGS", "AUTO_ENGINE", "LAUNCH_HINT"] {
+        for k in ["MODEL_SETTINGS", "AUTO_ENGINE", "LAUNCH_HINT", "ENGINE_HINTS"] {
             env_vars.insert(k.into(), String::new());
         }
         (env_vars, SCRIPT_REMOTE_START)
@@ -2335,6 +2339,7 @@ async fn start_or_switch_server(
                 }
             }
             let automatic = saved_ms.is_none();
+            if model.is_llm() { env_vars.insert("ENGINE_HINTS".into(), engines::hints(&ctrl.data_dir, &assignment.accelerator, &model.id).to_string()); }
             if let Some(ms) = saved_ms {
                 env_vars.insert("MODEL_SETTINGS".into(), ms.to_string());
                 ctrl.append_log(&app, "Uso le tue impostazioni manuali per questo modello.").await;
@@ -2417,6 +2422,7 @@ async fn start_or_switch_server(
                                     }));
                                 }
                                 let ts = j.get("ts_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                for (k, v) in hint_key_cb.split_once('|').map(|(g, m)| engines::remember(g, m, &j["engines"])).unwrap_or_default() { launch_hint_put(&hint_dir_cb, &k, v); }
                                 *ready_cb.lock().unwrap_or_else(|e| e.into_inner()) = (url, ctx, ts);
                             }
                             return;
@@ -3582,7 +3588,7 @@ pub fn run() {
     #[cfg(not(target_os = "android"))]
     let builder = if std::env::var_os("COLAB_AB_SELFTEST").is_none() && one_app() { builder.plugin(tauri_plugin_single_instance::init(|app, args, _| bot::hands::opened_again(app, &args))) } else { builder };
     builder
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build()) // its script would go in the pages of the browser too, and stop their links
         .register_uri_scheme_protocol("visual", |_, req| visuals::serve(&req))
         .register_asynchronous_uri_scheme_protocol("gallery", media::shown::serve)
         .setup(|app| {
@@ -3751,8 +3757,14 @@ pub fn run() {
             agent_tools::open_agent_browser,
             agent_tools::agent_browser_bounds,
             agent_tools::agent_browser_dock,
+            screen_panel::agent_screens,
+            screen_panel::agent_screen_frame,
+            screen_panel::agent_screen_do,
+            screen_panel::agent_screen_close,
             agent_tools::agent_browser_view,
             agent_tools::agent_browser_go,
+            agent_tools::agent_browser_type,
+            agent_tools::agent_browser_where,
             agent_tools::agent_browser_console,
             agent_tools::agent_page_hook,
             agent_tools::agent_browser_seen,
