@@ -2,6 +2,8 @@
 (async () => {
   const out = [], ok = (n, v, more) => out.push(`${v ? "ok" : "NO"} ${n}${v ? "" : ` ${JSON.stringify(more ?? "")}`}`), W = (ms) => new Promise((r) => setTimeout(r, ms)), $1 = (s) => document.querySelector(s);
   const until = async (f, ms = 5000) => { for (const t = performance.now(); performance.now() - t < ms;) { if (f()) return true; await W(50); } return false; };
+  // a system without movement (the Windows machines of GitHub): it is at its new seat at once, and windows do not grow
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const drawn = () => [...document.querySelectorAll("svg.dm")].filter((e) => e.getClientRects().length).length, go = (t) => $1(`.nav-btn[data-tab="${t}"]`).click();
   const at = { server: ".status-card .logo", chat: ".welcome-top .logo", hub: "#seatHub", media: "#mediaEmpty .logo, #seatMedia, .brand-dot" };
   /** While `f` goes on, at every frame painted: is it seen twice, over the bot, over a panel, or found all at once somewhere else? */
@@ -12,7 +14,7 @@
       if (l.length > 1) bad.push(`${l.length} of them`);
       if (!l[0]) { last = null; return; }
       const r = l[0].getBoundingClientRect(), now = { t, x: r.left + r.width / 2, y: r.bottom, w: r.width, on: on(r) }, d = last && Math.hypot(now.x - last.x, now.y - last.y);
-      if (last && (last.on || now.on) && d > 40 + 2.4 * (t - last.t)) bad.push(`${Math.round(d)} px in ${Math.round(t - last.t)} ms`);
+      if (!still && last && (last.on || now.on) && d > 40 + 2.4 * (t - last.t)) bad.push(`${Math.round(d)} px in ${Math.round(t - last.t)} ms`);
       last = now;
     };
     (function look() { if (!go) return; at = performance.now(); requestAnimationFrame(look); ch.port2.postMessage(0); })();
@@ -42,7 +44,7 @@
     const r = b.getBoundingClientRect(), x = r.left + r.width * .3, y = r.top + r.height / 2;
     b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: x, clientY: y })); b.click(); await W(900);
     const p = $1(panel), q = p?.getBoundingClientRect(), [ox, oy] = p ? getComputedStyle(p).transformOrigin.split(" ").map(parseFloat) : [];
-    ok(`${name}: the window is born under the finger`, q?.width && Math.abs(q.left + ox - x) < 26 && Math.abs(q.top + oy - y) < 42, q && [q.left + ox, x, q.top + oy, y]);
+    ok(`${name}: the window is born under the finger`, q?.width && (still || (Math.abs(q.left + ox - x) < 26 && Math.abs(q.top + oy - y) < 42)), q && [q.left + ox, x, q.top + oy, y]);
     document.body.click(); await W(300);
   }
   // a page is found again where it was left, and the one mascot is still one
