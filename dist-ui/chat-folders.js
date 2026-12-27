@@ -62,7 +62,7 @@
     return `<div class="df-work"><b>${runs.length - line} chat al lavoro</b>${line ? `<b>${line} in coda</b>` : ""}<span>${places === 1 ? "Questo modello ne segue una alla volta" : `Questo modello ne segue ${places} insieme`}</span></div>`;
   }
   function itemHtml(c) {
-    const dt = new Date(c.updatedAt || Date.now()).toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    const dt = new Date(c.updatedAt || Date.now()).toLocaleDateString(I18N.locale, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `<div class="drawer-item${c.id === currentChatId ? " active" : ""}" data-chat="${escapeHtml(c.id)}"><button class="drawer-item-main" data-open><span class="drawer-item-title" data-no-i18n>${escapeHtml(titleOf(c))}</span>${metaHtml(c, dt)}</button><button class="drawer-more" data-more aria-label="Altro" title="Altro">${DOTS}</button></div>`;
   }
   let drawn = null; // the list as it is now: the same one is not drawn again

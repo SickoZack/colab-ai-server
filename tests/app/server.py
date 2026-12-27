@@ -277,11 +277,25 @@ class Server(BaseHTTPRequestHandler):
         if self.model == "picky" and body.get("reasoning_effort") not in ("medium", "high"):
             return self.refuse(400, "Unsupported value. Supported values are: 'medium' and 'high'.", param="reasoning_effort")
         self.body = body
+        if str(body["messages"][0].get("content")).startswith("You prepare a deep research"):
+            self.close_connection = False  # the answer says how long it is: the same line serves for what comes next
+            return self.reply({"choices": [{"message": {"role": "assistant", "content": json.dumps(self.plan(str(body["messages"][1]["content"])))}}]})
         with places:
             try:
                 self.answer(body["messages"])
             except OSError:
                 pass  # stopped by the user
+
+    def plan(self, asked):
+        """Who plans a research: what to look for is in the conversation, the last message says nothing by itself."""
+        said, last = re.search(r"<conversation>(.*)</conversation>.*<last_message>(.*)</last_message>", asked, re.S).groups()
+        if "thanks" in last:
+            return {"question": "Thanks", "parts": []}
+        if "ferry" not in said + last:
+            return {"ask": "What should I look for?"}
+        if "timetable" in last:
+            return {"question": "What is the winter timetable of the ferry?", "parts": ["What is the winter timetable of the ferry?"]}
+        return {"question": "Is the new ferry to the island cheaper than the old one?", "parts": ["Price of the new ferry", "Price of the old ferry", "price of the new ferry", "Who runs the two ferries"]}
 
     def refuse(self, code, message, **more):
         why = json.dumps({"error": {"message": message, **more}}).encode()
@@ -313,7 +327,13 @@ class Server(BaseHTTPRequestHandler):
         words = next((text(m) for m in messages if m["role"] == "user"), "x").split() or ["x"]
         results = [text(m) for m in messages if m["role"] == "tool"]
         step = len(results)
-        if "[Richiesta dell'app" in text(messages[-1]):  # the memory of a long chat
+        if text(messages[-1]).startswith("[Deep Research]"):  # what who answers is told, after the plan and the researchers
+            self.say(content="TOLD" + json.dumps(text(messages[-1])))
+        elif "The question of the user:" in text(messages[-1]):  # a researcher
+            self.say(content="I begin. ")
+            time.sleep(1.2)
+            self.say(content="Looked for " + re.search(r"Your part: (.*)", text(messages[-1]))[1])
+        elif "[Richiesta dell'app" in text(messages[-1]):  # the memory of a long chat
             for line in MEMORY.splitlines():
                 self.say(content=line + "\n")
                 time.sleep(0.12)

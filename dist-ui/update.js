@@ -4,7 +4,7 @@
 const Update = window.Update = (() => {
   let st = null, asked = false, wait = false; // `wait`: the user is in the page of Android where the permission is given
   const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0).replace(".", ",")} MB`;
-  const PAGE = () => st?.page || "https://github.com/SickoZack/colab-ai-server/releases/latest";
+  const PAGE = () => st?.page || "https://github.com/SickoZack/daemon/releases/latest";
 
   /** What the card says now: title, words under it, buttons, how far it is (0–1). null = no card. */
   function says() {

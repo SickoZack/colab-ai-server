@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
-const LATEST: &str = "https://api.github.com/repos/SickoZack/colab-ai-server/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/SickoZack/daemon/releases/latest";
 /// Where the files are: the rest of the address is made with what is signed, not with what the answer says.
-const FILES: &str = "https://github.com/SickoZack/colab-ai-server/releases/download";
-const PAGE: &str = "https://github.com/SickoZack/colab-ai-server/releases/latest";
+const FILES: &str = "https://github.com/SickoZack/daemon/releases/download";
+const PAGE: &str = "https://github.com/SickoZack/daemon/releases/latest";
 /// The public half of the key (github-release.sh signs with the other one).
 const KEY: &[u8] = include_bytes!("../assets/update-key.der");
 const OPENS: &str = "<!-- daemon-update";

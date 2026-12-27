@@ -146,7 +146,7 @@ one you are told in plain words which service has stopped and why; nothing is sp
 - **The thoughts of the model as they come**, API models included, folded away when the answer starts.
 - **The real speed**: the tokens per second are the ones the server has counted, or weighed from the text when it does not say; the total is of the whole answer, with every step of the agent.
 - **Search in all the chats**, folders, pinned chats, a draft kept for each one, versions of an answer, editing and going back to an earlier message.
-- **Web search and Deep Research** with one or several sources (academic, coding, social, news): a plan, more researchers in parallel, a report with citations.
+- **Web search and Deep Research** with one or several sources (academic, coding, social, news). The plan comes from the whole conversation, so *"look into it"* is enough, typos included: as few searches as the question needs, up to three researchers at work together, a report with citations. When it is not clear what to look for, it asks.
 - **Long conversations**: when the context fills up, the model writes a structured memory with the whole conversation in front of it and goes on from there. Nothing is deleted: the original messages stay in the chat, and the model can search them.
 - **Attachments**: documents, spreadsheets, PDF, archives, pictures.
 

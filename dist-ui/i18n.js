@@ -47,10 +47,14 @@
     return (tables[l] = t);
   }
 
+  const LOCALES = { it: "it-IT", en: "en-GB", es: "es-ES", ru: "ru-RU", zh: "zh-CN", ja: "ja-JP" };
+  /** "2,7" written in Italian is "2.7" where the point parts the decimals. Only what is nothing but figures is touched. */
+  const figures = (v) => (/^(en|zh|ja)$/.test(lang) && /^[\d.,\s–~≈+-]+$/.test(v) ? v.replace(/(\d),(\d{1,2})(?!\d)/g, "$1.$2") : v);
+
   function fill(entry, m) {
     return entry.out.replace(/\{(\d+)\}/g, (_, n) => {
       const idx = entry.order.indexOf(Number(n));
-      const v = idx >= 0 ? m[idx + 1] : "";
+      const v = figures(idx >= 0 ? m[idx + 1] : "");
       // more reasons in the same sentence: each has its own words
       return v.split("; ").map((x) => translateLine(x, 1)).join("; ");
     });
@@ -264,7 +268,7 @@
   window.alert = (m) => oa(translate(String(m ?? "")));
   window.prompt = (m, d) => op(translate(String(m ?? "")), d);
 
-  window.I18N = { LANGS, get lang() { return lang; }, setLang, t: translate, debug };
+  window.I18N = { LANGS, get locale() { return LOCALES[lang] || "it-IT"; }, get lang() { return lang; }, setLang, t: translate, debug };
   document.documentElement.lang = lang;
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();

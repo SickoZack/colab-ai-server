@@ -63,7 +63,7 @@ window.Bot = (() => {
   }
 
   // ---------------------------------------------------------------- words
-  const locale = () => ({ it: "it-IT", en: "en-GB", es: "es-ES", ru: "ru-RU", zh: "zh-CN", ja: "ja-JP" }[window.I18N?.lang] || "it-IT");
+  const locale = () => I18N.locale;
   const hour = (d) => d.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
   const dayName = (n, how = "short") => new Date(2024, 0, n).toLocaleDateString(locale(), { weekday: how }); // the 1st of January 2024 was a Monday
   // "today at 8", "every day at 8"
@@ -241,7 +241,7 @@ window.Bot = (() => {
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !sheet.hidden) { e.preventDefault(); sheet.hidden = true; } });
     }
     el("botServer").querySelector(".bot-steps").innerHTML = `<p>Va bene un computer Linux sempre acceso: un mini PC in casa o un piccolo server in rete. Non si apre nessuna porta: i tuoi dispositivi si parlano attraverso il tuo Google Drive.</p>
-      <ol><li><b>Installa Daemon</b> con il pacchetto .deb della pagina GitHub.${line("sudo apt install ./colab-ai-server*.deb")}</li>
+      <ol><li><b>Installa Daemon</b> con il pacchetto .deb della pagina GitHub.${line("sudo apt install ./daemon-beta-*-linux.deb")}</li>
       <li><b>Avvialo senza finestra</b> ed entra con lo stesso account Google: ti dà un indirizzo e ti chiede un codice.${line("colab-ai-server --server")}</li>
       <li><b>Fallo partire da solo</b> con il computer.${line("colab-ai-server --server --install")}</li></ol>
       <p>Al primo avvio il bot va a vivere lì, con i tuoi modelli, i compiti e i ricordi. Lo ritrovi in questa lista.</p>`;

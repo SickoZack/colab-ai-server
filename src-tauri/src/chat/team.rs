@@ -37,6 +37,10 @@ pub struct Outcome {
     pub files: Vec<String>,
     pub report: String,
     pub error: Option<String>,
+    /// It has begun
+    pub on: bool,
+    /// It has finished: the page says how it went
+    pub over: bool,
 }
 
 /// Jobs given out together at most.
@@ -104,7 +108,8 @@ pub fn card(jobs: &[(String, String, String)], done: &[Outcome]) -> String {
     let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
     json!({ "team": jobs.iter().enumerate().map(|(k, (role, by, task))| {
         let mut v = json!({ "role": cut(role, 60), "by": by, "task": cut(task, 700) });
-        if let Some(o) = done.get(k) {
+        if done.get(k).is_some_and(|o| o.on && !o.over) { v["on"] = json!(true); }
+        if let Some(o) = done.get(k).filter(|o| o.over) {
             v["by"] = json!(o.by);
             v["secs"] = json!(o.secs);
             v["steps"] = json!(o.steps);
@@ -176,8 +181,8 @@ mod tests {
     #[test]
     fn what_comes_back() {
         let done = [
-            Outcome { role: "page".into(), by: "Qwen".into(), secs: 38, steps: 7, files: vec!["/w/a.html".into()], report: "è fatta ".repeat(1200), error: None },
-            Outcome { role: "tests".into(), by: "Gemini".into(), error: Some("HTTP 429".into()), ..Default::default() },
+            Outcome { role: "page".into(), by: "Qwen".into(), secs: 38, steps: 7, files: vec!["/w/a.html".into()], report: "è fatta ".repeat(1200), error: None, on: true, over: true },
+            Outcome { role: "tests".into(), by: "Gemini".into(), error: Some("HTTP 429".into()), over: true, ..Default::default() },
         ];
         let r = reports(&done);
         assert!(r.contains("## Report of «page» (Qwen, 38 s)\nFiles made or changed: /w/a.html\n") && r.contains("characters left out") && r.contains("FAILED, nothing was reported: HTTP 429"), "{r}");

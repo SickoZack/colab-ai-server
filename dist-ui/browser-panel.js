@@ -318,7 +318,7 @@ function wireAdblock() {
   const apply = (st) => {
     if (!st) return;
     if (chk) chk.checked = !!st.enabled;
-    if ($("adblockCount")) $("adblockCount").textContent = st.count ? `${st.count.toLocaleString("it-IT")} domini bloccati.` : "";
+    if ($("adblockCount")) $("adblockCount").textContent = st.count ? `${st.count.toLocaleString(I18N.locale)} domini bloccati.` : "";
     // Android: the browser is a native WebView, it reads the list itself
     try { window.AndroidAgentBrowser?.setAdblock?.(st.path || "", !!st.enabled); } catch (_) {}
   };

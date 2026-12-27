@@ -120,6 +120,8 @@ function slashKeydown(e) {
 function parseTodo(st) {
   try { return JSON.parse(st.detail || "[]"); } catch (_) { return []; }
 }
+// the same small squares as who works in the chats and in a team: empty, alive, full
+const TODO_STATE = { in_progress: "work", completed: "done" };
 function todoHtml(items, open = true) {
   const done = items.filter((i) => i.status === "completed").length;
   // the step to keep in view when the list is folded: the running one, else the next to do, else the last
@@ -127,7 +129,7 @@ function todoHtml(items, open = true) {
     ? items.findIndex((i) => i.status === "in_progress")
     : (items.findIndex((i) => i.status !== "completed") >= 0 ? items.findIndex((i) => i.status !== "completed") : items.length - 1));
   return `<button type="button" class="todo-head" aria-expanded="${open}" title="${open ? "Comprimi" : "Mostra tutto"}"><span>To-do</span><span class="todo-count">${done}/${items.length} completati</span><svg class="ic todo-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>` +
-    items.map((i, k) => `<div class="todo-item ${i.status}${k === cur ? " current" : ""}"><span class="todo-box"></span><span>${escapeHtml(i.content || "")}</span></div>`).join("");
+    items.map((i, k) => `<div class="todo-item ${i.status}${k === cur ? " current" : ""}" data-state="${TODO_STATE[i.status] || "wait"}"><i class="lc-mark" aria-hidden="true"></i><span>${escapeHtml(i.content || "")}</span></div>`).join("");
 }
 // folds / unfolds a to-do card when its head is tapped; `save` remembers the choice
 function wireTodoFold(card, isOpen, save) {

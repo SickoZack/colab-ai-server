@@ -89,8 +89,8 @@ const Team = (() => {
       const mine = mergeRetries(steps.filter((s) => (s.id || "").startsWith(`${st.id}-a${k}-`)).map((s) => ({ ...s }))), last = mine[mine.length - 1];
       const words = (s) => String(s.label || "").replace(/^↳ \[[^\]]*\]\s*/, "");
       const asks = mine.some((s) => s.kind === "approval" && !s.done);
-      const over = h.secs != null, state = over ? (h.ok ? "done" : "error") : asks ? "ask" : last ? "work" : "wait";
-      const now = over ? (h.ok ? [secs(h.secs), h.files?.length ? h.files.slice(0, 3).join(", ") + (h.files.length > 3 ? ` e altri ${h.files.length - 3}` : "") : ""].filter(Boolean).join(" · ") : "non è riuscito") : asks ? "chiede permesso" : last ? words(last) : "aspetta il suo turno";
+      const over = h.secs != null, state = over ? (h.ok ? "done" : "error") : asks ? "ask" : last || h.on ? "work" : "wait";
+      const now = over ? (h.ok ? [secs(h.secs), h.files?.length ? h.files.slice(0, 3).join(", ") + (h.files.length > 3 ? ` e altri ${h.files.length - 3}` : "") : ""].filter(Boolean).join(" · ") : "non è riuscito") : asks ? "chiede permesso" : last ? words(last) : h.on ? "al lavoro" : "aspetta il suo turno";
       const row = document.createElement("details");
       row.className = "team-line";
       row.dataset.state = state;

@@ -9,7 +9,7 @@
   const t = (s) => (window.I18N ? I18N.t(s) : s);
   const isAndroid = () => !!(window.AndroidFileBridge || window.AndroidAgentBrowser);
   const SCALES = [80, 90, 100, 110, 120, 130];
-  const GITHUB = "https://github.com/SickoZack/colab-ai-server";
+  const GITHUB = "https://github.com/SickoZack/daemon";
 
   // ------------------------------------------------------------------ interface size
   // Linux/desktop: the webview's own zoom (everything scales, measures stay consistent).

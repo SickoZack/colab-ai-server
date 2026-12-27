@@ -1231,11 +1231,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .att-icon { font-size: 20px; line-height: 1; }
 .att-badge { position: absolute; right: -5px; bottom: -5px; min-width: 16px; height: 16px; padding: 0 3px; border-radius: 8px; background: var(--cyan); color: #0b1120; font-size: 12px; font-weight: 700; line-height: 16px; text-align: center; }
 .att-ring-svg { width: 34px; height: 34px; transform: rotate(-90deg); }
-.att-ring-svg.spin { animation: att-spin 1s linear infinite paused; }
 .att-ring-bg { fill: none; stroke: rgba(148, 163, 184, 0.25); stroke-width: 3.2; }
 .att-ring-fg { fill: none; stroke: var(--cyan); stroke-width: 3.2; stroke-linecap: round; transition: stroke-dasharray var(--short) var(--move); }
 .att-ring-txt { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: var(--text); }
-@keyframes att-spin { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
 .att-meta { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .att-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 190px; }
 .att-detail { font-size: 12px; color: var(--text-dim, #94a3b8); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }
@@ -1721,12 +1719,9 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .todo-card { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; background: var(--surface); display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 .todo-head { display: flex; justify-content: space-between; font-weight: 600; font-size: 12px; margin-bottom: 2px; }
 .todo-count { color: var(--muted); font-weight: 400; }
-.todo-item { display: flex; align-items: flex-start; gap: 9px; line-height: 1.4; }
-.todo-box { flex: 0 0 auto; width: 13px; height: 13px; margin-top: 3px; border-radius: 50%; border: 1.5px solid var(--muted); }
-.todo-item.in_progress .todo-box { border-color: var(--accent); border-right-color: transparent; animation: spin 0.9s linear infinite paused; }
-.todo-item.completed { color: var(--muted); text-decoration: line-through; }
-.todo-item.completed .todo-box { background: var(--accent); border-color: var(--accent); }
-@keyframes spin { to { transform: rotate(360deg); } }
+.todo-item { display: flex; align-items: flex-start; gap: 11px; padding: 1px 0; line-height: 20px; }
+.todo-item > .lc-mark { margin: 6px 0 0 1px; }
+.todo-item.pending, .todo-item.completed { color: var(--muted); }
 .slash-menu { display: flex; flex-direction: column; gap: 2px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 6px; margin-bottom: 8px; box-shadow: var(--shadow); max-height: 300px; overflow: auto; }
 .slash-item { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 7px 10px; color: var(--text); font: inherit; font-size: 14px; cursor: pointer; }
 .slash-item i { color: var(--muted); font-style: normal; }
@@ -2360,7 +2355,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .chat-model-btn #chatModelTxt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .chat-model-btn .ic { flex: none; opacity: .7; }
 .btn-mini.danger { color: var(--danger); }
-.todo-card.stopped .todo-item.in_progress .todo-box { animation: none; border-color: var(--muted); border-style: dashed; }
+.todo-card.stopped .todo-item.in_progress .lc-mark { animation: none; background: none; border: 2px solid currentColor; }
 
 /* ---- chat, cleaner (v1.0.57): work in light rows, grouped, finished answers fold into one line ---- */
 .work-timeline { gap: 2px; padding-left: 12px; border-left: 1.5px solid var(--border); margin: 0 0 12px 4px; }

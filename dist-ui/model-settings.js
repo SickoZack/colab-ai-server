@@ -265,7 +265,7 @@
   const toSlider = (ctx) => Math.round((Math.log(Math.max(MIN_CTX, ctx) / MIN_CTX) / Math.log(ctxMax / MIN_CTX)) * 1000);
   const fromSlider = (v) => Math.min(ctxMax, Math.max(MIN_CTX, Math.round((MIN_CTX * Math.pow(ctxMax / MIN_CTX, v / 1000)) / 1024) * 1024));
   const floorK = (n) => Math.max(MIN_CTX, Math.floor(n / 1024) * 1024);
-  const exact = (n) => n.toLocaleString("it-IT");
+  const exact = (n) => n.toLocaleString(I18N.locale);
 
   function paintControls() {
     el("msetGpu").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === plan));

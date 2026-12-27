@@ -15,7 +15,7 @@ const Mascot = (() => {
 
   // ---------------------------------------------------------------- the seats
   const seatFor = (parent, id, before) => { if (!parent) return; const i = document.createElement("i"); i.className = "seat"; if (id) i.id = id; if (before) parent.insertBefore(i, before); else parent.append(i); };
-  seatFor($1(".hub-top"), "seatHub", $1("#hubBinBtn")); seatFor($1("label[for=stPrompt]"), "seatMedia"); seatFor($1(".composer-card"), "seatChat");
+  seatFor($1(".hub-top"), "seatHub", $1("#hubBinBtn")); seatFor($1("label[for=stPrompt]"), "seatMedia"); seatFor($1(".composer-wrap"), "seatChat", $1(".composer-wrap").firstChild);
   const shown = (e) => (e?.getClientRects().length && getComputedStyle(e).visibility !== "hidden" ? e : null);
   const page = () => $1(".bottom-nav .nav-btn.active")?.dataset.tab; // a window that opens over a page leaves it where it is
   const botFace = () => shown($1(".bot-hello .bot-face")) || [...document.querySelectorAll(".bot-head .bot-face")].find(shown);
@@ -30,7 +30,10 @@ const Mascot = (() => {
     if (name === "media") return at("#mediaEmpty .logo") || at("#seatMedia") || shown($1(".brand-dot"));
     return shown($1(".brand-dot"));
   }
-  const cover = (e) => (e?.id === "seatChat" ? e.closest(".composer-card") : null); // what it is behind of
+  /** What it is behind of, in the chat: the message box, or what is over it now (the list of the steps, a goal, what waits to be sent). */
+  const cover = (e) => (e?.id === "seatChat" ? [...e.parentNode.children].find((x) => x !== e && x.id !== "quoteChip" && x.offsetHeight && getComputedStyle(x).position !== "absolute") || null : null);
+  /** How high it is over the message box: what comes and goes between the two lifts it and lets it down. */
+  const height = (e) => (e?.id === "seatChat" ? $1(".composer-card").offsetTop - e.offsetTop : 0);
   function spot(e) { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.bottom, w: r.width }; }
   const from = (e) => { const ready = e?.closest(".card.is-ready"); return { ...spot(e), hide: cover(e), ink: ready ? "var(--on-selected)" : "var(--text)", eye: ready ? "var(--selected)" : e.closest(".card, .welcome-top") ? "var(--surface)" : "var(--bg)" }; };
   /** Beyond the side of the screen (1 the right, -1 the left), as high and as big as `q`. */
@@ -44,7 +47,7 @@ const Mascot = (() => {
   let seat = null, where = "", fly = 0, last = null, trip = null, away = null;
   function sit(e, at) {
     const was = me.parentNode === sky && me.style.visibility !== "hidden" ? drawn : null;
-    cancelAnimationFrame(fly); fly = 0; seat = e || null; where = page(); sky.replaceChildren(); sky.style.clipPath = cut = ""; me.style.cssText = dyeAt = ""; drawn = hold = gap = null; beside.disconnect();
+    cancelAnimationFrame(fly); fly = 0; seat = e || null; where = page(); sky.replaceChildren(); sky.style.clipPath = cut = ""; me.style.cssText = dyeAt = ""; drawn = hold = gap = null; beside.disconnect(); high = null;
     if (!e || e === OUT) return me.remove();
     if (was) { put = was; requestAnimationFrame(() => { put = null; }); }
     e.append(me); last = at || spot(e); left = null;
@@ -52,7 +55,7 @@ const Mascot = (() => {
     if (was) step(was.x - last.x, was.y - last.y);
   }
   // Its seat moves when something beside it comes or goes: it takes a small step there, it is never found somewhere else
-  let drawn = null, left = 0;
+  let drawn = null, left = 0, high = null;
   // It never leaves a point to be found in another. When the place where it should be changes all at once (another page pressed
   // while it flies, a seat that moves) it goes on from where one was seeing it, and the difference melts away in a moment
   let put = null, hold = null, gap = null;
@@ -61,11 +64,19 @@ const Mascot = (() => {
     if (put || !me.isConnected || stepping?.playState !== "running") return put; // `put` on its seat just now: nobody has seen it there yet
     const r = me.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.bottom, w: r.width }; // half way through a small step
   }
-  const beside = new ResizeObserver(() => { if (!seat || me.parentNode !== seat) return; const x = seat.offsetLeft, d = left == null ? 0 : left - x; left = x; if (d && !Pages.moving) { last = spot(seat); step(d, 0); } });
+  const beside = new ResizeObserver(() => { if (!seat || me.parentNode !== seat) return; const h = height(seat), up = high == null ? 0 : h - high; high = h; if (up && !Pages.moving) { last = spot(seat); return climb(up); } const x = seat.offsetLeft, d = left == null ? 0 : left - x; left = x; if (d && !Pages.moving) { last = spot(seat); step(d, 0); } });
   function step(dx, dy) {
     const d = Math.hypot(dx, dy);
     if (d < 3 || d > 160 || still()) return;
     stepping = me.animate([{ transform: `translate(${dx}px,${dy}px)` }, { transform: `translate(${dx / 2}px,${dy / 2 - Math.min(14, 4 + d / 8)}px)` }, { transform: "none" }], { duration: 200 + d, easing: "ease-in-out" });
+  }
+
+  /** Something has come under it: it climbs behind it and looks out from above. It has gone: it drops back on the box. */
+  function climb(up) {
+    if (Math.abs(up) < 3 || still()) return;
+    stepping?.cancel();
+    stepping = me.animate(up > 0 ? [{ transform: `translateY(${up}px)`, easing: "cubic-bezier(.2,.7,.3,1)" }, { transform: "translateY(-6px) scale(.97,1.05)", offset: .72, easing: "ease-in-out" }, { transform: "none" }]
+      : [{ transform: `translateY(${up}px)`, easing: "cubic-bezier(.5,0,.9,.6)" }, { transform: "translateY(0) scale(1.09,.88)", offset: .68, easing: "ease-out" }, { transform: "none" }], { duration: Math.min(520, 300 + Math.abs(up)) });
   }
 
   // ---------------------------------------------------------------- the jump

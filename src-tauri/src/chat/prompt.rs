@@ -66,7 +66,7 @@ impl Prompt<'_> {
             add("- Every source has a number [n]: cite it right after the sentence it supports, only numbers you received. No list of sources at the end: the app shows it.");
         }
         if self.deep {
-            add("- DEEP RESEARCH is on: split the question in 3-5 parts, search in more rounds, compare primary sources, look for gaps and contradictions and check them with another round, then write a complete report: summary, analysis, a table if it helps, citations [n].");
+            add("- DEEP RESEARCH is on. Its subject is what the user wants to know, seen in the whole conversation: never a typo or a stray letter. Look for what answers it and stop when sources that agree have answered; another round only for a gap or a contradiction that matters. Then a complete report: summary, analysis, a table if it helps, citations [n]. A message that asks for nothing to look for gets a normal answer.");
         }
         if self.agent {
             add(&format!("- Files: you work in `{}` ({}), relative paths start there and commands too. Find with `grep_search` and `glob_files`, read the lines you need, change with `edit_file`{}.{} Keep the style of what is around. A file you did not make may be the user's work: look at it before replacing or deleting it.",

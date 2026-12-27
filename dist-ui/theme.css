@@ -557,7 +557,7 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .todo-head:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; border-radius: 8px; }
 .todo-pinned.collapsed, .todo-card.collapsed { gap: 2px; }
 .todo-pinned.collapsed .todo-item:not(.current), .todo-card.collapsed .todo-item:not(.current) { display: none; }
-.todo-pinned { max-height: min(32vh, 220px); overscroll-behavior: contain; }
+.todo-pinned { max-height: min(32vh, 220px); overscroll-behavior: contain; border: none; border-radius: 20px; padding: 10px 14px; }
 @media (max-width: 600px) { .todo-pinned { max-height: 26vh; } }
 .work-timeline button.work-more { all: unset; box-sizing: border-box; display: block; cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0; }
 @media (hover: hover) { .work-timeline button.work-more:hover { color: var(--text); text-decoration: underline; } }
@@ -2044,7 +2044,9 @@ input[type="checkbox"]::before { transition: transform 380ms var(--press), backg
 .seat { display: block; flex: none; position: relative; -webkit-tap-highlight-color: transparent; } .seat::after { content: ""; position: absolute; inset: -5px; }
 .hub-top { align-items: center; } #seatHub { width: 36px; height: 42.4px; align-self: flex-end; margin: 0 6px -8px 0; }
 label[for="stPrompt"] { position: relative; } #seatMedia { position: absolute; right: 18px; bottom: -8px; width: 34px; height: 40px; }
-.composer-wrap { isolation: isolate; } #seatChat { position: absolute; z-index: -1; left: 24px; top: -36px; width: 38px; height: 44.7px; display: none; } /* it peeps out from behind the message box */
+/* it peeps out from behind the message box, or from behind what is over the box: always the highest thing */
+.composer-wrap { isolation: isolate; } #seatChat { position: absolute; z-index: -1; top: -32px; left: calc(var(--edge) + 24px + max(0px, (100% - 2 * var(--edge) - var(--chat-bar, 0px) - var(--chat-col)) / 2)); width: 38px; height: 44.7px; display: none; }
+.composer-wrap:has(> .quote-chip:not([hidden])) #seatChat { top: 16px; } /* the words that are quoted are in the middle: nothing to look out from */
 #tab-chat:not(.of-bot):not(:has(.chat-welcome)) #seatChat { display: block; } #tab-chat:not(.of-bot):not(:has(.chat-welcome)) .chat-messages { padding-bottom: 46px !important; }
 .seat.stroll { position: absolute; top: -37px; width: 32px; height: 37.6px; z-index: 2; }
 

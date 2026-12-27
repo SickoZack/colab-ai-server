@@ -13,6 +13,7 @@ mod memory;
 mod pace;
 pub(crate) mod prompt;
 pub mod team;
+mod research;
 mod room;
 pub use memory::Compacted;
 
@@ -595,19 +596,10 @@ fn add_sources(all: &mut Vec<WebSource>, new: &[WebSource]) {
     }
 }
 
-/// The sub-questions of a Deep Research plan from the model's answer: a JSON array, or one per line.
-pub fn parse_research_plan(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = match (text.find('['), text.rfind(']')) {
-        (Some(a), Some(b)) if b > a => serde_json::from_str::<Vec<Value>>(&text[a..=b]).ok().map(|v| v.iter().filter_map(|x| x.as_str().or_else(|| x.get("question").and_then(|q| q.as_str()))).map(|x| x.trim().to_string()).collect()).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    if out.is_empty() {
-        out = text.lines().map(|l| l.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c.is_ascii_digit() || c == '.' || c == ')').trim().to_string()).filter(|l| l.len() > 8 && l.ends_with('?') || l.len() > 20).collect();
-    }
-    out.retain(|q| !q.is_empty());
-    out.dedup();
-    out.truncate(3); // one researcher per GPU slot: all of them at the same time
-    out
+/// The to-do list, as a step of the answer.
+fn todo_event(message_id: &str, items: &[Value]) -> ChatDeltaEvent {
+    let done = items.iter().filter(|i| i["status"] == "completed").count();
+    step_event(message_id, "todo", "todo", format!("To-do · {done}/{} completati", items.len()), Some(Value::Array(items.to_vec()).to_string()), true, None)
 }
 
 /// A tool result that reports a failure (the tools answer in Italian, the host tools may answer in English).
@@ -2620,6 +2612,7 @@ impl LlmChatClient {
         let mut done: Vec<team::Outcome> = roles.iter().zip(jobs).map(|(r, j)| team::Outcome { role: r.clone(), by: who(j.by), ..Default::default() }).collect();
         let mut round: Vec<(usize, Option<usize>)> = jobs.iter().enumerate().map(|(k, j)| (k, j.by)).collect();
         let mut stop_sent = false;
+        let mut since: Vec<Option<std::time::Instant>> = vec![None; n];
         // the second time only what found nobody at home
         for again in [false, true] {
             if round.is_empty() || stop_sent { break; }
@@ -2659,6 +2652,12 @@ impl LlmChatClient {
             tokio::pin!(all);
             let mut hear = |k: usize, ev: ChatDeltaEvent, on_event: &mut F| {
                 if let Some(src) = &ev.sources { add_sources(sources_out, src); }
+                // its model has begun to answer it: it is at work, also before its first step
+                if !done[k].on && n > 1 && (ev.tool_step.is_some() || !ev.content_delta.is_empty() || !ev.reasoning_delta.is_empty()) {
+                    done[k].on = true;
+                    on_event(step_event(message_id, step_id, "agent", format!("Swarm: {n} agenti al lavoro insieme"), Some(team::card(&on_card, &done)), false, None));
+                }
+                let begun = *since[k].get_or_insert_with(std::time::Instant::now);
                 let o = &mut done[k];
                 if let Some(r) = &ev.replace_content { o.report = r.clone(); }
                 o.report.push_str(&ev.content_delta);
@@ -2671,6 +2670,11 @@ impl LlmChatClient {
                         st.label = format!("↳ [{}] {}", roles[k], st.label);
                         on_event(step_event(&ev.message_id, &st.id, &st.kind, st.label, st.detail, st.done, ev.sources.clone()));
                     }
+                }
+                // it has finished before the others: it is said at once (who has failed may be given to another)
+                if ev.done && n > 1 && !o.over && o.error.is_none() {
+                    (o.over, o.secs) = (true, begun.elapsed().as_secs());
+                    on_event(step_event(message_id, step_id, "agent", format!("Swarm: {n} agenti al lavoro insieme"), Some(team::card(&on_card, &done)), false, None));
                 }
             };
             let times = loop {
@@ -2686,7 +2690,7 @@ impl LlmChatClient {
                 }
             };
             while let Ok((k, ev)) = erx.try_recv() { hear(k, ev, on_event); }
-            for (k, secs) in times { done[k].secs += secs; }
+            for (k, secs) in times { if done[k].over { done[k].secs = secs; } else { done[k].secs += secs; } }
             for o in done.iter_mut() { o.report = o.report.trim().to_string(); }
             let before = std::mem::take(&mut round);
             // who has just failed, or had no credit a moment ago, is not the one to give their work to
@@ -2704,6 +2708,7 @@ impl LlmChatClient {
                 }
             }
         }
+        for o in done.iter_mut() { o.over = true; }
         on_event(step_event(message_id, step_id, "agent", if n > 1 { format!("Swarm finito: {n} resoconti") } else { "Aiutante: resoconto pronto".into() }, Some(team::card(&on_card, &done)), true, None));
         team::reports(&done)
     }
@@ -4199,56 +4204,53 @@ impl LlmChatClient {
         // the agent's to-do list: checked before the final answer, reminded when forgotten, kept through compactions
         let mut todo_state: Vec<Value> = Vec::new();
         let mut last_todo_seq = 0usize;
+        let mut own_list = false; // the list of a research, made by the app: it closes by itself, the model is not asked about it
         let mut todo_nudged = false;
 
-        // Deep Research in visible steps (ideas from local-deep-research and open_deep_research, MIT): a plan the
-        // user sees as a list, one researcher per sub-question working in parallel, then the agent checks, fills
-        // the gaps and writes the report in the normal loop below.
-        if opts.deep_research && !is_sub && effective_web && max_tool_rounds > 0 && !*rx.borrow() {
-            let question = history.iter().rev().find(|m| m.role == "user").map(|m| match &m.content {
-                Value::String(t) => t.clone(),
-                Value::Array(a) => a.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" "),
-                _ => String::new(),
-            }).unwrap_or_default();
-            if question.trim().len() > 12 {
-                step_counter += 1;
-                let plan_id = format!("plan_{step_counter}");
-                on_event(step_event(&message_id, &plan_id, "plan", "Deep Research: preparo il piano".into(), None, false, None));
-                let today = chrono::Local::now().format("%Y-%m-%d %H:%M");
-                let plan = self.complete_once(base_url, model_alias,
-                    "Sei il pianificatore di una ricerca approfondita. Scomponi la domanda in 2-3 sotto-domande di ricerca indipendenti, concrete e verificabili sul web, che insieme coprono tutta la domanda. Rispondi SOLO con un array JSON di stringhe, nella lingua della domanda.",
-                    &format!("Data di oggi: {today}.\nDomanda: {question}"), 600).await.map(|t| parse_research_plan(&t)).unwrap_or_default();
-                let subs = if plan.is_empty() { vec![question.trim().chars().take(300).collect::<String>()] } else { plan };
-                on_event(step_event(&message_id, &plan_id, "plan", format!("Piano: {} sotto-domande", subs.len()), Some(subs.iter().map(|q| format!("• {q}")).collect::<Vec<_>>().join("\n")), true, None));
-                let mut items: Vec<Value> = subs.iter().map(|q| json!({ "content": format!("Ricerca: {q}"), "status": "in_progress" })).collect();
-                items.push(json!({ "content": "Confronta le fonti e chiarisci lacune e contraddizioni", "status": "pending" }));
-                items.push(json!({ "content": "Scrivi il report finale con le fonti", "status": "pending" }));
-                on_event(step_event(&message_id, "todo", "todo", format!("To-do · 0/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
+        // Deep Research in visible steps (chat/research.rs): a plan made from the whole conversation, that the user sees as a list;
+        // one researcher for each part when they are more than one, at work together; then the agent checks, fills the gaps and
+        // writes the report in the normal loop below. A single question is looked for by who answers: nobody else is needed.
+        let (message, before_it) = if opts.deep_research && !is_sub && effective_web && max_tool_rounds > 0 { research::talk(&history) } else { Default::default() };
+        if (message.chars().count() > 12 || !message.is_empty() && !before_it.is_empty()) && !self.stop_asked(&rx) {
+            step_counter += 1;
+            let plan_id = format!("plan_{step_counter}");
+            on_event(step_event(&message_id, &plan_id, "plan", "Deep Research: preparo il piano".into(), None, false, None));
+            let today = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+            let request = research::request(&message, &before_it, &today);
+            let answer = tokio::select! {
+                r = self.complete_once(base_url, model_alias, research::PLANNER, &request, 1500) => r.unwrap_or_default(),
+                _ = self.until_stopped(&rx) => String::new(),
+            };
+            let plan = research::read(&answer).unwrap_or_else(|| research::plain(&message));
+            let n = plan.parts.len();
+            let said = if plan.ask.is_some() { "Chiedo cosa cercare".into() } else if n == 0 { "Non serve una ricerca".into() } else if n == 1 { "Piano: una ricerca".into() } else { format!("Piano: {n} ricerche") };
+            let detail = std::iter::once(plan.question.clone()).chain(plan.parts.iter().filter(|p| **p != plan.question).map(|q| format!("• {q}"))).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+            on_event(step_event(&message_id, &plan_id, "plan", said, Some(detail).filter(|d| !d.is_empty()), true, None));
+            if n > 0 && !self.stop_asked(&rx) {
+                let mut items = research::list(&plan);
+                on_event(todo_event(&message_id, &items));
                 let mut reports = String::new();
-                for (b, chunk) in subs.chunks(3).enumerate() {
-                    if *rx.borrow() || self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
-                    let tasks: Vec<team::Job> = chunk.iter().enumerate().map(|(k, q)| team::Job { by: None, role: format!("ricercatore {}", b * 3 + k + 1), task: format!(
-                        "Domanda principale (contesto): {question}\n\nLa tua parte: {q}\n\nCerca con web_search (più query diverse) e leggi le fonti migliori con fetch_url, preferendo fonti primarie e recenti. Riporta i fatti trovati con numeri e date, ognuno con il link della fonte. Segnala se le fonti non sono d'accordo.") }).collect();
+                if n > 1 {
+                    let tasks: Vec<team::Job> = (0..n).map(|k| team::Job { by: None, role: format!("ricercatore {}", k + 1), task: research::job(&plan, k) }).collect();
                     step_counter += 1;
                     let sid = format!("research_{step_counter}");
-                    reports.push_str(&self.run_swarm(&tasks, base_url, model_alias, reasoning_effort, true, &workspace_dir, temperature, &message_id, &sid, &mut rx, &mut on_event, false, &mut all_sources).await);
+                    // the list says who is at work and who has finished
+                    let mut heard = |e: ChatDeltaEvent| {
+                        let moved = e.tool_step.as_ref().is_some_and(|s| research::follow(&mut items, &sid, &s.id, s.detail.as_deref()));
+                        on_event(e);
+                        if moved { on_event(todo_event(&message_id, &items)); }
+                    };
+                    reports = self.run_swarm(&tasks, base_url, model_alias, reasoning_effort, true, &workspace_dir, temperature, &message_id, &sid, &mut rx, &mut heard, false, &mut all_sources).await;
+                    for it in items.iter_mut().take(n) { it["status"] = json!("completed"); }
+                    items[n]["status"] = json!("in_progress");
+                    on_event(todo_event(&message_id, &items));
+                    collected_tool_notes.push(format!("### Ricerca preliminare (swarm)\n{}", reports.chars().take(8000).collect::<String>()));
                 }
-                for it in items.iter_mut() {
-                    if it["status"] == "in_progress" { it["status"] = json!("completed"); }
-                }
-                let k = items.len() - 2;
-                items[k]["status"] = json!("in_progress");
-                let done_n = items.iter().filter(|i| i["status"] == "completed").count();
-                on_event(step_event(&message_id, "todo", "todo", format!("To-do · {done_n}/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
                 todo_state = items;
-                last_todo_seq = call_seq;
-                collected_tool_notes.push(format!("### Ricerca preliminare (swarm)\n{}", reports.chars().take(8000).collect::<String>()));
-                let todo_step = if agent_mode { format!(" (3) aggiorna la lista dei passi con todo_write ({});", todo_text(&todo_state)) } else { String::new() };
-                messages.push(json!({ "role": "user", "content": format!(
-                    "[Ricerca preliminare: {} ricercatori hanno lavorato in parallelo sulle sotto-domande]\n\n{reports}\n\nOra: (1) confronta i resoconti e trova lacune o contraddizioni; (2) se serve chiariscile con ricerche mirate (web_search, fetch_url);{todo_step} poi scrivi il report finale: sintesi iniziale, analisi per punti, tabella comparativa se utile, e le fonti come link.",
-                    subs.len()) }));
+                (last_todo_seq, own_list) = (call_seq, true);
+                messages.push(json!({ "role": "user", "content": research::go_on(&plan, &reports) }));
+            } else if plan.ask.is_some() {
+                messages.push(json!({ "role": "user", "content": research::go_on(&plan, "") }));
             }
         }
 
@@ -4449,7 +4451,9 @@ impl LlmChatClient {
             }
             // before saying that it is done: sent back to work, once for each reason
             if pending_calls.is_empty() && agent_mode && turn + 2 < max_tool_rounds {
-                let unfinished = todo_state.iter().filter(|i| i["status"] != "completed").count();
+                let open = todo_state.iter().filter(|i| i["status"] != "completed").count();
+                // the report of a research has just been written: what is still open is that, and asking again would have it written twice
+                let unfinished = if own_list || opts.deep_research && open == 1 { 0 } else { open };
                 let missing = if last_modify_seq > 0 && !to_make.is_empty() {
                     let (w, names) = (workspace_dir.clone(), std::mem::take(&mut to_make));
                     off_thread(move || Ok(crate::harness::nowhere(&w, names))).await.unwrap_or_default()
@@ -5001,8 +5005,9 @@ impl LlmChatClient {
                             "Lista vuota o non leggibile: passa `items` come elenco di {content, status} con status pending, in_progress o completed.".to_string()
                         } else {
                             let done_n = items.iter().filter(|i| i["status"] == "completed").count();
-                            on_event(step_event(&message_id, "todo", "todo", format!("To-do · {done_n}/{} completati", items.len()), Some(Value::Array(items.clone()).to_string()), true, None));
+                            on_event(todo_event(&message_id, &items));
                             todo_state = items.clone();
+                            own_list = false;
                             last_todo_seq = call_seq + 1;
                             let fix = if fixes.is_empty() { String::new() } else { format!(" Ho corretto: {}.", fixes.join("; ")) };
                             if done_n == items.len() {
@@ -5109,7 +5114,7 @@ impl LlmChatClient {
             messages.append(&mut round_pics);
 
 
-            if !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 10 {
+            if !own_list && !todo_state.is_empty() && todo_state.iter().any(|i| i["status"] != "completed") && call_seq >= last_todo_seq + 10 {
                 // many calls without touching the plan: it is probably out of date
                 last_todo_seq = call_seq;
                 remind(&mut messages, &format!("The list of steps has not changed for a while ({}). Bring it up to date with `todo_write`.", todo_text(&todo_state)));
@@ -5155,10 +5160,10 @@ impl LlmChatClient {
             turn += 1;
         }
 
-        // Deep Research without the agent tools: the model can't tick the list itself, the report closes it
-        if opts.deep_research && !agent_mode && !cancelled && !todo_state.is_empty() {
+        // Deep Research: the report closes the list
+        if !cancelled && (own_list || opts.deep_research && todo_state.iter().filter(|i| i["status"] != "completed").count() == 1) {
             for it in todo_state.iter_mut() { it["status"] = json!("completed"); }
-            on_event(step_event(&message_id, "todo", "todo", format!("To-do · {0}/{0} completati", todo_state.len()), Some(Value::Array(todo_state.clone()).to_string()), true, None));
+            on_event(todo_event(&message_id, &todo_state));
         }
 
         // an answer written in pieces is one answer: the pieces are not steps
@@ -5429,7 +5434,7 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
         ("chat::rerank", |s| { let mut l = parse_rss_sources(s, 9); l.extend(parse_ddg_lite_html(s, 9)); rerank_sources(s, l, 5); }),
         ("chat::tool_calls", |s| { extract_xml_tool_calls(s); extract_text_tool_calls(s, &["web_search", "read_file", "write_file", "run_shell"]); }),
         ("chat::strip_tool_xml", |s| { strip_tool_xml_for_display(s); }),
-        ("chat::plan", |s| { parse_research_plan(s); }),
+        ("chat::plan", |s| { research::read(s); }),
         ("chat::todo", |s| { let v: Value = serde_json::from_str(s).unwrap_or(json!(s)); let (l, _) = normalize_todo(&v); todo_text(&l); }),
         ("chat::split_tool_image", |s| { split_tool_image(s); }),
         ("chat::effort", |s| { pick_fallback_reasoning_effort("high", s); resolve_reasoning_effort(s, &[s.to_string()]); is_network_error(s); is_context_overflow(s); }),
@@ -5727,15 +5732,6 @@ mod reliability_tests {
         let txt = "fn main() {\n    let total = conta(&voci);\n    println!(\"{total}\");\n}";
         let hint = crate::harness::closest_lines(txt, "let totale = conta(&voci);");
         assert!(hint.contains("    2 |     let total"), "{hint}");
-    }
-
-    #[test]
-    fn research_plans_are_read() {
-        let p = parse_research_plan("Ecco il piano:\n[\"Quanto costa X nel 2026?\", \"Chi lo produce?\", \"Alternative open source a X\"]");
-        assert_eq!(p.len(), 3);
-        assert_eq!(parse_research_plan("[\"a1 domanda lunga?\", \"b2 domanda lunga?\", \"c3 domanda lunga?\", \"d4 domanda lunga?\"]").len(), 3);
-        let p = parse_research_plan("1. Quanto costa X nel 2026?\n2. Quali sono le alternative a X disponibili?");
-        assert_eq!(p.len(), 2);
     }
 
     #[test]

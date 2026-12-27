@@ -1501,10 +1501,8 @@ function attachmentsBusy() {
 }
 
 function ringSvg(progress) {
-  const known = typeof progress === "number";
-  const pct = known ? Math.max(0, Math.min(1, progress)) : 0.28;
-  const len = (pct * 100).toFixed(1);
-  return `<svg class="att-ring-svg${known ? "" : " spin"}" viewBox="0 0 36 36" aria-hidden="true">
+  const len = (Math.max(0, Math.min(1, progress)) * 100).toFixed(1);
+  return `<svg class="att-ring-svg" viewBox="0 0 36 36" aria-hidden="true">
     <circle class="att-ring-bg" cx="18" cy="18" r="15.9155" />
     <circle class="att-ring-fg" cx="18" cy="18" r="15.9155" stroke-dasharray="${len} 100" />
   </svg>`;
@@ -1540,8 +1538,9 @@ function renderAttachments() {
     const lead = document.createElement("div");
     lead.className = "att-lead";
     if (att.status === "processing") {
-      const pctTxt = typeof att.progress === "number" ? `${Math.round(att.progress * 100)}%` : "";
-      lead.innerHTML = `${ringSvg(att.progress)}<span class="att-ring-txt">${pctTxt}</span>`;
+      // how far it is, when it is known; else only that it is at work
+      if (typeof att.progress === "number") lead.innerHTML = `${ringSvg(att.progress)}<span class="att-ring-txt">${Math.round(att.progress * 100)}%</span>`;
+      else { lead.dataset.state = "work"; lead.innerHTML = '<i class="lc-mark" aria-hidden="true"></i>'; }
     } else if (att.kind === "image" && att.dataUrl) {
       const img = document.createElement("img");
       img.src = att.dataUrl;
