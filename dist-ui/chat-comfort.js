@@ -93,7 +93,7 @@ function noteSelection() {
   if (!chip) return;
   const at = s?.anchorNode && (s.anchorNode.nodeType === 1 ? s.anchorNode : s.anchorNode.parentElement);
   const t = !s || s.isCollapsed || !at?.closest?.("#chatMessages .msg.assistant") ? "" : s.toString().trim();
-  if (t) { quoted = t; chip.hidden = false; } else setTimeout(() => { if (!getSelection()?.toString().trim()) chip.hidden = true; }, 220); // a tap on the chip takes the selection away first
+  if (t) { quoted = t; chip.hidden = false; } else if (!chip.hidden) setTimeout(() => { if (!getSelection()?.toString().trim()) chip.hidden = true; }, 220); // a tap on the chip takes the selection away first
 }
 function askAboutQuote() {
   if (!quoted) return;

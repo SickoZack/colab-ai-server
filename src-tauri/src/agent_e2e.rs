@@ -13,6 +13,8 @@ use tokio::net::{TcpListener, TcpStream};
 /// One scripted answer of the model.
 #[derive(Clone)]
 pub(crate) enum Turn {
+    /// The text, how many times, every how many milliseconds, and how many tokens they were in all
+    Bunches(&'static str, u64, u64, u64),
     Call(&'static str, String),
     Say(&'static str),
     /// Thinks this, then says or calls
@@ -185,9 +187,20 @@ async fn serve(mut s: TcpStream, turns: Arc<Mutex<Vec<Turn>>>, seen: Arc<Seen>, 
         let _ = s.write_all(format!("data: {}\n\n", json!({ "error": { "code": 500, "message": "Context size has been exceeded.", "type": "server_error" } })).as_bytes()).await;
         return;
     }
+    if let Turn::Bunches(t, pieces, every, tokens) = turn {
+        for i in 0..pieces {
+            // the tokens in bunches, as many services send them; when it writes a file they are the arguments of the call
+            let _ = s.write_all(chunk(json!({ "content": t }), Value::Null).as_bytes()).await;
+            if i + 1 < pieces { tokio::time::sleep(Duration::from_millis(every)).await; }
+        }
+        let usage = json!({ "choices": [], "usage": { "prompt_tokens": total, "completion_tokens": tokens } });
+        let _ = s.write_all((chunk(json!({}), json!("stop")) + &format!("data: {usage}\n\ndata: [DONE]\n\n")).as_bytes()).await;
+        seen.leave(n);
+        return;
+    }
     let (thoughts, turn) = match turn { Turn::Thinks(t, x) => (chunk(json!({ "reasoning_content": t }), Value::Null), *x), x => (String::new(), x) };
     let out = thoughts + &match turn {
-        Turn::Thinks(..) => unreachable!(),
+        Turn::Thinks(..) | Turn::Bunches(..) => unreachable!(),
         Turn::Calls(l) => l.iter().enumerate().map(|(i, (n, a))| chunk(json!({ "tool_calls": [{ "index": i, "id": "", "function": { "name": n, "arguments": a } }] }), Value::Null)).collect::<String>() + &chunk(json!({}), json!("tool_calls")),
         Turn::CutCall(n, a) => chunk(json!({ "tool_calls": [{ "index": 0, "id": "", "function": { "name": n, "arguments": a } }] }), Value::Null) + &chunk(json!({}), json!("length")),
         Turn::Say(t) => chunk(json!({ "content": t }), Value::Null) + &chunk(json!({}), json!("stop")),
@@ -268,6 +281,26 @@ impl Rig {
 
 pub(crate) fn m(role: &str, text: &str, id: &str) -> WireMessage {
     WireMessage { role: role.into(), content: json!(text), id: Some(id.into()), sent: (role == "user").then(|| "2026-12-22 10:00".into()), steps: None, short: vec![] }
+}
+
+/// The speed on the screen is of tokens, not of the pieces they come in, and the total is of the whole answer.
+#[tokio::test]
+async fn the_speed_is_of_tokens_not_of_pieces() {
+    // ten pieces a second of 22 tokens each: 220 a second
+    let r = rig(vec![Turn::Bunches("la casa sul mare ha una porta rossa e due finestre ", 25, 100, 550), Turn::Bunches("la casa sul mare ha una porta rossa e due finestre ", 25, 100, 550), Turn::Call("write_file", json!({ "path": "a.txt", "content": "uno" }).to_string()), Turn::Say("Fatto.")], true).await;
+    let speeds = |r: &Rig| r.events.lock().unwrap().iter().filter(|e| !e.content_delta.is_empty()).filter_map(|e| e.tokens_per_sec).collect::<Vec<f64>>();
+    let end = |r: &Rig| r.events.lock().unwrap().iter().rfind(|e| e.done).map(|e| (e.tokens_per_sec, e.written, e.total_tokens)).unwrap();
+    r.ask(vec![m("user", "ciao", "u1")], "e2e-pace1", false).await;
+    let (speed, written, last) = end(&r);
+    assert!((150.0..=230.0).contains(&speed.unwrap()), "{speed:?}");
+    assert_eq!((written, last), (Some(550), Some(550)));
+    r.ask(vec![m("user", "ancora", "u2")], "e2e-pace2", false).await; // now the weight of this model is known: right also while it writes
+    let live = speeds(&r);
+    assert!(live.len() > 5 && live.iter().all(|v| (150.0..=240.0).contains(v)), "{live:?}");
+    r.send(vec![m("user", "scrivi a.txt", "u3")], "e2e-pace3").await;
+    let asked = r.seen.bodies.lock().unwrap().len() as u64 - 2;
+    assert!(asked >= 2);
+    assert_eq!((end(&r).1, end(&r).2), (Some(7 * asked), Some(7)), "7 for each request");
 }
 
 /// The API has too much to do: asked again, without the user seeing an error.

@@ -6,56 +6,61 @@ const Drop = (() => {
   let trigger = null;
   const state = new WeakMap(); // panel → was it visible at the last check
   const TRIGGER_SEL = "button, [role='button'], a, .dd-item, summary, label";
-  document.addEventListener("pointerdown", (e) => { trigger = e.target.closest?.(TRIGGER_SEL) || null; }, true);
+  // where one has touched, and when: a window is born there, even if the button is wide or has gone meanwhile
+  let press = null;
+  const rectOf = (e) => { const b = e?.isConnected && e.getBoundingClientRect(); return b && (b.width || b.height) ? { left: b.left, top: b.top, right: b.right, bottom: b.bottom } : null; };
+  document.addEventListener("pointerdown", (e) => { trigger = e.target.closest?.(TRIGGER_SEL) || null; press = { x: e.clientX, y: e.clientY, at: performance.now(), el: trigger, box: rectOf(trigger), round: trigger ? parseFloat(getComputedStyle(trigger).borderTopLeftRadius) || 0 : 0 }; }, true);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") trigger = document.activeElement?.closest?.(TRIGGER_SEL) || null;
+    if (e.key === "Enter" || e.key === " ") { trigger = document.activeElement?.closest?.(TRIGGER_SEL) || null; press = null; }
   }, true);
 
-  // Grow `el` out of `anchor` (default: the control that was just pressed)
+  /** The place of `el` in the page without its transforms. */
+  function layout(el) { let x = 0, y = 0; for (let e = el; e; e = e.offsetParent) { x += e.offsetLeft; y += e.offsetTop; const p = e.offsetParent; if (p) { x += p.clientLeft - (p === document.body ? 0 : p.scrollLeft); y += p.clientTop - (p === document.body ? 0 : p.scrollTop); } } return { left: x, top: y, width: el.offsetWidth, height: el.offsetHeight }; }
+  /** Where it is born: the point that was touched; with no recent touch, the middle of the button; without that, its own middle. */
+  function birth(el, anchor) {
+    const fresh = press && performance.now() - press.at < 1500 && !(press.el && el.contains(press.el)) ? press : null;
+    if (fresh) return { x: fresh.x, y: fresh.y, box: fresh.box, round: fresh.round };
+    const box = rectOf(anchor) || rectOf(trigger && !el.contains(trigger) ? trigger : null);
+    return box ? { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2, box, round: 14 } : null;
+  }
+  // Grow `el` out of the point that was touched
   function open(el, anchor) {
     if (!el) return;
     state.set(el, true); // the watcher below must not start it a second time
     if (reduce() || el.dataset.dropping) return;
-    const a = anchor && anchor.isConnected ? anchor : trigger && trigger.isConnected ? trigger : null;
-    const r = el.getBoundingClientRect();
-    // not laid out yet (just shown): try again on the next frame instead of falling back to the plain fade
-    if (!r.width || !r.height) { if (!el.__dropRetry) { el.__dropRetry = 1; requestAnimationFrame(() => { open(el, anchor); el.__dropRetry = 0; }); } return; }
-    let ox = r.width / 2, oy = 0;
-    if (a && !el.contains(a)) {
-      const b = a.getBoundingClientRect();
-      if (b.width || b.height) {
-        ox = b.left + b.width / 2 - r.left;
-        oy = b.top + b.height / 2 - r.top;
+    if (!el.offsetWidth || !el.offsetHeight) { if (!el.__dropRetry) { el.__dropRetry = 1; requestAnimationFrame(() => { open(el, anchor); el.__dropRetry = 0; }); } return; }
+    const from = birth(el, anchor), whole = el.offsetWidth >= innerWidth - 1 && el.offsetHeight >= innerHeight * .96;
+    const aim = () => {
+      const r = layout(el), ox = from ? Math.max(-24, Math.min(r.width + 24, from.x - r.left)) : r.width / 2, oy = from ? Math.max(-40, Math.min(r.height + 40, from.y - r.top)) : r.height / 2;
+      el.style.setProperty("transform-origin", `${ox}px ${oy}px`, "important");
+      if (whole) { // the whole screen: it is the button that widens up to the edges
+        const b = from?.box || { left: r.left + ox, right: r.left + ox, top: r.top + oy, bottom: r.top + oy }, pc = (v, all) => `${Math.max(0, Math.min(100, v / all * 100)).toFixed(3)}%`;
+        el.style.setProperty("--bt", pc(b.top - r.top, r.height)); el.style.setProperty("--br", pc(r.left + r.width - b.right, r.width)); el.style.setProperty("--bb", pc(r.top + r.height - b.bottom, r.height)); el.style.setProperty("--bl", pc(b.left - r.left, r.width)); el.style.setProperty("--bq", `${Math.min(24, from?.round || 14)}px`);
       }
-    }
-    // keep the origin near the panel so the drop never flies in from far away
-    ox = Math.max(-40, Math.min(r.width + 40, ox));
-    oy = Math.max(-60, Math.min(r.height + 60, oy));
-    el.style.setProperty("--drop-ox", `${ox}px`);
-    el.style.setProperty("--drop-oy", `${oy}px`);
-    // the class stays after the end: taking it away would restart the panel's own fade-in (a second flash)
-    el.dataset.dropping = "1";
-    el.classList.remove("drop-in");
-    void el.offsetWidth;
-    el.classList.add("drop-in");
-    const done = (ev) => {
-      if (ev.target !== el || ev.animationName !== "dropIn") return;
-      delete el.dataset.dropping;
-      el.removeEventListener("animationend", done);
     };
-    el.addEventListener("animationend", done);
-    setTimeout(() => { delete el.dataset.dropping; }, 700);
+    el.__shut?.forEach((a) => a.cancel()); el.__shut = null;
+    aim(); el.dataset.dropping = "1"; el.classList.remove("drop-in", "grow-in"); void el.offsetWidth; el.classList.add(whole ? "grow-in" : "drop-in");
+    if (whole) for (const c of el.children) c.animate([{ opacity: 0, transform: "none" }, { opacity: 0, transform: "none", offset: .42 }, { opacity: 1, transform: "none" }], { duration: 440 }); // the words when there is room to read them
+    const watch = new ResizeObserver(aim); watch.observe(el); // what arrives later makes it grow: it is still born there
+    const done = (ev) => { if (ev && (ev.target !== el || !/^(dropIn|growIn)$/.test(ev.animationName))) return; delete el.dataset.dropping; watch.disconnect(); el.removeEventListener("animationend", done); };
+    el.addEventListener("animationend", done); setTimeout(done, 700);
   }
 
+  /** A window as big as the screen goes back where it came from: what is in it fades, the page goes into the button. */
+  function shut(el) {
+    if (reduce() || el.__shut || !el.classList.contains("grow-in")) return;
+    const v = (n) => el.style.getPropertyValue(n), full = "inset(0% 0% 0% 0% round 28px)", small = `inset(${v("--bt")} ${v("--br")} ${v("--bb")} ${v("--bl")} round ${v("--bq")})`;
+    el.__shut = [el.animate([{ clipPath: full, opacity: 1 }, { clipPath: small, opacity: 1, offset: .82 }, { clipPath: small, opacity: 0 }], { duration: 200, easing: "cubic-bezier(.3, 0, .3, 1)", fill: "forwards" }), ...[...el.children].map((c) => c.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90, fill: "forwards" }))];
+  }
   // Panels opened by the rest of the app: watched, so every new or old one gets the drop by itself
   const SELF = ".dd-menu, .hub-row-menu, .slash-menu, .hub-pop";
-  const CARD = ".hub-sheet, .confirm-back, .st-picker, .modal-backdrop";
-  const vis = (el) => !el.hidden && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden" &&
-    (!el.matches(".dd-menu") || el.classList.contains("open"));
+  const CARD = ".hub-sheet, .confirm-back, .st-picker, .modal-backdrop, #setSheet";
+  const vis = (el) => !el.hidden && (!el.matches(".dd-menu") || el.classList.contains("open")) && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"; // what costs is asked last
   function check(el) {
     const now = vis(el);
     const was = state.get(el) || false;
     state.set(el, now);
+    if (now !== was && el.matches(CARD)) window.Bars?.look();
     if (!now || was) return;
     if (el.matches(CARD)) open(el.firstElementChild);
     else open(el);
@@ -67,6 +72,7 @@ const Drop = (() => {
   }
   // handled in the observer itself (before the browser paints), so a panel never shows one frame of its old fade-in
   let chatBox = null;
+  const MOVED = ".main-area, .topbar, .tab-panel, .nav-drop, .sky, .sky *, .seat *, .logo *";
   const mo = new MutationObserver((recs) => {
     const q = new Set();
     chatBox = chatBox?.isConnected ? chatBox : document.getElementById("chatMessages");
@@ -74,9 +80,11 @@ const Drop = (() => {
       if (chatBox && chatBox.contains(r.target)) continue; // answers stream in there: no panels inside
       if (r.type === "attributes") {
         const t = r.target;
+        if (r.attributeName === "style" && t.matches?.(MOVED)) continue; // they move at every frame, and hide no window
         if (t.matches?.(SELF) || t.matches?.(CARD) || r.attributeName === "hidden" || r.attributeName === "style") q.add(t);
       } else r.addedNodes.forEach((n) => q.add(n));
     }
+    for (const m of recs) if (m.type === "attributes" && m.target.matches?.(".pk-layer, #setSheet")) { const l = m.target, w = l.querySelector(".grow-in"); if (w && (l.hidden || (l.id === "setSheet" && !l.classList.contains("open") && w.dataset.up))) { delete w.dataset.up; shut(w); } else if (w && l.classList.contains("open")) w.dataset.up = "1"; }
     q.forEach(scan);
   });
   const start = () => {
@@ -105,5 +113,5 @@ const Drop = (() => {
     setTimeout(() => layer.remove(), 600);
   }, true);
 
-  return { open };
+  return { open, /** The last touch, if it is recent. */ point: () => (press && performance.now() - press.at < 1500 ? { x: press.x, y: press.y } : null) };
 })();

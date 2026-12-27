@@ -50,7 +50,7 @@ mv "$P/signed.apk" "dist/$N-android.apk"
 # anyone can download the packages: no folder of this computer and no name of who builds may be in them
 unzip -q "dist/$N-android.apk" -d "$P/apk"
 mkdir "$P/deb" && (cd "$P/deb" && ar x "$OLDPWD/dist/$N-linux.deb" && for a in *.tar.*; do tar xf "$a"; done)
-if grep -rlaiF -e "$HOME" -e "$(id -un)" "dist/$N-linux" "$P/apk" "$P/deb"; then
+if grep -rlaiF -e "$HOME" -e "$(pwd -P)" -e "$(id -un)" "dist/$N-linux" "$P/apk" "$P/deb"; then
   echo "STOP: these files hold the folders or the name of who builds"; exit 1
 fi
 rm -r "$P"

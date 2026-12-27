@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tauri::State;
 
+pub mod shown;
+
 const API_PATHS: &[&str] = &["info", "generate", "progress", "jobs", "cancel", "history", "library", "upload", "lora", "finish"];
 
 fn http() -> &'static reqwest::Client {
@@ -235,24 +237,43 @@ pub async fn media_local_list(ctrl: State<'_, Arc<AppController>>) -> Result<Vec
         .collect())
 }
 
-/// Local gallery image as base64 (thumbnail when available and asked for).
+/// Where a file of the gallery is on this device, or its small copy when there is one and it is enough.
+async fn file_of(ctrl: &AppController, name: &str, small: bool) -> Result<PathBuf, String> {
+    let (full, t) = local_paths(ctrl, &safe_name(name)?);
+    // made on another device: fetched from Drive the first time it is shown
+    if !(small && t.is_file()) && !full.is_file() {
+        crate::sync::gallery_fetch(ctrl, name, small).await?;
+    }
+    // a film is not a picture: its small copy is made by the page
+    if small && !t.is_file() && is_video_name(name) { return Err("Anteprima ancora da fare.".into()); }
+    Ok(if small && t.is_file() { t } else { full })
+}
+
+/// Where the files with these names are: "here", on "drive", "coming" (made on another device that has not sent it yet, or
+/// that does not send it) or "gone" (deleted).
+#[tauri::command]
+pub async fn gallery_where(names: Vec<String>, ctrl: State<'_, Arc<AppController>>) -> Result<Vec<&'static str>, String> {
+    Ok(whereabouts(&names, &gallery_dir(&ctrl), &read_index(&ctrl), &crate::sync::read_tombstones(&ctrl)))
+}
+
+fn whereabouts(names: &[String], dir: &std::path::Path, index: &[Value], deleted: &std::collections::HashMap<String, i64>) -> Vec<&'static str> {
+    names.iter().map(|n| {
+        let entry = index.iter().find(|v| v["name"] == n.as_str());
+        if safe_name(n).is_ok_and(|s| dir.join(s).is_file()) { "here" }
+        else if entry.is_some_and(|v| v["driveId"].is_string()) { "drive" }
+        else if entry.is_none() && deleted.contains_key(&gallery_id(n)) { "gone" }
+        else { "coming" }
+    }).collect()
+}
+
+/// A file of the gallery as text, for who has to send it somewhere. To show it, it has an address (media/shown.rs).
 #[tauri::command]
 pub async fn media_local_read(
     name: String,
     thumb: bool,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
-    let name = safe_name(&name)?;
-    let dir = gallery_dir(&ctrl);
-    let t = dir.join("thumbs").join(format!("{name}.jpg"));
-    // made on another device: fetched from Drive the first time it is shown
-    if !(thumb && t.is_file()) && !dir.join(&name).is_file() {
-        crate::sync::gallery_fetch(&ctrl, &name, thumb).await?;
-    }
-    // a film is not a picture: its small copy is made by the page
-    if thumb && !t.is_file() && is_video_name(&name) { return Err("Anteprima ancora da fare.".into()); }
-    let p = if thumb && t.is_file() { t } else { dir.join(&name) };
-    let bytes = tokio::fs::read(&p)
+    let bytes = tokio::fs::read(file_of(&ctrl, &name, thumb).await?)
         .await
         .map_err(|_| "Immagine non trovata sul dispositivo.".to_string())?;
     Ok(STANDARD.encode(bytes))
@@ -382,6 +403,18 @@ pub async fn api_call(ctrl: &AppController, path: &str, body: Option<Value>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_picture_says_why() {
+        let d = std::env::temp_dir().join(format!("daemon-where-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("qui.png"), b"x").unwrap();
+        let index = [json!({"name": "qui.png"}), json!({"name": "drive.png", "driveId": "1"}), json!({"name": "arriva.png"})];
+        let deleted = std::collections::HashMap::from([(gallery_id("tolta.png"), 5i64), (gallery_id("drive.png"), 1)]);
+        let names: Vec<String> = ["qui.png", "drive.png", "arriva.png", "tolta.png", "mai-vista.png", "../qui.png"].map(String::from).to_vec();
+        assert_eq!(whereabouts(&names, &d, &index, &deleted), ["here", "drive", "coming", "gone", "coming", "here"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn safe_name_rejects_paths() {

@@ -241,25 +241,6 @@ window.addEventListener("message", (e) => {
   if (f) fitFrame(f, e.data.__page.map(Number));
 });
 
-// ---------------------------------------------------------------- generated media thumbnails in steps
-const thumbCache = new Map(); // gallery name -> data URL (the chat re-renders while streaming)
-async function fillGalleryThumbs(root) {
-  for (const img of root.querySelectorAll("img[data-gallery]:not([src])")) {
-    const name = img.dataset.gallery;
-    try {
-      // the first picture of a new film is drawn by the page of the pictures, the first time it is seen
-      if (!thumbCache.has(name)) thumbCache.set(name, await Studio.thumbUrl(name));
-      // the streaming render may have swapped nodes meanwhile: fill every copy still on screen
-      document.querySelectorAll(`img[data-gallery="${CSS.escape(name)}"]:not([src])`).forEach((x) => (x.src = thumbCache.get(name)));
-      img.src = thumbCache.get(name);
-    } catch (_) { img.remove(); }
-  }
-}
-function galleryThumbsHtml(detail) {
-  const names = [...String(detail || "").matchAll(/\[gallery:([^\]]+)\]/g)].map((m) => m[1]);
-  return names.length ? `<div class="gen-thumbs">${names.map((n) => `<img data-gallery="${escapeHtml(n)}" alt="${escapeHtml(n)}"${thumbCache.has(n) ? ` src="${thumbCache.get(n)}"` : ""}>`).join("")}</div>` : "";
-}
-
 // ---------------------------------------------------------------- edit + rewind
 function startEditMessage(idx, el) {
   if (chatBusy()) return;

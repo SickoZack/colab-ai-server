@@ -117,13 +117,23 @@
     hint();
   }
   /** The empty box says who will answer, or what it is for while an answer is being written; in short where there is no room. */
-  let pen = null;
+  let pen = null, wide = 0, asked = "";
   function hint() {
-    const box = el("chatInput"), css = getComputedStyle(box);
+    if (document.querySelector(".app-shell.paging")) return void requestAnimationFrame(write); // it measures the box: not in the frame in which the pages start to move
+    write();
+  }
+  function write() {
+    const box = el("chatInput");
+    if (box.value) return; // nobody sees it: said when the box is empty again
     const [t, brief = "Scrivi…"] = window.Bot?.here() ? ["Scrivi al bot…"] : answering() ? (openQuestion() ? ["Rispondi alla domanda…", "Rispondi…"] : ["Aggiungi istruzioni…", "Aggiungi…"])
       : on("btnDeepResearch") ? ["Cosa devo approfondire?…"]
       : on("btnAgentMode") ? [(localStorage.getItem("agentPermission") || "auto") === "plan" ? "Cosa devo progettare?…" : "Chiedi all'agente…"]
       : [on("btnWebSearch") ? "Chiedi o cerca…" : "Scrivi un messaggio…"];
+    // measured only when there is something new to measure: another sentence, language or room
+    const now = `${t}|${window.I18N?.lang}|${wide}`;
+    if (wide && now === asked) return;
+    asked = now;
+    const css = getComputedStyle(box);
     pen ||= document.createElement("canvas").getContext("2d");
     pen.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
     const room = box.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
@@ -132,6 +142,8 @@
   }
 
   function wire() {
+    if (window.ResizeObserver) new ResizeObserver(([e]) => { const w = Math.round(e.contentRect.width); if (w !== wide) { wide = w; hint(); } }).observe(el("chatInput"));
+    document.fonts?.ready.then(() => { asked = ""; hint(); });
     const left = document.querySelector(".composer-left");
     if (!left || el("btnTools")) return;
     left.insertAdjacentHTML("afterbegin",

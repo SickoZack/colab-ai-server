@@ -447,8 +447,9 @@ pub async fn make(http: &reqwest::Client, o: &Order, w: &Wish, tell: &(dyn Fn(St
         let (mut signs, mut again) = (door::Signs::from(&way.sign), 0);
         signs.next();
         let mut pass = Pass { house: o.base.clone(), key: o.key.clone(), sign: way.sign.clone() };
-        // the key goes to the house of the provider, or to a door the app knows to be its own
-        if !door::same_house(&way.url, &o.base) && !houses::only_media(&o.base) { continue; }
+        // the key and the photos go to the house of the provider, whatever the description of a model says
+        if !houses::same_service(&way.url, &o.base) { say(1, format!("{name} indica un indirizzo che non è suo: non mando niente lì.")); continue; }
+        if way.poll.contains("://") && !houses::same_service(&way.poll, &o.base) { way.poll.clear(); }
         for _round in 0..14 {
             tell(Step::Asking);
             let words = way.words(w, &known);

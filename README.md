@@ -14,9 +14,14 @@ APK for Android, `.deb` and program for Linux.
 
 <table>
 <tr>
-<td width="33%" valign="top"><img src="design/screens/bot.webp" alt="The chat with the bot on the phone: the news of the morning, a reminder asked and its card"><br><b>A bot that is always there</b> (beta)<br>Write to it like to a person, from any device. It remembers, reminds you, and works with the app closed.</td>
-<td width="33%" valign="top"><img src="design/screens/bot-home.webp" alt="Where the bot lives: this phone, a computer or a server, and the model it thinks with"><br><b>It lives where you want</b><br>On the phone, on a computer or on a small server of yours. The other devices talk to it.</td>
-<td width="33%" valign="top"><img src="design/screens/agent.webp" alt="The steps of the agent in the chat"><br><b>An agent that works</b><br>It reads your files, writes the result, runs commands on the computer. Every step is there to open.</td>
+<td width="33%" valign="top"><img src="design/screens/pages.webp" alt="A finger moves the pages from the chat to the bot and to the models: the mascot jumps away over the side of the screen and comes back in, then the dark theme spreads from its button"><br><b>Alive under your finger</b><br>The pages follow your hand, the mascot jumps from one to the next, the dark theme spreads from its button.</td>
+<td width="33%" valign="top"><img src="design/screens/picture-in-chat.webp" alt="An answer with the picture the agent has just made: a fox with a yellow scarf in the snow"><br><b>What it makes is in the answer</b><br>Pictures and videos made by the agent are there in the chat, big and always in view.</td>
+<td width="33%" valign="top"><img src="design/screens/viewer.webp" alt="A picture opened on the whole screen, with the buttons Copy, Save, To chat and Delete"><br><b>Look closer</b><br>Two fingers or the wheel to zoom, a swipe for the next one, down to put it away.</td>
+</tr>
+<tr>
+<td valign="top"><img src="design/screens/bot.webp" alt="The chat with the bot on the phone: the news of the morning, a reminder asked and its card"><br><b>A bot that is always there</b> (beta)<br>Write to it like to a person, from any device. It remembers, reminds you, and works with the app closed.</td>
+<td valign="top"><img src="design/screens/bot-home.webp" alt="Where the bot lives: this phone, a computer or a server, and the model it thinks with"><br><b>It lives where you want</b><br>On the phone, on a computer or on a small server of yours. The other devices talk to it.</td>
+<td valign="top"><img src="design/screens/agent.webp" alt="The steps of the agent in the chat"><br><b>An agent that works</b><br>It reads your files, writes the result, runs commands on the computer. Every step is there to open.</td>
 </tr>
 <tr>
 <td valign="top"><img src="design/screens/question.webp" alt="A question of the agent with answers to tap"><br><b>It asks when it matters</b><br>Tap an answer, write your own, or let it decide. On Android from the notification too.</td>
@@ -110,7 +115,7 @@ the agent, a memory, and it works by itself.
 - **It writes first when it has a good reason.** Some times a day it goes over what you told it, its tasks and the list you gave it, and stays silent if there is nothing useful to say. You choose how often, or never; at night it makes no sound.
 - **It asks for your yes** for what goes beyond its folder (writing elsewhere, reading keys, paying, sending): in the chat, and on the phone with a notification and two buttons, wherever it is working. No answer means no. What you allow it remembers, and you can take it back.
 - **It remembers.** The oldest part of the chat becomes a short memory, so nothing is forgotten and little is spent. What matters about you goes among the memories of the app, that you can read, correct and delete.
-- **On Android it works with the app closed**: the alarm of the system wakes it at the right minute, it does its work (browser included), sends a notification and goes back to sleep. You can answer from the notification, or put a reminder off by ten minutes. On the computer it goes on when you close the window, and it can start with the computer.
+- **On Android it works with the app closed**: the alarm of the system wakes it at the right minute, it does its work (browser included), sends a notification and goes back to sleep. You can answer from the notification, or put a reminder off by ten minutes. On the computer it goes on when you close the window, from the icon near the clock, and it can start with the computer.
 - **You choose what it thinks with**: an API model, always ready, or your own model on Colab while it is on. No GPU is ever switched on by the bot.
 - **Programs from the phone**, if you allow it: for a chart, a PDF or a video it switches on a small Linux machine of Colab, without a GPU, uses it and switches it off. It is ready in about ten seconds and sees only the folder of the bot.
 
@@ -122,7 +127,7 @@ Any Linux computer that stays on will do (x86-64, for example a mini PC or a sma
 program without its window:
 
 ```bash
-sudo apt install ./colab-ai-server-*-linux.deb
+sudo apt install ./daemon-beta-*-linux.deb
 colab-ai-server --server            # the first time it gives you a link to sign in with Google, and asks for the code
 colab-ai-server --server --install  # from then on it starts with the computer, as a systemd service of your user
 ```
@@ -139,6 +144,7 @@ one you are told in plain words which service has stopped and why; nothing is sp
 - **Several chats at once**, as many as the loaded model can serve (2 on a T4, 3 on an L4, 4 on the bigger GPUs and with API models). The others wait in line; each has its own Stop, permissions, commands and undo.
 - **Answers easy to read**: formulas, tables, code with its colours, live previews of web pages, interactive explanations.
 - **The thoughts of the model as they come**, API models included, folded away when the answer starts.
+- **The real speed**: the tokens per second are the ones the server has counted, or weighed from the text when it does not say; the total is of the whole answer, with every step of the agent.
 - **Search in all the chats**, folders, pinned chats, a draft kept for each one, versions of an answer, editing and going back to an earlier message.
 - **Web search and Deep Research** with one or several sources (academic, coding, social, news): a plan, more researchers in parallel, a report with citations.
 - **Long conversations**: when the context fills up, the model writes a structured memory with the whole conversation in front of it and goes on from there. Nothing is deleted: the original messages stay in the chat, and the model can search them.
@@ -161,6 +167,7 @@ opened on the computer.
 - **Images and video** with ComfyUI, using the models you add from Hugging Face or CivitAI. LoRAs are recognised and offered only with the models they fit. See below.
 - **Colab's official interface**: the GPU is asked for with Google's public API, so the stronger ones arrive when they are there.
 - **GPU choice**: the strongest free GPU among the ones you accept, or a live search in which you decide about each GPU as it arrives.
+- **Deleted models can come back**: they wait in "Deleted", on every device.
 - The connection to the GPU goes through **Cloudflare** (default) or **Tailscale** (private network, optional).
 
 ### Any provider, found by the app
@@ -195,21 +202,37 @@ length, the frame rates, and only the settings that change something.
 - **Create** a picture, **edit** a photo with words (*"put the scarf of photo 2 on the fox of photo 1"*, up to four photos with the models made for it), **retouch** the part you paint over (the rest of the photo stays the original, pixel by pixel), or make a **variation**.
 - **Videos** from a text or a picture, with sound where the model has it, ending on a picture of your choice, or **going on from a video** you already have. LTX-2 makes Full HD, 2K and 4K in two passes, as its authors do.
 - **Enlarge** any picture or video up to 4K and make a video **smoother**, right after making it or later from the gallery.
+- **The fast versions of a model** (Turbo, Lightning, Hyper, DMD, LCM) are recognised, and each one has its own steps, guidance and sampler.
+
+**One window to look at them**, from the chat and from the gallery: two fingers, a double touch or the wheel to zoom, a swipe for the
+next one, down to put it away. From there you copy, save, share, send to the chat, or go on with an edit; how a picture was made is
+one touch away.
 
 The interface is in **English, Italian, Spanish, Russian, Chinese and Japanese** (Settings → Language); the chat answers in the
 chosen language.
 
 ## Look and feel
 
-- Light and dark themes made of rounded tiles on a soft grey canvas, with a sparing orange accent;
+<p align="center"><img src="design/screens/home.webp" width="820" alt="The first page of the chat on the computer, in the light theme: the mascot, a greeting in pixel letters and four things to start from"></p>
+
+- Light and dark themes made of rounded tiles on a soft grey canvas, with a sparing orange accent. The dark one spreads from its button and goes back into it;
+- **a mascot that lives in the app**, "Cornetti" (little horns). It has a seat in every page and gets there with a jump; it peeps out from behind the box while you chat, looks where you touch, is surprised when the dark comes, falls asleep if nobody moves. Touch it and it hops, or laughs;
+- **the pages follow the finger** on the phone, slowly or fast, and you can change your mind half way. Each one is found again where you left it;
+- **every window is born where you have touched**, and goes back there;
+- **it moves as fast as your screen can show**, 60, 120, 144 or whatever it has. *Reduced* saves battery, and who has turned animations off in the system sees none;
+- buttons answer to a finger in 48 dots, as Google's guidelines ask, also where they look smaller; the app opens on the chat, under the status bar and the gesture line;
 - the answers read across the whole column, like the common chatbots; only your messages are bubbles;
 - the work done before an answer (thoughts, searches, files read) sits in one tidy timeline that folds into a single line;
 - the server tile turns dark with an orange tag when the GPU is ready, and the resource bars change colour as they fill up;
 - soft, tactile interface sounds, synthesised on the fly (no audio files);
 - fonts are bundled with the app: Google Sans Flex for text and Silkscreen for the pixel titles (both SIL Open Font License, see `dist-ui/fonts/`).
 
-The icon, "Cornetti" (little horns), is a small shadow demon drawn for this app: touch it and it hops, or laughs. Its sources
-are in `design/`.
+The mascot is also the icon: a small shadow demon drawn for this app. Its sources are in `design/`.
+
+## On the computer, and new versions
+
+- **An icon near the clock**, on Windows and on Linux: a click brings the window back, its menu opens Daemon or quits it completely. In Settings → Appearance you choose whether closing the window closes Daemon or leaves it at work; with a GPU on it always asks first. (GNOME needs an extension to show such icons.)
+- **The app tells you when there is a new version** and, when you say so, downloads it from this page and installs it. The list of the files is signed: one that is not the original is not installed.
 
 ## Ideas from other projects
 

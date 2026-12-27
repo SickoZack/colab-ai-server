@@ -2738,8 +2738,69 @@ pub async fn hub_list() -> Result<Vec<Value>, String> {
         .collect())
 }
 
+/// A model the user takes away stays in the bin with all that is needed to put it back: a preference, so on every device.
+pub const BIN: &str = "gone:";
+const BIN_KEEPS: usize = 60;
+
+fn to_bin(m: &CustomModel) -> Result<(), String> {
+    crate::providers::put_pref(json!({ "id": format!("{BIN}{}", m.id), "name": m.name, "kind": m.kind, "repo": m.repo, "source": m.source, "at": chrono::Utc::now().timestamp_millis(), "model": m }))?;
+    let mut old: Vec<Value> = crate::providers::read_prefs().into_iter().filter(|p| p["id"].as_str().is_some_and(|i| i.starts_with(BIN)) && p["deleted"] != true).collect();
+    old.sort_by_key(|p| std::cmp::Reverse(p["at"].as_i64().unwrap_or(0)));
+    for p in old.iter().skip(BIN_KEEPS) { crate::providers::put_pref(json!({ "id": p["id"], "deleted": true }))?; }
+    Ok(())
+}
+
+/// What is in the bin, the last one first. The models taken away before there was one left only their name: they can be
+/// looked for again.
+fn in_bin(prefs: &[Value], deleted: &std::collections::HashMap<String, i64>, here: &std::collections::HashSet<String>) -> Vec<Value> {
+    let binned = |p: &Value| p["id"].as_str().and_then(|i| i.strip_prefix(BIN)).map(String::from);
+    let known: std::collections::HashSet<String> = prefs.iter().filter_map(binned).collect();
+    let mut l: Vec<Value> = prefs.iter().filter(|p| p["deleted"] != true && p["model"].is_object()).filter_map(|p| {
+        let id = binned(p).filter(|i| !here.contains(i))?;
+        Some(json!({ "id": id, "name": p["name"], "kind": p["kind"], "repo": p["repo"], "source": p["source"], "at": p["at"], "whole": true }))
+    }).collect();
+    for (id, at) in deleted {
+        let Some((kind, words)) = [("image", IMAGE_ID_PREFIX), ("video", VIDEO_ID_PREFIX), ("", "custom_")].iter().find_map(|(k, p)| id.strip_prefix(p).map(|w| (*k, w))) else { continue };
+        if known.contains(id) || here.contains(id) || words.is_empty() { continue; }
+        let model = words.strip_prefix("civitai_").and_then(|w| w.split('_').next()).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
+        let name = match model { Some(n) => format!("CivitAI {n}"), None => words.replace('_', " ").trim_end_matches(" gguf").to_string() };
+        let find = match model { Some(n) => format!("https://civitai.com/models/{n}"), None => name.clone() };
+        l.push(json!({ "id": id, "name": name, "kind": kind, "at": at, "find": find, "whole": false }));
+    }
+    l.sort_by_key(|p| std::cmp::Reverse(p["at"].as_i64().unwrap_or(0)));
+    l
+}
+
 #[tauri::command]
-pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn hub_bin(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<Value>, String> {
+    let here = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.id.clone()).collect();
+    Ok(in_bin(&crate::providers::read_prefs(), &crate::sync::read_tombstones(&ctrl), &here))
+}
+
+/// Back from the bin, as it was.
+#[tauri::command]
+pub async fn hub_restore(id: String) -> Result<Value, String> {
+    let entry = crate::providers::read_prefs().into_iter().find(|p| p["id"] == format!("{BIN}{id}") && p["deleted"] != true).ok_or("Questo modello non è più tra gli eliminati.")?;
+    let mut m: CustomModel = serde_json::from_value(entry["model"].clone()).map_err(|_| "I dati di questo modello non si leggono più: cercalo di nuovo in Esplora.")?;
+    m.added_ts = chrono::Utc::now().timestamp_millis(); // newer than when it was taken away: the other devices put it back too
+    {
+        let mut l = STORE.write().unwrap_or_else(|e| e.into_inner());
+        l.retain(|x| x.id != m.id);
+        l.push(m);
+    }
+    save()?;
+    crate::providers::put_pref(json!({ "id": format!("{BIN}{id}"), "deleted": true }))?;
+    Ok(json!({"models": crate::catalog::all_models()}))
+}
+
+/// Not even in the bin.
+#[tauri::command]
+pub async fn hub_forget(id: String) -> Result<(), String> {
+    crate::providers::put_pref(json!({ "id": format!("{BIN}{id}"), "deleted": true }))
+}
+
+#[tauri::command]
+pub async fn hub_remove(id: String, bin: Option<bool>, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     {
         let st = ctrl.inner.lock().await;
         if st.snapshot.active_model_id == id && (st.snapshot.is_running || st.snapshot.is_starting) {
@@ -2752,6 +2813,7 @@ pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Resu
             return Err("Questo modello è acceso adesso: spegnilo prima di toglierlo.".into());
         }
     }
+    if let Some(m) = custom_spec(&id).filter(|_| bin != Some(false)) { to_bin(&m)?; }
     STORE.write().unwrap_or_else(|e| e.into_inner()).retain(|m| m.id != id);
     save()?;
     crate::sync::add_tombstone(&ctrl, &id);
@@ -2761,6 +2823,25 @@ pub async fn hub_remove(id: String, ctrl: State<'_, Arc<AppController>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_taken_away_is_in_the_bin() {
+        let m = CustomModel { id: "custom_a_nuovo_gguf".into(), name: "Nuovo".into(), repo: "a/Nuovo-GGUF".into(), ..Default::default() };
+        let prefs = [
+            json!({ "id": "gone:custom_a_nuovo_gguf", "name": "Nuovo", "kind": "", "repo": "a/Nuovo-GGUF", "source": "", "at": 50, "model": m }),
+            json!({ "id": "gone:custom_rimesso", "at": 60, "deleted": true }),
+            json!({ "id": "gone:custom_di_nuovo_qui", "name": "Qui", "at": 70, "model": m }),
+            json!({ "id": "hidden:qwen4", "hidden": true }),
+        ];
+        let deleted = [("custom_a_nuovo_gguf", 50), ("custom_rimesso", 60), ("custom_unsloth_qwen3_8b_gguf", 90), ("customimg_civitai_12345_flux", 20), ("gal:foto.png", 99), ("c-17", 98)].iter().map(|(a, b)| (a.to_string(), *b as i64)).collect();
+        let l = in_bin(&prefs, &deleted, &["custom_di_nuovo_qui".to_string()].into());
+        let seen: Vec<(&str, &str, bool)> = l.iter().map(|v| (v["name"].as_str().unwrap(), v["kind"].as_str().unwrap(), v["whole"] == true)).collect();
+        assert_eq!(seen, [("unsloth qwen3 8b", "", false), ("Nuovo", "", true), ("CivitAI 12345", "image", false)]);
+        assert_eq!(l[2]["find"], "https://civitai.com/models/12345");
+        assert!(l.iter().all(|v| v.get("model").is_none()), "the page needs only what it shows");
+        let back: CustomModel = serde_json::from_value(prefs[0]["model"].clone()).unwrap();
+        assert_eq!((back.id, back.repo), (m.id, m.repo));
+    }
 
     /// Network: the real MiniMax H3 bundle from Hugging Face is no longer filed as "Diffusers".
     /// What the app would set up for many picture and video models (MEDIA_LIST = file with one repo per line,

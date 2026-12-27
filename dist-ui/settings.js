@@ -64,9 +64,9 @@
         t.push(now);
         if (now - start < ms) requestAnimationFrame(step);
         else {
-          const d = t.slice(1).map((x, i) => x - t[i]).sort((a, b) => a - b);
-          const med = d[Math.floor(d.length / 2)] || 16.7;
-          const hz = 1000 / med;
+          // the clock of a page may go by whole milliseconds: the mean is right where one frame is not. A frame that was late is left out
+          const d = t.slice(1).map((x, i) => x - t[i]).sort((a, b) => a - b), usual = d.filter((x) => x < d[d.length >> 1] * 1.6);
+          const hz = 1000 / (usual.reduce((a, b) => a + b, 0) / usual.length || 16.7);
           const common = [30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
           const near = common.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a));
           resolve(Math.abs(near - hz) < near * 0.04 ? near : Math.round(hz)); // a screen of any other rate says its own
@@ -107,6 +107,14 @@
       ["Domande prima di agire", "Pagare, inviare, pubblicare, cancellare, scrivere password, uscire dalla sua cartella.", !free],
       ["Ordini nascosti", "Se una pagina prova a dargli ordini non li segue, e da lì in poi chiede per tutto.", !free],
     ].filter(Boolean);
+  }
+
+  /** What the X does: of this computer only (tray.rs). A phone has nothing of the kind. */
+  function closing(v) {
+    el("setCloseBox").hidden = el("setStaysRow").hidden = !v?.can;
+    if (!v?.can) return;
+    on("setStays", v.stays);
+    say("setStaysSub", t(!v.stays ? (v.bot ? "Chiudere la finestra chiude Daemon e ferma il bot" : "Chiudere la finestra chiude Daemon") : v.icon ? "L'icona vicino all'orologio riapre la finestra, o chiude tutto" : "Riapri Daemon per rivedere la finestra"));
   }
 
   function sync() {
@@ -174,6 +182,9 @@
     const ts = (el("tsState")?.textContent || "").trim();
     say("setTsVal", ts);
     say("setVersion", (document.querySelector(".brand-sub")?.textContent || "").trim());
+    const up_ = window.Update?.state();
+    on("setUpdates", up_?.on !== false);
+    say("setUpSub", up_?.found ? t(`C'è la versione ${up_.found.version}`) : up_?.checked ? t(`Hai l'ultima versione · controllato ${new Date(up_.checked).toLocaleString(window.I18N?.lang || "it", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`) : t("Non ancora controllato"));
     // the tiles
     say("setSum_look", [t(dark ? "Scuro" : "Chiaro"), window.I18N?.LANGS?.[I18N.lang], `${scale}%`].filter(Boolean).join(" · "));
     say("setSum_keys", [s.isSignedIn ? "Google" : t("Google non collegato"), provN && s.isSignedIn && count(provN, "1 provider", "{0} provider")].filter(Boolean).join(" · "));
@@ -183,6 +194,7 @@
     say("setSum_gpu", idle ? t(idle.value === "0" ? "Non si spegne da sola" : `Si spegne dopo ${idle.options[idle.selectedIndex]?.textContent}`) : "");
     say("setSum_info", (document.querySelector(".brand-sub")?.textContent || "").trim());
   }
+  const askClosing = () => invoke("window_close").then(closing, () => closing(null));
   const showTemperature = () => { const v = parseFloat(el("tempRange").value); say("tempValue", t(v > 0 ? `Temperatura ${v.toFixed(1)}` : "Automatica: quella consigliata dal modello")); };
   function showHz() {
     say("setHzSub", t("Misuro…"));
@@ -213,6 +225,7 @@
     change("setLang", (x) => chooseLang(x.value));
     change("setSound", () => el("btnSoundToggle")?.click());
     change("setHaptic", (x) => { localStorage.setItem("haptics", x.checked ? "1" : "0"); if (x.checked) window.Haptic?.fire("done"); }); // feel it right away
+    el("setStays").addEventListener("change", (e) => invoke("window_close_set", { stays: e.target.checked }).then(closing, (x) => { notify(errText(x), "warn"); e.target.checked = !e.target.checked; }));
     change("setSmooth", (x) => setChoice("smoothText", x.checked ? "1" : "0"));
     all('input[name="setProfile"]').forEach((r) => r.addEventListener("change", () => {
       chatProfile = r.value;
@@ -236,6 +249,12 @@
     addEventListener("maker-chosen", () => sync());
     all('input[name="setPerm"]').forEach((r) => r.addEventListener("change", async () => { await pickPerm(r.value); sync(); }));
     change("setSites", (x) => setAgentSites(!x.checked));
+    change("setUpdates", async (x) => {
+      window.Update?.set(x.checked);
+      await invoke("prefs_put", { entry: { id: "updates", on: x.checked } }).catch(() => {});
+      if (typeof scheduleSync === "function") scheduleSync(800);
+      if (x.checked) window.Update?.check();
+    });
     change("setIdle", (x) => { const s = el("selectIdleShutdown"); s.value = x.value; s.dispatchEvent(new Event("change", { bubbles: true })); });
     el("setFolderPick").addEventListener("click", (e) => window.ChatStatus?.openMenu(e.currentTarget));
     if (typeof window.AndroidFileBridge?.pickFolder === "function") {
@@ -258,6 +277,7 @@
       case "team": return Team.open();
       case "refresh": return press("btnRefresh");
       case "drive": return invoke("drive_folder_link").then(openExternal).catch((e) => notify(errText(e)));
+      case "update": return window.Update?.check(true);
       case "github": return openExternal(GITHUB);
       case "issue": return openExternal(`${GITHUB}/issues/new`);
       case "third": return showThird();
@@ -337,9 +357,11 @@
     el("thirdSheet").hidden = false;
   }
 
+  let coming = 0, going = 0; // opened and closed in a hurry: the last one counts
   function open(page = "") {
     if (typeof closeDropdown === "function") closeDropdown();
     const sh = el("setSheet");
+    if (going) { clearTimeout(going); going = 0; sh.hidden = true; } // it was on its way out: it comes in again
     if (sh.hidden) {
       sh.hidden = false;
       const x = document.createElement("div");
@@ -349,9 +371,10 @@
       x.remove();
       el("setFind").value = "";
       find("");
-      requestAnimationFrame(() => sh.classList.add("open"));
+      coming = requestAnimationFrame(() => sh.classList.add("open"));
       clearInterval(timer);
       timer = setInterval(sync, 1500); // a sign-in, a key, another device: what changes meanwhile is seen
+      askClosing();
       window.ChatStatus?.readSafety?.().then(sync);
       invoke("get_workspace_dir").then((p) => { activeWorkspaceDir = p; sync(); }).catch(() => {});
     }
@@ -362,8 +385,10 @@
     const sh = el("setSheet");
     if (!sh || sh.hidden) return;
     clearInterval(timer);
+    cancelAnimationFrame(coming);
     sh.classList.remove("open");
-    setTimeout(() => { if (!sh.classList.contains("open")) sh.hidden = true; }, 200);
+    clearTimeout(going);
+    going = setTimeout(() => { going = 0; sh.hidden = true; }, 200);
   }
   /** Another window of the app is in front of this one. */
   const covered = () => { const x = document.elementFromPoint(innerWidth / 2, innerHeight / 2); return x && !el("setSheet").contains(x); };

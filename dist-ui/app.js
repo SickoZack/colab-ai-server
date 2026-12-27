@@ -4,7 +4,7 @@ const { listen } = window.__TAURI__.event;
 let catalog = { models: [], gpus: [], apiKey: "" };
 let snap = null;
 let appVersion = "";
-window.__TAURI__.core.invoke("app_version").then((v) => { if (!v) return; appVersion = v; const b = document.getElementById("platformBadge"); if (b && !b.textContent.includes(v)) b.textContent += ` · ${v}`; }).catch(() => {});
+window.__TAURI__.core.invoke("app_version").then((v) => { if (!v) return; appVersion = v; const b = document.getElementById("platformBadge"); if (b && !b.textContent.includes(v)) b.textContent = v; }).catch(() => {});
 let savedChats = []; // [{ id, title, updatedAt, messages }]
 let currentChatId = null;
 let chatHistory = []; // messages of active chat
@@ -64,34 +64,21 @@ function applyTheme(theme) {
   const b = $("btnThemeToggle");
   if (b) b.setAttribute("aria-label", valid === "dark" ? "Passa al tema chiaro" : "Passa al tema scuro");
 }
-/** Android paints the camera cut-out and the gesture bar: same colour as the page, so no frame shows.
- *  `ms` = how long they take to get there, together with the page. */
-function paintSystemBars(ms = 0) {
-  const valid = appTheme;
-  try {
-    const pb = window.AndroidPowerBridge;
-    if (pb?.setThemeColor) {
-      const v = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
-      const m = v.startsWith("#") ? null : v.match(/\d+/g);
-      const hex = v.startsWith("#") ? (v.length === 4 ? "#" + [...v.slice(1)].map((c) => c + c).join("") : v.slice(0, 7))
-        : m && m.length >= 3 ? "#" + m.slice(0, 3).map((n) => (+n).toString(16).padStart(2, "0")).join("") : "";
-      pb.setThemeColor(valid, hex, ms);
-    } else pb?.setTheme?.(valid);
-  } catch (_) {}
-}
-const THEME_MS = 300;
+/** Android: the signs of the phone (the clock, the battery, the line of the gestures) follow the theme of the page. */
+const paintSystemBars = () => window.Bars?.look();
 let themeWanted = appTheme, themeTurn = 0;
-/** Light ↔ dark with one cross-fade of page and system bars. Resolves when the page has the new theme. */
+/** Light ↔ dark: the dark comes out of the button that was touched and goes back into it (details.js). Resolves when the page has the new theme. */
 function switchTheme(theme) {
   const turn = ++themeTurn;
   themeWanted = theme; // known at once: the page changes a moment later, and a quick second tap must go back
   const still = document.hidden || !document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (still) { applyTheme(theme); paintSystemBars(); return Promise.resolve(); }
-  const t = document.startViewTransition(() => applyTheme(theme));
+  const spread = Details.theme(theme === "dark"), t = document.startViewTransition(() => applyTheme(theme));
+  spread(t);
   const changed = t.updateCallbackDone.catch(() => {});
-  const bars = (ms) => { if (turn === themeTurn) paintSystemBars(ms); }; // only the last tap moves the bars
-  // the page starts to fade now: the bars start with it. No fade (app in the background): they change with the page
-  t.ready.then(() => bars(THEME_MS), () => changed.then(() => bars(0)));
+  const bars = () => { if (turn === themeTurn) paintSystemBars(); }; // only the last tap counts
+  // when the edge of the colour passes there, at the top: soon for the dark, last for the light. App in the background: with the page
+  t.ready.then(() => setTimeout(bars, theme === "dark" ? 170 : 400), () => changed.then(bars));
   return changed;
 }
 window.switchTheme = switchTheme;
@@ -1018,7 +1005,7 @@ function updateContextMeter(hintText = null) {
     ];
     paint($("ctxSeg"), rows.slice(0, 3).map(([k, , v]) => `<i class="seg-${k}" style="width:${(v / maxCtx) * 100}%"></i>`).join("") +
       `<b class="seg-mark" style="left:${AUTO_COMPACT_PCT}%" title="Compattazione automatica"></b>`);
-    const fresh = paint(bd, rows.map(([k, name, v]) => `<div class="ctx-row"><i class="dot seg-${k}"></i><span>${name}</span><span class="ctx-num">${fmtTok(Math.round(v))} · ${((v / maxCtx) * 100).toFixed(1)}%</span></div>`).join("") +
+    const fresh = paint(bd, rows.map(([k, name, v]) => `<div class="ctx-row"><i class="dot seg-${k}"></i><span>${name}</span><span class="ctx-num">${fmtTok(Math.round(v))} · ${v > 0 ? figures(((v / maxCtx) * 100).toFixed(1)) : 0}%</span></div>`).join("") +
       `<label class="ctx-auto"><input type="checkbox" id="ctxAutoChk" ${autoCompactOn ? "checked" : ""}/> Compatta da sola al ${AUTO_COMPACT_PCT}%</label>`);
     if (fresh) $("ctxAutoChk").addEventListener("change", (e) => { autoCompactOn = e.target.checked; setChoice("autoCompact", autoCompactOn); });
   }
@@ -1028,7 +1015,7 @@ function updateContextMeter(hintText = null) {
     ring.classList.toggle("warn", pct >= 70 && pct < 88);
     ring.classList.toggle("danger", pct >= 88);
   }
-  if ($("ctxPillTxt")) $("ctxPillTxt").textContent = `${pct}%`;
+  Details.say($("ctxPillTxt"), `${pct}%`);
   window.ChatStatus?.sync();
   $("ctxPill")?.classList.toggle("pulse-warn", pct >= 70);
   bar.classList.remove("warn", "danger");
@@ -1085,17 +1072,17 @@ function saveToDownloads(path) {
 }
 
 // "● GPU ATTIVA: A100 · PREMI AVVIA SERVER" -> "GPU attiva: A100 · premi avvia server" (keeps acronyms)
-const KEEP_UPPER = /^(GPU|LLM|VRAM|RAM|CPU|API|URL|AI|DSH|HF|T4|L4|A100|H100|G4|MTP|MOE|GB|TB|LTX|UD|Q\d\w*|\d+(?:[KMB]|GB)?|\d+x)$/i;
-const PROPER = { colab: "Colab", google: "Google", qwen4: "Qwen4", qwen: "Qwen", gemma: "Gemma", wan: "Wan", chroma: "Chroma", civitai: "CivitAI", deepseek: "DeepSeek", comfyui: "ComfyUI" };
+const KEEP_UPPER = /^(GPU|LLM|VRAM|RAM|CPU|API|URL|AI|DSH|HF|T4|L4|A100|H100|G4|MTP|MOE|GB|TB|LTX|RTX|PRO|SXM\d|UD|[AE]\d+B|Q\d\w*|\d+(?:[KMB]|GB)?|\d+x)$/i;
+const PROPER = { colab: "Colab", google: "Google", qwen4: "Qwen4", qwen: "Qwen", gemma: "Gemma", wan: "Wan", chroma: "Chroma", civitai: "CivitAI", deepseek: "DeepSeek", comfyui: "ComfyUI", tailscale: "Tailscale", cloudflare: "Cloudflare", nvidia: "NVIDIA" };
 function prettyModelLabel(t) { return prettyStatus(String(t || "").replace(/^LLM · /, "")); }
 function prettyStatus(t) {
   const raw = String(t || "").replace(/^●\s*/, "").trim();
-  const up = (raw.match(/[A-ZÀ-Ù]/g) || []).length, low = (raw.match(/[a-zà-ù]/g) || []).length;
+  const up = (raw.match(/\p{Lu}/gu) || []).length, low = (raw.match(/\p{Ll}/gu) || []).length;
   if (!raw || up <= low) return raw.replace(/\.\.\.$/, "…");
-  const words = raw.split(/(\s+|·|:|\(|\)|\/)/);
+  const words = raw.split(/(\s+|·|:|\(|\)|\/|-)/);
   let first = true;
   return words.map((w) => {
-    if (!/[a-zà-ù0-9]/i.test(w)) return w;
+    if (!/[\p{L}0-9]/u.test(w)) return w;
     const lw = w.toLowerCase().replace(/\.\.\.$/, "");
     const tail = w.endsWith("...") ? "…" : "";
     let out;
@@ -1106,6 +1093,28 @@ function prettyStatus(t) {
     first = false;
     return out + tail;
   }).join("").replace(/(\d+)K CTX/i, "$1k ctx").replace(/\.\.\.$/, "…");
+}
+
+const roomy = matchMedia("(min-width: 601px)"); // not innerWidth: on a phone asking for it makes the browser order the whole page
+/** 199.46 as it is written in the language of the app: 199,46. */
+const figures = (t) => (/^(it|es|ru)$/.test(I18N.lang) ? String(t).replace(/(\d)\.(\d)/g, "$1,$2") : String(t));
+
+/** The state of the server in two: what it is, in the big letters, and all the rest (which model, which GPU, what to do) below. */
+const STATES = [
+  [/^GPU ATTIVA: (.+?) · (.+)$/, (g, x) => ["GPU attiva", g, x]],
+  [/^(.+?) ATTIVO CON (CONFIGURAZIONE VECCHIA) · (RIAVVIA IL MODELLO)$/, (m, why, what) => [what, m, why]],
+  [/^(.+?) ATTIVO(?: SU| ·) (.+)$/, (m, x) => ["Server attivo", m, ...x.split(" · ")]],
+  [/^AVVIO MODELLO(.*?) IN CORSO SU (.+?)\.*$/, (m, g) => ["Avvio in corso…", m.replace(/^[\s:·]+/, ""), g]],
+  [/^AVVIO (.+) SU (.+?)\.*$/, (m, g) => ["Avvio in corso…", m, g]],
+  [/^CAMBIO MODELLO → (.+?)\.*$/, (m) => ["Cambio modello…", m]],
+  [/^IN CODA (.+?) \(#(\d+)\)\.*$/, (g, n) => ["In coda…", g, `tentativo ${n}`]],
+  [/^CERCO UNA GPU \(GIRO (\d+)\)\.*$/, (n) => ["Cerco una GPU…", `giro ${n}`]],
+];
+function stateOf(badge) {
+  const raw = String(badge || "").replace(/^●\s*/, "").trim(), hit = STATES.find(([re]) => re.test(raw));
+  const said = (x) => { const it = x === "PREMI AVVIA SERVER" ? "Premi «Avvia server»" : prettyStatus(x), t = I18N.t(it); if (t !== it || I18N.lang === "it") return t; const all = I18N.t(`● ${x}`); return all.startsWith("● " + x) ? it : prettyStatus(all); };
+  const [title, ...rest] = (hit ? hit[1](...raw.match(hit[0]).slice(1)) : raw.split(" · ")).filter(Boolean).map((x) => said(x.replace(/^LLM · /, "")));
+  return [title || "", rest.join(" · ")];
 }
 
 function modelById(id) {
@@ -1231,6 +1240,9 @@ function updateKeepAlive(s) {
 }
 
 function renderSnapshot(s) {
+  if (!Details.server(s, drawSnapshot)) drawSnapshot(s);
+}
+function drawSnapshot(s) {
   updateKeepAlive(s);
   if (!prevIsRunning && s.isRunning) {
     SoundFX.ready();
@@ -1265,7 +1277,9 @@ function renderSnapshot(s) {
 
   // Status badge
   const badge = $("statusBadge");
-  badge.textContent = prettyStatus(s.badgeText);
+  const [state, more] = stateOf(s.badgeText);
+  Details.say(badge, state, true);
+  $("statusMore").hidden = !more; $("statusMore").textContent = more;
   badge.className = `badge ${s.badgeStyle}`;
   // the whole status tile changes colour when the server is ready, so it is noticed at a glance
   const stCard = badge.closest(".status-card, .card");
@@ -1277,13 +1291,13 @@ function renderSnapshot(s) {
     stCard.dataset.wasReady = ready ? "1" : "0";
     if (ready) setTimeout(() => stCard.classList.remove("just-ready"), 1600);
   }
-  $("usageText").textContent = s.usageSummary || "N/D";
+  $("usageText").textContent = figures(s.usageSummary || "N/D");
 
   // Session row
   if (s.sessionCostText || s.activeHardware) {
     $("sessionRow").style.display = "flex";
-    $("sessionCostText").textContent = s.sessionCostText || "";
-    $("activeHwText").textContent = s.activeHardware || "";
+    $("sessionCostText").textContent = figures(s.sessionCostText || "");
+    $("activeHwText").textContent = more.includes(s.activeHardware || "-") ? "" : s.activeHardware || ""; // told once is enough
   } else {
     $("sessionRow").style.display = "none";
   }
@@ -1342,7 +1356,7 @@ function renderSnapshot(s) {
   const gauge = (id, pct, sub = "") => {
     const p = pct == null ? null : Math.max(0, Math.min(100, Math.round(pct)));
     $(`${id}Text`).textContent = p == null ? "—" : `${p}%`;
-    $(`${id}Sub`).textContent = p == null ? "" : sub;
+    $(`${id}Sub`).textContent = p == null ? "" : figures(sub);
     $(`${id}Bar`).style.width = `${p || 0}%`;
   };
   const vram = m.vramUsedMb != null && m.vramTotalMb;
@@ -1375,33 +1389,37 @@ function renderSnapshot(s) {
   const gpuReady = cs.isRunning && chatModel && chatModel.category === "llm" && !!cs.activeUrl;
   const api = window.apiTarget; // a model from an API provider chosen in the chat (providers.js)
   const llmReady = gpuReady || !!api;
-  const infoTxt = api ? `${shortModel(api.model)}${window.innerWidth > 600 ? ` · ${api.provider}` : ""}`
+  const infoTxt = api ? `${shortModel(api.model)}${roomy.matches ? ` · ${api.provider}` : ""}`
     : gpuReady ? `${prettyModelLabel(chatModel.badgeTag)} · ${cs.activeHardware}`
-    : "Nessun LLM attivo (avvialo in Server GPU o scegli un modello API)";
+    : "Nessun modello";
   if ($("chatModelTxt")) $("chatModelTxt").textContent = infoTxt; else $("chatModelInfo").textContent = infoTxt;
   updateSendButton(llmReady);
 
   tellEffort();
   refreshEffortLevels(cs, llmReady);
   updateContextMeter();
+  if (!chatHistory.length) renderChat(true); // who answers may be another one, or somebody at last
 }
 
+let sendTyped = false; // the button as it is now: with words in the box, or without
 function updateSendButton(llmReadyArg) {
   const s = chatSnap() || {};
   const am = modelById(s.activeModelId);
   const llmReady = window.Bot?.here() || (llmReadyArg ?? ((s.isRunning && am && am.category === "llm" && !!s.activeUrl) || !!window.apiTarget));
   const sendBtn = $("btnSendChat");
   if (!sendBtn) return;
-  const typed = !!($("chatInput")?.value || "").trim();
+  const typed = sendTyped = !!($("chatInput")?.value || "").trim();
   const ci = $("chatInput");
   const atWork = answering();
   if (ci) window.ChatTools?.hint();
   const wantStop = atWork && !typed;
   if (sendBtn.dataset.mode !== (wantStop ? "stop" : "send")) {
+    const old = sendBtn.dataset.mode ? sendBtn.firstElementChild : null;
     sendBtn.dataset.mode = wantStop ? "stop" : "send";
     sendBtn.innerHTML = wantStop
       ? '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></svg>'
       : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+    Details.swap(sendBtn, old, wantStop);
     sendBtn.setAttribute("aria-label", wantStop ? "Ferma la risposta" : "Invia");
   }
   sendBtn.classList.toggle("stop", wantStop);
@@ -1474,7 +1492,7 @@ function attachmentBudgetLeft(self) {
 
 function fmtSecs(ms) {
   const s = Math.max(0, ms) / 1000;
-  return s < 60 ? `${s < 10 ? s.toFixed(1) : Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+  return s < 60 ? `${s < 10 ? figures(s.toFixed(1)) : Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
 }
 
 let attachTicker = null;
@@ -1928,7 +1946,7 @@ async function handleSelectedFiles(fileList) {
       try {
         const bad = UNSUPPORTED.find(([re]) => re.test(name));
         if (bad) throw new Error(bad[1]);
-        if (file.size > ATT_MAX_BYTES) throw new Error(`troppo grande (${(file.size / 1048576).toFixed(1)} MB, limite 30 MB).`);
+        if (file.size > ATT_MAX_BYTES) throw new Error(`troppo grande (${figures((file.size / 1048576).toFixed(1))} MB, limite 30 MB).`);
         if (file.size === 0) throw new Error("il file è vuoto.");
         const isImage = (file.type && file.type.startsWith("image/") && !/heic|heif|tiff|svg/i.test(file.type)) || /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
         if (isImage) await processImageAttachment(file, a);
@@ -1990,6 +2008,8 @@ function chatStickToBottom(scroller, force = false) {
   chatMoveTo(scroller, scroller.scrollHeight);
   chatSettleUntil = performance.now() + 500;
 }
+/** The finger on the chat is moving the pages (pages.js), not the chat: the one that opens starts at its end as always. */
+function chatLetGo() { chatTouching = false; chatHandAt = -1e9; }
 /** Moved by the app, not by the user. */
 function chatMoveTo(scroller, top) {
   scroller.scrollTop = top;
@@ -2046,7 +2066,7 @@ function setupChatScrollTracking() {
     // what is under the finger may be drawn again while the answer arrives: the end of the touch is told to it, and to nobody else
     for (const ev of ["touchend", "touchcancel"]) e.target.addEventListener(ev, () => { if (!e.target.isConnected) { chatTouching = false; releaseIfAtBottom(); } }, { passive: true, once: true });
   }, { passive: true });
-  scroller.addEventListener("touchmove", () => { chatHandAt = performance.now(); }, { passive: true });
+  scroller.addEventListener("touchmove", () => { if (!window.Pages?.moving) chatHandAt = performance.now(); }, { passive: true });
   scroller.addEventListener("touchend", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
   scroller.addEventListener("touchcancel", () => { chatTouching = false; releaseIfAtBottom(); }, { passive: true });
   scroller.addEventListener("wheel", (e) => { if (e.deltaY < 0) chatAutoStick = false; updateJumpButton(); }, { passive: true });
@@ -2448,7 +2468,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         const row = document.createElement("details");
         row.className = `tool-step tool-row ${st.done ? "done" : "running"}`;
         const icon = `<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS[st.kind] || TOOL_ICONS.shell}</svg>`;
-        // pictures and videos are shown as thumbnails: their gallery tags are not repeated as text
+        // pictures and videos are in the answer itself (pictures.js): their gallery tags are not repeated as text
         const stDetail = st.kind === "image" || st.kind === "video" ? (st.detail || "").replace(/\s*·?\s*\[gallery:[^\]]+\]/g, "").trim() : st.detail;
         const detClipped = stDetail && stDetail.length > 6000 ? stDetail.slice(0, 6000) + `\n… (${Math.round(stDetail.length / 1000)}k caratteri, mostrati i primi 6k)` : stDetail;
         const detHtml = detClipped
@@ -2458,12 +2478,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
           : "";
         row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${timesHtml({ times })}${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         if ((st.kind === "write" || st.kind === "edit") && st.done) refreshUndoBtn();
-        const isMedia = (st.kind === "image" || st.kind === "video") && st.done;
-        if (detHtml || isMedia) keepOpen(row, "s:" + st.id, isMedia);
-        if (isMedia) {
-          row.insertAdjacentHTML("beforeend", galleryThumbsHtml(st.detail));
-          fillGalleryThumbs(row);
-        }
+        if (detHtml) keepOpen(row, "s:" + st.id);
         wrap.appendChild(row);
       } else if (item.t === "note") {
         const note = document.createElement("div");
@@ -2480,6 +2495,9 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     });
     el.appendChild(wrap);
   }
+  // what was made, big and in view: not folded away with the steps
+  const pics = Pics.html(msg);
+  if (pics) el.insertAdjacentHTML("beforeend", pics);
   if (typeof renderPinnedTodo === "function") renderPinnedTodo();
   if (msg.isStreaming) window.noteBrowserSteps?.(msg); // the globe shows when the agent is browsing
   // live status while nothing is being written yet
@@ -2604,8 +2622,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     if (msg.content) {
       actions.appendChild(toolButton("copy", "Copia la risposta", (b) => {
         navigator.clipboard?.writeText(msg.content);
-        b.classList.add("done");
-        setTimeout(() => b.classList.remove("done"), 1400);
+        Details.copied(b);
       }, "Copia"));
     }
     const ofBot = window.Bot?.here(); // it has one version of what it says, and is not asked again
@@ -2639,6 +2656,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         msg.createdFiles = snapV.createdFiles || [];
         msg.tps = snapV.tps ?? null;
         msg.totalTokens = snapV.totalTokens ?? null;
+        msg.written = snapV.written ?? null;
         msg.workMs = snapV.workMs ?? null;
         msg.model = snapV.model || msg.model;
         patchOrRender(msg, host, idx);
@@ -2665,8 +2683,8 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
       const meta = document.createElement("div");
       meta.className = "msg-meta";
       const parts = [];
-      if (msg.tps != null) parts.push(`${msg.tps < 20 ? msg.tps.toFixed(1) : Math.round(msg.tps)} token/s`);
-      if (msg.totalTokens != null) parts.push(`${msg.totalTokens} token`);
+      if (msg.tps != null) parts.push(`${msg.tps < 20 ? figures(msg.tps.toFixed(1)) : Math.round(msg.tps)} token/s`);
+      if (msg.totalTokens != null) parts.push(`${msg.written ?? msg.totalTokens} token`);
       meta.innerHTML = parts.join(" · ");
       footer.appendChild(meta);
     }
@@ -2763,6 +2781,9 @@ function patchStreamingMessage(msgId) {
     : null;
   const fresh = el.cloneNode(false);
   buildAssistantInner(fresh, msg, idx, prevThinkingState, el);
+  // a picture has come: its place is made first, so that everything else keeps its own
+  const pics = fresh.querySelector(":scope > .cm");
+  if (pics && !el.querySelector(":scope > .cm")) el.insertBefore(document.createElement("div"), el.children[[...fresh.children].indexOf(pics)] || null);
   morphChildren(el, fresh);
   wireThinkFollow();
   followThinking(el);
@@ -2851,6 +2872,7 @@ function scheduleStreamingRender(msgId) {
 
 /** How tall each message was: drawn again, the ones out of view keep their room and the chat does not jump. */
 const msgHeights = new Map();
+let heightsKept = false; // measured a moment ago (pages.js)
 function keepHeights(container) {
   const zoom = container.offsetWidth / container.getBoundingClientRect().width || 1;
   const edges = {}; // padding and border, the same for all the messages of a kind (asking for each is slow in WebKit)
@@ -2865,7 +2887,60 @@ function keepHeights(container) {
   }
 }
 
-function renderChat(preserveScroll = false) {
+/** The empty chat, the first thing one sees when the app opens: who will answer and something to begin with, or, with nobody
+ *  there, how to have somebody. Drawn again only when what it says has changed. */
+function welcome(container, snap) {
+  const model = snap ? modelById(snap.activeModelId) : null, llm = model?.category === "llm", on = window.apiTarget || (snap?.isRunning && llm && snap.activeUrl), soon = !on && llm && snap?.isStarting;
+  const says = window.apiTarget ? `Connesso a ${chatModelName()}. Ricerca web multi-sito e lettura pagine attive.`
+    : on ? `Connesso a ${model.badgeTag} su ${snap.activeHardware}. Ricerca web multi-sito e lettura pagine attive.`
+    : soon ? `Accendo ${splitModelLabel(model.label).name.replace(/\s*\(.*\)\s*$/, "")}: quando è pronto scrivi qui.`
+    : "Prima scegli chi ti risponde: un modello aperto su una GPU di Google Colab, o uno di un provider API.";
+  // how many chats can work together: said where a new one starts
+  const places = on && snap?.chatPlaces > 1 ? `Segue fino a ${snap.chatPlaces} chat insieme.` : "";
+  const now = [says, places, !!on, window.I18N?.lang].join("|");
+  if (container.dataset.first === now && container.firstElementChild) return;
+  container.dataset.first = now;
+  const tile = (px, name, sub, what) => `<button class="starter-card" ${what}><i data-px="${px}"></i>${name}<span>${sub}</span></button>`;
+  const ask = (t) => `data-prompt="${t}"`;
+  container.innerHTML = `
+      <div class="chat-welcome">
+        <div class="up-slot"></div>
+        <div class="welcome-top">
+          <div class="logo" aria-hidden="true"></div>
+          <div><h2>Come posso aiutarti oggi?</h2><p><span>${escapeHtml(says)}</span> <span>${places}</span></p></div>
+        </div>
+        <div class="starter-grid">${on
+    ? tile("news", "Ultime notizie AI di oggi", "Ricerca live multi-sito", ask("Cerca le ultime notizie AI e tech di oggi sul web e riassumile con le fonti")) +
+      tile("search", "Cerca novità su X", "Ricerca mirata su siti", ask("Cerca su X (Twitter) le discussioni tech più recenti di oggi")) +
+      tile("code", "Aiuto programmazione", "Codice con copia rapida", ask("Scrivimi uno script Python pulito ed efficiente per organizzare file per estensione")) +
+      tile("bulb", "Spiegazione chiara", "Ragionamento strutturato", ask("Spiegami in modo semplice e chiaro la differenza tra quantizzazione Q4 e Q8 negli LLM"))
+    : tile("chip", soon ? "Guarda come va" : "Accendi una GPU", soon ? "L'avvio, passo per passo" : "Un modello aperto, su Google Colab", 'data-start="gpu"') +
+      tile("key", "Usa un provider API", Providers.count() ? "Scegli uno dei suoi modelli" : "Ti serve solo la sua chiave", 'data-start="api"')}
+        </div>
+      </div>
+    `;
+  window.Pixel?.fill(container);
+  window.Update?.paint();
+  container.querySelectorAll(".starter-card").forEach((btn) => btn.addEventListener("click", () => {
+    if (btn.dataset.prompt) { $("chatInput").value = btn.dataset.prompt; sendChat(); return; }
+    SoundFX.click();
+    if (btn.dataset.start === "gpu") switchToTab("server"); else if (Providers.count()) $("chatModelInfo").click(); else Providers.openSheet();
+  }));
+}
+
+/** What is drawn in the chat: the messages, and the last node of each. When some have only been added (one writes, the answer
+ *  begins) the ones before stay as they are: made again all together, in a long chat, they stopped everything for a moment. */
+let drawnChat = null;
+function chatToAdd(container, bot) {
+  const d = drawnChat, n = d?.list.length || 0;
+  if (bot || !n || d.lang !== window.I18N?.lang || chatHistory.length <= n || container.querySelector(".edit-box")) return 0;
+  for (let i = 0; i < n; i++) if (d.list[i] !== chatHistory[i] || d.ends[i].parentNode !== container) return 0;
+  if (chatHistory.slice(n - 1).some((m) => m.role === "compacted")) return 0;
+  return n - 1; // the one that was the last is made again: it has buttons that only the last one has
+}
+/** `again`: the chat as it was drawn the last time (chat-live.js), put there again as it is. */
+function renderChat(preserveScroll = false, again = null) {
+  window.Mascot?.moving();
   const snap = chatSnap();
   if (typeof renderGoalBar === "function") renderGoalBar();
   const container = $("chatMessages");
@@ -2875,44 +2950,25 @@ function renderChat(preserveScroll = false) {
   syncReading();
   const bot = window.Bot?.here() ? Bot : null; // the chat of the bot: who made it write, the days, the tasks it has made
   if (chatHistory.length === 0) {
+    drawnChat = null;
     if (bot) return bot.welcome(container);
-    const activeModel = snap ? modelById(snap.activeModelId) : null;
-    const subtitle = window.apiTarget
-      ? `Connesso a ${chatModelName()}. Ricerca web multi-sito e lettura pagine attive.`
-      : snap?.isRunning && activeModel?.category === "llm"
-      ? `Connesso a ${activeModel.badgeTag} su ${snap.activeHardware}. Ricerca web multi-sito e lettura pagine attive.`
-      : "Avvia un modello LLM nella tab Server GPU per iniziare a chattare qui con ricerca web, lettura siti e allegati.";
-    // how many chats can work together: said where a new one starts
-    const places = snap?.chatPlaces > 1 ? `Segue fino a ${snap.chatPlaces} chat insieme.` : "";
-    container.innerHTML = `
-      <div class="chat-welcome">
-        <div class="welcome-top">
-          <div class="logo" data-logo aria-hidden="true"></div>
-          <div><h2>Come posso aiutarti oggi?</h2><p><span>${escapeHtml(subtitle)}</span> <span>${places}</span></p></div>
-        </div>
-        <div class="starter-grid">
-          <button class="starter-card" data-prompt="Cerca le ultime notizie AI e tech di oggi sul web e riassumile con le fonti"><i data-px="news"></i>Ultime notizie AI di oggi<span>Ricerca live multi-sito</span></button>
-          <button class="starter-card" data-prompt="Cerca su X (Twitter) le discussioni tech più recenti di oggi"><i data-px="search"></i>Cerca novità su X<span>Ricerca mirata su siti</span></button>
-          <button class="starter-card" data-prompt="Scrivimi uno script Python pulito ed efficiente per organizzare file per estensione"><i data-px="code"></i>Aiuto programmazione<span>Codice con copia rapida</span></button>
-          <button class="starter-card" data-prompt="Spiegami in modo semplice e chiaro la differenza tra quantizzazione Q4 e Q8 negli LLM"><i data-px="bulb"></i>Spiegazione chiara<span>Ragionamento strutturato</span></button>
-        </div>
-      </div>
-    `;
-    window.Pixel?.fill(container);
-    container.querySelectorAll(".starter-card").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $("chatInput").value = btn.dataset.prompt;
-        sendChat();
-      });
-    });
-    return;
+    return welcome(container, snap);
   }
+  delete container.dataset.first;
 
-  keepHeights(container);
-  container.innerHTML = "";
+  const kept = again ? chatHistory.length : chatToAdd(container, bot), ends = again ? again.drawn.ends : kept ? drawnChat.ends.slice(0, kept) : [];
+  if (kept && !again) while (container.lastChild !== ends[kept - 1]) container.lastChild.remove();
+  else {
+    if (!heightsKept) keepHeights(container);
+    container.replaceChildren(...(again?.nodes || []));
+    for (const el of container.children) if (msgHeights.has(el.dataset.msgId)) el.style.containIntrinsicSize = `auto 260px auto ${msgHeights.get(el.dataset.msgId)}px`;
+  }
+  heightsKept = false;
   wireChatFolds();
 
   chatHistory.forEach((msg, idx) => {
+    if (idx < kept) return;
+    if (idx) ends[idx - 1] = container.lastChild;
     bot?.above(container, msg, idx);
     const el = document.createElement("div");
     el.className = `msg ${msg.role}`;
@@ -2960,9 +3016,11 @@ function renderChat(preserveScroll = false) {
     container.appendChild(el);
     bot?.below(container, msg, idx);
   });
+  ends[chatHistory.length - 1] = container.lastChild;
+  drawnChat = { list: [...chatHistory], ends, lang: window.I18N?.lang };
   showCompacting();
-  chatStickToBottom(scroller);
-  updateJumpButton();
+  const toEnd = () => { chatStickToBottom(scroller); updateJumpButton(); };
+  if (!window.Pages?.wait(toEnd)) toEnd();
   updateContextMeter();
 }
 
@@ -2999,6 +3057,7 @@ function snapshotAssistantVersion(m) {
     createdFiles: m.createdFiles || [],
     tps: m.tps ?? null,
     totalTokens: m.totalTokens ?? null,
+    written: m.written ?? null,
     workMs: m.workMs ?? null,
     model: m.model || "",
   };
@@ -3043,7 +3102,7 @@ function switchToTab(tabName) {
     syncReading();
   }, moved);
   window.AndroidPowerBridge?.pageIs?.(inChats ? "bot" : tabName);
-  if (tabName === "bot") window.Bot?.load();
+  if (tabName === "bot") Pages.rest().then(() => window.Bot?.load());
   if (tabName === "media") Studio.shown();
   if (tabName === "dsh") {
     const curLlmUrl = (snap?.isRunning && snap?.activeUrl) ? snap.activeUrl : "";
@@ -3119,6 +3178,7 @@ async function persistChats(id = currentChatId) {
 let drawerHideTimer = null;
 function openChatDrawer() {
   const bd = $("chatDrawerBackdrop");
+  window.ChatFolders?.render(true);
   clearTimeout(drawerHideTimer);
   bd.style.display = "flex";
   void bd.offsetWidth;
@@ -3336,9 +3396,7 @@ async function init() {
   await listen("access-request", (ev) => Access.ask(ev.payload));
   await listen("state-update", (ev) => renderSnapshot(ev.payload));
   await listen("internal-error", (ev) => notify(String(ev.payload || "")));
-  await listen("confirm-close", () => {
-    $("modalCloseConfirm").style.display = "flex";
-  });
+  await listen("confirm-close", (ev) => askClose(ev.payload?.quit !== false));
   await listen("native-file-hover", (ev) => {
     const card = document.querySelector(".composer-card");
     if (card) card.classList.toggle("drop-active", !!ev.payload);
@@ -3406,12 +3464,23 @@ async function init() {
     if (soundEnabled) SoundFX.click();
   });
   $("btnCompactChat")?.addEventListener("click", () => { closeDropdown(); compactChat(); });
-  $("chatInput")?.addEventListener("input", () => { updateContextMeter(); updateSendButton(); fitChatInput(); });
+  // a letter more changes nothing around the box: the rest is looked at when the words begin or end, all once per frame
+  let typing = 0;
+  $("chatInput")?.addEventListener("input", (e) => {
+    liveContextMeter();
+    if (!!e.target.value.trim() !== sendTyped || !e.target.value) updateSendButton();
+    typing ||= requestAnimationFrame(() => { typing = 0; fitChatInput(true); });
+  });
   // The message box is one line, buttons included. Words that do not fit there get the whole width, on a row of their own that
   // grows up to a third of the screen; the single line comes back with the empty box.
-  window.fitChatInput = () => {
+  let fitted = 0;
+  window.fitChatInput = (typed) => {
     const ta = $("chatInput"), card = ta?.closest(".composer-card");
     if (!ta) return;
+    // more words than before, in a box that still holds them (or is as high as it gets): nothing to measure again
+    const longer = typed === true && ta.value.length > fitted && !!ta.style.height;
+    fitted = ta.value.length;
+    if (longer && (ta.style.overflowY === "auto" || ta.scrollHeight <= ta.clientHeight + 1)) return;
     if (!ta.value) { card.classList.remove("tall"); ta.style.height = ta.style.overflowY = ""; return; }
     // hidden (app opened on another tab): measuring now would give 0 and squash the box until the next key
     if (!ta.clientWidth) { ta.style.height = ""; return; }
@@ -3524,7 +3593,7 @@ async function init() {
   $("btnCopyUrl").addEventListener("click", () => {
     if (snap?.activeUrl && navigator.clipboard) {
       navigator.clipboard.writeText(snap.activeUrl)
-        .then(() => appendLogLine("URL copiato negli appunti."))
+        .then(() => { Details.copied($("btnCopyUrl")); appendLogLine("URL copiato negli appunti."); })
         .catch((e) => notify(String(e?.message || e)));
     }
   });
@@ -3620,16 +3689,12 @@ async function init() {
 
   // Confirm close modal
   $("btnCloseStopGpu").addEventListener("click", async () => {
-    const stopLabel = $("btnCloseStopGpu").textContent;
     $("btnCloseStopGpu").disabled = true;
     $("btnCloseStopGpu").textContent = "Spegnimento GPU in corso...";
-    try { await invoke("force_close_app", { stopGpu: true }); } catch (e) {
-      notify(errText(e));
-      $("btnCloseStopGpu").disabled = false;
-      $("btnCloseStopGpu").textContent = stopLabel;
-    }
+    try { await invoke("force_close_app", { stopGpu: true, quit: closeQuits }); $("modalCloseConfirm").style.display = "none"; } catch (e) { notify(errText(e)); }
+    askClose.words();
   });
-  $("btnCloseKeepGpu").addEventListener("click", () => invoke("force_close_app", { stopGpu: false }).catch((e) => notify(errText(e))));
+  $("btnCloseKeepGpu").addEventListener("click", () => invoke("force_close_app", { stopGpu: false, quit: closeQuits }).then(() => { $("modalCloseConfirm").style.display = "none"; }, (e) => notify(errText(e))));
   $("btnCloseCancel").addEventListener("click", () => { $("modalCloseConfirm").style.display = "none"; });
 
   // Chat
@@ -3825,10 +3890,24 @@ async function showFilePreview(f) {
 }
 
 // ---------------------------------------------------------------- interface language (synced via prefs, id "lang")
+/** A GPU is on, and the window is being closed: `quit` = the app goes with it, else it stays near the clock (tray.rs). */
+let closeQuits = true;
+function askClose(quit) { closeQuits = quit; askClose.words(); $("modalCloseConfirm").style.display = "flex"; }
+askClose.words = () => {
+  const stop = $("btnCloseStopGpu");
+  stop.disabled = false;
+  stop.textContent = closeQuits ? "Spegni GPU ed esci (0 crediti)" : "Spegni la GPU e chiudi la finestra";
+  $("btnCloseKeepGpu").textContent = closeQuits ? "Lascia accesa ed esci" : "Lasciala accesa e chiudi la finestra";
+  document.querySelector("#modalCloseConfirm .modal-desc").textContent = closeQuits
+    ? "Se chiudi senza spegnere, la GPU continua a consumare crediti Colab in background (puoi comunque usarla da Android o riaprendo l'app)."
+    : "Daemon resta attivo vicino all'orologio. Se non la spegni, la GPU continua a consumare crediti Colab.";
+};
+
 async function chooseLang(code) {
   I18N.setLang(code);
   try {
     await invoke("prefs_put", { entry: { id: "lang", lang: code } });
+    invoke("window_close").catch(() => {}); // the menu of the icon speaks it too
     if (typeof scheduleSync === "function") scheduleSync(800);
   } catch (_) {}
 }

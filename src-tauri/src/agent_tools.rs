@@ -1248,7 +1248,7 @@ fn cdp_key(spec: &str) -> Result<Vec<Value>, String> {
 
 /// The user's Downloads folder.
 #[cfg(target_os = "linux")]
-fn downloads_dir() -> std::path::PathBuf {
+pub fn downloads_dir() -> std::path::PathBuf {
     webkit2gtk::glib::user_special_dir(webkit2gtk::glib::UserDirectory::Downloads)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
 }
@@ -1680,11 +1680,11 @@ impl ToolHost for AppToolHost {
         }
         for (cat, _) in &self.media {
             match cat {
-                ModelCategory::Image => v.push(tool("generate_image", "Make a picture, or change photos. It goes in the gallery and in `generati/` of the work folder.", json!({
+                ModelCategory::Image => v.push(tool("generate_image", "Make a picture, or change photos. The user sees it at once in the chat; it is also in the gallery and in `generati/` of the work folder.", json!({
                     "prompt": { "type": "string", "description": "Detailed, in English. With `images`: only what to change (\"put the hat of photo 2 on the person of photo 1\")" },
                     "images": { "type": "array", "items": { "type": "string" }, "description": "Paths of the photos to change, up to 4" },
                     "width": { "type": "integer" }, "height": { "type": "integer" }, "enlarge": { "type": "integer", "enum": [2, 4], "description": "Times bigger at the end, up to 4K" } }), &["prompt"])),
-                ModelCategory::Video => v.push(tool("generate_video", "Make a video, it takes some minutes. It goes in the gallery and in `generati/` of the work folder.", json!({
+                ModelCategory::Video => v.push(tool("generate_video", "Make a video, it takes some minutes. The user sees it at once in the chat; it is also in the gallery and in `generati/` of the work folder.", json!({
                     "prompt": { "type": "string", "description": "Detailed, in English" }, "image": { "type": "string", "description": "Path of the picture it starts from" }, "seconds": { "type": "integer" } }), &["prompt"])),
                 _ => {}
             }
@@ -1706,7 +1706,7 @@ impl ToolHost for AppToolHost {
         }
         for (cat, name) in &self.media {
             let video = *cat == ModelCategory::Video;
-            l.push(format!("- {name} makes {} with `{}`: when the user asks, or when the work needs them. Give the path of the file.", if video { "videos" } else { "pictures and changes photos" }, if video { "generate_video" } else { "generate_image" }));
+            l.push(format!("- {name} makes {} with `{}`: when the user asks, or when the work needs them. The chat shows them by itself: say in a few words what you made, without path or file name.", if video { "videos" } else { "pictures and changes photos" }, if video { "generate_video" } else { "generate_image" }));
         }
         if self.agent {
             l.push(crate::skills::prompt_line());
@@ -1943,6 +1943,9 @@ fn typed(text: &str, seen: bool) -> Vec<String> {
     let size = if c.len() <= 8 && c.iter().all(|x| x.is_ascii_digit()) { 1 } else if seen && c.len() <= 600 { c.len().div_ceil(24).max(1) } else { c.len().max(1) };
     if c.is_empty() { vec![String::new()] } else { c.chunks(size).map(|p| p.iter().collect()).collect() }
 }
+
+/// Said to the model with what it has just made, and not shown to the user: many would answer with a path.
+pub const SHOWN: &str = "(The user already sees it in the chat. Do not write its path or file name: only a few words on what you made. The path is for your tools.)";
 
 async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, args: &Value) -> Result<String, String> {
     let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();

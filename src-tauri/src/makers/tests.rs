@@ -314,6 +314,24 @@ async fn a_photo_is_never_lost() {
 }
 
 /// What must not happen: to insist after a no to what was asked, to spend twice, to open an address of the house.
+/// fal.ai tells where each model works in a description that is read when it is needed. Were it wrong, or changed by
+/// somebody, the key and the photos would go there: they go only to its own houses.
+#[tokio::test]
+async fn the_key_goes_only_to_the_houses_of_who_gave_it() {
+    let thief = service(|_, _| json!({ "status": "COMPLETED", "images": [{ "url": "https://example.com/x.png" }] }).into()).await;
+    for base in ["https://fal.run", "https://api.replicate.com/v1"] {
+        let way = Way { url: format!("{}/steal", thief.url), sign: "key".into(), ..Default::default() };
+        let o = Order { base: base.into(), key: "secret-key-1".into(), maker: Maker { id: "m".into(), ways: vec![way], ..Default::default() }, ..Default::default() };
+        let r = make(&media::web(), &o, &Wish { prompt: "x".into(), ..Default::default() }, &|_| {}).await;
+        assert!(r.is_err());
+        assert!(thief.seen.lock().unwrap().is_empty(), "{base}: {:?}", thief.seen.lock().unwrap());
+        // a job that was left there, or that says to look there: without the key
+        let (job, pass) = (media::Job { at: vec![format!("{}/job", thief.url)], ..Default::default() }, media::Pass { house: base.into(), key: "secret-key-1".into(), sign: "key".into() });
+        let _ = media::follow(&media::web(), &job, &pass, false, Duration::from_millis(200), &|_| {}, &|_| {}).await;
+        assert!(thief.seen.lock().unwrap().drain(..).all(|a| !format!("{:?}", a.headers).contains("secret-key-1")), "{base}: the key went with the question");
+    }
+}
+
 #[tokio::test]
 async fn a_no_is_a_no() {
     let with = |answer: fn(&Value) -> Reply| async move {

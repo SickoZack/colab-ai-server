@@ -93,7 +93,7 @@
       const b = e.target.closest(".dg-item");
       if (!b) return;
       try { SoundFX.click(); } catch (_) {}
-      studio()?.openViewer(b.dataset.name);
+      studio()?.openViewer(b.dataset.name, b);
     });
     // the studio refreshed its list (new picture, deletion, sync): same list here
     window.addEventListener("gallery-changed", (e) => { items = e.detail || []; loaded = true; if (!el("drawerPaneGallery").hidden) render(); });

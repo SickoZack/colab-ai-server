@@ -468,7 +468,7 @@ mod tests {
             let r = j.report();
             assert_eq!(r.contains("200"), fine, "{r}");
             assert!(!r.contains("example.org:"));
-            assert_eq!(r.contains("tried to connect to example.org"), !fine, "{r}");
+            assert_eq!(r.contains("stopped the connections to example.org"), !fine, "{r}");
         }
         std::fs::remove_dir_all(ws).unwrap();
     }

@@ -36,5 +36,24 @@ class ModelFamilySelectionTests(unittest.TestCase):
         self.assertEqual(MODULE._resolve_model_family({"COLAB_IMAGE_MODEL": "unknown"}), "custom_media")
 
 
+class WeightFormatTests(unittest.TestCase):
+    TENSORS = {"model.diffusion_model.out.2.weight": {"dtype": "F16", "shape": [4], "data_offsets": [0, 8]}}
+
+    def test_letters_in_a_thumbnail_say_nothing(self):
+        # a picture written as text has every short name in it, sooner or later
+        for word in ("mlx", "MLX", "/mflux+", "torchao"):
+            with self.subTest(word=word):
+                picture = "data:image/jpeg;base64," + "Ab9" * 200 + word + "Zq7" * 200
+                hdr = {"__metadata__": {"modelspec.title": "A model", "modelspec.thumbnail": picture}, **self.TENSORS}
+                self.assertIsNone(MODULE._st_problem(hdr))
+
+    def test_files_for_a_mac_are_still_told_apart(self):
+        for meta in ({"mflux_version": "0.24.0"}, {"format": "mlx"}, {"converted_with": "mlx-lm 0.2"}):
+            with self.subTest(meta=meta):
+                self.assertIn("MLX", MODULE._st_problem({"__metadata__": meta, **self.TENSORS}))
+        self.assertIn("MLX", MODULE._st_problem({"a.scales": {}, "a.biases": {}}))
+        self.assertIn("torchao", MODULE._st_problem({"__metadata__": {"quantization": "{\"_type\": \"torchao\"}"}, **self.TENSORS}))
+
+
 if __name__ == "__main__":
     unittest.main()

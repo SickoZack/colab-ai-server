@@ -273,9 +273,15 @@ impl Journal {
         s.save();
     }
 
+    /// Is it a change of these answers that "Annulla" takes back? A picture just made is not a file that was changed: it is
+    /// deleted from the gallery, or with "Riavvolgi".
+    fn undoable(e: &Entry, msgs: &[String]) -> bool {
+        msgs.contains(&e.msg) && e.before != Before::Lost && !(e.before == Before::Missing && e.action.starts_with("generate_"))
+    }
+
     /// How many changes made by these answers "Annulla" can take back.
     pub fn count(&self, msgs: &[String]) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|e| msgs.contains(&e.msg) && e.before != Before::Lost).count()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|e| Self::undoable(e, msgs)).count()
     }
 
     /// Takes back the last change made by these answers (those of one chat: the others may be at work).
@@ -284,7 +290,7 @@ impl Journal {
         let i = s
             .list
             .iter()
-            .rposition(|e| msgs.contains(&e.msg) && e.before != Before::Lost)
+            .rposition(|e| Self::undoable(e, msgs))
             .ok_or("Nessuna modifica recente dell'agente da annullare.")?;
         let e = s.list[i].clone();
         let r = s.restore(&e, "annulla");
@@ -583,6 +589,21 @@ mod tests {
         assert_eq!(j.rewind(&["m1".into(), "m2".into()]).0, 1);
         assert_eq!(read(&a), "utente");
         assert_eq!(j.count(&ids(&["m1", "m2"])), 0);
+    }
+
+    /// A picture made in the folder of the user: "Annulla" is for the files, "Riavvolgi" takes it away too.
+    #[test]
+    fn a_picture_just_made_is_not_a_change_to_undo() {
+        let (j, ws) = setup("foto");
+        let (a, p) = (ws.join("a.txt"), ws.join("foto.png"));
+        std::fs::write(&a, "utente").unwrap();
+        write(&j, "m1", &a, "uno");
+        as_answer("m1", || { let s = j.record(std::slice::from_ref(&p), "generate_image"); std::fs::write(&p, "png").unwrap(); j.settle(&s, true); });
+        assert_eq!(j.count(&ids(&["m1"])), 1);
+        j.undo_last(&ids(&["m1"])).unwrap();
+        assert_eq!((read(&a).as_str(), p.exists(), j.count(&ids(&["m1"]))), ("utente", true, 0));
+        assert_eq!(j.rewind(&["m1".into()]).0, 1);
+        assert!(!p.exists());
     }
 
     #[test]

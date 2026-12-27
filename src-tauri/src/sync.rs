@@ -224,7 +224,7 @@ fn read_prefs(ctrl: &AppController) -> Vec<Value> {
 /// Preferences with their own commands (the page neither reads nor writes them here): they hold keys, commands to
 /// run, or long texts.
 fn has_own_commands(id: &str) -> bool {
-    id == "apiProviders" || id == "server_key" || id.starts_with("plugin:") || id.starts_with("skill:")
+    id == "apiProviders" || id == "server_key" || id.starts_with("plugin:") || id.starts_with("skill:") || id.starts_with(crate::hub::BIN)
 }
 
 /// What the page may see. Whatever a preference is, a key never leaves the app: only whether there is one, and its end.
@@ -819,11 +819,23 @@ pub async fn gallery_fetch(ctrl: &AppController, name: &str, thumb: bool) -> Res
         .ok_or("Immagine non trovata sul dispositivo.")?;
     let key = if thumb && entry.get("driveThumbId").is_some() { "driveThumbId" } else { "driveId" };
     let id = entry.get(key).and_then(|x| x.as_str()).ok_or("Immagine non trovata sul dispositivo.")?.to_string();
-    let (token, qp) = drive_auth(ctrl).await?;
-    let bytes = drive_download(&token, qp.as_deref(), &id).await?;
     let (full, th) = crate::media::local_paths(ctrl, name);
     let dst = if key == "driveThumbId" { th } else { full };
-    tokio::fs::write(&dst, &bytes).await.map_err(|e| format!("File non salvato: {e}"))
+    // the chat and the gallery can ask for the same file together: it comes once, and nobody sees half of it
+    static COMING: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<tokio::sync::Mutex<()>>)>> = std::sync::Mutex::new(vec![]);
+    let turn = {
+        let mut l = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|t| Arc::strong_count(&t.1) > 1);
+        if !l.iter().any(|t| t.0 == dst) { l.push((dst.clone(), Arc::default())); }
+        l.iter().find(|t| t.0 == dst).map(|t| Arc::clone(&t.1)).unwrap_or_default()
+    };
+    let _turn = turn.lock().await;
+    if dst.is_file() { return Ok(()); }
+    let (token, qp) = drive_auth(ctrl).await?;
+    let bytes = drive_download(&token, qp.as_deref(), &id).await?;
+    let part = dst.with_extension("part");
+    tokio::fs::write(&part, &bytes).await.map_err(|e| format!("File non salvato: {e}"))?;
+    tokio::fs::rename(&part, &dst).await.map_err(|e| format!("File non salvato: {e}"))
 }
 
 /// Files of a deleted gallery entry go to the Drive bin.

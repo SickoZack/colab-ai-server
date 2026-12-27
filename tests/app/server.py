@@ -1,9 +1,14 @@
 """A pretend llama-server for the tests of the whole app (run.sh, windows.yml): a few places, and answers that depend
 on the first words of the chat.   python server.py <port> [places]"""
 import base64
+import hashlib
+import io
 import json
+import os
 import re
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -103,6 +108,37 @@ class Flame:
         return 404, b"<h1>nothing here</h1>"
 
 
+class Release:
+    """A pretend page of the downloads: version 99.0.0 of the app, with the list of its files signed by a key made here (openssl).
+    `/releases/mode/<x>`: good, stranger (signed by somebody else), changed (another file), none (nothing new), down."""
+    mode, dropped = "good", False
+    DATA = b"Daemon 99 " * 300_000
+    HERE = os.environ.get("UPDATE_DIR")
+
+    @staticmethod
+    def ssl(*a):
+        return subprocess.run(["openssl", *a], check=True, capture_output=True).stdout
+
+    @classmethod
+    def keys(cls):
+        for n in ("key", "stranger"):
+            cls.ssl("genrsa", "-out", f"{cls.HERE}/{n}.pem", "2048")
+        cls.ssl("rsa", "-in", f"{cls.HERE}/key.pem", "-RSAPublicKey_out", "-outform", "DER", "-out", f"{cls.HERE}/key.der")
+
+    @classmethod
+    def page(cls):
+        if cls.mode == "down":
+            return 500, {}
+        if cls.mode == "none":
+            return 200, {"tag_name": "v0.0.1", "body": "", "assets": []}
+        names = [f"daemon-beta-99.0.0-{x}" for x in ("linux", "linux.deb", "android.apk", "windows-setup.exe")]
+        words = json.dumps({"version": "99.0.0", "files": {n: {"sha256": hashlib.sha256(cls.DATA).hexdigest(), "size": len(cls.DATA)} for n in names}})
+        (Path(cls.HERE) / "list").write_text(words, encoding="utf-8", newline="")
+        sign = cls.ssl("dgst", "-sha256", "-sign", f"{cls.HERE}/{'stranger' if cls.mode == 'stranger' else 'key'}.pem", f"{cls.HERE}/list")
+        body = f"- better\n\n<!-- daemon-update\n{words}\n{base64.b64encode(sign).decode()}\n-->\n"
+        return 200, {"tag_name": "v99.0.0", "body": body.replace("\n", "\r\n"), "assets": [{"name": n, "browser_download_url": "http://127.0.0.1:1/not-signed"} for n in names]}
+
+
 class Forge:
     """/forge: it makes pictures and nothing else: nobody to talk to, no list of models, a place for each one, a key shown in a
     header of its own. All of it is written in the description it publishes, in YAML."""
@@ -170,6 +206,28 @@ class Server(BaseHTTPRequestHandler):
             self.flame((200, b"<!doctype html><title>Glide</title><style>button{position:fixed;padding:14px}</style><button style='left:20px;top:20px'>First</button><button style='right:20px;bottom:20px'>Second</button>"
                              b"<script>if(matchMedia('(prefers-reduced-motion: reduce)').matches)console.log('calm');const say=()=>console.log('page '+document.visibilityState);say();document.addEventListener('visibilitychange',say);let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
                              b"(function look(){const m=document.querySelector('#__daemon_mouse > div');if(m){const r=m.getBoundingClientRect(),n=Math.round(r.left)+','+Math.round(r.top);if(n!==was){was=n;console.log('at '+n)}}requestAnimationFrame(look)})()</script>"))
+        elif self.path.startswith("/releases/mode/"):
+            Release.mode = self.path.split("/")[-1].split("?")[0]
+            self.flame((200, b""))
+        elif self.path == "/releases":
+            self.flame(Release.page())
+        elif self.path.startswith("/releases/download/v99.0.0/"):  # slowly, and the first time the connection falls half way
+            data = bytearray(Release.DATA)
+            if Release.mode == "changed":
+                data[1_234_567] ^= 1
+            at = int((self.headers.get("Range") or "bytes=0-").split("=")[1].split("-")[0])
+            self.send_response(206 if at else 200)
+            self.send_header("Content-Length", str(len(data) - at))
+            self.end_headers()
+            for i in range(at, len(data), 150_000):
+                if i > 1_400_000 and not Release.dropped:
+                    Release.dropped = True
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.wfile = io.BytesIO()  # nothing more to send
+                    return
+                self.wfile.write(data[i:i + 150_000])
+                time.sleep(0.05)
         elif self.path.startswith("/forge"):
             self.flame(Forge.answer("GET", self.path, self.headers))
         elif self.path.startswith("/flame"):
@@ -326,6 +384,11 @@ class Server(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+if Release.HERE:
+    try:
+        Release.keys()
+    except (OSError, subprocess.CalledProcessError) as e:  # without openssl only update.js cannot do its part
+        print("no openssl:", e, file=sys.stderr)
 server = ThreadingHTTPServer(("127.0.0.1", PORT), Server)
 other = ThreadingHTTPServer(("127.0.0.2", PORT), Server)  # the same, but for the app it is a site and not this computer
 threading.Thread(target=other.serve_forever, daemon=True).start()

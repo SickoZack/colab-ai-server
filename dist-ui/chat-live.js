@@ -36,6 +36,18 @@ function homeOf(messageId) {
 }
 
 // ---------------------------------------------------------------- from one chat to another
+/** The last chats left, as they were drawn. Going back to one (to the bot and back, above all) it is put there again: made
+ *  again from nothing, a long one stopped the pages while they were sliding. */
+const drawnBefore = new Map(); // id → { mark, history, nodes, drawn }
+/** Is it still the same? Language and day are in the words of a chat too. */
+const markOf = (id, list) => [window.I18N?.lang, new Date().toDateString(), window.Bot?.isChat(id) ? Bot.mark(list) : ((c) => c && `${c.updatedAt}|${c.messages?.length}`)(savedChats.find((c) => c.id === id))].join("|");
+function keepDrawn() {
+  const id = currentChatId, box = $("chatMessages"), d = drawnChat;
+  if (!id || remoteOpen() || !d || !chatHistory.length || d.list.length !== chatHistory.length || d.list.some((m, i) => m !== chatHistory[i]) || !(window.Bot?.isChat(id) || savedChats.some((c) => c.id === id))) return;
+  if (chatHistory.some((m) => m.isStreaming || m.awaits) || chatBusy() || d.ends.some((e) => e.parentNode !== box) || box.querySelector(".edit-box, #compactLive")) return;
+  drawnBefore.set(id, { mark: markOf(id, chatHistory), history: chatHistory, nodes: [...box.childNodes], drawn: d });
+  if (drawnBefore.size > 3) drawnBefore.delete(drawnBefore.keys().next().value);
+}
 /** Before another chat takes the screen: this one, if it is at work, goes on aside. */
 function leaveChat() {
   cancelPendingStreamFrame();
@@ -50,18 +62,20 @@ function leaveChat() {
 /** Puts a chat on the screen (null = a new one). */
 function showChat(chat) {
   if (chat && chat.id === currentChatId) return;
+  keepDrawn();
   leaveChat();
-  const left = chat && aside.get(chat.id);
+  const left = chat && aside.get(chat.id), before = chat && drawnBefore.get(chat.id), again = !left && before?.mark === (chat && markOf(chat.id, chat.messages || [])) ? before : null;
+  drawnBefore.delete(chat?.id);
   aside.delete(chat?.id);
   const bots = window.Bot?.here();
   currentChatId = chat?.id || null;
   $("tab-chat").classList.toggle("of-bot", !!window.Bot?.here());
   if (window.Bot && bots !== Bot.here()) Providers.refresh(); // the chat of the bot has its own model
   restoreDraft();
-  chatHistory = left?.messages || (chat?.messages || []).map((m) => ({ ...m, isStreaming: false }));
+  chatHistory = left?.messages || again?.history || (chat?.messages || []).map((m) => ({ ...m, isStreaming: false }));
   steerQueue = left?.steer || [];
   if (chat) recountContext(); else lastRealContextTokens = 0;
-  renderChat();
+  renderChat(false, again);
   setRewound(left?.messages ? left.rewound : chat?.rewound || null);
   renderSteerQueue();
   renderPinnedTodo();
@@ -144,7 +158,9 @@ function chatDelta(d) {
   // time spent working before the answer started (shown as "Ha lavorato per X s")
   if (msg.workMs == null && msg.startedAt && (msg.content || d.done)) msg.workMs = Date.now() - msg.startedAt;
   if (d.tokensPerSec != null) msg.tps = d.tokensPerSec;
-  if (d.totalTokens != null) msg.totalTokens = d.totalTokens;
+  // `totalTokens` is the last request, what fills the context; `written` the whole answer, that for an agent is made of many
+  if (d.totalTokens != null) { msg.totalTokens = d.totalTokens; msg.written = (msg.before || 0) + d.totalTokens; }
+  if (d.written != null) msg.written = msg.before = d.written;
   if (d.cacheUse) msg.cacheUse = d.cacheUse;
   // what the request just ended spent on thinking, written next to its thoughts
   const thoughts = d.thinkTokens ? tl.filter((x) => x.t === "think").pop() : null;
@@ -292,6 +308,7 @@ function catchUp(cs) {
   if (cs.createdFiles?.length) msg.createdFiles = cs.createdFiles;
   if (cs.tokensPerSec != null) msg.tps = cs.tokensPerSec;
   if (cs.totalTokens != null) msg.totalTokens = cs.totalTokens;
+  if (cs.written != null) { msg.written = cs.written; msg.before = cs.before || 0; }
   if (cs.cacheUse) msg.cacheUse = cs.cacheUse;
   if (cs.promptTokens != null) msg.promptTokens = cs.promptTokens;
   msg.isStreaming = !cs.done;

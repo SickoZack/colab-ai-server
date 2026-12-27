@@ -36,7 +36,9 @@ pub mod guard;
 pub mod trust;
 pub mod web_guidance;
 pub mod tailscale;
+pub mod tray;
 pub mod storage;
+pub mod update;
 pub mod visuals;
 #[cfg(test)]
 mod pretend;
@@ -285,7 +287,7 @@ impl RuntimeInternals {
             s.badge_text = format!("● GPU ATTIVA: {} · ERRORE AVVIO", s.active_hardware);
             s.badge_style = BadgeStyle::Warn;
         } else if !s.is_running {
-            s.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+            s.badge_text = "● SERVER SPENTO".into();
             s.badge_style = BadgeStyle::Idle;
         }
         s.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
@@ -1224,7 +1226,7 @@ impl AppController {
                             st.snapshot.active_endpoint.clear();
                             st.snapshot.active_hardware.clear();
                             st.snapshot.active_url.clear();
-                            st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+                            st.snapshot.badge_text = "● SERVER SPENTO".into();
                             st.snapshot.badge_style = BadgeStyle::Idle;
                             st.snapshot.session_cost_text.clear();
                             st.snapshot.metrics = HardwareMetrics {
@@ -1358,7 +1360,7 @@ impl AppController {
                                             st.snapshot.active_hardware.clear();
                                             st.snapshot.active_ctx = 0;
                                             st.snapshot.session_cost_text.clear();
-                                            st.snapshot.badge_text = "● SERVER SPENTO (inattività · 0 crediti/hr)".into();
+                                            st.snapshot.badge_text = "● SERVER SPENTO PER INATTIVITÀ".into();
                                             st.snapshot.badge_style = BadgeStyle::Idle;
                                             st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
                                             st.snapshot.metrics = HardwareMetrics { gen_stage: "In attesa".into(), ..Default::default() };
@@ -1418,7 +1420,7 @@ impl AppController {
                                     st.snapshot.active_hardware.clear();
                                     st.snapshot.active_ctx = 0;
                                     st.snapshot.session_cost_text.clear();
-                                    st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+                                    st.snapshot.badge_text = "● SERVER SPENTO".into();
                                     st.snapshot.badge_style = BadgeStyle::Idle;
                                     st.snapshot.metrics = HardwareMetrics {
                                         gen_stage: "In attesa".into(),
@@ -2706,7 +2708,7 @@ async fn stop_server(slot: Option<String>, app: AppHandle, ctrl_main: State<'_, 
         st.snapshot.active_hardware.clear();
         st.snapshot.active_ctx = 0;
         st.snapshot.session_cost_text.clear();
-        st.snapshot.badge_text = "● SERVER SPENTO (0 crediti/hr)".into();
+        st.snapshot.badge_text = "● SERVER SPENTO".into();
         st.snapshot.badge_style = BadgeStyle::Idle;
         st.snapshot.stop_btn_label = "SPEGNI SERVER (0 crediti)".into();
         st.snapshot.metrics = HardwareMetrics {
@@ -3075,12 +3077,19 @@ async fn pick_gpu(what: String, ctrl: State<'_, Arc<AppController>>) -> Result<(
 #[tauri::command]
 async fn force_close_app(
     stop_gpu: bool,
+    quit: Option<bool>,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
     if stop_gpu {
         let _ = stop_server(Some("media".into()), app.clone(), ctrl.clone()).await;
         let _ = stop_server(None, app.clone(), ctrl.clone()).await;
+    }
+    if quit == Some(false) && tray::stays(&ctrl.data_dir) { // only the window goes
+        tray::put_away(&app, &ctrl.data_dir);
+        return Ok(());
+    }
+    if stop_gpu {
         // a request may still be on its way, and Colab would switch the GPU on after the app has gone: out of sight,
         // the app waits for the answer (half a minute at most) and gives it back
         if IN_FLIGHT.load(Ordering::SeqCst) > 0 {
@@ -3575,6 +3584,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("visual", |_, req| visuals::serve(&req))
+        .register_asynchronous_uri_scheme_protocol("gallery", media::shown::serve)
         .setup(|app| {
             let selftest = std::env::var("COLAB_AB_SELFTEST").ok().map(std::path::PathBuf::from);
             let data_dir = if selftest.is_some() {
@@ -3601,9 +3611,10 @@ pub fn run() {
             live::start(Arc::clone(&controller), Some(app.handle().clone()));
             bot::hands::start(Arc::clone(&controller), app.handle().clone());
             // started by the system with the computer: the bot is at work, its window waits to be asked for
-            if bot::autostart::hidden(std::env::args()) && bot::hands::goes_on(&controller.data_dir) {
+            if bot::autostart::hidden(std::env::args()) && tray::stays(&controller.data_dir) {
                 if let Some(w) = app.get_window("main") { let _ = w.hide(); }
             }
+            tray::follow(app.handle(), &controller.data_dir);
             tauri::async_runtime::spawn(makers::studio::resume(Arc::clone(&controller)));
             app.manage(controller);
             Ok(())
@@ -3612,6 +3623,7 @@ pub fn run() {
             tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 let ctrl = window.state::<Arc<AppController>>();
                 let media_on = ctrl.media_slot().map(|m| m.gpu_active_flag.load(Ordering::SeqCst)).unwrap_or(false);
+                let stays = tray::stays(&ctrl.data_dir);
                 // A second click on X within 8 s always closes (GPUs stay on): if the page is stuck
                 // and cannot show the confirmation, the app must still be closable.
                 static LAST_CLOSE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -3622,15 +3634,11 @@ pub fn run() {
                     && !second_click
                 {
                     api.prevent_close();
-                    let _ = window.emit("confirm-close", ());
-                } else if bot::hands::goes_on(&ctrl.data_dir) {
+                    let _ = window.emit("confirm-close", serde_json::json!({ "quit": !stays }));
+                } else if stays {
                     api.prevent_close();
                     ctrl.allow_close_flag.store(false, Ordering::SeqCst); // asked again next time
-                    let _ = window.hide();
-                    static TOLD: AtomicBool = AtomicBool::new(false);
-                    if !TOLD.swap(true, Ordering::SeqCst) {
-                        storage::notify_desktop("Daemon resta attivo", "Il bot continua a lavorare. Apri di nuovo Daemon per rivedere la finestra o per uscire del tutto.");
-                    }
+                    tray::put_away(window.app_handle(), &ctrl.data_dir);
                 }
             }
             tauri::WindowEvent::DragDrop(drop_ev) => match drop_ev {
@@ -3664,6 +3672,8 @@ pub fn run() {
             model_reasoning_levels,
             chat::answer_model,
             visuals::visual_page,
+            media::shown::gallery_word,
+            media::gallery_where,
             agent_tools::selftest_report,
             set_civitai_token,
             set_search_api_key,
@@ -3700,6 +3710,11 @@ pub fn run() {
             read_diagnostic_logs,
             notify_native,
             app_version,
+            update::update_state,
+            update::update_check,
+            update::update_download,
+            update::update_stop,
+            update::update_install,
             gguf::model_arch,
             gguf::model_quants,
             sync::model_settings_get,
@@ -3782,6 +3797,8 @@ pub fn run() {
             read_file_preview,
             open_deepseek_harness,
             force_close_app,
+            tray::window_close,
+            tray::window_close_set,
             media::media_api,
             media::media_save_result,
             media::media_local_list,
@@ -3797,6 +3814,9 @@ pub fn run() {
             hub::hub_check_media,
             hub::lora_inspect,
             hub::hub_remove,
+            hub::hub_bin,
+            hub::hub_restore,
+            hub::hub_forget,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

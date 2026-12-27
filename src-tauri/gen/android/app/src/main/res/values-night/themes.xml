@@ -1,6 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
     <style name="Theme.colab_ai_server" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your theme here. -->
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">#1d1a19</item>
+        <item name="android:windowBackground">@color/ground</item>
     </style>
 </resources>

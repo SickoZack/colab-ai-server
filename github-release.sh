@@ -16,11 +16,12 @@ FILES=(
 )
 for f in "${FILES[@]}"; do
   [ -s "${f%%#*}" ] || { echo "missing: ${f%%#*}"; exit 1; }
-  ! grep -qaiF -e "$HOME" -e "$(id -un)" "${f%%#*}" || { echo "STOP: ${f%%#*} holds the folders or the name of who builds"; exit 1; }
+  ! grep -qaiF -e "$HOME" -e "$(pwd -P)" -e "$(id -un)" "${f%%#*}" || { echo "STOP: ${f%%#*} holds the folders or the name of who builds"; exit 1; }
 done
 # with another key it would not install over the app of who has it
 "$(ls -d "$HOME"/Android/Sdk/build-tools/* | tail -1)/apksigner" verify --print-certs "$OUT/$N-android.apk" 2>/dev/null | grep -q 'CN=Daemon$' \
   || { echo "STOP: the APK is not signed with the key of the app"; exit 1; }
+SIGNED="$(./sign-files.sh "$V" "${FILES[@]%%#*}")"
 NOTES="$(git log -1 --grep="^Daemon beta ${V//./\\.}" --format=%b | sed '/^Co-Authored-By:/d')
 
 ## Download
@@ -29,5 +30,8 @@ NOTES="$(git log -1 --grep="^Daemon beta ${V//./\\.}" --format=%b | sed '/^Co-Au
 - **Android** (64-bit ARM): \`$N-android.apk\`. Android asks to allow installing from your browser.
 - **Linux**: \`$N-linux.deb\` for Debian and Ubuntu; elsewhere \`$N-linux\`, to make executable and run (it needs WebKitGTK 4.1).
 
-You need a Google account that can use Colab, or the key of an API provider. Updating keeps your chats and settings."
+You need a Google account that can use Colab, or the key of an API provider. Updating keeps your chats and settings. From
+beta 1.1.8 on the app tells you by itself when there is a new version, and installs it when you say so.
+
+$SIGNED"
 gh release create "v$V" "${FILES[@]}" --target "$(git rev-parse HEAD)" --title "Daemon beta $V" --latest --notes "$NOTES"

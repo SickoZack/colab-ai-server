@@ -28,6 +28,7 @@
 
   /** `px` > 0: it comes up by so much; < 0: it goes down; 0: it has stopped. True = the page keeps its size until the end. */
   window.__keyboard = (px, ms, curve, at) => {
+    px /= window.Bars?.scale() || 1;
     if (!px) {
       // nothing changed size in the end (it was called back at once)
       requestAnimationFrame(() => requestAnimationFrame(() => { if (sliding.length && !sliding.some((a) => a.playState === "running")) sized(); }));

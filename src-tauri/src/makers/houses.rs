@@ -22,6 +22,13 @@ fn is(base: &str, end: &str) -> bool { door::host(base).is_some_and(|h| h == end
 /// Services that make pictures and videos and nothing else: they have no models for the chat.
 pub fn only_media(base: &str) -> bool { ["fal.run", "fal.ai", "replicate.com"].iter().any(|e| is(base, e)) }
 
+/// Is this address of the service itself? Only there its key can go, and what is made with it. fal.ai has two houses: the one
+/// with the list of its models, and the one where they work.
+pub fn same_service(at: &str, base: &str) -> bool {
+    let fal = |u: &str| is(u, "fal.run") || is(u, "fal.ai");
+    door::same_house(at, base) || at.starts_with("https://") && fal(at) && fal(base)
+}
+
 pub async fn of(http: &reqwest::Client, base: &str, key: &str) -> Result<House, String> {
     match () {
         _ if is(base, "googleapis.com") => Ok(google(base)),
@@ -133,6 +140,8 @@ mod tests {
         assert_eq!(h.ways[0].write("gemini-nano-banana-3", &w, &Lessons::default()), json!({ "model": "gemini-nano-banana-3", "input": [{ "type": "image", "data": "QQ==", "mime_type": "image/jpeg" }, { "type": "text", "text": "un gatto" }], "response_format": { "type": "image", "aspect_ratio": "16:9", "image_size": "2K" } }));
         let w = Wish { video: true, prompt: "un gatto".into(), ratio: "9:16".into(), tier: "4K".into(), seconds: 20, ..Default::default() };
         assert_eq!(h.ways[1].write("gemini-omni-1.2-flash", &w, &Lessons::default()), json!({ "model": "gemini-omni-1.2-flash", "input": [{ "type": "text", "text": "un gatto" }], "response_format": { "type": "video", "aspect_ratio": "9:16", "resolution": "4k", "duration": "15s" } }));
+        assert!(same_service("https://queue.fal.run/x", "https://fal.ai") && same_service("https://api.x.dev/a", "https://x.dev") && !same_service("http://queue.fal.run/x", "https://fal.ai"));
+        for bad in ["https://fal.run.evil.com/x", "https://evilfal.run", "https://evil.com/fal.run", "https://fal.run@evil.com/", "https://replicate.com.evil.dev", ""] { assert!(!same_service(bad, "https://fal.run") && !same_service(bad, "https://api.replicate.com"), "{bad}"); }
         assert!(only_media("https://fal.run") && !only_media("https://openrouter.ai/api") && !only_media("https://nonfal.run"));
         assert_eq!([stem("kling/v4/text-to-video"), stem("fal-ai/ltx-2.3/image-to-video/fast"), stem("google/nano-banana-3/edit")], ["kling/v4", "fal-ai/ltx-2.3/fast", "google/nano-banana-3"]);
     }

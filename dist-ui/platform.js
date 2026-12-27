@@ -1,5 +1,12 @@
 // Before every other script: what depends on the device, on the keyboard and on the mouse, once for the whole app.
 (function () {
+  // The theme that was chosen, before the page is drawn: no flash of the other one while the app opens (then applyTheme in app.js)
+  try {
+    const theme = localStorage.getItem("appTheme") === "light" ? "light" : "dark", scheme = document.querySelector('meta[name="color-scheme"]');
+    document.documentElement.dataset.theme = theme;
+    if (scheme) scheme.content = theme;
+  } catch (_) {}
+
   // Android shows the app's native objects to every frame of the page, also to the closed box of a page written by the
   // model: they answer only to the word that this page alone receives (Door in MainActivity.kt).
   const word = window.__bridgeKey ?? "";

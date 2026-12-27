@@ -53,11 +53,21 @@ def hf_has_model_index(repo: str) -> bool | None:
 # Repos often mix formats (GGUF, ComfyUI safetensors, Diffusers shards, torchao, bitsandbytes, MLX…) and the
 # file name alone can lie. These checks read the first bytes of a file (remote via HTTP Range, or local) and
 # say what it really is and whether ComfyUI can load it.
+def _meta_text(hdr: dict) -> str:
+    """What the metadata say in words. Pictures and hashes written as text are left out: in a long thumbnail the letters of
+    any short name come by chance (sdxl-turbo was taken for an MLX file because of three of them)."""
+    out = []
+    for k, v in (hdr.get("__metadata__") or {}).items():
+        v = v if isinstance(v, str) else json.dumps(v)
+        out.append(k + " " + " ".join(w for w in v.split() if len(w) <= 300 or w[:1] in "{["))
+    return " ".join(out).lower()
+
+
 def _st_problem(hdr: dict) -> str | None:
-    meta = json.dumps(hdr.get("__metadata__") or {}).lower()
+    meta = _meta_text(hdr)
     keys = [k for k in hdr if k != "__metadata__"]
     ends = lambda *suf: any(k.endswith(suf) for k in keys)
-    if "mflux" in meta or "mlx" in meta or (ends(".scales") and ends(".biases")):
+    if re.search(r"(?<![a-z0-9])(mflux|mlx)(?![a-z0-9])", meta) or (ends(".scales") and ends(".biases")):
         return "formato MLX per Mac Apple: sulle GPU Colab non si può usare"
     if "torchao" in meta or "affinequantized" in meta or "float8tensor" in meta:
         return "formato torchao (solo per la libreria Diffusers): ComfyUI non lo carica"

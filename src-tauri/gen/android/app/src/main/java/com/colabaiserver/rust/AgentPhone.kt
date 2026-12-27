@@ -111,6 +111,15 @@ object Page {
   /** Is the app in front, and which page of it */
   @Volatile var front = false
   @Volatile var at = ""
+  /** How much of it is under the bars of the system, in pixels */
+  @Volatile var top = 0
+  @Volatile var bottom = 0
+  @Volatile var density = 1f
+  fun bars(above: Int, under: Int, dots: Float) {
+    if (top == above && bottom == under && density == dots) return
+    top = above; bottom = under; density = dots
+    run("window.__bars && window.__bars($above,$under,$dots)")
+  }
   fun run(js: String) {
     val w = web?.get() ?: return
     w.post { w.evaluateJavascript(js, null) }

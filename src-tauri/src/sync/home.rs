@@ -84,7 +84,7 @@ fn names(lang: &str) -> (&'static str, &'static str) {
     match lang { "it" => ("Dati", "Galleria"), "es" => ("Datos", "Galería"), "ru" => ("Данные", "Галерея"), "zh" => ("数据", "图库"), "ja" => ("データ", "ギャラリー"), _ => ("Data", "Gallery") }
 }
 
-fn language(dir: &Path) -> String {
+pub(crate) fn language(dir: &Path) -> String {
     let saved = crate::storage::read_list(&dir.join("prefs.json")).iter().find(|p| p["id"] == "lang").and_then(|p| p["lang"].as_str().map(String::from));
     saved.or_else(|| std::env::var("LANG").ok()).unwrap_or_default().chars().take(2).collect()
 }

@@ -1,7 +1,6 @@
 package com.colabaiserver.rust
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.pm.PackageManager
 import androidx.core.app.ActivityCompat
@@ -30,7 +29,6 @@ import java.io.File
 import android.annotation.SuppressLint
 import android.view.Gravity
 import android.view.ViewGroup
-import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -69,15 +67,18 @@ class MainActivity : TauriActivity() {
     true
   } catch (_: Exception) { chosen = null; false }
 
+  private var browser: AgentBrowserBridge? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge(
-      statusBarStyle = SystemBarStyle.dark(Color.parseColor("#1d1a19")),
-      navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#1d1a19")),
-    )
+    // the page is on the whole screen, also under the clock and under the line of the gestures: it leaves them room by itself
+    // (dist-ui/bars.js), so what covers the page covers them too and nothing is cut along their edge
+    val clear = SystemBarStyle.auto(Color.TRANSPARENT, Color.parseColor("#801b1b1b")) { !Looks.light(this) }
+    enableEdgeToEdge(SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { !Looks.light(this) }, clear)
     super.onCreate(savedInstanceState)
+    if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
 
     val root: View = findViewById(android.R.id.content)
-    root.setBackgroundColor(Color.parseColor("#1d1a19"))
+    root.setBackgroundColor(Looks.ground(this)) // the colour it had the last time: no flash of another one while it opens
     // The keyboard. A new size of the page at every frame of its animation made the page lay out the whole chat each time, and
     // it went up in jerks. Now the size changes once: when the keyboard goes away at once, when it comes up at the end, if the
     // page can slide its message box up by itself meanwhile (dist-ui/keyboard.js).
@@ -86,12 +87,14 @@ class MainActivity : TauriActivity() {
     var moving = 0 // animations of the keyboard still running
     var end: WindowInsetsCompat? = null // how it will be when it has stopped
     var shown = false // what the page was told
-    fun below(i: WindowInsetsCompat) = maxOf(i.getInsets(barTypes).bottom, i.getInsets(imeType).bottom)
+    fun below(i: WindowInsetsCompat) = i.getInsets(imeType).bottom
     fun fit() {
       val i = end ?: return
       val bars = i.getInsets(barTypes)
-      root.setPadding(bars.left, bars.top, bars.right, below(i))
-      if (shown != below(i) > bars.bottom) {
+      root.setPadding(bars.left, 0, bars.right, below(i))
+      Page.bars(bars.top, bars.bottom, resources.displayMetrics.density)
+      browser?.room(bars.top, if (below(i) > 0) 0 else bars.bottom)
+      if (shown != below(i) > 0) {
         shown = !shown
         Page.run("window.__keyboardIs && window.__keyboardIs($shown)")
       }
@@ -193,12 +196,14 @@ class MainActivity : TauriActivity() {
     // with the default tag ("width=device-width, scale 1") nothing changes
     webView.settings.useWideViewPort = true
     webView.settings.loadWithOverviewMode = false
+    webView.setBackgroundColor(Looks.ground(this))
     Page.web = java.lang.ref.WeakReference(webView)
     page = webView
     Door.giveWord(webView)
     Door.open(webView, "AndroidFileBridge", FileBridge(this))
     Door.open(webView, "AndroidPowerBridge", PowerBridge(this))
     val browser = AgentBrowserBridge(this, this, webView)
+    this.browser = browser
     Door.open(webView, "AndroidAgentBrowser", browser)
     // Back closes what is in front: the agent's browser (it keeps working behind the app), then a window, a menu or the list
     // of chats of the page. Nothing is: the app goes behind and what it is doing goes on (closing it would stop an answer)
@@ -316,8 +321,24 @@ class PowerBridge(private val activity: Activity) {
     }
   }
 
+  /** How much of the page is under the clock and under the line of the gestures, and how many of these make a point: "top,bottom,density". */
   @JavascriptInterface
-  fun setTheme(theme: String): String = setThemeColor(theme, "", 0)
+  fun bars(): String = "${Page.top},${Page.bottom},${Page.density}"
+
+  /** The colour behind the page (on the side of the camera, and while the app opens), kept for the next time; and whether the
+   *  clock above and the line of the gestures below lie on something light. */
+  @JavascriptInterface
+  fun setBars(color: String, ground: Boolean, lightTop: Boolean, lightBottom: Boolean) {
+    val c = try { Color.parseColor(color) } catch (_: Exception) { return }
+    activity.runOnUiThread {
+      activity.findViewById<View>(android.R.id.content).setBackgroundColor(c)
+      if (ground) Looks.keep(activity, c)
+      WindowInsetsControllerCompat(activity.window, activity.findViewById(android.R.id.content)).apply {
+        isAppearanceLightStatusBars = lightTop
+        isAppearanceLightNavigationBars = lightBottom
+      }
+    }
+  }
 
   /** The agent waits for a yes / no and the app is not in front. */
   @JavascriptInterface
@@ -391,57 +412,20 @@ class PowerBridge(private val activity: Activity) {
       activity.window.decorView.performHapticFeedback(c, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
     }
   }
+}
 
-  private var barsColor = Color.parseColor("#1d1a19") // the colour of onCreate
-  private var barsFade: ValueAnimator? = null
-
-  /** Bars and the camera cut-out get the page's own background colour (no frame around the app), in `ms`
-   *  milliseconds: same length and curve (CSS "ease") as the page's own cross-fade. */
-  @JavascriptInterface
-  fun setThemeColor(theme: String, color: String, ms: Int): String {
-    val light = theme == "light"
-    val to = try { Color.parseColor(color) } catch (_: Exception) { Color.parseColor(if (light) "#e9e9e9" else "#1d1a19") }
-    activity.runOnUiThread {
-      barsFade?.cancel()
-      val from = barsColor
-      if (ms <= 0 || from == to) {
-        paintBars(to)
-        barIcons(light)
-        return@runOnUiThread
-      }
-      var icons = false
-      barsFade = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = ms.toLong()
-        interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
-        addUpdateListener {
-          val f = it.animatedValue as Float
-          // plain mix of the values, as the page does (ArgbEvaluator would give other colours half-way)
-          fun mix(a: Int, b: Int) = Math.round(a + (b - a) * f)
-          paintBars(Color.rgb(mix(Color.red(from), Color.red(to)), mix(Color.green(from), Color.green(to)), mix(Color.blue(from), Color.blue(to))))
-          if (!icons && f >= 0.5f) { icons = true; barIcons(light) }
-        }
-        start()
-      }
-    }
-    return "ok"
-  }
-
-  private fun paintBars(c: Int) {
-    barsColor = c
-    activity.findViewById<View>(android.R.id.content).setBackgroundColor(c)
-    @Suppress("DEPRECATION")
-    run {
-      activity.window.statusBarColor = c
-      activity.window.navigationBarColor = c
-    }
-  }
-
-  /** Clock, battery and gesture line: dark on a light bar, light on a dark one. */
-  private fun barIcons(light: Boolean) {
-    WindowInsetsControllerCompat(activity.window, activity.findViewById(android.R.id.content)).apply {
-      isAppearanceLightStatusBars = light
-      isAppearanceLightNavigationBars = light
-    }
+/** The colour of the app's theme, light or dark whatever the phone has: Android draws with it while the page is not there yet. */
+object Looks {
+  private fun kept(ctx: Context) = ctx.getSharedPreferences("daemon", Context.MODE_PRIVATE)
+  fun ground(ctx: Context): Int = kept(ctx).getInt("ground", Color.parseColor("#1d1a19"))
+  fun light(ctx: Context): Boolean = androidx.core.graphics.ColorUtils.calculateLuminance(ground(ctx)) > 0.5
+  private var told: Int? = null
+  fun keep(activity: Activity, color: Int) {
+    if (color == told) return
+    told = color
+    kept(activity).edit().putInt("ground", color).apply()
+    // the first thing on the screen the next time, drawn by the system, that forgets it when the app is updated
+    if (Build.VERSION.SDK_INT >= 31) activity.splashScreen.setSplashScreenTheme(if (light(activity)) R.style.Splash_Light else R.style.Splash_Dark)
   }
 }
 
@@ -458,8 +442,7 @@ class FileBridge(private val activity: Activity) {
     val canon = f.canonicalPath
     val roots = listOfNotNull(
       File(activity.applicationInfo.dataDir, "workspace"),
-      File(activity.filesDir, "workspace"),
-      File(activity.filesDir, "gallery"),
+      File(activity.applicationInfo.dataDir, "gallery"),
       activity.cacheDir,
       activity.getExternalFilesDir(null),
       PhoneFolder.chosen(activity),
@@ -527,6 +510,32 @@ class FileBridge(private val activity: Activity) {
         .putExtra(Intent.EXTRA_STREAM, contentUri(target))
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       activity.runOnUiThread { activity.startActivity(Intent.createChooser(send, "Condividi ${target.name}")) }
+      "ok"
+    } catch (e: Exception) {
+      "err:" + (e.message ?: e.javaClass.simpleName)
+    }
+  }
+
+  /** May the app give an APK to the installer of the system? The user says it once, in a page of Android. */
+  @JavascriptInterface
+  fun canInstall(): Boolean = Build.VERSION.SDK_INT < 26 || activity.packageManager.canRequestPackageInstalls()
+
+  /** A new version of the app, downloaded and checked by update.rs: Android asks the user, and takes it only with the signature
+   *  this one has. "ask" = the permission is missing, its page is open now. */
+  @JavascriptInterface
+  fun installUpdate(path: String): String {
+    return try {
+      val f = File(path)
+      if (!f.isFile || f.extension != "apk" || f.canonicalFile.parentFile != File(activity.cacheDir, "update").canonicalFile) return "err:Percorso non consentito o file inesistente"
+      if (!canInstall()) {
+        val i = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.fromParts("package", activity.packageName, null))
+        activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
+        return "ask"
+      }
+      val i = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(contentUri(f), "application/vnd.android.package-archive")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      activity.runOnUiThread { activity.startActivity(i) }
       "ok"
     } catch (e: Exception) {
       "err:" + (e.message ?: e.javaClass.simpleName)
@@ -793,6 +802,9 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     return w
   }
 
+  /** The bars of the system are over the app: here is how much of it they take. */
+  fun room(top: Int, bottom: Int) { panel?.setPadding(dp(10), dp(8) + top, dp(10), dp(10) + bottom) }
+
   private fun ensure(): WebView {
     web?.let { return it }
     val activity = activity ?: return page().also {
@@ -804,10 +816,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       web = it
     }
     val root = activity.findViewById<FrameLayout>(android.R.id.content)
-    val box = LinearLayout(activity).apply {
-      orientation = LinearLayout.VERTICAL
-      setPadding(dp(10), dp(8), dp(10), dp(10))
-    }
+    val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     // header tile: status dot · page title / "sta navigando" + site · Nascondi
     val bar = LinearLayout(activity).apply {
       orientation = LinearLayout.HORIZONTAL
@@ -868,6 +877,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     box.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
     root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     panel = box
+    room(Page.top, Page.bottom)
     web = w
     titleView = t
     hostView = host

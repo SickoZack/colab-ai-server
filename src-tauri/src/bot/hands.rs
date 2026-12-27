@@ -111,7 +111,7 @@ pub(super) async fn together(ctrl: &Arc<AppController>, tell: impl Fn(Vec<Said>)
             if let Some(access) = access(ctrl).await {
                 if !swept { link::sweep(&access).await; swept = true; }
                 match link::meet(dir, &access).await {
-                    Ok(m) => { if m.moved { CLOCK.notify_one(); if let Some((app, _)) = APP.get() { let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
+                    Ok(m) => { if m.moved { CLOCK.notify_one(); if let Some((app, _)) = APP.get() { crate::tray::follow(app, dir); let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
                     Err(e) => crate::storage::log_event("WARN", "bot", &format!("il bot non si allinea con gli altri dispositivi: {e}")),
                 }
             }
@@ -209,7 +209,7 @@ fn view(dir: &Path) -> Value {
         "device": me, "home": home_, "here": home_ == me, "homeOn": home_ == me || link::home_on() || !link::looked(), "homeAt": link::home_at(), "places": homes,
         "chat": talk::CHAT, "folder": home(dir), "lastApi": s.api, "settings": s, "tasks": l, "next": next_at(dir).unwrap_or(0),
         "doing": doing, "doingOs": doing_os, "backup": crate::providers::backup_in(&crate::storage::read_list(&prefs(dir))),
-        "grants": grants_in(dir), "asks": crate::permissions::mode_alone() == crate::permissions::Mode::Ask, "knows": crate::sync::active_memories_dir(dir).len(), "starts": autostart::is_on(dir),
+        "grants": grants_in(dir), "asks": crate::permissions::mode_alone() == crate::permissions::Mode::Ask, "knows": crate::sync::active_memories_dir(dir).len(), "starts": autostart::is_on(dir), "stays": crate::tray::stays(dir),
     })
 }
 
@@ -219,12 +219,13 @@ pub async fn bot_state(ctrl: State<'_, Arc<AppController>>) -> Result<Value, Str
 }
 
 #[tauri::command]
-pub async fn bot_set(settings: Settings, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn bot_set(settings: Settings, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     let mut s = settings;
     if s.brain.contains('|') { s.api = s.brain.clone(); }
     (s.from, s.to, s.wake, s.list) = (s.from.min(23), s.to.min(23), s.wake.min(2), cut(s.list.trim(), heartbeat::LIST_MOST));
     if s.home != super::settings(&ctrl.data_dir).home { link::forget_home(); } // the new one has to be heard
     save_settings(&ctrl.data_dir, &s)?;
+    crate::tray::follow(&app, &ctrl.data_dir); // who never chose: it stays where the bot lives
     Ok(view(&ctrl.data_dir))
 }
 
@@ -308,12 +309,11 @@ pub async fn bot_read(ctrl: State<'_, Arc<AppController>>) -> Result<(), String>
 
 /// "Parte con il computer".
 #[tauri::command]
-pub async fn bot_starts(on: bool, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn bot_starts(on: bool, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     let dir = &ctrl.data_dir;
     autostart::set(dir, on)?;
     // without a window from the beginning: it must be able to stay without it
-    let s = settings(dir);
-    if on && !s.stay { save_settings(dir, &Settings { stay: true, ..s })?; }
+    if on && !crate::tray::stays(dir) { crate::tray::choose(&app, dir, true)?; }
     Ok(view(dir))
 }
 
@@ -323,9 +323,8 @@ pub fn bot_quit(app: AppHandle) {
     app.exit(0);
 }
 
-/// The window is being closed. True = the bot lives here and goes on without it: the window is only hidden, and comes back
-/// when the app is opened again.
-pub fn goes_on(dir: &Path) -> bool {
+/// The bot is on and this computer is its home: without the app it would stop.
+pub fn lives_here(dir: &Path) -> bool {
     let s = settings(dir);
     s.on && s.stay && is_home(dir) && !cfg!(target_os = "android")
 }
@@ -344,11 +343,7 @@ pub fn opened_again(app: &AppHandle, args: &[String]) {
             return;
         }
     }
-    if let Some(w) = app.get_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    crate::tray::show(app);
 }
 /// The version of the program that was opened last
 pub const OPENED: &str = "opened_version.txt";

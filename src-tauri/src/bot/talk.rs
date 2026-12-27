@@ -253,7 +253,7 @@ pub fn dress(m: &mut Value, st: &ChatStreamState, line: &[Value], model: &str) {
     let sources: &[WebSource] = &st.sources;
     for (k, v) in [
         ("toolSteps", json!(steps)), ("timeline", json!(line)), ("sources", json!(sources)), ("createdFiles", json!(st.created_files)), ("reasoning", json!(st.reasoning)),
-        ("tps", json!(st.tokens_per_sec)), ("totalTokens", json!(st.total_tokens)), ("promptTokens", json!(st.prompt_tokens)), ("cacheUse", json!(st.cache_use)),
+        ("tps", json!(st.tokens_per_sec)), ("totalTokens", json!(st.total_tokens)), ("written", json!(st.written)), ("promptTokens", json!(st.prompt_tokens)), ("cacheUse", json!(st.cache_use)),
     ] { if !v.is_null() && v != json!([]) && v != json!("") { m[k] = v; } }
     if !model.is_empty() { m["model"] = json!(model); }
 }

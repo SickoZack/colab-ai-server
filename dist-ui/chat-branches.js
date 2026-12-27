@@ -16,6 +16,7 @@ function slimMessage(m, depth = 0) {
     createdFiles: m.createdFiles || [],
     tps: m.tps ?? null,
     totalTokens: m.totalTokens ?? null,
+    written: m.written ?? null,
     workMs: m.workMs ?? null,
     cacheUse: m.cacheUse || undefined,
     cacheTokens: m.cacheTokens ?? undefined,

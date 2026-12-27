@@ -10,6 +10,7 @@ use tokio::sync::{watch, Mutex};
 
 mod calls;
 mod memory;
+mod pace;
 pub(crate) mod prompt;
 pub mod team;
 mod room;
@@ -85,6 +86,9 @@ pub struct ChatDeltaEvent {
     /// What the last request spent on thinking
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think_tokens: Option<u64>,
+    /// All that was written for this answer, over its requests: comes at the end of each one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<u64>,
     pub tool_step: Option<ToolStep>,
     pub sources: Option<Vec<WebSource>>,
     pub created_files: Option<Vec<CreatedFile>>,
@@ -622,7 +626,7 @@ pub fn is_context_overflow(err: &str) -> bool {
 }
 
 /// The fields only llama-server and Strata read.
-const LLAMA_FIELDS: [&str; 4] = ["reasoning_budget_tokens", "reasoning_budget_message", "reasoning_control", "chat_template_kwargs"];
+const LLAMA_FIELDS: [&str; 5] = ["timings_per_token", "reasoning_budget_tokens", "reasoning_budget_message", "reasoning_control", "chat_template_kwargs"];
 
 /// A request as the server behind `url` wants it. API providers (OpenAI, Groq…) refuse llama.cpp's extra fields and get the
 /// level of reasoning in their own way.
@@ -1938,6 +1942,7 @@ pub(crate) fn step_event(
         total_tokens: None,
         cache_use: None,
         think_tokens: None,
+        written: None,
         prompt_tokens: None,
         tool_step: Some(ToolStep { id: step_id.to_string(), kind: kind.into(), label, detail, done }),
         sources,
@@ -1973,6 +1978,9 @@ pub struct ChatStreamState {
     pub created_files: Vec<CreatedFile>,
     pub tokens_per_sec: Option<f64>,
     pub total_tokens: Option<u64>,
+    /// Tokens of the whole answer up to now, and up to the request before this one
+    pub written: Option<u64>,
+    pub before: u64,
     pub prompt_tokens: Option<u64>,
     pub cache_use: Option<CacheUse>,
     pub done: bool,
@@ -2021,7 +2029,9 @@ impl ChatStreamState {
         }
         if ev.total_tokens.is_some() {
             self.total_tokens = ev.total_tokens;
+            self.written = ev.total_tokens.map(|n| self.before + n);
         }
+        if let Some(n) = ev.written { (self.written, self.before) = (Some(n), n); }
         if ev.prompt_tokens.is_some() {
             self.prompt_tokens = ev.prompt_tokens;
         }
@@ -2214,6 +2224,8 @@ struct TurnResult {
     prompt_tokens: Option<u64>,
     cache_tokens: Option<u64>,
     think_tokens: Option<u64>,
+    /// What it wrote and in how long, with the pieces of an answer taken up again
+    whole: pace::Whole,
     cancelled: bool,
     fatal_error: Option<String>,
     /// The connection dropped after part of the answer was received (screen off, network change):
@@ -2342,6 +2354,9 @@ struct LiveTurn {
 
 pub type RiskFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, Option<String>)>> + Send>>;
 pub type HostFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>;
+
+/// Does it make something that the chat shows by itself?
+fn kind_made(tool: &str) -> bool { matches!(tool, "generate_image" | "generate_video") }
 
 /// Tools that live outside the chat engine (in-app browser, image/video generation, app preview).
 pub trait ToolHost: Send + Sync {
@@ -3221,6 +3236,7 @@ impl LlmChatClient {
             total_tokens: None,
             cache_use: None,
             think_tokens: None,
+            written: None,
             prompt_tokens: None,
             tool_step: Some(ToolStep { id: id.to_string(), kind: "net".into(), label, detail: None, done }),
             sources: None,
@@ -3375,6 +3391,7 @@ impl LlmChatClient {
             drop(part);
             res.tps = r.tps.or(res.tps);
             res.total_tokens = r.total_tokens.or(res.total_tokens);
+            res.whole.join(r.whole);
             if r.cancelled {
                 res.cancelled = true;
                 break;
@@ -3483,6 +3500,7 @@ impl LlmChatClient {
         // images). They keep the Cloudflare tunnel and our 90 s stall timer alive and let the UI show it.
         if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
             body["return_progress"] = Value::Bool(true);
+            body["timings_per_token"] = Value::Bool(true); // ours only (LLAMA_FIELDS): how many it has written, with every piece
         }
         let send_fut = signed(self.http.post(endpoint), endpoint)
             .header("Content-Type", "application/json")
@@ -3565,6 +3583,10 @@ impl LlmChatClient {
                 }
                 retried = true;
             }
+            if err_txt.contains("timings_per_token") {
+                if let Some(obj) = body.as_object_mut() { obj.remove("timings_per_token"); }
+                retried = true;
+            }
             if err_txt.contains("return_progress") {
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("return_progress");
@@ -3625,12 +3647,9 @@ impl LlmChatClient {
         let mut reasoning = String::new();
         let mut answer_now = false;
         let mut emitted_visible_len: usize = 0;
-        let mut first_token_at: Option<std::time::Instant> = None;
-        let mut approx_tokens: u64 = 0;
+        let mut meter = pace::Meter::new(endpoint, body["model"].as_str().unwrap_or(""));
+        let mut meter_told = std::time::Instant::now();
         let mut final_tps: Option<f64> = None;
-        // live speed = tokens of the last few seconds (the server's own figure only once the answer is
-        // over: a value sent early on stayed on screen while the real speed changed)
-        let mut tps_window: std::collections::VecDeque<(std::time::Instant, u64)> = std::collections::VecDeque::new();
         let mut final_total_tokens: Option<u64> = None;
         let mut final_prompt_tokens: Option<u64> = None;
         let mut final_cache_tokens: Option<u64> = None;
@@ -3669,7 +3688,7 @@ impl LlmChatClient {
                     // 90s without data. A model with experts in RAM can read a long prompt that slowly: while
                     // nothing was written yet and the server still answers, keep waiting (up to ~15 minutes)
                     // instead of dropping the request and sending a new one (the old one would keep a slot busy).
-                    if approx_tokens == 0 && turn_content.is_empty() && raw_tool_calls.is_empty() && stall_waits < 9 {
+                    if meter.nothing() && turn_content.is_empty() && raw_tool_calls.is_empty() && stall_waits < 9 {
                         let alive = tokio::time::timeout(Duration::from_secs(10), signed(self.http.get(&health_url), endpoint).send())
                             .await
                             .ok()
@@ -3695,7 +3714,7 @@ impl LlmChatClient {
                     if !finished {
                         if !turn_content.is_empty() && raw_tool_calls.is_empty() {
                             interrupted = true;
-                        } else if turn_content.is_empty() && raw_tool_calls.is_empty() && approx_tokens == 0 {
+                        } else if turn_content.is_empty() && raw_tool_calls.is_empty() && meter.nothing() {
                             fatal_error = Some("Stream interrotto: connessione chiusa prima della risposta.".into());
                         }
                     }
@@ -3771,6 +3790,7 @@ impl LlmChatClient {
                             {
                                 finished = true;
                             }
+                            let told_before = final_total_tokens;
                             if let Some(timings) = j.get("timings") {
                                 if let Some(tps) = timings.get("predicted_per_second").and_then(|v| v.as_f64()) {
                                     final_tps = Some(tps);
@@ -3811,6 +3831,8 @@ impl LlmChatClient {
                             {
                                 for tc in delta.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten() {
                                     add_call(&mut raw_tool_calls, tc);
+                                    // a file being written is writing too
+                                    for part in ["/function/name", "/function/arguments"] { meter.said(std::time::Instant::now(), tc.pointer(part).and_then(Value::as_str).unwrap_or("")); }
                                 }
                                 if let Some(d) = delta.get("reasoning_details").and_then(|v| v.as_array()) {
                                     add_details(&mut details, d);
@@ -3851,19 +3873,14 @@ impl LlmChatClient {
                                     break 'stream_loop;
                                 }
                                 if !content_delta.is_empty() || !reasoning_delta.is_empty() {
-                                    if first_token_at.is_none() {
-                                        first_token_at = Some(std::time::Instant::now());
-                                    }
-                                    approx_tokens += 1;
+                                    let now = std::time::Instant::now();
+                                    meter.thought(now, &reasoning_delta);
+                                    meter.said(now, &content_delta);
+                                    if final_total_tokens != told_before { final_total_tokens.into_iter().for_each(|n| meter.told(n)); }
                                     turn_content.push_str(&content_delta);
-
-                                    let live_tps = if finished && final_tps.is_some() {
-                                        final_tps
-                                    } else {
-                                        let n = approx_tokens.max(final_total_tokens.unwrap_or(0));
-                                        live_rate(&mut tps_window, std::time::Instant::now(), n)
-                                    };
-                                    let tok_count = final_total_tokens.or(Some(approx_tokens));
+                                    let live_tps = meter.live(now);
+                                    let tok_count = meter.tokens();
+                                    meter_told = now;
 
                                     // Compute visible content cleanly without leaking raw <tool_use>/<tool_call> tags
                                     let has_xml_marker = turn_content.contains("<tool_use>")
@@ -3886,6 +3903,7 @@ impl LlmChatClient {
                                                 total_tokens: tok_count,
             cache_use: None,
             think_tokens: None,
+            written: None,
             prompt_tokens: final_prompt_tokens,
                                                 tool_step: None,
                                                 sources: None,
@@ -3906,6 +3924,7 @@ impl LlmChatClient {
                                             total_tokens: tok_count,
             cache_use: None,
             think_tokens: None,
+            written: None,
             prompt_tokens: final_prompt_tokens,
                                             tool_step: None,
                                             sources: None,
@@ -3913,6 +3932,13 @@ impl LlmChatClient {
                                             done: false,
                                             error: None,
                                         });
+                                    }
+                                } else if delta["tool_calls"].is_array() {
+                                    if final_total_tokens != told_before { final_total_tokens.into_iter().for_each(|n| meter.told(n)); }
+                                    let now = std::time::Instant::now();
+                                    if now.duration_since(meter_told) >= Duration::from_millis(400) {
+                                        meter_told = now;
+                                        on_event(ChatDeltaEvent { tokens_per_sec: meter.live(now), total_tokens: meter.tokens(), ..prefill_step(String::new(), false) }.without_step());
                                     }
                                 }
                             }
@@ -3926,30 +3952,29 @@ impl LlmChatClient {
         }
         let (said, thought_too) = aloud.rest();
         if !said.is_empty() || !thought_too.is_empty() {
+            meter.kept(&thought_too, &said);
             turn_content.push_str(&said);
             reasoning.push_str(&thought_too);
             on_event(ChatDeltaEvent { content_delta: said, reasoning_delta: thought_too, ..prefill_step(String::new(), false) }.without_step());
         }
 
-        // whole answer: the server's measure, else tokens over the time since the first one
-        let live_tps = final_tps.or_else(|| {
-            first_token_at.and_then(|t0| {
-                let s = t0.elapsed().as_secs_f64();
-                if s > 0.05 && approx_tokens > 0 {
-                    Some(approx_tokens.max(final_total_tokens.unwrap_or(0)) as f64 / s)
-                } else {
-                    None
-                }
-            })
-        });
+        // the whole of it: the measure of the server, else tokens over the time they took
+        let total_tokens = final_total_tokens.or(meter.tokens());
+        let timed = match final_tps.filter(|t| *t > 0.0).zip(final_total_tokens) {
+            Some((t, n)) => Some((n as f64, n as f64 / t)),
+            None => meter.end(final_total_tokens, final_think_tokens),
+        };
+        let mut whole = pace::Whole::default();
+        whole.add(total_tokens, timed);
 
         let rest = turn_content.len() + raw_tool_calls.iter().map(|c| c.args.len()).sum::<usize>();
         let think_tokens = final_think_tokens.filter(|n| *n > 0).or_else(|| thought(final_total_tokens, reasoning.len(), rest));
         TurnResult {
             turn_content,
             raw_tool_calls,
-            tps: live_tps.or(last_tps),
-            total_tokens: final_total_tokens.or(if approx_tokens > 0 { Some(approx_tokens) } else { None }),
+            tps: whole.speed().or(last_tps),
+            total_tokens,
+            whole,
             cache_tokens: final_cache_tokens,
             think_tokens,
             prompt_tokens: final_prompt_tokens,
@@ -4142,6 +4167,7 @@ impl LlmChatClient {
         };
         let mut last_tps: Option<f64> = None;
         let mut last_tokens: Option<u64> = None;
+        let mut whole = pace::Whole::default();
         let mut last_prompt_tokens: Option<u64> = None;
         let mut cache_use: Option<CacheUse> = None;
         let mut final_visible_text = String::new();
@@ -4302,10 +4328,11 @@ impl LlmChatClient {
             last_tps = res.tps.or(last_tps);
             if let Some(t) = res.tps { SPEED.lock().unwrap_or_else(|e| e.into_inner()).insert(endpoint.clone(), t); }
             last_tokens = res.total_tokens.or(last_tokens);
+            whole.join(res.whole);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
             // after every step, not only at the end: context used and cache, on screen while the agent works
-            on_event(ChatDeltaEvent { prompt_tokens: res.prompt_tokens, total_tokens: res.total_tokens, think_tokens: res.think_tokens, cache_use, ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
+            on_event(ChatDeltaEvent { prompt_tokens: res.prompt_tokens, total_tokens: res.total_tokens, think_tokens: res.think_tokens, written: whole.tokens(), tokens_per_sec: res.whole.speed(), cache_use, ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
             if res.cancelled {
                 cancelled = true;
                 break;
@@ -4340,10 +4367,11 @@ impl LlmChatClient {
                     keep_as_note: false,
                     replace_content: None,
                     reasoning_delta: String::new(),
-                    tokens_per_sec: last_tps,
+                    tokens_per_sec: whole.speed().or(last_tps),
                     total_tokens: last_tokens,
             cache_use,
             think_tokens: None,
+            written: whole.tokens(),
             prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -4388,6 +4416,7 @@ impl LlmChatClient {
                             total_tokens: last_tokens,
             cache_use,
             think_tokens: None,
+            written: None,
             prompt_tokens: last_prompt_tokens,
                             tool_step: None,
                             sources: None,
@@ -5015,7 +5044,7 @@ impl LlmChatClient {
                             pending_image = img;
                             on_event(step_event(&message_id, &step_id, &kind, label, Some(out.chars().take(3000).collect()), true, None));
                             collected_tool_notes.push(format!("### {other}\n{}", out.chars().take(2000).collect::<String>()));
-                            out
+                            if kind_made(other) && out.contains("[gallery:") { format!("{out}\n{}", crate::agent_tools::SHOWN) } else { out }
                         } else {
                             format!("Tool sconosciuto: {other}")
                         }
@@ -5108,6 +5137,7 @@ impl LlmChatClient {
                     total_tokens: None,
             cache_use: None,
             think_tokens: None,
+            written: None,
             prompt_tokens: None,
                     tool_step: None,
                     sources: None,
@@ -5155,6 +5185,7 @@ impl LlmChatClient {
                 .await;
             last_tps = res.tps.or(last_tps);
             last_tokens = res.total_tokens.or(last_tokens);
+            whole.join(res.whole);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
             final_visible_text = strip_tool_xml_for_display(&res.turn_content);
@@ -5217,6 +5248,7 @@ impl LlmChatClient {
                 total_tokens: last_tokens,
             cache_use,
             think_tokens: None,
+            written: None,
             prompt_tokens: last_prompt_tokens,
                 tool_step: None,
                 sources: None,
@@ -5241,6 +5273,7 @@ impl LlmChatClient {
 
             last_tps = synth_res.tps.or(last_tps);
             last_tokens = synth_res.total_tokens.or(last_tokens);
+            whole.join(synth_res.whole);
             last_prompt_tokens = synth_res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, synth_res.cache_tokens, synth_res.prompt_tokens);
             final_visible_text = strip_tool_xml_for_display(&synth_res.turn_content);
@@ -5267,6 +5300,7 @@ impl LlmChatClient {
                     .await;
                 last_tps = synth_res.tps.or(last_tps);
                 last_tokens = synth_res.total_tokens.or(last_tokens);
+                whole.join(synth_res.whole);
                 last_prompt_tokens = synth_res.prompt_tokens.or(last_prompt_tokens);
                 cache_use = CacheUse::add(cache_use, synth_res.cache_tokens, synth_res.prompt_tokens);
                 final_visible_text = strip_tool_xml_for_display(&synth_res.turn_content);
@@ -5281,10 +5315,11 @@ impl LlmChatClient {
                     keep_as_note: false,
                     replace_content: None,
                     reasoning_delta: String::new(),
-                    tokens_per_sec: last_tps,
+                    tokens_per_sec: whole.speed().or(last_tps),
                     total_tokens: last_tokens,
             cache_use,
             think_tokens: None,
+            written: whole.tokens(),
             prompt_tokens: last_prompt_tokens,
                     tool_step: None,
                     sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -5332,10 +5367,11 @@ impl LlmChatClient {
             error: empty_error,
             replace_content: final_replace,
             reasoning_delta: String::new(),
-            tokens_per_sec: last_tps,
+            tokens_per_sec: whole.speed().or(last_tps),
             total_tokens: last_tokens,
             cache_use,
             think_tokens: None,
+            written: whole.tokens(),
             prompt_tokens: last_prompt_tokens,
             tool_step: None,
             sources: if all_sources.is_empty() { None } else { Some(all_sources) },
@@ -5372,18 +5408,6 @@ fn without_thinking(mut body: Value, reasoning: &str) -> Value {
     body
 }
 
-/// Tokens per second over the last ~3 s (at least 1 s of samples): follows the real speed while the
-/// answer streams, also when it slows down (long context, another chat on the same GPU).
-fn live_rate(win: &mut std::collections::VecDeque<(std::time::Instant, u64)>, now: std::time::Instant, n: u64) -> Option<f64> {
-    win.push_back((now, n));
-    while win.len() > 2 && now.duration_since(win[1].0).as_secs_f64() >= 3.0 {
-        win.pop_front();
-    }
-    let (t0, n0) = *win.front()?;
-    let dt = now.duration_since(t0).as_secs_f64();
-    (dt >= 1.0 && n > n0).then(|| (n - n0) as f64 / dt)
-}
-
 /// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).
 #[cfg(test)]
 pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
@@ -5415,23 +5439,6 @@ pub(crate) fn fuzz_targets() -> Vec<crate::fuzz::Target> {
     ];
     all.extend(calls::fuzz_targets());
     all
-}
-
-#[cfg(test)]
-mod live_rate_tests {
-    use super::live_rate;
-    use std::time::{Duration, Instant};
-    #[test]
-    fn follows_a_slowdown() {
-        let mut w = std::collections::VecDeque::new();
-        let t = Instant::now();
-        let mut n = 0;
-        let mut last = None;
-        for i in 1..=100 { n += 4; last = live_rate(&mut w, t + Duration::from_millis(i * 100), n); } // 40 tok/s for 10 s
-        assert!((last.unwrap() - 40.0).abs() < 1.5, "{last:?}");
-        for i in 101..=200 { if i % 5 == 0 { n += 1; } last = live_rate(&mut w, t + Duration::from_millis(i * 100), n); } // then 2 tok/s
-        assert!((last.unwrap() - 2.0).abs() < 0.6, "{last:?}");
-    }
 }
 
 #[cfg(test)]

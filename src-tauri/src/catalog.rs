@@ -379,12 +379,8 @@ impl UsageInfo {
         match self.balance {
             None => "N/D".into(),
             Some(bal) => {
-                let r = self
-                    .rate
-                    .map(|v| format!("{v:.2}/hr"))
-                    .unwrap_or_else(|| "0.00/hr".into());
-                let a = self.active_assignments.unwrap_or(0);
-                format!("{bal:.2} unità · {r} · {a} attive")
+                let (r, a) = (self.rate.unwrap_or(0.0), self.active_assignments.unwrap_or(0));
+                format!("{bal:.2} unità · {r:.2}/ora · {a} attive")
             }
         }
     }

@@ -13,7 +13,7 @@ const Studio = (() => {
     i2v: ["Da immagine", "La tua immagine diventa il primo fotogramma: descrivi cosa succede dopo."],
   };
   const SAMPLER_NAMES = {
-    euler: "Euler", euler_ancestral: "Euler Ancestral", heun: "Heun", dpmpp_2m: "DPM++ 2M", dpmpp_2m_sde: "DPM++ 2M SDE",
+    euler: "Euler", euler_ancestral: "Euler Ancestral", heun: "Heun", dpmpp_2m: "DPM++ 2M", dpmpp_2m_sde: "DPM++ 2M SDE", dpmpp_sde: "DPM++ SDE",
     dpmpp_3m_sde: "DPM++ 3M SDE", res_multistep: "Res Multistep", uni_pc: "UniPC", deis: "DEIS", ddim: "DDIM", lcm: "LCM",
   };
   const SCHED_NAMES = { beta: "Beta", simple: "Simple", normal: "Normal", sgm_uniform: "SGM Uniform", karras: "Karras", exponential: "Exponential", ddim_uniform: "DDIM Uniform", linear_quadratic: "Linear Quadratic", kl_optimal: "KL Optimal" };
@@ -34,7 +34,6 @@ const Studio = (() => {
   let myJob = null;        // job id started (or followed) by this app
   let gallery = [];        // local gallery index (newest first)
   let lastShown = [];      // names in the result card
-  let viewing = null;      // gallery item open in the viewer
   let S = null;            // current settings
   let busyStart = false;
   const thumbs = new Map();
@@ -165,17 +164,19 @@ const Studio = (() => {
   /** Nobody makes them yet, or who should cannot: what can be done. */
   function paintEmpty(on) {
     const box = el("mediaEmpty");
+    if ((box.style.display !== "none") !== !!on) window.Mascot?.moving(); // its seat here comes or goes
     box.style.display = on ? "" : "none";
     if (!on) return;
     const n = window.Providers?.count() || 0, v = film();
     const tile = (act, name, small) => `<button type="button" class="pk-tile" data-do="${act}"><b>${name}</b><small>${small}</small></button>`;
-    const html = src && !trouble ? '<div class="logo" data-logo aria-hidden="true"></div><p>Guardo che cosa sa fare questo modello…</p>'
-      : trouble ? `<div class="logo" data-logo aria-hidden="true"></div><h2>Non riesco a usarlo</h2><p>${esc(trouble)}</p><div class="empty-actions">${tile("again", "Riprova", "guardo di nuovo")}${tile("pick", "Scegli un altro modello", v ? "per i video" : "per le immagini")}</div>`
-      : `<div class="logo" data-logo aria-hidden="true"></div><h2>${v ? "Chi fa i video?" : "Chi fa le immagini?"}</h2><p>${v ? "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab." : "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab."}</p>
+    const html = src && !trouble ? '<div class="logo" aria-hidden="true"></div><p>Guardo che cosa sa fare questo modello…</p>'
+      : trouble ? `<div class="logo" aria-hidden="true"></div><h2>Non riesco a usarlo</h2><p>${esc(trouble)}</p><div class="empty-actions">${tile("again", "Riprova", "guardo di nuovo")}${tile("pick", "Scegli un altro modello", v ? "per i video" : "per le immagini")}</div>`
+      : `<div class="logo" aria-hidden="true"></div><h2>${v ? "Chi fa i video?" : "Chi fa le immagini?"}</h2><p>${v ? "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab." : "Scegli un modello via internet, oppure accendine uno sulla tua GPU Colab."}</p>
         <div class="empty-actions">${n ? tile("pick", "Scegli un modello", "dai tuoi provider API") : tile("add", "Aggiungi un provider", "ti serve solo la sua chiave")}${tile("server", "GPU Colab", "avvia un modello in Server")}</div>
         <button type="button" class="st-link" data-do="${n ? "add" : "hub"}">${n ? "Aggiungi un altro provider" : "Cerca un modello da scaricare"}</button>`;
     if (box.dataset.sig === html) return;
     box.dataset.sig = html;
+    window.Mascot?.moving();
     box.innerHTML = html;
     window.Pixel?.fill(box);
   }
@@ -240,7 +241,7 @@ const Studio = (() => {
       }
       if (missed.length) {
         await collect(missed, true);
-        notify(`Recuperat${missed.length === 1 ? "o 1 risultato" : `i ${missed.length} risultati`} generat${missed.length === 1 ? "o" : "i"} in background.`);
+        notify(missed.length === 1 ? "Recuperato 1 risultato generato in background." : `Recuperati ${missed.length} risultati generati in background.`);
       }
     } catch (_) {}
   }
@@ -1093,6 +1094,8 @@ const Studio = (() => {
   // ---------- results / gallery ----------
   async function thumbUrl(name) {
     if (thumbs.has(name)) return thumbs.get(name);
+    await Pics.ready;
+    if (!isVidName(name) && Pics.url(name)) return Pics.url(name, true); // it has an address: read when it is looked at
     const b64 = await invoke("media_local_read", { name, thumb: true }).catch((e) => { if (!isVidName(name)) throw e; return ""; });
     const u = b64 ? b64url(b64, "image/jpeg") : await makeThumb(name);
     thumbs.set(name, u);
@@ -1135,35 +1138,28 @@ const Studio = (() => {
     grid.innerHTML = "";
     grid.classList.toggle("multi", names.length > 1);
     el("stResult").hidden = false;
-    grid.querySelectorAll("video").forEach((v) => dropUrl(v.src));
-    grid.innerHTML = "";
     for (const n of names) {
       if (isVidName(n)) {
         const v = document.createElement("video");
         v.controls = true; v.loop = true; v.playsInline = true;
         thumbUrl(n).then((u) => { v.poster = u; }).catch(() => {});
         grid.appendChild(v);
-        try {
-          const b64 = await invoke("media_local_read", { name: n, thumb: false });
-          v.src = mediaUrl(n, b64);
-        } catch (_) {}
+        try { v.src = await Pics.film(n); } catch (_) {}
         continue;
       }
       const img = document.createElement("img");
       img.alt = "Immagine generata";
+      img.dataset.name = n;
       grid.appendChild(img);
-      try {
-        const b64 = await invoke("media_local_read", { name: n, thumb: false });
-        img.src = b64url(b64, mimeOf(n));
-      } catch (_) {}
-      img.addEventListener("click", () => openViewer(gallery.find((g) => g.name === n)));
+      try { img.src = await Pics.picture(n); } catch (_) {}
+      img.addEventListener("click", () => openByName(n, img));
     }
   }
 
   async function refreshGallery() {
     try { gallery = await invoke("media_local_list"); } catch (_) { gallery = []; }
     window.dispatchEvent(new CustomEvent("gallery-changed", { detail: gallery }));
-    renderGrid(el("stGallery"), gallery, (it) => openViewer(it));
+    renderGrid(el("stGallery"), gallery, (it, b) => openByName(it.name, b));
     el("stGalEmpty").hidden = gallery.length > 0;
     el("stGalCount").textContent = gallery.length ? `${gallery.length}` : "";
   }
@@ -1173,6 +1169,7 @@ const Studio = (() => {
     for (const it of items) {
       const b = document.createElement("button");
       b.className = "st-thumb";
+      b.dataset.name = it.name;
       b.title = it.prompt || "";
       const img = document.createElement("img");
       img.alt = "";
@@ -1184,64 +1181,76 @@ const Studio = (() => {
         badge.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>${it.opts?.seconds ? `${it.opts.seconds} s` : "Video"}`;
         b.appendChild(badge);
       }
-      b.addEventListener("click", () => { SoundFX.click(); onPick(it); });
+      b.addEventListener("click", () => { SoundFX.click(); onPick(it, b); });
       box.appendChild(b);
       thumbUrl(it.name).then((u) => { img.src = u; }).catch(() => {});
     }
   }
 
-  async function openViewer(it) {
-    if (!it) return;
-    viewing = it;
-    el("stViewer").hidden = false;
-    const img = el("stViewerImg");
-    const video = el("stViewerVid");
-    const isV = isVidName(it.name);
-    img.hidden = isV;
-    video.hidden = !isV;
-    if (isV) { video.poster = thumbs.get(it.name) || ""; } else { img.src = thumbs.get(it.name) || ""; }
-    const o = it.opts || {};
-    const rows = [];
-    if (it.prompt) rows.push(`<b>Prompt:</b> ${esc(it.prompt)}`);
-    if (it.neg) rows.push(`<b>Negativo:</b> ${esc(it.neg)}`);
-    const tech = [`${it.width}×${it.height}`];
-    if (it.length || o.seconds) tech.push(`${String(it.length || o.seconds).replace(".", ",")} s`);
-    if (it.fps) tech.push(`${Math.round(it.fps)} fps`);
-    if (o.mode && MODES[o.mode] && !/^t2/.test(o.mode)) tech.push(MODES[o.mode][0]);
-    if (o.enlarge > 1) tech.push(`ingrandita ${o.enlarge}×`);
-    if (it.seed != null) tech.push(`seed ${it.seed}`);
-    if (it.steps > 1) tech.push(`${it.steps} step`);
-    if (it.cfg > 1) tech.push(`CFG ${it.cfg}`);
-    if (o.sampler) tech.push(SAMPLER_NAMES[o.sampler] || o.sampler);
-    if (o.lora) tech.push(`LoRA ${o.lora}`);
-    if (o.batch > 1) tech.push(`immagine ${(it.batch_index || 0) + 1} di ${o.batch}`);
-    if (it.model) tech.push(it.api ? `${it.model} (${it.gpu})` : it.model);
-    if (it.cost > 0) tech.push(`costo ${Makers.money(it.cost)}`);
-    rows.push(esc(tech.join(" · ")));
-    el("stViewerInfo").innerHTML = rows.join("<br>");
-    const here = mode === "native" && !!info, c = info?.caps || {}, show = (id, on) => { el(id).hidden = !on; };
-    show("stVSizes", false);
-    show("stVReuse", here && !!it.prompt); show("stVVariant", here && !!it.prompt && it.family === info.family);
-    show("stVEdit", here && !isV && has("edit")); show("stVPaint", here && !isV && has("inpaint"));
-    show("stVStart", here && !isV && (has("i2v") || has("i2i")));
-    show("stVCont", here && isV && c.continue); show("stVBigger", here && (c.enlarge || c.smooth));
-    show("stVTools", [...el("stVTools").children].some((b) => !b.hidden));
-    el("stVChat").hidden = isV; // the chat takes pictures as attachments
-    el("stVShare").hidden = !(window.AndroidFileBridge && typeof window.AndroidFileBridge.shareFile === "function");
-    try {
-      const b64 = await invoke("media_local_read", { name: it.name, thumb: false });
-      if (viewing !== it) return;
-      if (isV) { video.src = mediaUrl(it.name, b64); video.play().catch(() => {}); }
-      else img.src = b64url(b64, mimeOf(it.name));
-    } catch (_) {}
+  // ---------- what the window that shows a file (viewer.js) asks ----------
+  const entry = (name) => gallery.find((g) => g.name === name);
+  /** How it was made: name, value, and what copies it. */
+  function facts(it) {
+    const o = it.opts || {}, d = (n) => String(n).replace(".", ","), l = [];
+    if (it.model) l.push(["Modello", it.model]);
+    if (it.gpu) l.push([it.api ? "Provider" : "GPU", it.gpu]);
+    if (it.width) l.push(["Misura", `${it.width} × ${it.height}${o.enlarge > 1 ? ` · ${o.enlarge}×` : ""}`]);
+    if (it.length || o.seconds) l.push(["Durata", `${d(it.length || o.seconds)} s${it.fps ? ` · ${Math.round(it.fps)} fps` : ""}`]);
+    if (o.mode && MODES[o.mode] && !/^t2/.test(o.mode)) l.push(["Fatta con", MODES[o.mode][0]]);
+    if (it.steps > 1) l.push(["Passi", it.steps]);
+    if (it.cfg > 1) l.push(["CFG", d(it.cfg)]);
+    if (o.sampler) l.push(["Campionatore", SAMPLER_NAMES[o.sampler] || o.sampler]);
+    if (o.lora) l.push(["LoRA", o.lora]);
+    if (o.batch > 1) l.push(["Immagine", `${(it.batch_index || 0) + 1} / ${o.batch}`]);
+    if (it.seed != null) l.push(["Seed", it.seed, "copySeed"]);
+    if (it.cost > 0) l.push(["Costo", Makers.money(it.cost)]);
+    if (it.saved_ts) l.push(["Data", new Date(it.saved_ts * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })]);
+    return l;
   }
-  function closeViewer() {
-    const v = el("stViewerVid");
-    v.pause();
-    dropUrl(v.src);
-    v.removeAttribute("src");
-    v.load();
-    el("stViewer").hidden = true; el("stViewerImg").src = ""; viewing = null;
+  /** What the model that is on can do with a file of the gallery. */
+  function tools(it) {
+    if (mode !== "native" || !info || !it) return [];
+    const c = info.caps || {}, isV = isVidName(it.name), l = [];
+    const add = (name, hint, run) => l.push({ name, hint, run });
+    if (!isV && has("edit")) add("Cambia a parole", "Scrivi cosa cambiare: il resto rimane com'è", () => workOn(it, "edit"));
+    if (!isV && has("inpaint")) add("Ritocca una parte", "La colori tu: cambia solo quella", () => workOn(it, "inpaint"));
+    if (!isV && has("i2v")) add("Fanne un video", "La foto diventa il primo fotogramma", () => workOn(it, "i2v"));
+    else if (!isV && has("i2i")) add("Varia", "Un'altra versione, più o meno simile", () => workOn(it, "i2i"));
+    if (isV && c.continue) add("Continua il video", "Un altro pezzo, che comincia dove questo finisce", () => goOn(it));
+    let last = it.width * it.height;
+    for (const k of (c.enlarge || []).filter((x) => x > 1)) {
+      const [w, h] = finalSize(it.width, it.height, k);
+      if (w * h > last * 1.15) add(`Ingrandisci ${k}×`, `${w} × ${h}${kName(w, h) ? ` · ${kName(w, h)}` : ""}`, () => finishFile(it, { enlarge: k }));
+      last = Math.max(last, w * h);
+    }
+    if (isV && c.smooth && (it.fps || 24) <= 60) add("Più fluido", `${Math.round((it.fps || it.opts?.fps || 24) * 2)} fps`, () => finishFile(it, { smooth: 2 }));
+    if (it.prompt && it.family === info.family) add("Un'altra così", "Stesse impostazioni, un altro caso", () => { here(); reuse(it, true); generate(); });
+    if (it.prompt) add("Riusa le impostazioni", "Descrizione e valori tornano in questa pagina", () => { here(); reuse(it, false); el("stPrompt").focus(); });
+    return l;
+  }
+  /** This page in front, wherever the file was opened from. */
+  function here() {
+    if (typeof closeChatDrawer === "function") closeChatDrawer();
+    if (!el("tab-media").classList.contains("active")) switchToTab("media");
+  }
+  /** The picture goes to the chat as an attachment (fetched from Drive first when it was made elsewhere). */
+  async function toChat(it) {
+    try {
+      let dataUrl = b64url(await invoke("media_local_read", { name: it.name, thumb: false }), mimeOf(it.name));
+      try { if (typeof resizeDataUrl === "function") dataUrl = await resizeDataUrl(dataUrl, 1280); } catch (_) {}
+      pendingAttachments.push({ kind: "image", name: it.name, dataUrl });
+      if (typeof closeChatDrawer === "function") closeChatDrawer();
+      if (typeof switchToTab === "function") switchToTab("chat");
+      if (typeof renderAttachments === "function") renderAttachments();
+      el("chatInput")?.focus();
+    } catch (e) { notify(errText(e)); }
+  }
+  /** It is no more in the gallery. */
+  async function forget(name) {
+    thumbs.delete(name);
+    lastShown = lastShown.filter((n) => n !== name);
+    if (!lastShown.length) el("stResult").hidden = true; else showResults(lastShown);
+    await refreshGallery();
   }
   const esc = (t) => String(t).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
@@ -1265,20 +1274,16 @@ const Studio = (() => {
     syncForm();
   }
 
-  /** The file open in the viewer becomes the photo to work on, in the way chosen. */
-  async function workOn(way) {
-    const it = viewing;
-    if (!it) return;
-    closeViewer();
+  /** A file of the gallery becomes the photo to work on, in the way chosen. */
+  async function workOn(it, way) {
+    here();
     S.mode = way; S.cont = null; S.pics = []; S.mask = null; aim = 0;
     syncForm();
     await usePictureOf(it);
     if (way === "inpaint") await paintZone(); else el("stPrompt").focus();
   }
-  async function goOn() { // a clip that starts where this one ends
-    const it = viewing;
-    if (!it) return;
-    closeViewer();
+  async function goOn(it) { // a clip that starts where this one ends
+    here();
     notify("Mando il video alla GPU…", "info", 2500);
     try {
       S.cont = { name: await toGpu(it.name), from: it.name, preview: thumbs.get(it.name) || await thumbUrl(it.name) };
@@ -1289,29 +1294,8 @@ const Studio = (() => {
     } catch (e) { notify(`Video non caricato: ${errText(e)}`); }
   }
   /** Bigger or smoother, from the file as it is. */
-  function showSizes() {
-    const it = viewing, c = info.caps, box = el("stVSizes"), isV = isVidName(it.name);
-    box.innerHTML = "";
-    const add = (name, small, ask) => {
-      const b = document.createElement("button"); b.className = "btn-chip";
-      const t = document.createElement("span"); t.textContent = name; b.appendChild(t);
-      if (small) { const x = document.createElement("small"); x.textContent = small; b.appendChild(x); }
-      b.addEventListener("click", () => ask ? finishFile(it, ask) : (box.hidden = true, el("stVTools").hidden = false));
-      box.appendChild(b);
-    };
-    let last = it.width * it.height;
-    for (const k of (c.enlarge || []).filter((x) => x > 1)) {
-      const [w, h] = finalSize(it.width, it.height, k);
-      if (w * h > last * 1.15) add(`${k}×${kName(w, h) ? ` · ${kName(w, h)}` : ""}`, `${w}×${h}`, { enlarge: k });
-      last = Math.max(last, w * h);
-    }
-    if (isV && c.smooth && (it.fps || 24) <= 60) add("Più fluido", `${Math.round((it.fps || it.opts?.fps || 24) * 2)} fps`, { smooth: 2 });
-    if (!box.children.length) return notify("È già alla misura più grande (4K).", "info");
-    add("Indietro");
-    el("stVTools").hidden = true; box.hidden = false;
-  }
   async function finishFile(it, what) {
-    closeViewer();
+    here();
     const meta = { prompt: it.prompt, neg: it.neg, seed: it.seed, cfg: it.cfg, steps: it.steps, family: it.family };
     try {
       try { await send({ name: it.name, ...what, meta }, "finish"); } catch (e) {
@@ -1568,73 +1552,6 @@ const Studio = (() => {
     el("stPickerClose").addEventListener("click", () => { el("stPicker").hidden = true; });
     el("stPicker").addEventListener("click", (e) => { if (e.target === el("stPicker")) el("stPicker").hidden = true; });
 
-    // the viewer opens also from the chat's gallery (left panel): it lives at page level, not in this tab
-    document.body.appendChild(el("stViewer"));
-    el("stVClose").addEventListener("click", closeViewer);
-    el("stViewer").addEventListener("click", (e) => { if (e.target.classList.contains("st-viewer-img")) closeViewer(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !el("stViewer").hidden) closeViewer(); });
-    el("stVReuse").addEventListener("click", () => { if (viewing) { reuse(viewing, false); closeViewer(); notify("Impostazioni caricate: modifica e premi Genera.", "ok", 3500); } });
-    el("stVVariant").addEventListener("click", () => { if (viewing) { reuse(viewing, true); closeViewer(); generate(); } });
-    el("stVStart").addEventListener("click", () => workOn(has("i2v") ? "i2v" : "i2i"));
-    el("stVEdit").addEventListener("click", () => workOn("edit"));
-    el("stVPaint").addEventListener("click", () => workOn("inpaint"));
-    el("stVCont").addEventListener("click", goOn);
-    el("stVBigger").addEventListener("click", showSizes);
-    // the picture goes to the chat as an attachment (downloaded from Drive first when it was made elsewhere)
-    el("stVChat").addEventListener("click", async () => {
-      const it = viewing;
-      if (!it || isVidName(it.name)) return;
-      try {
-        const b64 = await invoke("media_local_read", { name: it.name, thumb: false });
-        let dataUrl = b64url(b64, mimeOf(it.name));
-        try { if (typeof resizeDataUrl === "function") dataUrl = await resizeDataUrl(dataUrl, 1280); } catch (_) {}
-        pendingAttachments.push({ kind: "image", name: it.name, dataUrl });
-        closeViewer();
-        if (typeof closeChatDrawer === "function") closeChatDrawer();
-        if (typeof switchToTab === "function") switchToTab("chat");
-        if (typeof renderAttachments === "function") renderAttachments();
-        document.getElementById("chatInput")?.focus();
-      } catch (e) { notify(errText(e)); }
-    });
-    el("stVShare").addEventListener("click", async () => {
-      if (!viewing) return;
-      try {
-        const path = await invoke("media_gallery_path", { name: viewing.name }).catch(async () => {
-          await invoke("media_local_read", { name: viewing.name, thumb: false }); // made on another device: fetched first
-          return invoke("media_gallery_path", { name: viewing.name });
-        });
-        const res = String(window.AndroidFileBridge.shareFile(path));
-        if (!res.startsWith("ok")) throw new Error(res.replace(/^err:/, ""));
-      } catch (e) { notify(errText(e)); }
-    });
-    el("stVExport").addEventListener("click", async () => {
-      if (!viewing) return;
-      try {
-        if (viewing.local === false) await invoke("media_local_read", { name: viewing.name, thumb: false });
-        if (window.AndroidFileBridge && typeof window.AndroidFileBridge.saveToGallery === "function") {
-          const localPath = await invoke("media_gallery_path", { name: viewing.name });
-          const res = String(window.AndroidFileBridge.saveToGallery(localPath, isVidName(viewing.name)));
-          if (res.startsWith("ok:")) notify(`Salvata in ${res.slice(3)}`, "ok");
-          else throw new Error(res.replace(/^err:/, ""));
-        } else {
-          const p = await invoke("media_export", { name: viewing.name });
-          notify(`Salvata in ${p}`, "ok");
-        }
-      } catch (e) { notify(errText(e)); }
-    });
-    el("stVDelete").addEventListener("click", async () => {
-      const it = viewing;
-      if (!it) return;
-      if (!(await askConfirm(isVidName(it.name) ? "Eliminare questo video da tutti i dispositivi (e da Drive)?" : "Eliminare questa immagine da tutti i dispositivi (e da Drive)?", "Elimina"))) return;
-      try {
-        await invoke("media_local_delete", { name: it.name });
-        thumbs.delete(it.name);
-        closeViewer();
-        lastShown = lastShown.filter((n) => n !== it.name);
-        if (!lastShown.length) el("stResult").hidden = true; else showResults(lastShown);
-        await refreshGallery();
-      } catch (e) { notify(errText(e)); }
-    });
     document.addEventListener("visibilitychange", () => { if (!document.hidden && mode === "native") poll(true); });
     // local gallery is visible even without a GPU (e.g. to browse old images): loaded once at start
     refreshGallery();
@@ -1656,11 +1573,10 @@ const Studio = (() => {
     await loadLoraLib();
     if (info && mode === "native") { fillLoras(); syncForm(); }
   }
-  // used by the gallery of the chat panel
-  const openByName = async (name) => {
-    let it = gallery.find((g) => g.name === name);
-    if (!it) { await refreshGallery(); it = gallery.find((g) => g.name === name); }
-    if (it) openViewer(it);
-  };
-  return { onSnapshot, shown, reload, busy, reloadLoras, openViewer: openByName, refreshGallery, thumbUrl };
+  /** Used by the gallery of the chat panel too: this one, with the others a swipe away. */
+  async function openByName(name, from) {
+    if (!entry(name)) await refreshGallery();
+    if (entry(name)) Viewer.open(gallery.map((g) => g.name), name, from);
+  }
+  return { onSnapshot, shown, reload, busy, reloadLoras, openViewer: openByName, refreshGallery, thumbUrl, mediaUrl, entry, facts, tools, toChat, forget };
 })();

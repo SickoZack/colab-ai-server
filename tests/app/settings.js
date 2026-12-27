@@ -27,6 +27,14 @@
     ok("language, at once and for the other devices", en[0] === "en" && en[1] === "Settings" && /English/.test(en[2]) && en[3] === "en" && I18N.lang === "it", en);
     const s0 = soundEnabled; await flip("setSound"); ok("sounds", soundEnabled !== s0 && $("setSound").checked === soundEnabled); await flip("setSound");
     await flip("setSmooth"); ok("smooth text", localStorage.getItem("smoothText") === "0" && !$("setSmooth").checked); await flip("setSmooth");
+    // what the X does (a computer only)
+    if ((await invoke("window_close")).can) {
+      await wait(200); ok("the X closes the app, until one says otherwise", !$("setStaysRow").hidden && !$("setStays").checked && /chiude Daemon/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
+      await flip("setStays"); await wait(300); ok("closed, it can stay at work", (await invoke("window_close")).stays && $("setStays").checked && !/chiude Daemon/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
+      await flip("setStays"); await wait(300); ok("and back", !(await invoke("window_close")).stays);
+      askClose(false); const near = $("btnCloseStopGpu").textContent; askClose(true); const quits = $("btnCloseStopGpu").textContent; $("modalCloseConfirm").style.display = "none";
+      ok("with a GPU on it says what each button does", /finestra/.test(near) && /esci/.test(quits), [near, quits]);
+    } else ok("a phone has no window to close", $("setStaysRow").hidden);
     q('#setRefresh [data-v="60"]').click(); await wait(100); ok("refresh rate", localStorage.getItem("refreshMode") === "60"); q('#setRefresh [data-v="auto"]').click();
     await wait(200); if (/prossima apertura/.test($("setHzSub").textContent)) { await page("keys"); await page("look"); } // Linux: good from the next time, and it is said
     ok("the rate of the screen is measured", await till(() => /\d+ Hz/.test($("setHzSub").textContent)), $("setHzSub").textContent);

@@ -2,7 +2,8 @@
 // ones of Android; only transform and opacity change, so nothing is laid out while something moves.
 const Motion = (() => {
   const still = () => document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const of = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  // times and curves never change: asked once each, because asking makes the browser look at the styles of the whole page again
+  const known = new Map(), of = (name) => { if (!known.get(name)) known.set(name, getComputedStyle(document.documentElement).getPropertyValue(name).trim()); return known.get(name); };
   const run = (el, frames, time, curve, more) => el.animate(frames, { duration: parseFloat(of(time)), easing: of(curve), ...more });
 
   /** From a page to the next: the old one fades while it draws back, the new one comes from the side one is going to.
@@ -10,6 +11,7 @@ const Motion = (() => {
   let last = null;
   function pages(old, now, way, change, moved = true) {
     last?.();
+    if (window.Pages?.take(old, now, way, change, moved)) return; // the bar is a row: the pages move as they do under the finger
     if (!old || !now || still()) return change();
     if (old === now) { // the same panel with something else in it: the new one comes from its side
       change();
@@ -30,13 +32,15 @@ const Motion = (() => {
     moves[0].finished.then(() => { old.classList.remove("leaving"); old.style.cssText = ""; moves[0].cancel(); }, () => {});
   }
 
+  const inFront = (el) => el.matches(".confirm-back");
   /** It goes, and then it is no more. */
   function leave(el) {
     if (!el || el.dataset.leaving) return;
     if (still() || !el.isConnected) return el.remove();
     el.dataset.leaving = "1";
     el.style.pointerEvents = "none";
-    const inner = el.matches(".confirm-back") ? el.firstElementChild : null;
+    if (inFront(el)) window.Bars?.look();
+    const inner = inFront(el) ? el.firstElementChild : null;
     if (inner) run(inner, [{}, { transform: "translateY(10px) scale(.97)" }], "--fast", "--leave", { fill: "forwards" });
     run(el, [{}, inner ? { opacity: 0 } : { opacity: 0, transform: "scale(.96)" }], "--fast", "--leave", { fill: "forwards" }).finished.finally(() => el.remove());
   }

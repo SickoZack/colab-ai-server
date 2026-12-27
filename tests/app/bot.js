@@ -69,7 +69,7 @@
     ok("the second try takes the place of the first", its().length === n && last().content === "RESULTS[]", [its().length, n, last().content]);
 
     // it gives itself a task, and its card is in the chat
-    await say(calls([["bot_task", { action: "add", kind: "remind", title: "Tea", what: "The tea is ready", in_minutes: 30 }], ["bot_task", { action: "list" }]])); await over();
+    await say(calls([["bot_task", { action: "add", kind: "remind", title: "Tea", what: "The tea is ready", in_minutes: 30 }], ["bot_task", { action: "list" }]])); await over(); await till(() => Bot.state().tasks.some((t) => t.title === "Tea"), 3000);
     ok("asked in the chat, it gives itself a task", /Tea.{1,12}once/.test(last().content) && Bot.state().tasks.some((t) => t.title === "Tea" && t.remind), [last().content, Bot.state().tasks.map((t) => t.title)]);
     ok("and its card is under the answer", await till(() => /Tea/.test(document.querySelector(".bot-card")?.textContent || ""), 4000), $("chatMessages").textContent.slice(-300));
 

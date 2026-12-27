@@ -732,6 +732,18 @@ fn official_companions(arch: &str, vram_gib: f64) -> Option<Vec<CompanionFile>> 
     })
 }
 
+/// The fast versions of SDXL are not all alike: each was taught with steps, guidance and sampler of its own, and with those of
+/// another one the picture comes out burnt. (side, steps, cfg, sampler, scheduler)
+fn fast_xl(h: &str) -> Option<(u32, u32, f64, &'static str, &'static str)> {
+    let has = |l: &[&str]| l.iter().any(|w| h.contains(w));
+    let four = has(&["4step", "4-step", "4_step"]);
+    if has(&["sdxl-turbo", "sdxl_turbo", "sd_xl_turbo", "sd-xl-turbo"]) { Some((512, 4, 1.0, "euler_ancestral", "normal")) } // the one of Stability
+    else if has(&["lightning", "hyper"]) { Some((1024, if four { 4 } else { 8 }, 1.0, "euler", "sgm_uniform")) }
+    else if has(&["dmd", "lcm"]) { Some((1024, if four { 4 } else { 8 }, 1.0, "lcm", "sgm_uniform")) }
+    else if has(&["turbo"]) { Some((1024, 7, 2.0, "dpmpp_sde", "karras")) } // the ones made by the community
+    else { Some((1024, 6, 2.0, "dpmpp_2m", "karras")) }
+}
+
 /// Optimal default generation parameters for an architecture + filename/name hints (distilled, turbo, etc.).
 pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String>) -> MediaDefaults {
     let h = name_hint.to_ascii_lowercase();
@@ -822,13 +834,13 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
             trigger_words,
             negative_default: "low quality, worst quality, blurry, deformed, bad anatomy, extra fingers, watermark".into(),
         },
-        "sdxl" | "sdxl_vpred" => MediaDefaults {
-            width: 1024,
-            height: 1024,
-            steps: if distilled { 6 } else { 25 },
-            cfg: if distilled { 2.0 } else if vpred { 5.0 } else { 6.5 },
-            sampler: if vpred { "euler_ancestral".into() } else { "dpmpp_2m".into() },
-            scheduler: if vpred { "normal".into() } else { "karras".into() },
+        "sdxl" | "sdxl_vpred" => { let (side, steps, cfg, sampler, scheduler) = fast_xl(&h).filter(|_| distilled).unwrap_or(if vpred { (1024, 25, 5.0, "euler_ancestral", "normal") } else { (1024, 25, 6.5, "dpmpp_2m", "karras") }); MediaDefaults {
+            width: side,
+            height: side,
+            steps,
+            cfg,
+            sampler: sampler.into(),
+            scheduler: scheduler.into(),
             shift: None,
             fps: None,
             seconds: None,
@@ -837,7 +849,7 @@ pub fn default_params_for(arch: &str, name_hint: &str, trigger_words: Vec<String
             modes: vec!["t2i".into(), "i2i".into()],
             trigger_words,
             negative_default: "low quality, worst quality, blurry, deformed, extra fingers, bad anatomy, watermark".into(),
-        },
+        } }
         "flux_dev" | "flux_schnell" => MediaDefaults {
             width: 1024,
             height: 1024,
@@ -1341,10 +1353,19 @@ pub fn pick_media_variant<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib
     pick_media_variant_pass(variants, arch, vram_gib, false).or_else(|| pick_media_variant_pass(variants, arch, vram_gib, true))
 }
 
+/// The same weights written with twice the digits (fp32), where the fp16 file is there too: ComfyUI runs them in fp16 anyway. It is
+/// twice the download for the same picture, and on a small GPU it does not fit whole: it was cut down to fp8, and came out worse.
+fn is_double(v: &MediaVariant, variants: &[MediaVariant]) -> bool {
+    matches!(v.dtype.as_str(), "fp32" | "unknown") && same_family(variants, &v.file).iter().any(|w| {
+        matches!(w.dtype.as_str(), "fp16" | "bf16") && w.packaging == v.packaging && !w.incompatible_quant && unloadable_format(&w.file).is_none()
+            && (1.85..2.15).contains(&(v.size as f64 / w.size.max(1) as f64))
+    })
+}
+
 fn pick_media_variant_pass<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib: f64, allow_offload: bool) -> Option<(&'a MediaVariant, Value)> {
     let mut best: Option<(&MediaVariant, Value, f64)> = None;
     for v in variants {
-        if v.incompatible_quant || unloadable_format(&v.file).is_some() || (needs_blackwell(&v.file) && vram_gib < 90.0) {
+        if v.incompatible_quant || unloadable_format(&v.file).is_some() || (needs_blackwell(&v.file) && vram_gib < 90.0) || is_double(v, variants) {
             continue;
         }
         let est = estimate_media_vram(v.size, &v.dtype, arch, &v.packaging, vram_gib, None, None, None);
@@ -2184,6 +2205,28 @@ mod tests {
             let (v, _) = pick_media_variant(&vars, "qwen_image", vram).expect("a usable file");
             assert!(unloadable_format(&v.file).is_none(), "{vram}: {}", v.file);
         }
+    }
+
+    #[test]
+    fn each_fast_xl_has_settings_of_its_own() {
+        let of = |n: &str| { let d = default_params_for("sdxl", n, vec![]); (d.width, d.steps, d.cfg, d.sampler) };
+        assert_eq!(of("stabilityai/sdxl-turbo sd_xl_turbo_1.0_fp16"), (512, 4, 1.0, "euler_ancestral".into()));
+        assert_eq!(of("RealVisXL Lightning 4step"), (1024, 4, 1.0, "euler".into()));
+        assert_eq!(of("some-model-dmd2"), (1024, 8, 1.0, "lcm".into()));
+        assert_eq!(of("DreamShaper XL v2 Turbo"), (1024, 7, 2.0, "dpmpp_sde".into()));
+        assert_eq!(of("juggernaut xl"), (1024, 25, 6.5, "dpmpp_2m".into()));
+        assert_eq!(default_params_for("sdxl_vpred", "noobai vpred", vec![]).sampler, "euler_ancestral");
+    }
+
+    /// Of the same weights the fp16 file is taken, not the one twice as big: it was cut to fp8 to fit a T4.
+    #[test]
+    fn the_double_of_a_file_is_not_downloaded() {
+        let mk = |f: &str, gb: f64, d: &str| MediaVariant { name: f.into(), file: format!("{f}.safetensors"), size: (gb * 1e9) as u64, packaging: "checkpoint".into(), dtype: d.into(), low_noise_file: None, civitai_url: None, warning: None, incompatible_quant: false, low_noise_civitai_url: None };
+        let two = [mk("sd_xl_turbo_1.0", 13.88, "unknown"), mk("sd_xl_turbo_1.0_fp16", 6.94, "fp16")];
+        for g in [15.0, 22.5, 40.0] { let (v, est) = pick_media_variant(&two, "sdxl", g).unwrap(); assert_eq!(v.file, "sd_xl_turbo_1.0_fp16.safetensors", "{g}"); assert_ne!(est["weightDtype"], "fp8_e4m3fn", "{g}"); }
+        assert_eq!(pick_media_variant(&two[..1], "sdxl", 40.0).unwrap().0.file, "sd_xl_turbo_1.0.safetensors", "alone, it is the one there is");
+        let other = [mk("big-model", 13.88, "unknown"), mk("small-thing_fp16", 6.94, "fp16")];
+        assert_eq!(pick_media_variant(&other, "sdxl", 40.0).unwrap().0.file, "big-model.safetensors", "another model is not its double");
     }
 
     #[test]

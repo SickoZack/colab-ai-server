@@ -110,16 +110,75 @@ const Hub = (() => {
 
     const app = builtins.filter((x) => x.category === cur.id);
     const shown = app.filter((x) => !hidden.has(x.id));
-    const gone = app.filter((x) => hidden.has(x.id));
     subFolder(panel, `${cur.id}-app`, "Inclusi nell'app", shown.length, () => shown.map((m) => modelRow({
       name: splitModelLabel(m.label).name, meta: "Dell'app", dot: "ok",
       main: { label: "Usa", run: () => { setModelHidden(m.id, false); useModel(m.id); } },
-      menu: [{ label: "Nascondi dalla lista", run: () => { setModelHidden(m.id, true); refreshMine(); } }],
+      menu: [{ label: "Togli dalla lista", danger: true, run: () => { setModelHidden(m.id, true); refreshMine(); taken(splitModelLabel(m.label).name, () => { setModelHidden(m.id, false); refreshMine(); }); } }],
     })));
-    if (gone.length) subFolder(panel, `${cur.id}-hidden`, "Nascosti da te", gone.length, () => gone.map((m) => modelRow({
-      name: splitModelLabel(m.label).name, meta: "Dell'app · nascosto", dot: "off",
-      main: { label: "Rimetti", run: () => { setModelHidden(m.id, false); refreshMine(); } },
-    })));
+  }
+
+  // ---------------------------------------------------------------- what was taken away: it stays here, to be put back
+  let binTotal = 0;
+  const KIND_NAMES = { "": "Chat", llm: "Chat", image: "Immagini", video: "Video", lora: "LoRA" };
+  /** Yours, the ones of the app and the LoRAs, the last one taken away first. */
+  async function binned() {
+    const l = [], hidden = hiddenModels();
+    try { l.push(...((await invoke("hub_bin")) || [])); } catch (_) {}
+    try { for (const e of (await invoke("lora_library_get")) || []) if (e.deleted && e.file && e.url) l.push({ lora: e, name: e.name || String(e.file).replace(/\.(safetensors|pt)$/i, ""), kind: "lora", at: e.updatedAt || 0 }); } catch (_) {}
+    l.sort((a, b) => (b.at || 0) - (a.at || 0));
+    for (const m of catalog?.models || []) if (hidden.has(m.id) && !m.id.startsWith("custom")) l.push({ app: m.id, name: splitModelLabel(m.label).name, kind: m.category });
+    return l;
+  }
+  async function countBin() { binTotal = (await binned()).length; syncViewBtn(); }
+  async function refreshBin() {
+    const l = await binned(), box = el("hubBin");
+    binTotal = l.length;
+    syncViewBtn();
+    el("hubBinNote").textContent = l.length ? `${l.length} ${l.length === 1 ? "modello eliminato" : "modelli eliminati"} · su tutti i tuoi dispositivi` : "";
+    box.replaceChildren(...l.map((m) => {
+      const from = m.app ? "Dell'app" : m.lora ? "" : m.whole ? (m.source === "civitai" ? "CivitAI" : "Hugging Face") : "";
+      const back = async () => {
+        SoundFX.click();
+        try {
+          if (m.app) setModelHidden(m.app, false);
+          else if (m.lora) { const { deleted, updatedAt, ...e } = m.lora; await invoke("lora_library_put", { entry: e }); try { Studio?.reloadLoras?.(); } catch (_) {} }
+          else applyCatalogModels((await invoke("hub_restore", { id: m.id })).models);
+          if (typeof scheduleSync === "function") scheduleSync(800);
+          notify(`${m.name} è di nuovo tra i tuoi modelli.`, "ok", 3500);
+        } catch (e) { notify(errText(e)); }
+        await refreshBin();
+      };
+      const forget = async () => {
+        if (!(await askConfirm(`Eliminare ${m.name} per sempre? Per riaverlo dovrai cercarlo di nuovo in Esplora.`, "Elimina"))) return;
+        try {
+          if (m.lora) await invoke("lora_library_put", { entry: { id: m.lora.id, deleted: true } }); else await invoke("hub_forget", { id: m.id });
+          if (typeof scheduleSync === "function") scheduleSync(800);
+        } catch (e) { notify(errText(e)); }
+        await refreshBin();
+      };
+      return modelRow({
+        name: m.name, meta: [KIND_NAMES[m.kind || ""] || "", from, m.at ? ago(new Date(m.at).toISOString()) : ""].filter(Boolean).join(" · "), dot: "off", title: m.repo,
+        // taken away before the app kept them: only the name is left, and it can be looked for again
+        main: m.app || m.lora || m.whole ? { label: "Rimetti", run: back } : { label: "Cerca", run: () => lookFor(m) },
+        menu: m.app ? null : [{ label: "Elimina per sempre", danger: true, run: forget }],
+      });
+    }));
+    if (!l.length) box.replaceChildren(groupNote("Qui non c'è niente. I modelli che elimini restano qui: puoi rimetterli quando vuoi."));
+  }
+  function lookFor(m) {
+    const k = m.kind || "llm";
+    el("hubKind")?.querySelector(`[data-kind="${k}"]`) && el("hubKind").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.kind === k));
+    kind = k;
+    el("hubSourceSec").hidden = !isMediaKind();
+    el("hubQuery").value = m.find || m.name;
+    SoundFX.click();
+    setView("explore");
+    search();
+  }
+  /** Said once it is gone, with a way back. */
+  function taken(name, back) {
+    notify(`${name} è in Eliminati.`, "ok", 6000, { label: "Rimetti", run: back });
+    countBin();
   }
 
   async function applyCatalogFresh() {
@@ -205,7 +264,7 @@ const Hub = (() => {
     return modelRow({
       name: m.name, meta, dot: m.problem ? "warn" : "ok", title: m.problem || m.repo,
       main: m.loraFamily && m.loraUrl ? { label: "Sposta nei LoRA", run: () => moveToLoras(m) } : m.problem ? null : { label: "Usa", run: () => useModel(m.id) },
-      menu: [{ label: "Dettagli", run: info }, { label: "Togli dai miei modelli", danger: true, run: () => removeModel(m) }],
+      menu: [{ label: "Dettagli", run: info }, { label: "Elimina", danger: true, run: () => removeModel(m) }],
       onOpen: info,
     });
   }
@@ -226,7 +285,7 @@ const Hub = (() => {
       for (const e of withBase.filter((x) => x.b === b).sort(byName)) {
         const first = fits[0];
         const menu = fits.slice(1).map((m) => ({ label: `Usa con ${short(m)}`, run: () => pickFor(m) }));
-        menu.push({ label: "Togli dai LoRA", danger: true, run: () => forgetLoraEntry(e) });
+        menu.push({ label: "Elimina", danger: true, run: () => forgetLoraEntry(e) });
         panel.appendChild(modelRow({
           name: e.name,
           meta: fits.length ? `Nello Studio con ${fits.slice(0, 2).map(short).join(", ")}${fits.length > 2 ? ` e altri ${fits.length - 2}` : ""}` : `L'app non ha ancora un modello ${LORA_BASE_LABELS[b] || "compatibile"}`,
@@ -244,13 +303,18 @@ const Hub = (() => {
   }
 
   async function forgetLoraEntry(e) {
-    if (!(await askConfirm(`Togliere il LoRA ${e.name}? Sparisce anche dagli altri dispositivi.`, "Togli"))) return;
-    try {
-      await invoke("lora_library_put", { entry: { id: e.id, url: e.url, file: e.file, family: e.family, deleted: true } });
-      try { Studio?.reloadLoras?.(); } catch (_) {}
-      if (typeof scheduleSync === "function") scheduleSync(800);
-      refreshMine();
-    } catch (err) { notify(errText(err)); }
+    const put = async (deleted) => {
+      try {
+        const { b, updatedAt, ...own } = e;
+        await invoke("lora_library_put", { entry: deleted ? { ...own, deleted: true } : own });
+        try { Studio?.reloadLoras?.(); } catch (_) {}
+        if (typeof scheduleSync === "function") scheduleSync(800);
+        await refreshMine();
+        countBin();
+        return true;
+      } catch (err) { notify(errText(err)); }
+    };
+    if (await put(true)) taken(e.name, () => put(false));
   }
 
   // Quick add for Image / Video models: if header inspection is high-confidence and unambiguous, adds in 1 click;
@@ -285,7 +349,7 @@ const Hub = (() => {
     if (!ok) return;
     try {
       await invoke("lora_library_put", { entry: { id: `${m.loraFamily}|${m.loraUrl}`, url: m.loraUrl, file: m.loraFile, family: m.loraFamily } });
-      const r = await invoke("hub_remove", { id: m.id });
+      const r = await invoke("hub_remove", { id: m.id, bin: false }); // it has not gone away: it is among the LoRAs
       applyCatalogModels(r.models);
       try { Studio?.reloadLoras?.(); } catch (_) {}
       if (typeof scheduleSync === "function") scheduleSync(800);
@@ -295,13 +359,17 @@ const Hub = (() => {
   }
 
   async function removeModel(m) {
-    if (!(await askConfirm(`Togliere ${m.name} dai tuoi modelli? Puoi riaggiungerlo quando vuoi.`, "Togli"))) return;
     try {
       const r = await invoke("hub_remove", { id: m.id });
       applyCatalogModels(r.models);
       if (typeof scheduleSync === "function") scheduleSync(800);
       await refreshMine();
       search();
+      taken(m.name, async () => {
+        try { applyCatalogModels((await invoke("hub_restore", { id: m.id })).models); if (typeof scheduleSync === "function") scheduleSync(800); } catch (e) { notify(errText(e)); }
+        await refreshMine();
+        countBin();
+      });
     } catch (e) { notify(errText(e)); }
   }
 
@@ -464,21 +532,25 @@ const Hub = (() => {
     search();
   }
   function refilter() { syncHubGpuChips(); renderResults(); if (allItems.filter(passes).length < 15 && nextCursor) loadMore(); }
-  // Esplora ⇄ I miei modelli: one view at a time
+  // Esplora, I miei modelli, Eliminati: one view at a time, with a button for each of the others
   let view = "explore";
   function setView(v) {
     view = v;
     el("hubExplore").hidden = v !== "explore";
     el("hubMineView").hidden = v !== "mine";
-    el("hubTitle").textContent = v === "mine" ? "I miei modelli" : "Esplora";
+    el("hubBinView").hidden = v !== "bin";
+    el("hubTitle").textContent = { mine: "I miei modelli", bin: "Eliminati" }[v] || "Esplora";
     syncViewBtn();
     if (v === "mine") refreshMine();
+    if (v === "bin") refreshBin();
   }
   let mineTotal = 0;
   function syncViewBtn() {
-    const b = el("hubViewBtn");
-    b.textContent = view === "mine" ? "+ Esplora" : `I miei${mineTotal ? ` · ${mineTotal}` : ""}`;
-    b.classList.toggle("accent", view === "mine");
+    el("hubMineBtn").textContent = `I miei${mineTotal ? ` · ${mineTotal}` : ""}`;
+    el("hubMineBtn").hidden = view === "mine";
+    el("hubExploreBtn").hidden = view === "explore";
+    el("hubBinBtn").hidden = view === "bin" || !binTotal;
+    el("hubBinN").textContent = binTotal || "";
   }
 
   function renderResults() {
@@ -932,7 +1004,7 @@ const Hub = (() => {
       if (el("hubVisionWrap")) el("hubVisionWrap").hidden = false;
       if (reload) search(); else refilter();
     });
-    el("hubViewBtn")?.addEventListener("click", () => { SoundFX.click(); setView(view === "mine" ? "explore" : "mine"); });
+    for (const [id, v] of [["hubMineBtn", "mine"], ["hubExploreBtn", "explore"], ["hubBinBtn", "bin"]]) el(id).addEventListener("click", () => { SoundFX.click(); setView(v); });
     el("selectGpu")?.addEventListener("change", () => { if (selectedFitGpus.has("SELECTED")) refilter(); });
     el("hubQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); search(); } });
     el("hubKind")?.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
@@ -958,6 +1030,8 @@ const Hub = (() => {
     el("hubSheetAdd").addEventListener("click", addCurrent);
     el("hubSheetOpen").addEventListener("click", () => { if (sheetExternalUrl) openExternal(sheetExternalUrl); });
     document.querySelector('.nav-btn[data-tab="hub"]')?.addEventListener("click", () => {
+      countBin();
+      if (view === "bin") refreshBin();
       if (loaded) return;
       loaded = true;
       refreshMine();

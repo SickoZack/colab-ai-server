@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="color-scheme" content="dark" />
   <title>Daemon</title>
+  <!-- before anything is drawn: the theme, and the room of the bars of the phone -->
+  <script src="platform.js"></script>
+  <script src="bars.js"></script>
   <link rel="stylesheet" href="fonts.css" />
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="theme.css" />
@@ -14,10 +17,10 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="brand">
-        <div class="brand-dot" aria-hidden="true"><svg class="dm" viewBox="16 8 68 80"><g class="dm-body"><path class="dm-ink" d="M27 50C20 37 20 24 25 14C30 24 36 29 45 31L45 50Z M73 50C80 37 80 24 75 14C70 24 64 29 55 31L55 50Z"/><rect class="dm-ink" x="22" y="31" width="56" height="54" rx="20"/><g class="dm-look"><g class="dm-eyes"><rect class="dm-eye" x="39" y="50" width="7" height="15" rx="3"/><rect class="dm-eye" x="54" y="50" width="7" height="15" rx="3"/></g><path class="dm-line dm-smile" d="M35 60Q41 51 46 60M54 60Q59 51 65 60"/><path class="dm-line dm-squint" d="M36 52L45 57.5L36 63M64 52L55 57.5L64 63"/></g></g></svg></div>
+        <div class="brand-dot" aria-hidden="true"></div>
         <div>
           <div class="brand-title">Daemon</div>
-          <div class="brand-sub" id="platformBadge">Linux</div>
+          <div class="brand-sub" id="platformBadge" data-no-i18n>beta</div>
         </div>
       </div>
       <div class="topbar-actions">
@@ -39,11 +42,12 @@
     <!-- Tab Content -->
     <main class="main-area">
       <!-- TAB 1: SERVER GPU -->
-      <section class="tab-panel active" id="tab-server">
+      <section class="tab-panel" id="tab-server">
         <div class="card status-card">
-          <div class="logo" data-logo aria-hidden="true"></div>
+          <div class="logo" aria-hidden="true"></div>
           <div class="st-main">
             <div class="badge idle" id="statusBadge">Controllo in corso…</div>
+            <div class="st-more" id="statusMore" data-no-i18n hidden></div>
             <div class="st-meta">
               <span class="usage-text" id="usageText">N/D</span>
               <span class="session-row" id="sessionRow" style="display:none"><span id="sessionCostText"></span><span id="activeHwText"></span></span>
@@ -199,12 +203,12 @@
       </section>
 
       <!-- TAB 2: CHAT LLM (ChatGPT / Claude / Harness Style) -->
-      <section class="tab-panel" id="tab-chat">
+      <section class="tab-panel active" id="tab-chat">
         <div class="bot-head" id="botTopChat"></div>
         <div class="chat-header">
           <div class="chat-header-left">
             <button class="icon-btn" id="btnToggleDrawer" aria-label="Conversazioni salvate" title="Conversazioni salvate"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
-            <button class="chat-model-info chat-model-btn" id="chatModelInfo" aria-haspopup="dialog" title="Scegli il modello della chat: GPU Colab o un provider API"><span id="chatModelTxt">Nessun LLM attivo</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+            <button class="chat-model-info chat-model-btn" id="chatModelInfo" aria-haspopup="dialog" title="Scegli il modello della chat: GPU Colab o un provider API"><span id="chatModelTxt">…</span><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
           </div>
           <div class="chat-header-actions">
             <button class="icon-btn" id="btnBrowser" aria-label="Browser integrato" title="Browser integrato (l'agente lo usa per siti dinamici e per provare le app)"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></button>
@@ -257,7 +261,10 @@
         </div>
 
         <div class="chat-scroll" id="chatScroll">
-          <div class="chat-messages" id="chatMessages"></div>
+          <div class="chat-messages" id="chatMessages">
+            <!-- there from the first moment; who answers and what to begin with come as soon as they are known (welcome in app.js) -->
+            <div class="chat-welcome"><div class="welcome-top"><div class="logo" aria-hidden="true"></div><div><h2>Come posso aiutarti oggi?</h2><p>&nbsp;</p></div></div></div>
+          </div>
         </div>
         <button class="chat-jump" id="btnChatJump" title="Vai in fondo" style="display:none">↓</button>
         <div class="composer-wrap">
@@ -467,28 +474,6 @@
             </div>
           </div>
         </div>
-        <div class="st-viewer" id="stViewer" hidden>
-          <div class="st-viewer-img"><img id="stViewerImg" alt=""><video id="stViewerVid" controls playsinline loop hidden></video></div>
-          <div class="st-viewer-info" id="stViewerInfo"></div>
-          <!-- what the model on the GPU can do with this file, then the file itself -->
-          <div class="st-viewer-actions" id="stVTools">
-            <button class="btn-chip" id="stVReuse">Riusa impostazioni</button>
-            <button class="btn-chip" id="stVVariant">Variante</button>
-            <button class="btn-chip" id="stVEdit">Modifica</button>
-            <button class="btn-chip" id="stVPaint">Ritocca</button>
-            <button class="btn-chip" id="stVStart">Usa come partenza</button>
-            <button class="btn-chip" id="stVCont">Continua il video</button>
-            <button class="btn-chip" id="stVBigger">Ingrandisci</button>
-          </div>
-          <div class="st-viewer-actions" id="stVSizes" hidden></div>
-          <div class="st-viewer-actions" id="stVFile">
-            <button class="btn-chip" id="stVChat">Usa in chat</button>
-            <button class="btn-chip" id="stVShare" hidden>Condividi</button>
-            <button class="btn-chip" id="stVExport">Salva sul dispositivo</button>
-            <button class="btn-chip st-danger" id="stVDelete">Elimina</button>
-            <button class="btn-chip accent" id="stVClose">Chiudi</button>
-          </div>
-        </div>
         <!-- painting the part of a photo to change (studio-mask.js) -->
         <dialog class="st-mask" id="stMask" aria-labelledby="stMaskTitle">
           <div class="st-mask-head">
@@ -521,13 +506,15 @@
         <div class="hub hub-b">
           <div class="hub-top">
             <h2 class="hub-title" id="hubTitle">Esplora</h2>
-            <button class="hub-view-btn" id="hubViewBtn">I miei</button>
+            <button class="hub-view-btn hub-bin" id="hubBinBtn" aria-label="Modelli eliminati" title="Modelli eliminati" hidden><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg><span id="hubBinN" data-no-i18n></span></button>
+            <button class="hub-view-btn" id="hubMineBtn">I miei</button>
+            <button class="hub-view-btn" id="hubExploreBtn" hidden>+ Esplora</button>
           </div>
           <div id="hubExplore">
             <div class="hub-searchbar">
               <label class="hub-search">
                 <button type="button" class="hub-search-go" id="hubGo" aria-label="Cerca"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
-                <input type="search" id="hubQuery" placeholder="Cerca o incolla un link Hugging Face / CivitAI" autocomplete="off">
+                <input type="search" id="hubQuery" placeholder="Cerca, o incolla un link" autocomplete="off">
               </label>
               <button class="hub-filter-btn" id="hubFilterBtn" aria-haspopup="dialog">Filtri<span id="hubFilterN"></span></button>
             </div>
@@ -538,6 +525,10 @@
             <div class="hub-list" id="hubResults"></div>
             <div class="st-gal-empty" id="hubResultsMsg" hidden></div>
             <button class="btn-chip hub-more" id="hubMore" hidden>Carica altri modelli</button>
+          </div>
+          <div id="hubBinView" hidden>
+            <small class="hub-count" id="hubBinNote"></small>
+            <div class="hub-list" id="hubBin"></div>
           </div>
           <div id="hubMineView" hidden>
             <small class="hub-count" id="hubMineCount"></small>
@@ -644,8 +635,8 @@
 
     <!-- Bottom Navigation -->
     <nav class="bottom-nav">
-      <button class="nav-btn active" data-tab="server"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span>Server</span></button>
-      <button class="nav-btn" data-tab="chat"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span><span>Chat</span></button>
+      <button class="nav-btn" data-tab="server"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span>Server</span></button>
+      <button class="nav-btn active" data-tab="chat"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></span><span>Chat</span></button>
       <button class="nav-btn" data-tab="bot"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 8V4M9 13v2M15 13v2M2 13v2M22 13v2"/></svg></span><span>Bot</span></button>
       <button class="nav-btn" id="navDsh" data-tab="dsh" style="display:none"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3a3 3 0 0 0-3 3v.5A3.5 3.5 0 0 0 4 13a3.5 3.5 0 0 0 3 5.5A3 3 0 0 0 12 20V5a2 2 0 0 0-3-2z"/><path d="M15 3a3 3 0 0 1 3 3v.5a3.5 3.5 0 0 1 2 6.5 3.5 3.5 0 0 1-3 5.5A3 3 0 0 1 12 20"/></svg></span><span>DeepSeek</span></button>
       <button class="nav-btn" data-tab="hub"><span class="nav-ic"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6M11 8v6"/></svg></span><span>Modelli</span></button>
@@ -759,6 +750,9 @@
             <label class="set-row" data-k="animazione scritta risposta smooth"><span class="set-row-main"><b>Testo fluido</b><small>Le risposte scorrono lettera per lettera</small></span><input type="checkbox" role="switch" id="setSmooth"/></label>
             <div class="set-row" data-k="frequenza aggiornamento hz fps batteria schermo refresh"><span class="set-row-main"><b>Fluidità dello schermo</b><small id="setHzSub"></small></span><span class="set-seg " id="setRefresh" role="radiogroup" aria-label="Fluidità dello schermo"><button type="button" role="radio" data-v="auto">Massima</button><button type="button" role="radio" data-v="60">Ridotta</button></span></div>
           </div></div>
+          <div class="set-group" id="setCloseBox" hidden><h4 class="set-cap">Su questo computer</h4><div class="set-box">
+            <label class="set-row" id="setStaysRow" data-k="chiudi chiudere chiusura uscire esci icona orologio area di notifica barra sfondo background close tray" hidden><span class="set-row-main"><b>Resta attivo a finestra chiusa</b><small id="setStaysSub"></small></span><input type="checkbox" role="switch" id="setStays"/></label>
+          </div></div>
           </div>
         </section>
         <section class="set-page" data-page="keys" aria-labelledby="setPg_keys" hidden>
@@ -838,8 +832,11 @@
         <section class="set-page" data-page="info" aria-labelledby="setPg_info" hidden>
           <header class="set-head"><button type="button" class="icon-btn set-back" data-set-back aria-label="Torna alle impostazioni"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button><h3 class="set-title" id="setPg_info" tabindex="-1">Informazioni</h3><button type="button" class="btn-mini" data-set-close>Chiudi</button></header>
           <div class="set-scroll">
+          <div class="up-slot"></div>
           <div class="set-group"><div class="set-box">
             <div class="set-row" data-k="versione aggiornamento release"><span class="set-row-main"><b>Versione</b></span><span class="set-row-val" id="setVersion" data-no-i18n></span></div>
+            <div class="set-row" data-k="aggiorna aggiornamenti nuova versione update scarica github"><span class="set-row-main"><b>Aggiornamenti</b><small id="setUpSub"></small></span><button type="button" class="btn-chip" data-act="update">Controlla</button></div>
+            <label class="set-row" data-k="avviso novità notifica update automatico"><span class="set-row-main"><b>Avvisami delle versioni nuove</b><small>Daemon guarda su GitHub ogni tanto. Installa solo quando lo dici tu.</small></span><input type="checkbox" role="switch" id="setUpdates"/></label>
             <button type="button" class="set-row" data-act="github" data-k="github sorgente licenza"><span class="set-row-main"><b>Codice e novità</b><small>Daemon su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
             <button type="button" class="set-row" data-act="issue" data-k="bug errore aiuto assistenza"><span class="set-row-main"><b>Segnala un problema</b><small>Si apre su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
             <button type="button" class="set-row" data-act="third" data-k="licenze licenza mit open source crediti progetti"><span class="set-row-main"><b>Progetti usati</b><small>moltis, nanobot, pdf.js e le loro licenze</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
@@ -1068,12 +1065,11 @@
             </div>
           </div>
         </div>
-  <script src="platform.js"></script>
   <script src="motion.js"></script>
   <script src="i18n-data.js"></script>
   <script src="i18n.js"></script>
   <script src="drop.js"></script>
-  <script src="logo.js"></script>
+  <script src="details.js"></script>
   <script src="pixel.js"></script>
   <script src="access.js"></script>
   <script src="markdown.js"></script>
@@ -1089,6 +1085,8 @@
   <script src="chat-comfort.js"></script>
   <script src="browser-panel.js"></script>
   <script src="chat-extra.js"></script>
+  <script src="pictures.js"></script>
+  <script src="viewer.js"></script>
   <script src="studio-mask.js"></script>
   <script src="studio.js"></script>
   <script src="hub.js"></script>
@@ -1098,11 +1096,14 @@
   <script src="makers.js"></script>
   <script src="providers.js"></script>
   <script src="model-picker.js"></script>
+  <script src="update.js"></script>
   <script src="settings.js"></script>
   <script src="gallery.js"></script>
   <script src="chat-tools.js"></script>
   <script src="chat-status.js"></script>
   <script src="chat-folders.js"></script>
   <script src="addons.js"></script>
+  <script src="pages.js"></script>
+  <script src="mascot.js"></script>
 </body>
 </html>

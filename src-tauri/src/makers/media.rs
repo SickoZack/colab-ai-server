@@ -208,7 +208,7 @@ pub struct Pass { pub house: String, pub key: String, pub sign: String }
 
 /// Downloads a result. The key goes along only when the service wants it, and only to its own house.
 pub async fn fetch(http: &reqwest::Client, link: &str, pass: &Pass) -> Result<Vec<u8>, String> {
-    let own = door::same_house(link, &pass.house);
+    let own = super::houses::same_service(link, &pass.house);
     if !link.starts_with("https://") && !own || crate::guard::home_network(link).is_some() && door::host(link) != door::host(&pass.house) { return Err("Il servizio ha dato un indirizzo che non è sicuro aprire.".into()); }
     let mut last = String::new();
     for key in [false, true] {
@@ -231,6 +231,8 @@ pub async fn fetch(http: &reqwest::Client, link: &str, pass: &Pass) -> Result<Ve
 
 /// One look at a job: a file, an answer, or nothing there.
 async fn look(http: &reqwest::Client, u: &str, pass: &Pass, heads: &[(String, String)]) -> Result<Result<Vec<u8>, Value>, u16> {
+    // a job kept on the disk, or an answer, could say to look somewhere else: nothing is asked there
+    if !super::houses::same_service(u, &pass.house) { return Err(404); }
     let r = heads.iter().fold(door::signed(http.get(u), &pass.sign, &pass.key), |r, (k, v)| r.header(k, v)).timeout(Duration::from_secs(600)).send().await.map_err(|_| 0u16)?;
     let r = match door::elsewhere(&r) { Some(to) => http.get(to).timeout(Duration::from_secs(600)).send().await.map_err(|_| 0u16)?, None => r };
     let code = r.status().as_u16();

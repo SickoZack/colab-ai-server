@@ -19,11 +19,14 @@ window.Bot = (() => {
   let view = "chat"; // "chat" | "tasks" | "set"
 
   // ---------------------------------------------------------------- what the app says
+  const cards = () => JSON.stringify((data?.tasks || []).map((t) => [t.id, t.title, t.on, t.next, t.failed]));
+  /** What its chat looks like with these messages: the same mark, the same page (chat-live.js). */
+  const mark = (l) => `${cards()}|${!!saved.waiting}|${data?.doing || ""}|${l.map((m) => [m.id, m.failed ? 0 : (m.content || "").length, !!m.failed, !!m.halted, (m.toolSteps || []).length].join("·")).join("|")}`;
   async function load() {
     if (loading) { loading.again = true; return loading.done; } // what has changed meanwhile is read after
     const me = (loading = {});
     me.done = (async () => {
-      const cards = () => JSON.stringify((data?.tasks || []).map((t) => [t.id, t.title, t.on, t.next, t.failed])), had = cards(), told = doings;
+      const had = cards(), told = doings;
       try {
         const s = await invoke("bot_state");
         if (s?.settings) {
@@ -167,12 +170,12 @@ window.Bot = (() => {
       s.quiet ? `<div class="set-row bot-hours"><span>Dalle</span>${pick("botFrom", s.from)}<span>alle</span>${pick("botTo", s.to)}</div>` : ""];
     // what is of this device only
     if (phone()) l.push(flip("botComputer", CHIP, s.computer, "Programmi dal telefono", s.computer ? "Per grafici, PDF e video: li fa su un piccolo computer di Colab, che si spegne da solo" : "Per grafici, PDF e video, su un piccolo computer di Colab senza GPU"));
-    else if (data.here) l.push(flip("botStay", PC, s.stay, "Resta attivo a finestra chiusa", s.stay && s.on ? "Chiudi la finestra e lui continua. Riapri Daemon per rivederla" : "Continua a lavorare quando chiudi la finestra"),
+    else if (data.here) l.push(flip("botStay", PC, data.stays, "Resta attivo a finestra chiusa", data.stays ? "Chiudi la finestra e lui continua. La riapri dall'icona vicino all'orologio" : "Adesso chiudere la finestra ferma anche il bot"),
       flip("botStarts", BOLT, data.starts, "Parte con il computer", "Si avvia da solo quando accendi il PC, senza aprire la finestra"));
     const own = [press("knows", BRAIN, "Cosa sa di te", data.knows ? (data.knows === 1 ? "1 ricordo" : `${data.knows} ricordi`) : "Ancora niente: impara parlando con te", "Apri"),
       `<button type="button" class="set-row" data-act="home"><span class="bot-kind">${svg(FOLDER)}</span><span class="set-row-main"><b>La sua cartella</b><small data-no-i18n>${escapeHtml(phone() ? "Bot" : data.folder)}</small></span>${phone() ? "" : '<span class="set-row-val">Apri</span>'}</button>`,
       press("clear", BIN, "Ricomincia da capo", "Vuota la chat su tutti i dispositivi. I ricordi e i compiti restano")];
-    if (!phone() && data.here && s.stay && s.on) own.push(press("quit", OFF, "Esci del tutto", "Chiude Daemon, bot compreso, fino alla prossima apertura"));
+    if (!phone() && data.here && data.stays && s.on) own.push(press("quit", OFF, "Esci del tutto", "Chiude Daemon, bot compreso, fino alla prossima apertura"));
     // "read:/home/x/Foto" = a folder, else a site
     const may = data.grants.map((g) => { const f = g.startsWith("read:"), name = f ? g.slice(5) : g; return `<div class="set-row"><span class="bot-kind">${svg(f ? FOLDER : GLOBE)}</span><span class="set-row-main"><b data-no-i18n>${escapeHtml(f ? name.split(/[\\/]/).pop() || name : name)}</b><small>${f ? "Può leggere questa cartella" : "Può collegarsi a questo sito"}</small></span><button type="button" class="btn-mini" data-forget="${escapeHtml(g)}">Togli</button></div>`; }).join("");
     const beta = `<p class="bot-hint bot-foot">Il bot è in versione beta: può sbagliare o saltare un orario. Per le cose importanti tieni anche un'altra sveglia.</p>`;
@@ -250,7 +253,7 @@ window.Bot = (() => {
     if (c.id === "botQuiet") return save({ quiet: c.checked });
     if (c.id === "botComputer") return useComputer(c);
     if (c.id === "botList") return save({ list: c.value });
-    if (c.id === "botStay") return save({ stay: c.checked });
+    if (c.id === "botStay") { try { await invoke("window_close_set", { stays: c.checked }); } catch (x) { notify(errText(x), "warn"); } return load(); }
     if (c.id === "botStarts") { try { data = await invoke("bot_starts", { on: c.checked }); } catch (x) { notify(errText(x), "warn"); } return render(); }
     if (c.id === "botFrom" || c.id === "botTo") return save({ [c.id === "botFrom" ? "from" : "to"]: +c.value });
     const t = data.tasks.find((x) => x.id === c.dataset.on);
@@ -358,8 +361,8 @@ window.Bot = (() => {
     if (on === here()) return;
     if (on) {
       before = currentChatId;
-      showChat({ id: CHAT, title: "Bot", messages: saved.messages });
-      refresh();
+      showChat({ id: CHAT, title: "Bot", messages: saved.messages.map((m) => ({ ...m, kept: true })) }); // already the ones of the app: nothing to draw twice
+      Promise.resolve().then(Pages.rest).then(refresh);
     } else showChat(savedChats.find((c) => c.id === before) || (before && aside.has(before) ? { id: before, messages: [] } : null));
   }
   function openChat() { view = "chat"; render(); switchToTab("bot"); }
@@ -503,6 +506,7 @@ window.Bot = (() => {
 
   // ---------------------------------------------------------------- around the messages
   function welcome(box) {
+    delete box.dataset.first; // the chat does not believe that what is here is still its own first page (app.js)
     const b = data?.settings.brain ? brainOf(data.settings.brain) : null;
     const idea = (icon, t, s, words_, now) => `<button type="button" data-words="${escapeHtml(words_)}"${now ? " data-now" : ""}>${svg(icon)}<b>${t}</b><small>${s}</small></button>`;
     box.innerHTML = `<div class="bot-hello"><span class="bot-face" aria-hidden="true"><i></i><i></i></span><h2>Ciao, sono qui.</h2><p>Scrivimi come a una persona: cerco sul web, lavoro sui file, ti ricordo le cose. Continuo anche quando chiudi l'app.</p>${b ? "" : `<button type="button" class="btn-chip accent" data-act="api">Scegli con quale modello ragiono</button>`}
@@ -612,6 +616,6 @@ window.Bot = (() => {
   return {
     homeIs, start, load, render, refresh, mode, openChat, openHome, here, target, say, send, stop, answerStep, edit, welcome, above, below, tools, bin, go,
     remote: remote_, view: () => view, waiting: () => !!data?.doing && !!data.doingOs, isChat: (id) => /^bot-/.test(id || ""), home: () => data?.folder || "",
-    choose: async (v) => { await save({ brain: v || "gpu" }); Providers.refresh(); }, state: () => data, messages: () => saved.messages,
+    choose: async (v) => { await save({ brain: v || "gpu" }); Providers.refresh(); }, state: () => data, messages: () => saved.messages, mark,
   };
 })();

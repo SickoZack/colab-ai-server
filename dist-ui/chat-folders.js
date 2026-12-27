@@ -66,9 +66,13 @@
     return `<div class="drawer-item${c.id === currentChatId ? " active" : ""}" data-chat="${escapeHtml(c.id)}"><button class="drawer-item-main" data-open><span class="drawer-item-title" data-no-i18n>${escapeHtml(titleOf(c))}</span>${metaHtml(c, dt)}</button><button class="drawer-more" data-more aria-label="Altro" title="Altro">${DOTS}</button></div>`;
   }
   let drawn = null; // the list as it is now: the same one is not drawn again
-  function render() {
+  let waiting = 0;
+  const free = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 900 }) : (f) => setTimeout(f, 250);
+  /** `now`: it is about to be seen. Closed, it is brought up to date when there is nothing else to do. */
+  function render(now) {
     const list = $("chatDrawerList");
     if (!list) return;
+    if (now !== true && !$("chatDrawerBackdrop").classList.contains("open")) { waiting ||= free(() => { waiting = 0; render(true); }); return; }
     const query = $("chatFind")?.value.trim();
     if (query) { const h = findHtml(query); if (drawn !== h) { list.innerHTML = drawn = h; list.scrollTop = 0; } return; }
     if (!savedChats.length && !folders.length) { list.innerHTML = drawn = `<div class="dg-empty">Nessuna chat salvata.</div>`; return; }

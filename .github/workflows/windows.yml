@@ -101,11 +101,15 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-ChildItem "$env:LOCALAPPDATA/Daemon/*.exe" | Where-Object Name -ne 'uninstall.exe' | Select-Object -First 1
+          $env:UPDATE_DIR = "$env:TEMP/daemon-release"
+          New-Item -ItemType Directory -Force $env:UPDATE_DIR | Out-Null
           $server = Start-Process python -ArgumentList 'tests/app/server.py', '18391', '2' -PassThru -WindowStyle Hidden
+          $env:COLAB_AB_RELEASES = 'http://127.0.0.1:18391/releases'
+          $env:COLAB_AB_UPDATE_KEY = "$env:UPDATE_DIR/key.der"
           $env:COLAB_AB_LLM_URL = 'http://127.0.0.1:18391'
           $env:COLAB_AB_WAIT = '170'
           $bad = @()
-          foreach ($t in 'page', 'chats', 'tryapp', 'safe', 'rewind', 'delete', 'team', 'settings', 'effort', 'bot', 'makers', 'browser', 'fluid') {
+          foreach ($t in 'page', 'chats', 'tryapp', 'safe', 'rewind', 'delete', 'team', 'settings', 'effort', 'bot', 'makers', 'browser', 'fluid', 'pictures', 'update', 'bin', 'mascot', 'all') {
             Remove-Item "$env:TEMP/colab-ai-selftest*" -Recurse -Force -ErrorAction SilentlyContinue
             $env:COLAB_AB_PAGE = "$PWD/tests/app/$t.js"
             $env:COLAB_AB_SELFTEST = "$PWD/out/$t.txt"
