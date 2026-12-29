@@ -331,7 +331,21 @@ const ServerPage = (() => {
   on("ddGpuBtn", () => { SoundFX.click(); syncCustomSelects(); second(); Sheet.open("svGpu"); });
   on("btnSvTs", () => { SoundFX.click(); words(); Sheet.open("svTs"); });
   on("btnSvIdle", () => { SoundFX.click(); idle(); Sheet.open("svIdle"); });
-  on("btnSvLog", () => { SoundFX.click(); trouble = false; words(); Sheet.open("svLog"); el("logBox").scrollTop = el("logBox").scrollHeight; });
+  let logPoll = 0;
+  const stopLogPoll = () => { if (logPoll) { clearInterval(logPoll); logPoll = 0; } };
+  const pollLog = () => {
+    if (el("svLog").hidden || document.hidden) return;
+    invoke("get_initial_state").then((st) => {
+      if (st?.logs) window.syncServerLogs?.(st.logs);
+      if (st?.snapshot) renderSnapshot(st.snapshot);
+    }).catch(() => {});
+  };
+  on("btnSvLog", () => {
+    SoundFX.click(); trouble = false; words();
+    Sheet.open("svLog"); window.stickLogToEnd?.();
+    stopLogPoll(); pollLog(); logPoll = setInterval(pollLog, 1500);
+  });
+  el("svLog").addEventListener("sheet-close", stopLogPoll);
   on("btnSvInfo", () => { SoundFX.click(); Sheet.open("svInfo"); });
   on("svToTune", () => { SoundFX.click(); ModelSettings.open("svModel"); });
   on("svToHub", () => { SoundFX.click(); Sheet.close(); setTimeout(() => switchToTab("hub"), still() ? 0 : 120); });

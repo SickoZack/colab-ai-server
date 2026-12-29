@@ -196,6 +196,7 @@ print("porte", sorted(int(x) for x in os.listdir("/proc/self/fd") if os.path.exi
     other.kill().unwrap();
     let mut heard = String::new();
     std::io::Read::read_to_string(&mut other.stdout.take().unwrap(), &mut heard).unwrap();
+    let _ = other.wait();
     assert!(!heard.lines().any(|l| l.starts_with("letto") && l != "letto 0"), "not even a byte for the user's screen: {heard}");
     let _ = (std::fs::remove_dir_all(ws), std::fs::remove_dir_all(user));
 }
@@ -213,7 +214,7 @@ fn a_guest_that_talks_nonsense() {
     for _ in 0..60 {
         let mut g = UnixStream::connect(d.join("w")).unwrap();
         g.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
-        let b: Vec<u8> = (0..400).flat_map(|i| { n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345); match i % 3 { 0 => (n >> 16) % 6, 1 => 12 << 16 | (n >> 16) % 4, _ => (n >> 16) % 9 }.to_ne_bytes() }).collect();
+        let b: Vec<u8> = (0..400).flat_map(|i| { n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345); match i % 3 { 0 => (n >> 16) % 6, 1 => (12 << 16) | ((n >> 16) % 4), _ => (n >> 16) % 9 }.to_ne_bytes() }).collect();
         let _ = g.write_all(&b);
     }
     on.store(false, Ordering::SeqCst);

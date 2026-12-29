@@ -83,6 +83,7 @@ fn alone_of(m: Mode) -> Mode {
 /// True when the agent is in Plan (read-only) mode and the tool would mutate files/system/UI.
 pub fn is_plan_blocked(mode: Mode, name: &str, args: &Value) -> bool {
     mode == Mode::Plan && name == "bot_task" && args["action"] != "list"
+        || mode == Mode::Plan && name == "use_window" && args["action"].as_str().unwrap_or("look") != "look"
         || mode == Mode::Plan
         && matches!(
             name,
@@ -90,7 +91,6 @@ pub fn is_plan_blocked(mode: Mode, name: &str, args: &Value) -> bool {
                 | "edit_file"
                 | "extract_zip"
                 | "run_shell"
-                | "use_window"
                 | "browser_click"
                 | "browser_type"
                 | "browser_key"
@@ -892,6 +892,16 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
             };
             return Some(ask_for(format!("Posso {what}?"), ""));
         }
+        "use_window" if ask && !matches!(s("action").as_str(), "" | "look") => {
+            let what = match s("action").as_str() {
+                "type" => format!("scrivere \"{}\" nella finestra", clip(&s("text"), 80)),
+                "key" => format!("premere {} nella finestra", clip(&s("text"), 30)),
+                "drag" => "trascinare con il mouse nella finestra".into(),
+                "close" => "chiudere la finestra del programma".into(),
+                _ => "agire sulla finestra del programma".into(),
+            };
+            return Some(ask_for(format!("Posso {what}?"), ""));
+        }
         // the photos go to the model that changes them, also to a service on the web: the ones outside of the folder are asked for
         // as when a file is read
         "generate_image" | "generate_video" if photo_outside(m, args).is_some() => {
@@ -1074,7 +1084,7 @@ const SHOWN: usize = 24_000;
 /// Something the agent has read tried to give it orders: until the end of the answer whatever acts, or goes on the net, asks.
 pub fn wary_question(mode: Mode, name: &str, args: &Value) -> Option<Question> {
     let looks = matches!(name, "read_file" | "list_files" | "grep_search" | "glob_files" | "todo_write" | "ask_user" | "shell_job" | "web_guidance" | "browser_read" | "browser_scroll" | "browser_back" | "browser_downloads" | "skill_read")
-        || name == crate::recall::TOOL || name == "use_window" && args["action"] == "look";
+        || name == crate::recall::TOOL || name == "use_window" && args["action"].as_str().unwrap_or("look") == "look";
     (matches!(mode, Mode::Auto | Mode::Ask) && !looks).then(|| {
         ask_for("Un testo letto prima ha provato a dare ordini all'agente. Questa azione è quello che vuoi tu?", format!("{name}\n{}", plain(&serde_json::to_string_pretty(args).unwrap_or_default())))
     })
@@ -1380,6 +1390,18 @@ mod tests {
         for c in ["rm -rf build", "rm -rf ./*", "rm -rf ~/work/build", "rm -rf /tmp/x", "rm a.txt", "find . -name x -delete", "chmod -R 755 out", "mv a b", "ls /", "dd if=a of=b", "git rm -r x", "echo rm -rf"] {
             assert!(!no(c), "{c}");
         }
+    }
+
+    #[test]
+    fn use_window_respects_plan_and_ask_modes() {
+        assert!(!is_plan_blocked(Mode::Plan, "use_window", &json!({ "action": "look" })));
+        assert!(!is_plan_blocked(Mode::Plan, "use_window", &json!({})));
+        assert!(is_plan_blocked(Mode::Plan, "use_window", &json!({ "action": "click", "x": 10, "y": 10 })));
+        assert!(needs_question(Mode::Ask, "use_window", &json!({ "action": "look" }), &ws()).is_none());
+        assert!(needs_question(Mode::Ask, "use_window", &json!({}), &ws()).is_none());
+        assert!(needs_question(Mode::Ask, "use_window", &json!({ "action": "click", "x": 10, "y": 10 }), &ws()).is_some());
+        assert!(needs_question(Mode::Ask, "use_window", &json!({ "action": "type", "text": "ciao" }), &ws()).is_some());
+        assert!(needs_question(Mode::Ask, "use_window", &json!({ "action": "close" }), &ws()).is_some());
     }
 
     #[tokio::test]

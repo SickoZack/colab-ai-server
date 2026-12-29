@@ -17,9 +17,11 @@ const Pages = (() => {
     if (node.localName === "iframe") { c.removeAttribute("src"); c.removeAttribute("srcdoc"); return c; }
     if (value) later.push(() => { c.value = value; });
     if (y) later.push(() => { c.scrollTop = y; }); // read now: in a moment the real one may be hidden
+    const inMsg = !!node.closest?.(".msg");
     for (const k of node.childNodes) {
       if (k.nodeType === 3) c.append(k.nodeValue);
       if (k.nodeType !== 1 || k === window.Mascot?.el) continue; // there is only one of it: it goes by itself
+      if (inMsg) { c.append(copy(k, later)); continue; }
       const r = k.getBoundingClientRect();
       if (!r.width && !r.height && getComputedStyle(k).display !== "contents") c.append(k.cloneNode(false));
       else if (r.bottom < -60 || r.top > innerHeight + 60) { const e = k.cloneNode(false); e.style.cssText += `;box-sizing:border-box;height:${r.height}px;min-height:${r.height}px;flex-shrink:0`; c.append(e); } // only its room

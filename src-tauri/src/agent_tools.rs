@@ -1525,6 +1525,9 @@ fn web_address(u: &str) -> Result<String, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("Il browser apre solo indirizzi http e https, non «{}:». Per provare una pagina di questo dispositivo usa preview_app.", url.scheme()));
     }
+    if matches!(url.host_str(), Some("tauri.localhost" | "ipc.localhost" | "gallery.localhost" | "visual.localhost")) {
+        return Err("Indirizzo interno dell'app non apribile nel browser.".into());
+    }
     if url.host_str() == Some("0.0.0.0") { let _ = url.set_host(Some("127.0.0.1")); }
     Ok(url.to_string())
 }
@@ -2522,6 +2525,16 @@ mod tests {
         t.done("b");
         assert!(t.busy_for("b", at(53)));
         assert!(uses_browser("browser_click") && uses_browser("preview_app") && !uses_browser("browser_downloads") && !uses_browser("generate_image"));
+    }
+
+    #[test]
+    fn internal_tauri_hosts_are_blocked_in_browser_bar() {
+        for bad in ["http://tauri.localhost", "https://tauri.localhost/index.html", "http://ipc.localhost", "http://gallery.localhost/a.png", "http://visual.localhost/1"] {
+            assert!(web_address(bad).is_err(), "expected err for {bad}");
+        }
+        assert!(asked_for("ipc.localhost").is_err());
+        assert!(asked_for("tauri.localhost").is_err());
+        assert_eq!(web_address("http://app.localhost:3000").unwrap(), "http://app.localhost:3000/");
     }
 
     #[test]

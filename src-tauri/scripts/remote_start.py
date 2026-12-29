@@ -118,27 +118,105 @@ def log(msg: str) -> None:
 
 
 _HF_DL_CODE = (
-    "import sys\n"
+    "import os, sys, threading, time\n"
+    "os.environ.pop('HF_HUB_DISABLE_PROGRESS_BARS', None)\n"
     "from huggingface_hub import hf_hub_download\n"
-    "print(hf_hub_download(repo_id=sys.argv[1], filename=sys.argv[2], local_dir=sys.argv[3]))\n"
+    "repo_id, filename, local_dir = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "stop = threading.Event()\n"
+    "seen = [False]\n"
+    "lock = threading.Lock()\n"
+    "state = [0.0, -1]\n"
+    "try:\n"
+    "    from huggingface_hub.utils import tqdm as _hf_tqdm\n"
+    "    class _P(_hf_tqdm):\n"
+    "        def __init__(self, *a, **k):\n"
+    "            k['disable'] = True\n"
+    "            super().__init__(*a, **k)\n"
+    "        def update(self, n=1):\n"
+    "            r = super().update(n)\n"
+    "            tot = getattr(self, 'total', 0) or 0\n"
+    "            if tot >= 52428800:\n"
+    "                now = time.time()\n"
+    "                pct = min(99, int((self.n or 0) * 100 / tot))\n"
+    "                with lock:\n"
+    "                    seen[0] = True\n"
+    "                    if pct > state[1] and now - state[0] >= 4.0:\n"
+    "                        state[0], state[1] = now, pct\n"
+    "                        print(f'PROG\\t{(self.n or 0) / 1073741824:.1f}\\t{tot / 1073741824:.1f}', flush=True)\n"
+    "            return r\n"
+    "except Exception:\n"
+    "    _P = None\n"
+    "def _watch():\n"
+    "    cache = os.path.join(local_dir, '.cache', 'huggingface', 'download')\n"
+    "    last_b = 0\n"
+    "    while not stop.wait(4.0):\n"
+    "        if seen[0]:\n"
+    "            continue\n"
+    "        best = 0\n"
+    "        if os.path.isdir(cache):\n"
+    "            for rd, _, fls in os.walk(cache):\n"
+    "                for fn in fls:\n"
+    "                    if fn.endswith('.incomplete'):\n"
+    "                        try:\n"
+    "                            best = max(best, os.path.getsize(os.path.join(rd, fn)))\n"
+    "                        except OSError:\n"
+    "                            pass\n"
+    "        if best >= last_b + 52428800:\n"
+    "            last_b = best\n"
+    "            print(f'PROG\\t{best / 1073741824:.1f}\\t?', flush=True)\n"
+    "t = threading.Thread(target=_watch, daemon=True)\n"
+    "t.start()\n"
+    "try:\n"
+    "    try:\n"
+    "        p = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=local_dir, tqdm_class=_P) if _P else hf_hub_download(repo_id=repo_id, filename=filename, local_dir=local_dir)\n"
+    "    except TypeError:\n"
+    "        p = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=local_dir)\n"
+    "    print(f'DONE\\t{p}', flush=True)\n"
+    "finally:\n"
+    "    stop.set()\n"
 )
 
 
 def hf_download(repo_id: str, filename: str, local_dir: str) -> str:
     """Downloads in a FRESH interpreter: the Jupyter kernel is persistent and may hold an older
     huggingface_hub already imported, which breaks `import` after `pip install -U` (ImportError)."""
-    env = {**os.environ, "HF_XET_HIGH_PERFORMANCE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+    env = {**os.environ, "HF_XET_HIGH_PERFORMANCE": "1"}
+    env.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
     last_err = ""
     for attempt in range(1, 4):
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, "-c", _HF_DL_CODE, repo_id, filename, local_dir],
-            capture_output=True, text=True, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env,
         )
-        lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
-        if res.returncode == 0 and lines and os.path.exists(lines[-1]):
-            log(f"✓ Pronto {os.path.basename(lines[-1])} ({os.path.getsize(lines[-1]) / (1024 ** 3):.2f} GiB)")
-            return lines[-1]
-        last_err = (res.stderr or res.stdout)[-1200:]
+        err_chunks: list[str] = []
+        def _drain_err() -> None:
+            if proc.stderr:
+                err_chunks.append(proc.stderr.read())
+        err_t = threading.Thread(target=_drain_err, daemon=True)
+        err_t.start()
+        out_path = ""
+        out_lines: list[str] = []
+        if proc.stdout:
+            for raw_ln in proc.stdout:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if ln.startswith("PROG\t"):
+                    parts = ln.split("\t")
+                    if len(parts) >= 3:
+                        done_gb, tot_gb = parts[1], parts[2]
+                        log(f"Scarico il modello: {done_gb} GB" if tot_gb == "?" else f"Scarico il modello: {done_gb} di {tot_gb} GB")
+                elif ln.startswith("DONE\t"):
+                    out_path = ln.split("\t", 1)[1].strip()
+                else:
+                    out_lines.append(ln)
+        rc = proc.wait()
+        err_t.join(timeout=2.0)
+        err_out = "".join(err_chunks)
+        if rc == 0 and out_path and os.path.exists(out_path):
+            log(f"✓ Pronto {os.path.basename(out_path)} ({os.path.getsize(out_path) / (1024 ** 3):.2f} GiB)")
+            return out_path
+        last_err = (err_out or "\n".join(out_lines))[-1200:]
         if attempt < 3:
             time.sleep(3 * attempt)
     raise RuntimeError(f"Download {filename} da {repo_id} fallito:\n{last_err}")
@@ -1638,6 +1716,8 @@ fi
         llama_dir = native_dir
         llama_label += " · kernel nativi"
     else:
+        if not os.path.exists(f"{llama_dir}/llama-server"):
+            log(f"Scarico {llama_label}...")
         subprocess.run(["bash", "-lc", install_script], check=True)
     if not os.path.exists("/usr/local/bin/cloudflared"):
         subprocess.run(["bash", "-lc", install_script.split("fi\n", 1)[1]], check=True)  # cloudflared part only

@@ -23,16 +23,73 @@ let dshProxyUrl = "http://127.0.0.1:3081/";
 let streamRafId = null;
 let pendingStreamMsgId = null;
 
-const PROFILE_PRESETS = {
-  assistant: "Sei un assistente AI esperto, chiaro e preciso (stile ChatGPT/Claude). Rispondi in italiano in modo strutturato e diretto.",
-  coder: "Sei un Senior Software Engineer. Scrivi codice pulito, completo, pronto da eseguire e ben strutturato. Spiega in modo tecnico e preciso senza giri di parole.",
-  researcher: "Sei un ricercatore analitico. Verifica sempre i fatti recenti usando web_search e fetch_url, confronta più fonti, usa tabelle comparative quando utile e cita sempre i link.",
-  creative: "Sei un assistente creativo, diretto e senza formalismi superflui. Segui fedelmente lo stile e le richieste dell'utente.",
-  custom: "",
+const PROFILE_PRESETS_BY_LANG = {
+  it: {
+    assistant: "Sei un assistente AI esperto, chiaro e preciso (stile ChatGPT/Claude). Rispondi in italiano in modo strutturato e diretto.",
+    coder: "Sei un Senior Software Engineer. Scrivi codice pulito, completo, pronto da eseguire e ben strutturato. Spiega in modo tecnico e preciso senza giri di parole.",
+    researcher: "Sei un ricercatore analitico. Verifica sempre i fatti recenti usando web_search e fetch_url, confronta più fonti, usa tabelle comparative quando utile e cita sempre i link.",
+    creative: "Sei un assistente creativo, diretto e senza formalismi superflui. Segui fedelmente lo stile e le richieste dell'utente.",
+  },
+  en: {
+    assistant: "You are an expert, clear and precise AI assistant (ChatGPT/Claude style). Reply in English in a structured and direct way.",
+    coder: "You are a Senior Software Engineer. Write clean, complete, ready-to-run and well-structured code. Explain technically and precisely without filler.",
+    researcher: "You are an analytical researcher. Always verify recent facts using web_search and fetch_url, compare multiple sources, use comparison tables when helpful and always cite links.",
+    creative: "You are a creative, direct assistant without unnecessary formality. Faithfully follow the user's style and requests.",
+  },
+  es: {
+    assistant: "Eres un asistente de IA experto, claro y preciso (estilo ChatGPT/Claude). Responde en español de forma estructurada y directa.",
+    coder: "Eres un Senior Software Engineer. Escribe código limpio, completo, listo para ejecutar y bien estructurado. Explica de forma técnica y precisa sin rodeos.",
+    researcher: "Eres un investigador analítico. Verifica siempre los datos recientes usando web_search y fetch_url, compara varias fuentes, usa tablas comparativas cuando sea útil y cita siempre los enlaces.",
+    creative: "Eres un asistente creativo, directo y sin formalismos innecesarios. Sigue fielmente el estilo y las peticiones del usuario.",
+  },
+  ru: {
+    assistant: "Ты опытный, ясный и точный ИИ-ассистент (в стиле ChatGPT/Claude). Отвечай на русском языке структурированно и по делу.",
+    coder: "Ты Senior Software Engineer. Пиши чистый, полный, готовый к запуску и хорошо структурированный код. Объясняй технически точно и без лишних слов.",
+    researcher: "Ты аналитический исследователь. Всегда проверяй свежие факты с помощью web_search и fetch_url, сравнивай несколько источников, используй сравнительные таблицы, когда это полезно, и всегда приводи ссылки.",
+    creative: "Ты креативный и прямолинейный ассистент без лишних формальностей. Точно следуй стилю и запросам пользователя.",
+  },
+  zh: {
+    assistant: "你是一位专业、清晰且精准的 AI 助手（ChatGPT/Claude 风格）。请用简体中文以结构化、直接的方式回答。",
+    coder: "你是一位资深软件工程师（Senior Software Engineer）。请编写干净、完整、可直接运行且结构良好的代码，解释要专业精准、直奔主题。",
+    researcher: "你是一位分析型研究员。请始终使用 web_search 和 fetch_url 核实最新事实，对比多个来源，在有帮助时使用对比表格，并始终附上链接引用。",
+    creative: "你是一位富有创造力、直接且不拘泥于繁文缛节的助手。请忠实遵循用户的风格与要求。",
+  },
+  ja: {
+    assistant: "あなたは経験豊富で明快かつ正確な AI アシスタントです（ChatGPT/Claude スタイル）。日本語で構造的かつ簡潔に回答してください。",
+    coder: "あなたはシニアソフトウェアエンジニアです。クリーンで完全、すぐに実行でき構造化されたコードを書いてください。前置きなしで技術的かつ正確に説明してください。",
+    researcher: "あなたは分析的なリサーチャーです。最新の事実は必ず web_search と fetch_url で確認し、複数の情報源を比較し、有効な場合は比較表を使い、常にリンクを引用してください。",
+    creative: "あなたは創造的で率直、不要な形式張らないアシスタントです。ユーザーのスタイルと要望に忠実に従ってください。",
+  },
 };
+const ALL_PRESET_TEXTS = new Set(Object.values(PROFILE_PRESETS_BY_LANG).flatMap((m) => Object.values(m)).filter(Boolean));
+const PROFILE_PRESETS = new Proxy({ assistant: "", coder: "", researcher: "", creative: "", custom: "" }, {
+  get(_, k) {
+    if (k === "custom") return "";
+    const cur = PROFILE_PRESETS_BY_LANG[window.I18N?.lang] || PROFILE_PRESETS_BY_LANG.it;
+    return cur[k] ?? "";
+  },
+});
 
 let chatProfile = localStorage.getItem("chatProfile") || "assistant";
 let customSystemPrompt = localStorage.getItem("customSystemPrompt") || PROFILE_PRESETS.assistant;
+function syncPresetLanguage({ persist = false } = {}) {
+  if (chatProfile !== "custom" && PROFILE_PRESETS[chatProfile]) {
+    const cur = (customSystemPrompt || "").trim();
+    if (!cur || ALL_PRESET_TEXTS.has(cur)) {
+      const next = PROFILE_PRESETS[chatProfile];
+      if (customSystemPrompt !== next) {
+        customSystemPrompt = next;
+        localStorage.setItem("customSystemPrompt", customSystemPrompt);
+        if (persist && typeof setChoice === "function") setChoice("customSystemPrompt", customSystemPrompt);
+      }
+      const inp = document.getElementById("systemPromptInput");
+      if (inp && document.activeElement !== inp && inp.value !== customSystemPrompt) inp.value = customSystemPrompt;
+      window.Settings?.sync?.();
+    }
+  }
+}
+syncPresetLanguage();
+window.addEventListener("langchange", () => syncPresetLanguage({ persist: true }));
 /** null = automatic, the one the model is made for. "0.7" was the old fixed one, never a choice. */
 const temperatureFrom = (v) => (parseFloat(v) > 0 && v !== "0.7" ? parseFloat(v) : null);
 let chatTemperature = temperatureFrom(localStorage.getItem("chatTemperature"));
@@ -426,6 +483,7 @@ async function applySyncedPrefs() {
     if (ts) { tsPref = tsFrom(ts); renderTsUi(); }
     const lp = (prefs || []).find((p) => p.id === "lang");
     if (lp?.lang && window.I18N && lp.lang !== I18N.lang) { I18N.setLang(lp.lang); window.Settings?.sync(); }
+    syncPresetLanguage();
     const idle = (prefs || []).find((p) => p.id === "idle_shutdown");
     const idleSel = $("selectIdleShutdown");
     if (idle && idleSel) {
@@ -1086,14 +1144,63 @@ function modelById(id) {
 // A new line is added at the end, without rewriting the whole log. It follows the newest line only while
 // you are already at the bottom: scrolled up to read, it stays where you are (and so does the page).
 const LOG_MAX_LINES = 2000;
+let logStick = true;
+const seenServerLogs = [];
+function stickLogToEnd() {
+  const box = $("logBox");
+  if (!box) return;
+  logStick = true;
+  box.scrollTop = box.scrollHeight;
+  requestAnimationFrame(() => { if (logStick) box.scrollTop = box.scrollHeight; });
+}
+window.stickLogToEnd = stickLogToEnd;
+function rememberServerLog(line) {
+  if (!line || /^\[2ª sessione\]/.test(line)) return;
+  seenServerLogs.push(line);
+  if (seenServerLogs.length > 500) seenServerLogs.splice(0, seenServerLogs.length - 500);
+}
+function syncServerLogs(logs) {
+  if (!Array.isArray(logs) || !logs.length) return;
+  if (!seenServerLogs.length) {
+    for (const l of logs) appendLogLine(l);
+    return;
+  }
+  let match = 0;
+  for (let k = Math.min(seenServerLogs.length, logs.length); k >= 1; k--) {
+    let ok = true;
+    for (let i = 0; i < k; i++) {
+      if (seenServerLogs[seenServerLogs.length - k + i] !== logs[i]) { ok = false; break; }
+    }
+    if (ok) { match = k; break; }
+  }
+  if (!match) {
+    const tail = seenServerLogs[seenServerLogs.length - 1];
+    for (let j = logs.length - 1; j >= 0; j--) {
+      if (logs[j] !== tail) continue;
+      const ctx = Math.min(seenServerLogs.length, j + 1, 5);
+      let ok = true;
+      for (let i = 0; i < ctx; i++) {
+        if (seenServerLogs[seenServerLogs.length - ctx + i] !== logs[j - ctx + 1 + i]) { ok = false; break; }
+      }
+      if (ok) { match = j + 1; break; }
+    }
+  }
+  for (let i = match; i < logs.length; i++) appendLogLine(logs[i]);
+}
+window.syncServerLogs = syncServerLogs;
 /** `aside`: a notice of the app, not what the server is doing. */
 function appendLogLine(line, aside = false) {
   const box = $("logBox");
   if (!box) return;
-  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+  if (!aside) rememberServerLog(line);
+  const sheet = $("svLog");
+  if (!sheet || sheet.hidden) logStick = true;
   box.appendChild(document.createTextNode((box.firstChild ? "\n" : "") + line));
   while (box.childNodes.length > LOG_MAX_LINES) box.firstChild.remove();
-  if (atEnd) box.scrollTop = box.scrollHeight;
+  if (logStick) {
+    box.scrollTop = box.scrollHeight;
+    queueMicrotask(() => { if (logStick && (!$("svLog") || !$("svLog").hidden)) box.scrollTop = box.scrollHeight; });
+  }
   ServerPage.note(line, aside);
 }
 
@@ -3473,7 +3580,7 @@ async function init() {
     invoke("stop_server").catch((e) => notify(`Spegnimento non riuscito: ${errText(e)}`)));
   $("btnRefresh").addEventListener("click", () =>
     invoke("refresh_status").catch((e) => notify(`Aggiornamento stato non riuscito: ${errText(e)}`)));
-  $("btnClearLogs").addEventListener("click", () => { $("logBox").textContent = ""; });
+  $("btnClearLogs").addEventListener("click", () => { $("logBox").textContent = ""; logStick = true; });
   $("btnCopyDiagLogs")?.addEventListener("click", async () => {
     try {
       const diag = await invoke("read_diagnostic_logs", { maxLines: 400 });
@@ -3735,12 +3842,17 @@ async function init() {
     SoundFX.click();
   });
 
+  $("logBox")?.addEventListener("scroll", () => {
+    const b = $("logBox");
+    if (b && !$("svLog")?.hidden) logStick = b.scrollHeight - b.scrollTop - b.clientHeight < 36;
+  }, { passive: true });
   // Load initial state, saved chats & refresh Colab status
   try {
     const initRes = await invoke("get_initial_state");
-    for (const l of initRes.logs || []) appendLogLine(l);
+    syncServerLogs(initRes.logs || []);
     renderSnapshot(initRes.snapshot);
   } catch (e) { notify(`Stato del server non letto: ${errText(e)}`); } // the rest of the app must start anyway
+  await maybeAskFirstLanguage();
   try {
     const rawChats = await invoke("load_chats");
     const parsed = JSON.parse(rawChats);
@@ -3762,6 +3874,7 @@ async function resyncAfterResume() {
   try {
     try {
       const st = await invoke("get_initial_state");
+      if (st?.logs) syncServerLogs(st.logs);
       if (st?.snapshot) renderSnapshot(st.snapshot);
       const ms = await invoke("get_media_state");
       if (ms && typeof renderMediaSession === "function") renderMediaSession(ms);
@@ -3816,6 +3929,51 @@ askClose.words = () => {
     : "Daemon resta attivo vicino all'orologio. Se non la spegni, la GPU continua a consumare crediti Colab.";
 };
 
+async function maybeAskFirstLanguage() {
+  if (localStorage.getItem("lang")) return;
+  const prefs = await invoke("prefs_get").catch(() => []);
+  const saved = (prefs || []).find((p) => p.id === "lang")?.lang;
+  if (saved && window.I18N?.LANGS?.[saved]) {
+    I18N.setLang(saved);
+    syncPresetLanguage();
+    window.Settings?.sync?.();
+    return;
+  }
+  await new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "confirm-back";
+    back.innerHTML = `<div class="confirm-card" role="dialog" aria-modal="true"><div class="confirm-msg"><b data-no-i18n>Lingua · Language</b></div><div class="choice-list"></div></div>`;
+    const list = back.querySelector(".choice-list");
+    let finished = false;
+    const finish = async (code) => {
+      if (finished) return;
+      finished = true;
+      document.removeEventListener("keydown", onKey, true);
+      Motion.leave(back);
+      await chooseLang(code);
+      syncPresetLanguage({ persist: true });
+      window.Settings?.sync?.();
+      resolve();
+    };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); finish(I18N.lang); } };
+    for (const [code, name] of Object.entries(I18N.LANGS || {})) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "choice-item";
+      b.dataset.lang = code;
+      b.innerHTML = '<span class="choice-name" data-no-i18n></span><small data-no-i18n></small>';
+      b.querySelector(".choice-name").textContent = name;
+      b.querySelector("small").textContent = code === I18N.lang ? "✓" : "";
+      b.addEventListener("click", () => finish(code));
+      list.appendChild(b);
+    }
+    back.addEventListener("click", (e) => { if (e.target === back) finish(I18N.lang); });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(back);
+  });
+}
+window.maybeAskFirstLanguage = maybeAskFirstLanguage;
+
 async function chooseLang(code) {
   I18N.setLang(code);
   try {
@@ -3830,5 +3988,7 @@ const REPLY_LANG = { en: "English", es: "Spanish", ru: "Russian", zh: "Simplifie
 function withReplyLanguage(sp) {
   const l = window.I18N?.lang;
   if (!l || l === "it" || !REPLY_LANG[l]) return sp;
-  return `${(sp || "").replace(/Rispondi in italiano/gi, "Rispondi")}\n\nAlways reply in ${REPLY_LANG[l]}, unless the user writes in another language: then reply in theirs.`.trim();
+  const cleaned = (sp || "").replace(/Rispondi in italiano/gi, "Rispondi").trim();
+  const rule = `Always reply in ${REPLY_LANG[l]}, unless the user writes in another language: then reply in theirs.`;
+  return cleaned.includes(rule) ? cleaned : `${cleaned}\n\n${rule}`.trim();
 }

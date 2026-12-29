@@ -286,7 +286,7 @@ const Mascot = (() => {
     act([{ transform: "none" }, { transform: `translateY(-7px) rotate(${side * 9}deg) scale(.97,1.05)`, offset: .3 }, { transform: `rotate(${side * 7}deg)`, offset: .7 }, { transform: "none" }], 620, "ease-out"); flick(18, 420);
   }, true);
   let typed = 0;
-  addEventListener("input", (e) => { wake(); typed ||= requestAnimationFrame(() => { typed = 0; if (!idle()) return; const r = e.target.getBoundingClientRect?.(); if (r?.width) watch(Math.min(r.right, r.left + 24 + (e.target.value?.length || 0) * 7), r.top + r.height / 2, 900); }); }, true);
+  addEventListener("input", (e) => { wake(); typed ||= requestAnimationFrame(() => { typed = 0; if (!idle() || seat === OUT || still()) return; const r = e.target.getBoundingClientRect?.(); if (r?.width) watch(Math.min(r.right, r.left + 24 + (e.target.value?.length || 0) * 7), r.top + r.height / 2, 900); }); }, true);
   let mouse = null; // its eyes follow the mouse; a phone has none
   addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse" || still()) return;

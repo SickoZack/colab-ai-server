@@ -3595,7 +3595,18 @@ pub fn run() {
             let selftest = std::env::var("COLAB_AB_SELFTEST").ok().map(std::path::PathBuf::from);
             let data_dir = if selftest.is_some() {
                 // isolated, signed-out data dir: the self-test never sees the user's GPUs or chats
-                std::env::temp_dir().join("colab-ai-selftest")
+                let d = std::env::temp_dir().join("colab-ai-selftest");
+                if std::env::var_os("COLAB_AB_FIRST_RUN").is_none() {
+                    let prefs_path = d.join("prefs.json");
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = storage::update_list(&prefs_path, |list| {
+                        if !list.iter().any(|p| p["id"] == "lang") {
+                            list.push(serde_json::json!({ "id": "lang", "lang": "it" }));
+                        }
+                        Ok(())
+                    });
+                }
+                d
             } else {
                 app.path()
                     .app_data_dir()

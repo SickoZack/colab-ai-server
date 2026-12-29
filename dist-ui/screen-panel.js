@@ -87,13 +87,23 @@ const AgentScreen = (() => {
   }
   function wire() {
     const c = $("spCanvas");
+    let heldBtn = 0, heldAt = { x: 0, y: 0 };
+    const release = (e) => {
+      if (!heldBtn) return;
+      const b = heldBtn; heldBtn = 0;
+      const hasPos = e && Number.isFinite(e.clientX) && (e.clientX || e.clientY);
+      act({ do: "up", button: b, ...(hasPos ? at(e) : heldAt) });
+    };
     c.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       c.focus({ preventScroll: true });
       c.setPointerCapture(e.pointerId);
-      act({ do: "down", button: e.button + 1, mods: mods(e), ...at(e) });
+      const p = at(e); heldBtn = e.button + 1; heldAt = p;
+      act({ do: "down", button: heldBtn, mods: mods(e), ...p });
     });
-    c.addEventListener("pointerup", (e) => act({ do: "up", button: e.button + 1, ...at(e) }));
+    c.addEventListener("pointerup", release);
+    c.addEventListener("pointercancel", release);
+    c.addEventListener("lostpointercapture", release);
     c.addEventListener("pointermove", (e) => {
       const p = at(e), first = !moving;
       moving = p;
@@ -111,7 +121,7 @@ const AgentScreen = (() => {
       e.preventDefault(); e.stopPropagation();
       act(k);
     });
-    const away = () => { const s = mine(); if (s) hidden.add(s.chat); show(false); };
+    const away = () => { release(null); const s = mine(); if (s) hidden.add(s.chat); show(false); };
     $("spHide").addEventListener("click", away);
     // closing would take the program away from the agent: while it works, × only hides
     $("spClose").addEventListener("click", async () => {
