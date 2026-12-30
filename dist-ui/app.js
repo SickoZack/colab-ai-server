@@ -2358,11 +2358,51 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   head.innerHTML = `<svg class="assistant-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c.6 4.6 2.8 6.8 7.4 7.4-4.6.6-6.8 2.8-7.4 7.4-.6-4.6-2.8-6.8-7.4-7.4C9.2 8.8 11.4 6.6 12 2z"/></svg><span class="assistant-name" data-no-i18n>${escapeHtml(msg.model || "Daemon")}</span>`;
   el.appendChild(head);
 
-  // Work timeline, in the order it happened (Claude style): thoughts, tools, progress notes, user add-ons
+  // Work timeline, in the order it happened (Claude style): thoughts, tools, progress notes, user add-ons.
+  // In Bot mode (Instinct / Meta Muse style), never expose raw chain-of-thought or verbose tool logs:
+  // show only interactive approval/question cards + a single calm status line while working, and the clean reply once done.
+  const isBot = !!window.Bot?.here?.();
   const steps = msg.toolSteps || [];
   const tl = timelineOf(msg);
   const working = !!msg.isStreaming;
   const collapsed = msg.timelineCollapsed !== false; // a finished answer shows its work in one line
+  if (isBot) {
+    if (working) {
+      const pending = steps.filter((st) => !st.done && (st.kind === "approval" || st.kind === "question"));
+      const wrap = document.createElement("div");
+      wrap.className = "work-timeline live bot-live-wrap";
+      for (const st of pending) {
+        if (st.kind === "question") { wrap.appendChild(askCard(st)); continue; }
+        const [askId, ...rest] = String(st.detail || "").split("\u0001");
+        const card = document.createElement("div");
+        card.className = "perm-card";
+        card.innerHTML = `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(st.label)}</span></div>` +
+          (rest.join("\u0001") ? `<pre class="perm-detail">${escapeHtml(rest.join("\u0001"))}</pre>` : "") +
+          `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
+        card.querySelectorAll("button[data-allow]").forEach((b) => b.addEventListener("click", () => {
+          card.querySelectorAll("button").forEach((x) => (x.disabled = true));
+          SoundFX.click();
+          answerStep(askId, { allow: b.dataset.allow === "1" });
+        }));
+        wrap.appendChild(card);
+      }
+      if (!msg.content && !pending.length) {
+        const active = [...steps].reverse().find((st) => !st.done && !waitsForUser(st) && !isPrefillStep(st));
+        const BOT_PHASE = {
+          search: "Sto cercando online…", fetch: "Sto leggendo una pagina…", browser: "Sto guardando una pagina…",
+          read: "Sto controllando i file…", fs: "Sto controllando i file…", write: "Sto preparando un file…",
+          edit: "Sto aggiornando un file…", shell: "Sto eseguendo un'operazione…", memory: "Sto memorizzando…",
+          image: "Sto creando l'immagine…", video: "Sto creando il video…", wait: active?.label || "Un attimo…",
+        };
+        const statusText = active ? (BOT_PHASE[active.kind] || "Ci sto lavorando…") : "Sta scrivendo…";
+        const row = document.createElement("div");
+        row.className = "bot-live-status";
+        row.innerHTML = `<span class="activity-live">${escapeHtml(window.I18N ? I18N.t(statusText) : statusText)}</span>${liveClock(msg.heardStep || msg.startedAt)}`;
+        wrap.appendChild(row);
+      }
+      if (wrap.childNodes.length) el.appendChild(wrap);
+    }
+  } else {
   if (tl.length && !working && steps.length) {
     const sum = document.createElement("button");
     sum.className = "activity-summary" + (collapsed ? " collapsed" : "");
@@ -2516,13 +2556,14 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
     });
     el.appendChild(wrap);
   }
+  }
   // what was made, big and in view: not folded away with the steps
   const pics = Pics.html(msg);
   if (pics) el.insertAdjacentHTML("beforeend", pics);
   if (typeof renderPinnedTodo === "function") renderPinnedTodo();
   if (msg.isStreaming) window.noteBrowserSteps?.(msg); // the globe shows when the agent is browsing
   // live status while nothing is being written yet
-  if (working && !msg.content) {
+  if (!isBot && working && !msg.content) {
     const last = tl[tl.length - 1];
     // a running step is already on screen as its own live row: no second line saying the same
     const runningShown = steps.some((st) => !st.done && !waitsForUser(st) && !isPrefillStep(st));
@@ -3266,6 +3307,7 @@ async function triggerAssistantTurn(id = currentChatId) {
 }
 
 async function sendChat() {
+  if (window.Voice?.active?.()) await window.Voice.stop(true);
   if (window.Bot?.here()) return Bot.send();
   const snap = chatSnap();
   chatAutoStick = true; // a new message always follows its reply

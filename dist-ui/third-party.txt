@@ -69,6 +69,9 @@ SOFTWARE.
 ----------------------------------------
 Also inside the app, each with its own licence file:
 
+tinyasr (Apache License 2.0) - https://github.com/dkaraush/tinyasr - on-device speech-to-text engine (src-tauri/src/asr.rs)
+TelegramMessenger/TinyASR models (Apache License 2.0) - https://huggingface.co/TelegramMessenger/TinyASR - INT4 Zipformer language models
+Silero VAD (MIT License) - https://github.com/snakers4/silero-vad - voice activity detection used with tinyasr
 pdf.js (Apache License 2.0) - https://github.com/mozilla/pdf.js - dist-ui/vendor/pdfjs-LICENSE
 Google Sans Flex and Silkscreen (SIL Open Font License 1.1) - dist-ui/fonts/OFL-googlesansflex.txt, OFL-silkscreen.txt
 ----------------------------------------

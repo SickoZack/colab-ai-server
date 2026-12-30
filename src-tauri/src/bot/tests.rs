@@ -591,3 +591,38 @@ fn a_phone_looks_often_enough_to_be_of_use() {
     assert_eq!(sooner(now + 90 * m, now, false, false), (now + 5 * m, true));
     assert!(hands::PATIENCE.as_millis() as i64 > 15 * m && LONGEST > hands::PATIENCE && LEASE > LONGEST.as_millis() as i64, "the phone sees the question before the bot gives up");
 }
+
+#[test]
+fn bot_memory_triggers_promptly_and_syncs_across_devices() {
+    let dir_pc = std::env::temp_dir().join(format!("daemon-bot-mem-pc-{}", uuid::Uuid::new_v4().simple()));
+    let dir_ph = std::env::temp_dir().join(format!("daemon-bot-mem-ph-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir_pc).unwrap();
+    std::fs::create_dir_all(&dir_ph).unwrap();
+
+    // 1. Persona instructs proactive memory_save and concise messaging style
+    let p = persona(&dir_pc, talk::CHAT);
+    assert!(p.contains("memory_save") && p.contains("memory_delete") && p.contains(TOOL), "{p}");
+
+    // 2. dream_due fires once >=2 user messages settle for >=2 min (not 20 hours + 5 messages!)
+    let now = Local::now().timestamp_millis();
+    talk::add(&dir_pc, json!({ "id": "u1", "at": now - 4 * 60_000, "role": "user", "content": "Mi chiamo Benito" }));
+    assert!(!memory::dream_due(&dir_pc), "only 1 user message so far");
+    talk::add(&dir_pc, json!({ "id": "u2", "at": now - 3 * 60_000, "role": "user", "content": "Preferisco risposte brevi" }));
+    assert!(memory::dream_due(&dir_pc), "2 settled user messages should trigger dream");
+    // Adding a brand-new message pauses dream until conversation settles
+    talk::add(&dir_pc, json!({ "id": "u3", "at": now - 5_000, "role": "user", "content": "e anche veloci" }));
+    assert!(!memory::dream_due(&dir_pc), "mid-conversation waits until quiet");
+
+    // 3. agent_memory.json travels in daemon-bot (link::Shared) between PC and phone
+    crate::sync::memory_save_dir(&dir_pc, "Preferisce risposte concise", "utente").unwrap();
+    let payload = link::test_export(&dir_pc);
+    link::test_import(&dir_ph, payload);
+    let phone_mems: Vec<String> = crate::sync::active_memories_dir(&dir_ph)
+        .iter()
+        .filter_map(|m| m["text"].as_str().map(String::from))
+        .collect();
+    assert_eq!(phone_mems, ["Preferisce risposte concise"]);
+
+    let _ = std::fs::remove_dir_all(&dir_pc);
+    let _ = std::fs::remove_dir_all(&dir_ph);
+}

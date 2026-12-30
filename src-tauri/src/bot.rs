@@ -602,12 +602,18 @@ pub async fn work(dir: &Path, hands: &dyn Hands) -> Vec<Said> {
         out.extend(heartbeat::round(dir, hands).await);
         hands.doing("", "");
     }
-    if is_home(dir) && settings(dir).on && !hands.tired() && memory::dream(dir, hands).await { share(hands); }
+    if is_home(dir) && settings(dir).on && !hands.tired() && memory::dream(dir, hands).await {
+        changed();
+        share(hands);
+    }
     out
 }
 
-/// The memory of the app has changed: it reaches the other devices with the rest (sync.rs).
+/// The memory of the app has changed: it reaches the other devices with the rest (sync.rs) and via `daemon-bot`.
 fn share(hands: &dyn Hands) {
+    // Only spawn on Tauri's runtime when the UI app is running; in Android background (`Alone`),
+    // `phone::order` awaits `link::meet` right after, which already carries `agent_memory.json`.
+    if !hands::app_running() { return; }
     let Some(ctrl) = hands.engine().cloned() else { return };
     tauri::async_runtime::spawn(async move { let _ = crate::sync::sync_core(&ctrl).await; });
 }
@@ -855,8 +861,15 @@ async fn think(dir: &Path, hands: &dyn Hands, b: Brain, spare: Option<Brain>, e:
 /// Who it is, and what was said before the messages it reads.
 fn persona(dir: &Path, chat: &str) -> String {
     let place = if cfg!(target_os = "android") { "on their phone" } else { "on their computer" };
-    let mut p = format!("You are Daemon, the user's personal agent: one for all their devices, always there, now {place}. They write to you from the phone too, on a small screen: be useful, warm and short, like a friend who does things. Your folder is yours and stays from one time to the next: keep there what you will need again (notes, lists, scripts). When they ask you to keep an eye on something, or to do it later or again, make a task with `{TOOL}`.");
-    if chat == talk::CHAT { p.push_str(" When something needs their yes the app asks them, also with a notification: go on and try, do not ask before."); }
+    let mut p = format!(
+        "You are Daemon, the user's personal AI assistant: one for all their devices, always there, now {place}. \
+        Speak naturally, warmly, and concisely — like a capable friend texting back on a messaging app. \
+        Never narrate your internal tools, reasoning steps, or technical plumbing unless the user specifically asks; just do the work quietly and give the clear result. \
+        Remember the user proactively: whenever they share personal facts, preferences, routines, names, places, projects, or ask you to remember something, call `memory_save` immediately (and `memory_delete` when something is corrected or outdated) so you remember it across every future conversation and device. \
+        Your workspace folder is yours and stays from one time to the next: keep larger notes, lists, or scripts there when useful. \
+        When they ask you to remind them, check something later, or monitor something periodically, create a task with `{TOOL}`."
+    );
+    if chat == talk::CHAT { p.push_str(" When an action needs their approval, the app prompts them automatically (also with a notification): go ahead and act instead of asking in prose first."); }
     let memo = talk::read(dir).memo.text;
     if !memo.is_empty() { p.push_str(&format!("\n\nWhat you and the user said before the messages below, in short:\n{memo}")); }
     p
@@ -922,7 +935,10 @@ async fn answer_here(dir: &Path, hands: &dyn Hands, asks: &[Value]) -> Said {
     let content = done.state.content.trim().to_string();
     let (text, bad) = match error { Some(_) if done.stopped => (content, false), Some(e) if content.is_empty() => (format!("Non ci sono riuscito. {e}"), true), Some(e) => (format!("{content}\n\n⚠ {e}"), true), None => (content, false) };
     let said = tell(dir, &done, Tell { text, failed: bad, to, at: Some(at), halted: done.stopped, ..Default::default() });
-    if std::fs::metadata(dir.join("agent_memory.json")).and_then(|m| m.modified()).ok() != memories { share(hands); }
+    if std::fs::metadata(dir.join("agent_memory.json")).and_then(|m| m.modified()).ok() != memories {
+        changed();
+        share(hands);
+    }
     said
 }
 

@@ -270,7 +270,7 @@ body { background: var(--bg); }
 /* one column width for welcome tiles, messages and composer */
 :root { --chat-col: 800px; }
 .chat-welcome { max-width: var(--chat-col) !important; width: 100%; box-sizing: border-box; }
-.composer-card, .composer-wrap > .goal-bar, .composer-wrap > .todo-pinned, .composer-wrap > .steer-queue { max-width: var(--chat-col) !important; }
+.composer-card, .composer-wrap > .goal-bar, .composer-wrap > .todo-pinned, .composer-wrap > .steer-queue, .composer-wrap > .voice-bar { max-width: var(--chat-col) !important; }
 @media (min-width: 900px) {
   .chat-messages { max-width: var(--chat-col) !important; padding-left: 0 !important; padding-right: 0 !important; box-sizing: border-box; }
   .msg.assistant { padding-left: 0 !important; margin-left: 0 !important; }
@@ -1117,7 +1117,7 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .composer-wrap { position: relative; background: var(--bg); padding: 4px calc(var(--edge) + var(--chat-bar, 0px)) 10px var(--edge); --btn: 40px; }
 .composer-card {
   position: relative; box-sizing: border-box; margin: 0 auto; padding: 6px; background: var(--surface); border-radius: var(--tile-r);
-  display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto auto; column-gap: 4px; align-items: center;
+  display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto auto auto; column-gap: 4px; align-items: center;
 }
 .composer-toolbar, .composer-left { display: contents; }
 .composer-left > * { grid-row: 2; }
@@ -1127,21 +1127,28 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 #btnAttach { grid-column: 1; }
 #btnTools { grid-column: 2; }
 #modeChip { grid-column: 3; }
-#btnSendChat { grid-column: 6; grid-row: 2; }
+#btnVoice { grid-column: 6; grid-row: 2; }
+#btnSendChat { grid-column: 7; grid-row: 2; }
 #chatInput {
   grid-column: 4; grid-row: 2; width: 100%; box-sizing: border-box; height: var(--btn); padding: calc(var(--btn) / 2 - 12px) 8px; margin: 0;
   font-size: 16px; line-height: 24px; color: var(--text); background: none; border: none; outline: none; box-shadow: none; resize: none;
 }
 #chatInput::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-card.tall #chatInput { grid-column: 1 / -1; padding-top: 6px; }
-.composer-card.tall :is(.composer-left > *, #btnSendChat) { grid-row: 3; }
-.tool-pill, #btnAttach, #btnTools, #btnSendChat {
+.composer-card.tall :is(.composer-left > *, #btnVoice, #btnSendChat) { grid-row: 3; }
+.tool-pill, #btnAttach, #btnTools, #btnVoice, #btnSendChat {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--btn); padding: 0; border: none; border-radius: calc(var(--tile-r) - 6px);
   font-size: 14px; font-weight: 600; white-space: nowrap; background: var(--surface-2); color: var(--text); flex: none;
 }
-#btnAttach, #btnTools { width: var(--btn); background: none !important; }
+#btnAttach, #btnTools, #btnVoice { width: var(--btn); background: none !important; cursor: pointer; }
+#btnVoice.live { background: var(--orange) !important; color: var(--on-orange); }
+#btnVoice:disabled { opacity: .5; cursor: default; }
 :is(#btnAttach, #btnTools)[aria-expanded="true"] { background: var(--surface-2) !important; }
-@media (hover: hover) { :is(#btnAttach, #btnTools):hover { background: var(--surface-2) !important; } }
+@media (hover: hover) { :is(#btnAttach, #btnTools, #btnVoice:not(.live)):hover { background: var(--surface-2) !important; } }
+.voice-bar { display: flex; align-items: center; gap: 8px; margin: 0 auto 6px; padding: 6px 12px; border-radius: 14px; background: var(--surface); color: var(--text); font-size: 13px; line-height: 18px; }
+.voice-bar[hidden] { display: none; }
+.voice-bar-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--orange); flex: none; }
+.voice-bar b { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--orange); }
 #modeChip, #effortBtn { padding: 0 14px; }
 #modeChip { overflow: hidden; }
 #modeChip.active { background: var(--selected); color: var(--on-selected); }
@@ -1152,7 +1159,7 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
   .composer-card { padding: 5px; column-gap: 2px; }
   #modeChip, #effortBtn { padding: 0 11px; }
   #effortBtn .ic { display: none; }
-  .tool-pill, #btnAttach, #btnTools, #btnSendChat { border-radius: calc(var(--tile-r) - 5px); }
+  .tool-pill, #btnAttach, #btnTools, #btnVoice, #btnSendChat { border-radius: calc(var(--tile-r) - 5px); }
   .composer-card.tall { column-gap: 4px; }
   /* on one line there is no room for the label of the tools: the words in the empty box tell who answers */
   .composer-card:not(.tall) #modeChip { display: none; }
@@ -1509,8 +1516,10 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .bot-top.busy .bot-face i { background: var(--on-orange, #1d1a19); animation: bot-look 2.6s infinite var(--move); }
 @keyframes bot-look { 0%, 100% { transform: translateX(-4px); } 45%, 55% { transform: translateX(4px); } }
 /* its chat: nothing to choose for each message, only what to write */
-#tab-chat.of-bot :is(#btnTools, #modeChip, #effortBtn, .assistant-head, #btnUndoEdit, .composer-left > .dd-wrap, .in-tools:not(#btnAttach), .goal-bar, .remote-bar) { display: none !important; }
+#tab-chat.of-bot :is(#btnTools, #modeChip, #effortBtn, .assistant-head, #btnUndoEdit, .composer-left > .dd-wrap, .in-tools:not(#btnAttach), .goal-bar, .remote-bar, .todo-pinned) { display: none !important; }
 #tab-chat.of-bot #btnAttach { display: grid !important; }
+.bot-live-wrap { margin: 2px 0 6px; }
+.bot-live-status { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 14px; background: var(--surface); color: var(--muted); font-size: 14px; line-height: 20px; }
 .bot-date { align-self: center; justify-self: center; width: max-content; margin: 14px auto 6px; padding: 0 12px; border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 600; }
 .bot-tag { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 7px; width: max-content; max-width: 100%; margin: 10px 0 -2px; padding: 0 12px 0 9px; min-height: 32px; border-radius: 12px; background: var(--surface); color: var(--text); font-size: 14px; line-height: 20px; }
 button.bot-tag { cursor: pointer; }
@@ -1791,7 +1800,7 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
 .hub-title, .set-title { font-size: calc(8 * var(--q3)) !important; line-height: 32px !important; margin-left: calc(-1 * var(--q3)) !important; }
 /* corners inside corners: a tile of 28 with a margin of 16 holds corners of 12; the message box holds round buttons */
 .composer-card { border-radius: 28px; padding: 4px; }
-.tool-pill, #btnAttach, #btnTools, #btnSendChat { border-radius: 20px; }
+.tool-pill, #btnAttach, #btnTools, #btnVoice, #btnSendChat { border-radius: 20px; }
 .fit-chip { height: 24px; line-height: 24px; box-sizing: border-box; padding: 0 8px !important; font-size: 12px !important; } .hub-badge { line-height: 24px; }
 .btn-chip, .btn-mini { font-size: 14px !important; }
 /* one edge for what is above and what is below */
@@ -1849,8 +1858,8 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
   .cs-folder::after { inset: 0 0 -10px !important; }
   .hub-tag, .set-seg > button, .set-back { min-height: 40px !important; height: 40px !important; }
   .activity-summary, .bot-hello .btn-chip { min-height: 48px; }
-  :where(.icon-btn, .ctx-pill, .btn-chip, .btn-mini, .hub-view-btn, .hub-tag, .tool-pill, .send-circle, .seg > button, .set-seg > button, .tip-i, .gpu-accept-row button, .ut-btn) { position: relative; }
-  :is(.icon-btn, .ctx-pill, .chat-model-btn, .btn-chip, .btn-mini, .hub-view-btn, .hub-tag, .tool-pill, .send-circle, .gpu-accept-row button, .ut-btn):not(#btnBrowser)::after, #btnBrowser::before { content: ""; position: absolute; inset: -4px; } /* the browser has its light in ::after */
+  :where(.icon-btn, .ctx-pill, .btn-chip, .btn-mini, .hub-view-btn, .hub-tag, .tool-pill, .voice-btn, .send-circle, .seg > button, .set-seg > button, .tip-i, .gpu-accept-row button, .ut-btn) { position: relative; }
+  :is(.icon-btn, .ctx-pill, .chat-model-btn, .btn-chip, .btn-mini, .hub-view-btn, .hub-tag, .tool-pill, .voice-btn, .send-circle, .gpu-accept-row button, .ut-btn):not(#btnBrowser)::after, #btnBrowser::before { content: ""; position: absolute; inset: -4px; } /* the browser has its light in ::after */
   :is(.seg, .set-seg) > button::after { content: ""; position: absolute; inset: -4px 0; }
   .tip-i::after { content: ""; position: absolute; inset: -15px; }
   .composer-card { column-gap: 4px; } #btnTools { margin-left: 4px; } #btnSendChat { margin-left: 2px; }
@@ -1861,8 +1870,8 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
 /* pressed: a button gives way and gets rounder, then comes back like a spring */
 button:active, .starter-card:active, .set-tile:active { transform: none; opacity: 1; }
 @media (hover: none) { button:active:not(:disabled), summary:active, [role="button"]:active { opacity: 1; } }
-:is(.icon-btn, .btn-chip, .btn-mini, .btn-primary, .btn-danger, .select-btn, .set-line, .starter-card, .set-tile, .ctx-pill, .chat-model-btn, .tool-pill, .send-circle, .hub-tag, .hub-filter-btn, .hub-view-btn, .st-aspect) { transition: scale 420ms var(--press), border-radius 300ms var(--move), background-color var(--short) var(--move), color var(--short) var(--move); }
-:is(.icon-btn, .btn-chip, .btn-mini, .btn-primary, .btn-danger, .select-btn, .ctx-pill, .chat-model-btn, .tool-pill, .send-circle, .hub-tag, .hub-filter-btn, .hub-view-btn, .st-aspect):active:not(:disabled) { scale: .92; transition-duration: 90ms; transition-timing-function: var(--move); }
+:is(.icon-btn, .btn-chip, .btn-mini, .btn-primary, .btn-danger, .select-btn, .set-line, .starter-card, .set-tile, .ctx-pill, .chat-model-btn, .tool-pill, .voice-btn, .send-circle, .hub-tag, .hub-filter-btn, .hub-view-btn, .st-aspect) { transition: scale 420ms var(--press), border-radius 300ms var(--move), background-color var(--short) var(--move), color var(--short) var(--move); }
+:is(.icon-btn, .btn-chip, .btn-mini, .btn-primary, .btn-danger, .select-btn, .ctx-pill, .chat-model-btn, .tool-pill, .voice-btn, .send-circle, .hub-tag, .hub-filter-btn, .hub-view-btn, .st-aspect):active:not(:disabled) { scale: .92; transition-duration: 90ms; transition-timing-function: var(--move); }
 :is(.btn-primary, .btn-danger, .select-btn, .full-w, .chat-model-btn, .hub-item .btn-chip):active:not(:disabled) { scale: .97; }
 :is(.btn-primary, .btn-danger, .select-btn, .btn-chip, .icon-btn, .st-aspect):active:not(:disabled) { border-radius: 20px !important; }
 :is(.starter-card, .set-tile):active { scale: .97; transition-duration: 90ms; }

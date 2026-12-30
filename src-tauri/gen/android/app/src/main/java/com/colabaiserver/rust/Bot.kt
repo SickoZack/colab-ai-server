@@ -165,7 +165,14 @@ class BotAlarm : BroadcastReceiver() {
     // a look takes some seconds: no service, and no notification that comes and goes every time
     if (intent.action == RING && intent.getBooleanExtra("look", false)) {
       val wait = goAsync()
-      Thread { try { Bot.look(ctx) } finally { wait.finish() } }.start()
+      val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+      val wl = try { pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot-look").apply { setReferenceCounted(false); acquire(15_000L) } } catch (_: Exception) { null }
+      Thread {
+        try { Bot.look(ctx) } finally {
+          try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
+          wait.finish()
+        }
+      }.start()
       return
     }
     // an exact alarm gives the right to start a service from behind, but not always
@@ -311,7 +318,7 @@ object BotNotice {
   /** `tag`: the notification it takes the place of (an answer to an answer). */
   fun show(ctx: Context, said: JSONObject, tag: String = "") {
     val remind = said.optBoolean("remind")
-    val id = tag.ifEmpty { said.optString("task").ifEmpty { said.optString("id") } }
+    val id = tag.ifEmpty { said.optString("task").ifEmpty { said.optString("id") } }.ifEmpty { System.currentTimeMillis().toString() }
     val (line, text) = said.optString("line") to said.optString("text")
     val b = base(ctx, if (remind) REMIND else if (said.optBoolean("hushed")) NIGHT else SAYS)
       .setContentTitle(said.optString("title").ifEmpty { "Daemon" })
@@ -330,8 +337,10 @@ object BotNotice {
       val reply = press(ctx, "reply", id, "", 13, if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
       b.addAction(NotificationCompat.Action.Builder(0, "Rispondi", reply).addRemoteInput(RemoteInput.Builder("text").setLabel("Rispondi al bot").build()).setAllowGeneratedReplies(true).setAuthenticationRequired(true).build())
     }
-    (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(id, ID, b.setGroup(GROUP).build())
-    gather(ctx)
+    try {
+      (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(id, ID, b.setGroup(GROUP).build())
+      gather(ctx)
+    } catch (_: SecurityException) {}
   }
 }
 

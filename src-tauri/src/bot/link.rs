@@ -41,6 +41,8 @@ struct Shared {
     /// Tasks, settings, devices: entries of prefs.json
     prefs: Vec<Value>,
     done: BTreeMap<String, Went>,
+    /// Long-term facts of the user (agent_memory.json), so every device remembers the same things
+    memories: Vec<Value>,
 }
 
 fn ours(id: &str) -> bool {
@@ -51,10 +53,23 @@ fn ours(id: &str) -> bool {
 fn mine(dir: &Path) -> Shared {
     let mut prefs: Vec<Value> = crate::storage::read_list(&prefs(dir)).into_iter().filter(|e| e["id"].as_str().is_some_and(ours)).collect();
     prefs.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let mut memories = crate::sync::read_memories_dir(dir);
+    memories.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let there: Vec<String> = tasks(dir).into_iter().map(|t| t.id).collect();
     let st: State = crate::storage::read_json_with_backup(&dir.join(STATE)).unwrap_or_default();
     let done = st.tasks.into_iter().filter(|(k, p)| p.at > 0 && there.contains(k)).map(|(k, p)| (k, Went { at: p.at, last: p.last, failed: p.failed, said: p.said, trouble: p.trouble })).collect();
-    Shared { v: 1, talk: talk::read(dir).light(), prefs, done }
+    Shared { v: 1, talk: talk::read(dir).light(), prefs, done, memories }
+}
+
+#[cfg(test)]
+pub(super) fn test_export(dir: &Path) -> Value {
+    serde_json::to_value(mine(dir)).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn test_import(dir: &Path, v: Value) {
+    let s: Shared = serde_json::from_value(v).unwrap();
+    let _ = take(dir, s);
 }
 
 /// Joins what the others say to the copy of this device. Returns the messages that were not here.
@@ -64,6 +79,12 @@ fn take(dir: &Path, s: Shared) -> Vec<Value> {
         *mine = sync::merge_by_id(mine, &l, &Default::default());
         Ok(())
     });
+    if !s.memories.is_empty() {
+        let _ = crate::storage::update_list(&dir.join("agent_memory.json"), |mine| {
+            *mine = sync::merge_by_id(mine, &s.memories, &Default::default());
+            Ok(())
+        });
+    }
     let there: Vec<String> = tasks(dir).into_iter().map(|t| t.id).collect();
     super::change(dir, |st| for (id, d) in s.done.into_iter().filter(|(k, _)| there.contains(k)) {
         let p = st.tasks.entry(id).or_default();

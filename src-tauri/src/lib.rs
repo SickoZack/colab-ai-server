@@ -1,3 +1,4 @@
+pub mod asr;
 pub mod auth;
 pub mod bot;
 pub mod catalog;
@@ -3632,6 +3633,32 @@ pub fn run() {
                 if let Some(w) = app.get_window("main") { let _ = w.hide(); }
             }
             tray::follow(app.handle(), &controller.data_dir);
+            #[cfg(target_os = "linux")]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.with_webview(|wv| {
+                    use webkit2gtk::glib::object::Cast;
+                    use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequestExt, WebViewExt};
+                    let view = wv.inner();
+                    if let Some(s) = view.settings() {
+                        s.set_enable_media_stream(true);
+                    }
+                    view.connect_permission_request(|v, req| {
+                        let Ok(um) = req.clone().downcast::<webkit2gtk::UserMediaPermissionRequest>() else {
+                            return false;
+                        };
+                        let own = v.uri().map(|u| {
+                            let s = u.as_str();
+                            s.starts_with("tauri://") || s.starts_with("http://tauri.localhost") || s.starts_with("https://tauri.localhost") || s.starts_with("http://127.0.0.1")
+                        }).unwrap_or(false);
+                        if own && um.is_for_audio_device() && !um.is_for_video_device() {
+                            req.allow();
+                        } else {
+                            req.deny();
+                        }
+                        true
+                    });
+                });
+            }
             tauri::async_runtime::spawn(makers::studio::resume(Arc::clone(&controller)));
             app.manage(controller);
             Ok(())
@@ -3716,6 +3743,12 @@ pub fn run() {
             sync::memory_get,
             sync::memory_put,
             sync::memory_delete,
+            asr::asr_status,
+            asr::asr_prepare,
+            asr::asr_start,
+            asr::asr_push,
+            asr::asr_finish,
+            asr::asr_cancel,
             undo_last_agent_edit,
             get_undo_count,
             answer_now,

@@ -79,7 +79,13 @@ fn show(hands: &App, said: Vec<Said>) {
     }
 }
 
-/// On a computer the bot looks at the time by itself. On a phone an alarm of the system does it, with the app open or closed.
+/// True when the Tauri UI app is running in this process (not Android headless `BotService`).
+pub(super) fn app_running() -> bool {
+    APP.get().is_some()
+}
+
+/// On a computer the bot looks at the time by itself. On a phone it also watches while the app is open so reminders and
+/// memory consolidation never wait on an alarm; with the app closed, Android alarms wake `BotService`.
 pub fn start(ctrl: Arc<AppController>, app: AppHandle) {
     let dir = ctrl.data_dir.clone();
     talk::absorb(&dir);
@@ -93,7 +99,6 @@ pub fn start(ctrl: Arc<AppController>, app: AppHandle) {
         let hands = App(a, c.clone());
         together(&c, |l| show(&hands, l)).await;
     });
-    if cfg!(target_os = "android") { return; }
     tauri::async_runtime::spawn(async move {
         let hands = App(app, ctrl.clone());
         tokio::time::sleep(Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 12 })).await; // the page first
@@ -107,13 +112,11 @@ pub(super) async fn together(ctrl: &Arc<AppController>, tell: impl Fn(Vec<Said>)
     let dir = &ctrl.data_dir;
     let mut swept = false;
     loop {
-        if settings(dir).updated_at > 0 {
-            if let Some(access) = access(ctrl).await {
-                if !swept { link::sweep(&access).await; swept = true; }
-                match link::meet(dir, &access).await {
-                    Ok(m) => { if m.moved { CLOCK.notify_one(); if let Some((app, _)) = APP.get() { crate::tray::follow(app, dir); let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
-                    Err(e) => crate::storage::log_event("WARN", "bot", &format!("il bot non si allinea con gli altri dispositivi: {e}")),
-                }
+        if let Some(access) = access(ctrl).await {
+            if !swept { link::sweep(&access).await; swept = true; }
+            match link::meet(dir, &access).await {
+                Ok(m) => { if m.moved { CLOCK.notify_one(); if let Some((app, _)) = APP.get() { crate::tray::follow(app, dir); let _ = app.emit("bot-changed", ()); } } tell(news(dir, &m.news)); }
+                Err(e) => crate::storage::log_event("WARN", "bot", &format!("il bot non si allinea con gli altri dispositivi: {e}")),
             }
         }
         tokio::select! {
@@ -142,6 +145,9 @@ pub(super) async fn watch(dir: &Path, hands: &dyn Hands, look: Duration, tell: i
             tell(work(dir, hands).await);
             // still due, whatever the reason: not again at once
             if left().is_some_and(|ms| ms <= 0) { tokio::time::sleep(look).await; continue; }
+        } else if is_home(dir) && settings(dir).on && !hands.tired() && memory::dream_due(dir) && memory::dream(dir, hands).await {
+            changed();
+            share(hands);
         }
         let wait = left().map_or(look, |ms| Duration::from_millis(ms.max(0) as u64).min(look));
         tokio::select! {

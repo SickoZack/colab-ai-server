@@ -162,6 +162,7 @@
           <div class="todo-pinned" id="todoPinned" hidden></div>
           <div class="steer-queue" id="steerQueue" style="display:none"></div>
           <div class="slash-menu" id="slashMenu" hidden></div>
+          <div class="voice-bar" id="voiceBar" hidden><span class="voice-bar-dot" aria-hidden="true"></span><span id="voiceBarText"></span><b id="voiceBarPct" hidden></b></div>
           <div class="composer-card">
             <div class="attach-preview" id="attachPreview" style="display:none"></div>
             <input type="file" id="fileAttach" multiple style="display:none" />
@@ -199,6 +200,7 @@
                   <div class="dd-menu dd-up" id="effortMenu" role="listbox" aria-label="Ragionamento"></div>
                 </div>
               </div>
+              <button type="button" class="voice-btn" id="btnVoice" aria-label="Detta a voce" aria-pressed="false" title="Detta a voce (offline)"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5M8 22h8"/></svg></button>
               <button class="send-circle" id="btnSendChat" aria-label="Invia" title="Invia"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
             </div>
           </div>
@@ -965,6 +967,7 @@
   <script src="model-settings.js"></script>
   <script src="team.js"></script>
   <script src="bot.js"></script>
+  <script src="voice.js"></script>
   <script src="makers.js"></script>
   <script src="providers.js"></script>
   <script src="model-picker.js"></script>

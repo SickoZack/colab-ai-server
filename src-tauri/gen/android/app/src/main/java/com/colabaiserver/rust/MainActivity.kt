@@ -173,6 +173,9 @@ class MainActivity : TauriActivity() {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     if (requestCode == PhoneFolder.ACCESS) {
       if (PhoneFolder.hasAccess(this)) PhoneFolder.pick(this) else PhoneFolder.done("", "Senza l'accesso ai file l'agente resta nella sua cartella.")
+    } else if (requestCode == VoiceRecorder.PERM_CODE) {
+      val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+      Page.run("window.onVoicePerm&&window.onVoicePerm(${if (granted) "true" else "false"})")
     }
   }
 
@@ -184,6 +187,7 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     Page.front = false
+    VoiceRecorder.stop()
     super.onPause()
   }
 
@@ -355,7 +359,20 @@ class PowerBridge(private val activity: Activity) {
   @JavascriptInterface
   fun botAlarm(next: String, on: Boolean, away: Boolean) {
     val ctx = activity.applicationContext
-    Bot.schedule(ctx, next.toLongOrNull() ?: 0L)
+    val at = next.toLongOrNull() ?: 0L
+    val now = System.currentTimeMillis()
+    if (!on) {
+      Bot.schedule(ctx, 0L)
+    } else if (away) {
+      // Bot lives on another device (PC/server): always keep a periodic wakeup to fetch what it says or asks
+      val lookAt = now + 5 * 60 * 1000L
+      Bot.schedule(ctx, if (at > 0L && at <= lookAt) at else lookAt, look = true)
+    } else if (at > 0L) {
+      Bot.schedule(ctx, at, look = false)
+    } else {
+      // Bot lives here with no imminent local task: still wake every 15 min so tasks created on PC arrive on time
+      Bot.schedule(ctx, now + 15 * 60 * 1000L, look = true)
+    }
     BotLook.keep(ctx, on, away)
   }
 
@@ -396,6 +413,14 @@ class PowerBridge(private val activity: Activity) {
 
   @JavascriptInterface
   fun clearPermission(id: String) = PermissionNotice.clear(activity.applicationContext, id)
+
+  /** Starts 16 kHz mono PCM microphone capture for local TinyASR dictation. Returns "ok", "ask", or "err:<msg>". */
+  @JavascriptInterface
+  fun voiceStart(): String = VoiceRecorder.start(activity)
+
+  /** Stops microphone capture cleanly. */
+  @JavascriptInterface
+  fun voiceStop() = VoiceRecorder.stop()
 
   /** Light haptic feedback through the system (no permission, follows the phone's touch-vibration setting).
    *  "tick" = one streamed piece of text, "tap" = a button, "send", "done", "error". */
@@ -1263,5 +1288,96 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     userShown = false
     applyMode()
     return true
+  }
+}
+
+/**
+ * Native 16 kHz mono 16-bit PCM microphone capture for local TinyASR dictation.
+ * Audio stays strictly on-device and is sent in ~320 ms base64 PCM chunks to the page.
+ */
+object VoiceRecorder {
+  const val PERM_CODE = 4713
+  private const val RATE = 16000
+  private const val CHUNK_BYTES = 5120 * 2 // 320 ms of 16 kHz mono PCM16
+
+  @Volatile private var running = false
+  private var rec: android.media.AudioRecord? = null
+  private var worker: Thread? = null
+
+  fun start(activity: Activity): String {
+    if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+      activity.runOnUiThread {
+        ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), PERM_CODE)
+      }
+      return "ask"
+    }
+    stop()
+    val minBuf = android.media.AudioRecord.getMinBufferSize(
+      RATE,
+      android.media.AudioFormat.CHANNEL_IN_MONO,
+      android.media.AudioFormat.ENCODING_PCM_16BIT,
+    )
+    if (minBuf <= 0) return "err:Microfono non disponibile su questo dispositivo."
+    val bufSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
+    val audio = try {
+      android.media.AudioRecord(
+        android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        RATE,
+        android.media.AudioFormat.CHANNEL_IN_MONO,
+        android.media.AudioFormat.ENCODING_PCM_16BIT,
+        bufSize,
+      )
+    } catch (e: SecurityException) {
+      return "err:Permesso microfono negato."
+    } catch (e: Exception) {
+      return "err:${e.message ?: "Errore microfono"}"
+    }
+    if (audio.state != android.media.AudioRecord.STATE_INITIALIZED) {
+      try { audio.release() } catch (_: Exception) {}
+      return "err:Impossibile inizializzare il microfono."
+    }
+    rec = audio
+    running = true
+    try {
+      audio.startRecording()
+    } catch (e: Exception) {
+      stop()
+      return "err:${e.message ?: "Impossibile avviare la registrazione"}"
+    }
+    worker = Thread({
+      val buf = ByteArray(CHUNK_BYTES)
+      try {
+        while (running) {
+          var got = 0
+          while (running && got < CHUNK_BYTES) {
+            val n = audio.read(buf, got, CHUNK_BYTES - got)
+            if (n <= 0) break
+            got += n
+          }
+          if (got >= 2) {
+            val even = got - (got % 2)
+            val b64 = android.util.Base64.encodeToString(buf, 0, even, android.util.Base64.NO_WRAP)
+            Page.run("window.onVoiceChunk&&window.onVoiceChunk('$b64')")
+          }
+        }
+      } catch (_: Exception) {
+      } finally {
+        try { audio.stop() } catch (_: Exception) {}
+        try { audio.release() } catch (_: Exception) {}
+      }
+    }, "daemon-voice").also { it.start() }
+    return "ok"
+  }
+
+  fun stop() {
+    running = false
+    val r = rec
+    rec = null
+    try { r?.stop() } catch (_: Exception) {}
+    val w = worker
+    worker = null
+    if (w != null && w !== Thread.currentThread()) {
+      try { w.join(600) } catch (_: Exception) {}
+    }
   }
 }

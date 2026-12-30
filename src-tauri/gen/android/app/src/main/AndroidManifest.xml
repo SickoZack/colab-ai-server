@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- On-device voice dictation (TinyASR, audio never leaves the device) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- The bot: reminders and jobs at their time with the app closed, also after the phone was switched off -->
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />

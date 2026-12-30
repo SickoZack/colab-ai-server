@@ -42,8 +42,15 @@ window.Bot = (() => {
     })();
     return me.done;
   }
-  /** The alarm of the phone follows the tasks. */
-  const alarm = () => window.AndroidPowerBridge?.botAlarm?.(String(Math.round(data?.next || 0)), !!data?.settings.on, !data?.here);
+  /** The alarm of the phone follows the tasks, and Android notification permission is requested if the bot is already on (e.g. synced from PC). */
+  let askedNotices = false;
+  const alarm = () => {
+    window.AndroidPowerBridge?.botAlarm?.(String(Math.round(data?.next || 0)), !!data?.settings.on, !data?.here);
+    if (data?.settings.on && !askedNotices) {
+      askedNotices = true;
+      window.AndroidPowerBridge?.askNotices?.();
+    }
+  };
   async function save(change) {
     try { data = await invoke("bot_set", { settings: { ...data.settings, ...change } }); } catch (e) { notify(errText(e)); }
     render(); alarm();
@@ -463,6 +470,7 @@ window.Bot = (() => {
 
   /** From the message box. */
   async function send() {
+    if (window.Voice?.active?.()) await window.Voice.stop(true);
     const box = el("chatInput"), text = box.value.trim(), busy = answering();
     if (busy && !text && !pendingAttachments.length) return stop();
     if (!text && !pendingAttachments.length) return;
