@@ -892,7 +892,14 @@ mod desktop {
         let seat = w.display().default_seat().ok_or("Nessun mouse")?;
         let pointer = seat.pointer().ok_or("Nessun mouse")?;
         let keyboard = seat.keyboard();
-        w.grab_focus();
+        let prev_focus = if AWAY.load(Ordering::SeqCst) {
+            w.toplevel().and_then(|t| t.downcast::<gtk::Window>().ok()).and_then(|top| top.focused_widget())
+        } else {
+            None
+        };
+        if !matches!(ev, Input::Scroll { .. }) {
+            w.grab_focus();
+        }
         let fill_btn = |ty: gdk::EventType, x: f64, y: f64, button: u32, state: u32| -> gdk::Event {
             let mut e = gdk::Event::new(ty);
             unsafe {
@@ -988,6 +995,11 @@ mod desktop {
                     }
                     w.event(&e);
                 }
+            }
+        }
+        if let Some(prev) = prev_focus {
+            if prev != w {
+                prev.grab_focus();
             }
         }
         Ok(())

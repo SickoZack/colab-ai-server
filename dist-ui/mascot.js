@@ -289,8 +289,8 @@ const Mascot = (() => {
   addEventListener("input", (e) => { wake(); typed ||= requestAnimationFrame(() => { typed = 0; if (!idle() || seat === OUT || still()) return; const r = e.target.getBoundingClientRect?.(); if (r?.width) watch(Math.min(r.right, r.left + 24 + (e.target.value?.length || 0) * 7), r.top + r.height / 2, 900); }); }, true);
   let mouse = null; // its eyes follow the mouse; a phone has none
   addEventListener("pointermove", (e) => {
-    if (e.pointerType !== "mouse" || still()) return;
-    if (!mouse) requestAnimationFrame(() => { const m = mouse; mouse = null; if (idle() && !playing) { clearTimeout(back); toward(m.x, m.y); } });
+    if (e.pointerType !== "mouse" || still() || seat === OUT) return;
+    if (!mouse) requestAnimationFrame(() => { const m = mouse; mouse = null; if (idle() && !playing && seat !== OUT) { clearTimeout(back); toward(m.x, m.y); } });
     mouse = { x: e.clientX, y: e.clientY };
   }, { passive: true });
   /** The dark comes: a surprise. The light is back: it half closes its eyes. When the edge of the colour gets to it (details.js). */

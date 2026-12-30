@@ -55,8 +55,48 @@ impl Hands for App {
         self.moved();
     }
     fn heard(&self, ev: &ChatDeltaEvent) {
-        let _ = self.0.emit("chat-delta", ev);
-        if ev.done { self.moved(); }
+        // Coalesce rapid plain text/reasoning deltas (~25 ms) so fast Bot streaming never floods WebView IPC
+        static BOT_DELTA: Mutex<(Option<ChatDeltaEvent>, Option<std::time::Instant>)> = Mutex::new((None, None));
+        let plain = !ev.done
+            && ev.error.is_none()
+            && ev.tool_step.is_none()
+            && ev.replace_content.is_none()
+            && ev.sources.is_none()
+            && ev.created_files.is_none()
+            && ev.cache_use.is_none()
+            && ev.think_tokens.is_none()
+            && ev.written.is_none();
+        let now = std::time::Instant::now();
+        let mut guard = lock(&BOT_DELTA);
+        if !plain {
+            if let Some(pending) = guard.0.take() { let _ = self.0.emit("chat-delta", pending); }
+            guard.1 = Some(now);
+            let _ = self.0.emit("chat-delta", ev);
+            if ev.done { self.moved(); }
+            return;
+        }
+        match &mut guard.0 {
+            Some(p) if p.message_id == ev.message_id => {
+                p.content_delta.push_str(&ev.content_delta);
+                p.reasoning_delta.push_str(&ev.reasoning_delta);
+                if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
+                if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
+                if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
+            }
+            Some(p) => {
+                let prev = std::mem::replace(p, ev.clone());
+                let _ = self.0.emit("chat-delta", prev);
+                guard.1 = Some(now);
+                return;
+            }
+            None => guard.0 = Some(ev.clone()),
+        }
+        if guard.1.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(25)) {
+            if let Some(pending) = guard.0.take() {
+                let _ = self.0.emit("chat-delta", pending);
+                guard.1 = Some(now);
+            }
+        }
     }
     fn patience(&self) -> Option<Duration> {
         Some(PATIENCE)

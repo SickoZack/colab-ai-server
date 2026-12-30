@@ -999,7 +999,8 @@ function updateContextMeter(hintText = null) {
   $("ctxFrom").hidden = !window.apiTarget;
   if (window.apiTarget) $("ctxFromTxt").textContent = CTX_FROM[ci.from ?? ""];
   const bd = $("ctxBreakdown");
-  if (bd) {
+  const ctxOpen = !!(bd && bd.offsetParent);
+  if (bd && (ctxOpen || !answering())) {
     const b = chatHistory.length || pendingAttachments.length ? contextBreakdown() : { sys: 0, conv: 0, att: 0 };
     const tot = Math.max(1, b.sys + b.conv + b.att);
     const scale = used / tot; // keep the parts consistent with the total shown
@@ -2314,7 +2315,9 @@ function morphChildren(oldEl, newEl) {
       if (a.getAttribute("srcdoc") !== b.getAttribute("srcdoc") || a.getAttribute("src") !== b.getAttribute("src")) oldEl.replaceChild(b, a);
       continue;
     }
-    if (a.isEqualNode(b)) continue;
+    // Avoid O(depth * N) recursive isEqualNode() walks on large streaming containers:
+    // only use isEqualNode() as a fast-path on small leaf/near-leaf nodes; recurse directly on containers.
+    if (a.childNodes.length <= 2 && b.childNodes.length <= 2 && a.childElementCount === 0 && b.childElementCount === 0 && a.isEqualNode(b)) continue;
     for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
     for (const at of [...b.attributes]) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
     morphChildren(a, b);
@@ -2327,7 +2330,10 @@ const liveText = new Map(); // answers being written → what of their text is d
 /** The end of what the model is thinking, for the few lines shown while it thinks. It starts at the beginning of a line, so what
  *  is already there keeps its place while the rest arrives. */
 function lastThoughts(text) {
-  const t = String(text || "").replace(/\*\*|__|^#+ +/gm, "").replace(/\n\s*\n+/g, "\n").trimEnd(), keep = 400;
+  const raw = String(text || "");
+  // Avoid running full-string regexes over 50k-200k chars of reasoning on every streaming frame
+  const tail = raw.length > 4000 ? raw.slice(-4000) : raw;
+  const t = tail.replace(/\*\*|__|^#+ +/gm, "").replace(/\n\s*\n+/g, "\n").trimEnd(), keep = 400;
   if (t.length <= keep) return t;
   const line = t.lastIndexOf("\n", t.length - keep) + 1;
   return t.length - line < 2400 ? t.slice(line) : t.slice(t.indexOf(" ", Math.floor((t.length - keep) / 2000) * 2000) + 1);
@@ -2335,7 +2341,12 @@ function lastThoughts(text) {
 /** How long it has been going on. The seconds go by themselves (below): nothing else is drawn again for them. */
 const secsSince = (at) => { const n = Math.floor((Date.now() - at) / 1000); return n < 3 ? "" : n < 60 ? `${n} s` : `${Math.floor(n / 60)} min ${n % 60} s`; };
 const liveClock = (at) => (at ? `<span class="live-secs" data-since="${at}" data-no-i18n>${secsSince(at)}</span>` : "");
-setInterval(() => { if (!document.hidden) for (const c of document.querySelectorAll(".live-secs")) { const t = secsSince(+c.dataset.since); if (c.textContent !== t) c.textContent = t; } }, 1000);
+setInterval(() => {
+  if (document.hidden) return;
+  const clocks = document.querySelectorAll(".live-secs");
+  if (!clocks.length) return;
+  for (const c of clocks) { const t = secsSince(+c.dataset.since); if (c.textContent !== t) c.textContent = t; }
+}, 1000);
 
 /** A step that only says it had to try again: all the same ones are one line, with how many they were. */
 function mergeRetries(list, stepOf = (x) => x) {
@@ -2487,7 +2498,8 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         det.innerHTML = `<summary>${working ? `<div class="think-peek${live ? "" : " gone"}" data-no-i18n><div>${escapeHtml(live ? lastThoughts(item.text) : "")}</div></div>` : ""}<span class="think-label${live ? " activity-live" : ""}">${live ? "Sto ragionando…" : "Ragionamento"}</span>${live ? liveClock(item.at) : ""}<span class="think-preview">${escapeHtml(first.slice(0, 110))}</span>${+item.n ? `<span class="think-n">${Number(item.n).toLocaleString("it-IT")} token</span>` : ""}${live ? `<button type="button" class="answer-now" data-action="answer-now"${msg.answerAsked ? " disabled" : ""}>${msg.answerAsked ? "Un attimo…" : "Rispondi subito"}</button>` : ""}<span class="activity-chev">›</span></summary>`;
         const body = document.createElement("div");
         body.className = "thinking-body";
-        growingText(body, item.text);
+        // Skip building and DOM-diffing tens of thousands of hidden reasoning chars while the block is folded during streaming
+        if (!working || det.open) growingText(body, item.text);
         det.appendChild(body);
         wrap.appendChild(det);
       } else if (item.t === "step") {
@@ -2531,15 +2543,15 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         const icon = `<svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS[st.kind] || TOOL_ICONS.shell}</svg>`;
         // pictures and videos are in the answer itself (pictures.js): their gallery tags are not repeated as text
         const stDetail = st.kind === "image" || st.kind === "video" ? (st.detail || "").replace(/\s*·?\s*\[gallery:[^\]]+\]/g, "").trim() : st.detail;
-        const detClipped = stDetail && stDetail.length > 6000 ? stDetail.slice(0, 6000) + `\n… (${Math.round(stDetail.length / 1000)}k caratteri, mostrati i primi 6k)` : stDetail;
-        const detHtml = detClipped
+        const hasDetail = !!stDetail;
+        if (hasDetail) keepOpen(row, "s:" + st.id);
+        const detClipped = (!working || row.open) && stDetail && stDetail.length > 6000 ? stDetail.slice(0, 6000) + `\n… (${Math.round(stDetail.length / 1000)}k caratteri, mostrati i primi 6k)` : stDetail;
+        const detHtml = (!working || row.open) && detClipped
           ? (st.kind === "edit"
             ? `<div class="tool-detail-wrap"><pre class="tool-detail-pre diff-pre">${renderDiffLinesHtml(detClipped)}</pre></div>`
             : `<div class="tool-detail-wrap"><pre class="tool-detail-pre">${escapeHtml(detClipped)}</pre></div>`)
           : "";
-        row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${timesHtml({ times })}${detHtml ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
-        if ((st.kind === "write" || st.kind === "edit") && st.done) refreshUndoBtn();
-        if (detHtml) keepOpen(row, "s:" + st.id);
+        row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${timesHtml({ times })}${hasDetail ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         wrap.appendChild(row);
       } else if (item.t === "note") {
         const note = document.createElement("div");
@@ -2767,8 +2779,12 @@ function wireChatFolds() {
     const det = e.target.closest("summary")?.parentElement;
     if (det?.dataset.openKey) {
       if (!msg.openSteps) msg.openSteps = {};
-      msg.openSteps[det.dataset.openKey] = !det.open; // read before the browser flips it
-      if (!det.open && msg.isStreaming) requestAnimationFrame(() => followThinking(det));
+      const opening = !det.open;
+      msg.openSteps[det.dataset.openKey] = opening; // read before the browser flips it
+      if (opening && msg.isStreaming) {
+        // Hydrate lazy-skipped body of thinking/tool block immediately when user opens it
+        requestAnimationFrame(() => { patchStreamingMessage(msg.id); followThinking(det); });
+      }
       return;
     }
     const head = e.target.closest(".todo-card .todo-head");
@@ -3204,6 +3220,25 @@ async function runEmbeddedDsh(forceRestart) {
   }
 }
 
+let persistInFlight = null, persistQueued = false;
+async function flushSavedChats() {
+  if (persistInFlight) { persistQueued = true; return persistInFlight; }
+  persistInFlight = (async () => {
+    try {
+      do {
+        persistQueued = false;
+        await invoke("save_chats", { jsonData: JSON.stringify(savedChats) });
+      } while (persistQueued);
+      if (typeof scheduleSync === "function") scheduleSync();
+    } catch (e) {
+      notify(`Le chat non sono state salvate su disco: ${errText(e)}`, "warn");
+    } finally {
+      persistInFlight = null;
+    }
+  })();
+  return persistInFlight;
+}
+
 /** Saves the open chat (a new one gets its id here), or the one at work aside with this id. */
 async function persistChats(id = currentChatId) {
   if (remote.has(id) || window.Bot?.isChat(id)) return; // its device saves it, or the app (bot/talk.rs)
@@ -3228,12 +3263,7 @@ async function persistChats(id = currentChatId) {
   }
   if (window.ChatFolders) savedChats = ChatFolders.trim(savedChats);
   renderChatDrawer();
-  try {
-    await invoke("save_chats", { jsonData: JSON.stringify(savedChats) });
-    if (typeof scheduleSync === "function") scheduleSync();
-  } catch (e) {
-    notify(`Le chat non sono state salvate su disco: ${errText(e)}`, "warn");
-  }
+  await flushSavedChats();
 }
 
 // Slide-in/out chat history: display toggles around a CSS transition on the .open class

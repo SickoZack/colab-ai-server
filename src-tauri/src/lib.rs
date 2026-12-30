@@ -386,12 +386,14 @@ pub struct AppController {
 }
 
 pub fn http_client_builder() -> reqwest::ClientBuilder {
+    static CUSTOM_CA: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     let mut builder = reqwest::Client::builder();
-    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
-        if let Ok(pem) = std::fs::read(ca_path) {
-            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-                builder = builder.add_root_certificate(cert);
-            }
+    let pem = CUSTOM_CA.get_or_init(|| {
+        std::env::var("SSL_CERT_FILE").ok().and_then(|p| std::fs::read(p).ok())
+    });
+    if let Some(pem) = pem {
+        if let Ok(cert) = reqwest::Certificate::from_pem(pem) {
+            builder = builder.add_root_certificate(cert);
         }
     }
     builder
@@ -2913,14 +2915,110 @@ async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: St
     Ok(())
 }
 
+/// Coalesces rapid per-token `chat-delta` events (~40 Hz) before dispatching them to the WebView so
+/// fast GPUs (100-250+ tok/s) or multi-agent swarms never saturate GTK/WebView2 IPC and starve keyboard input.
+/// Structural events (`tool_step`, `replace_content`, `sources`, `created_files`, `done`, `error`) flush immediately.
+struct DeltaCoalescer {
+    app: AppHandle,
+    run: Arc<chat_runs::Run>,
+    state: std::sync::Mutex<(Option<ChatDeltaEvent>, std::time::Instant)>,
+}
+
+impl DeltaCoalescer {
+    fn new(app: AppHandle, run: Arc<chat_runs::Run>) -> Self {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(50))
+            .unwrap_or_else(std::time::Instant::now);
+        Self { app, run, state: std::sync::Mutex::new((None, past)) }
+    }
+
+    fn is_plain_delta(ev: &ChatDeltaEvent) -> bool {
+        !ev.done
+            && ev.error.is_none()
+            && ev.tool_step.is_none()
+            && ev.replace_content.is_none()
+            && ev.sources.is_none()
+            && ev.created_files.is_none()
+            && ev.cache_use.is_none()
+            && ev.think_tokens.is_none()
+            && ev.written.is_none()
+    }
+
+    fn push(&self, ev: ChatDeltaEvent) {
+        self.run.state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
+        let plain = Self::is_plain_delta(&ev);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !plain {
+            if let Some(pending) = guard.0.take() {
+                let _ = self.app.emit("chat-delta", pending);
+            }
+            guard.1 = std::time::Instant::now();
+            let _ = self.app.emit("chat-delta", ev);
+            return;
+        }
+        let now = std::time::Instant::now();
+        match &mut guard.0 {
+            Some(p) if p.message_id == ev.message_id => {
+                p.content_delta.push_str(&ev.content_delta);
+                p.reasoning_delta.push_str(&ev.reasoning_delta);
+                if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
+                if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
+                if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
+            }
+            Some(p) => {
+                let prev = std::mem::replace(p, ev);
+                let _ = self.app.emit("chat-delta", prev);
+                guard.1 = now;
+                return;
+            }
+            None => {
+                guard.0 = Some(ev);
+            }
+        }
+        if now.duration_since(guard.1) >= std::time::Duration::from_millis(16) {
+            if let Some(pending) = guard.0.take() {
+                let _ = self.app.emit("chat-delta", pending);
+                guard.1 = now;
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = guard.0.take() {
+            let _ = self.app.emit("chat-delta", pending);
+            guard.1 = std::time::Instant::now();
+        }
+    }
+}
+
+impl Drop for DeltaCoalescer {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Waits for the turn of this chat, then writes its answer. True = the GPU could not be reached.
 async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_runs::Run>, mut request: ChatRequest, effort: &str, model: ChatModel) -> bool {
+    let coalescer = Arc::new(DeltaCoalescer::new(app.clone(), Arc::clone(run)));
+    let flusher = {
+        let c = Arc::clone(&coalescer);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_millis(16));
+            loop {
+                iv.tick().await;
+                c.flush();
+            }
+        })
+    };
+    struct StopFlusher(tokio::task::AbortHandle);
+    impl Drop for StopFlusher {
+        fn drop(&mut self) { self.0.abort(); }
+    }
+    let _stop_flusher = StopFlusher(flusher.abort_handle());
     let send = {
-        let (app, run) = (app.clone(), Arc::clone(run));
-        move |ev: ChatDeltaEvent| {
-            run.state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
-            let _ = app.emit("chat-delta", ev);
-        }
+        let c = Arc::clone(&coalescer);
+        move |ev: ChatDeltaEvent| c.push(ev)
     };
     let since = std::time::Instant::now();
     let mut queued = false;
@@ -3027,21 +3125,30 @@ async fn compact_chat_context(mut request: ChatRequest, chat_id: String, used: O
 #[tauri::command]
 async fn load_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
     let path = ctrl.data_dir.join("chats_store.json");
-    if let Some(v) = storage::read_json_with_backup::<Value>(&path) {
-        return Ok(serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()));
-    }
-    Ok("[]".into())
+    tokio::task::spawn_blocking(move || {
+        if let Some(v) = storage::read_json_with_backup::<Value>(&path) {
+            return serde_json::to_string(&v).unwrap_or_else(|_| "[]".into());
+        }
+        "[]".into()
+    })
+    .await
+    .map_err(|e| format!("Errore lettura chat: {e}"))
 }
 
 #[tauri::command]
 async fn save_chats(json_data: String, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
-    let chats: Vec<Value> = serde_json::from_str(&json_data).map_err(|e| format!("Errore salvataggio chat: {e}"))?;
-    storage::update_list(&ctrl.data_dir.join("chats_store.json"), |saved| {
-        crate::sync::note_deletions(&ctrl, saved, &chats);
-        *saved = chats;
-        Ok(())
+    let ctrl = Arc::clone(&ctrl);
+    tokio::task::spawn_blocking(move || {
+        let chats: Vec<Value> = serde_json::from_str(&json_data).map_err(|e| format!("Errore salvataggio chat: {e}"))?;
+        storage::update_list(&ctrl.data_dir.join("chats_store.json"), |saved| {
+            crate::sync::note_deletions(&ctrl, saved, &chats);
+            *saved = chats;
+            Ok(())
+        })
+        .map_err(|e| format!("Errore salvataggio chat: {e}"))
     })
-    .map_err(|e| format!("Errore salvataggio chat: {e}"))
+    .await
+    .map_err(|e| format!("Errore salvataggio chat: {e}"))?
 }
 
 #[tauri::command]

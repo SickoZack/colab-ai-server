@@ -123,6 +123,7 @@ function chatDelta(d) {
   } else if (d.toolStep) {
     msg.heardStep = Date.now(); // the model starts to think again after this one
     if (d.toolStep.kind === "shell" && open) { clearTimeout(jobsTimer); jobsTimer = setTimeout(refreshJobs, 1500); }
+    if ((d.toolStep.kind === "write" || d.toolStep.kind === "edit") && d.toolStep.done && open) refreshUndoBtn();
     if (!tl.some((x) => x.t === "step" && x.id === d.toolStep.id)) {
       // text written before the tools ran is a progress note: it stays visible, in order
       if ((msg.content || "").trim()) tl.push({ t: "note", text: msg.content });

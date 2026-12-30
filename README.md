@@ -2,22 +2,22 @@
 
 # Prometio
 
-> **Bring the fire of cloud GPUs to your PC and phone.**
-> Run frontier LLMs, image & video generators, a sandboxed AI agent, a 24/7 personal bot, and offline voice dictation — all from one lightweight, open-source Rust/Tauri app for **Linux, Windows, and Android**.
+> **One clean, beautifully designed native app for all your AI — on Linux, Windows, and Android.**
+> Run open models on your **Google Colab GPUs** or connect any **API provider / local server** without juggling notebooks, scripts, or half a dozen different apps.
 
-No cloud lock-in, no subscriptions on top of your own hardware or API keys, and zero telemetry. Like Prometheus bringing fire to humanity, **Prometio** turns **Google Colab GPUs** (T4, L4, A100, H100, G4, B200) and any OpenAI-compatible API or local server into your private, cross-device AI workspace. Chats, long-term memory, bot tasks, models, and generated media stay synced automatically across every device: start on the computer, continue from the phone.
+**Prometio** simplifies everything into a single fast, lightweight Rust/Tauri workspace: LLM chat with web search & Deep Research, a sandboxed AI agent with an embedded browser, an Image & Video Studio, a 24/7 personal bot with synced memory and Android notifications, and 100% offline voice dictation. Open-source (GNU GPL v3.0), private, and zero telemetry — just bring your own Colab account or API keys.
 
 **[Download the beta](https://github.com/SickoZack/prometio/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and standalone binary for Linux.
 
-| | Prometio | Typical AI clients |
-|---|---|---|
-| **Platforms** | Linux, Windows, Android (1 native Rust/Tauri codebase) | Desktop-only or web-only |
-| **Compute** | Google Colab GPUs (`llama.cpp`, FreeToken, Strata, ComfyUI, Diffusers) + any API + local servers | Locked to one vendor or local GPU only |
-| **Agent safety** | OS-level sandbox, prompt-injection guards, granular permissions, file rewind | Unsandboxed shell or no local tools |
-| **Personal Bot** | Clean conversational thread, background tasks, reminders, synced memory & Android notifications | Stops when you close the tab |
-| **Voice input** | 100% offline on-device dictation (Telegram TinyASR, ~34 MB per language pack) | Cloud transcription |
-| **License** | GNU GPL v3.0 — free, open-source, zero telemetry | Proprietary or freemium |
+| | Prometio |
+|---|---|
+| **Platforms** | Linux, Windows, and Android — one consistent, fluid native interface |
+| **Models & GPUs** | Google Colab GPUs (`llama.cpp`, FreeToken, Strata, ComfyUI, Diffusers), any OpenAI-compatible API, or local servers |
+| **Autonomous Agent** | Sandboxed shell & files, built-in browser, app preview, MCP plugins, skills, Deep Research, and file rewind |
+| **Personal Bot** | Clean conversational thread, background tasks, reminders, cross-device memory & Android notifications |
+| **Voice Dictation** | 100% offline on-device speech-to-text (Telegram TinyASR, ~34 MB per language pack) |
+| **Privacy & License** | GNU GPL v3.0 — open-source, zero telemetry, private Google Drive sync |
 
 <p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>
 

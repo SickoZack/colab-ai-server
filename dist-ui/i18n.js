@@ -14,6 +14,7 @@
   const HKEYS = window.I18N_HTML_KEYS || [];
   const HDATA = window.I18N_HTML_DATA || {};
   const tables = {}; // lang -> { exact: Map, byPrefix: Map, loose: [] }
+  const lineCache = {}; // lang -> Map(normalized line -> translated line), bounded LRU
   const htables = {}; // lang -> Map(normalized innerHTML -> translated innerHTML)
   const debug = { on: localStorage.getItem("i18nDebug") === "1", text: new Set(), html: new Set() };
   const looksItalian = (s) => /[a-zà-ù]{3}/i.test(s) && !/^[\w.\-/:@]+$/.test(s);
@@ -68,18 +69,26 @@
     const t = table(lang);
     const n = norm(s);
     if (!n) return s;
-    let r = t.exact.get(n);
-    if (r == null) {
-      const cand = (n.length >= 3 && t.byPrefix.get(n.slice(0, 3))) || [];
-      for (const e of cand) { const m = e.rx.exec(n); if (m) { r = fill(e, m); break; } }
-      if (r == null) for (const e of t.loose) { const m = e.rx.exec(n); if (m) { r = fill(e, m); break; } }
-    }
-    if (r == null) {
-      // "[12:00:01] text", "⚠ text", "✓ text": translate what follows the stamp or the symbol
-      const st = STAMP.exec(n) || LEAD.exec(n);
-      if (st && st[2] && st[2] !== n) {
-        const inner = translateLine(st[2], depth + 1);
-        if (inner !== st[2]) r = st[1] + inner;
+    const cache = (lineCache[lang] ||= new Map());
+    let r = cache.get(n);
+    if (r === undefined) {
+      r = t.exact.get(n);
+      if (r == null) {
+        const cand = (n.length >= 3 && t.byPrefix.get(n.slice(0, 3))) || [];
+        for (const e of cand) { const m = e.rx.exec(n); if (m) { r = fill(e, m); break; } }
+        if (r == null) for (const e of t.loose) { const m = e.rx.exec(n); if (m) { r = fill(e, m); break; } }
+      }
+      if (r == null) {
+        // "[12:00:01] text", "⚠ text", "✓ text": translate what follows the stamp or the symbol
+        const st = STAMP.exec(n) || LEAD.exec(n);
+        if (st && st[2] && st[2] !== n) {
+          const inner = translateLine(st[2], depth + 1);
+          if (inner !== st[2]) r = st[1] + inner;
+        }
+      }
+      if (depth === 0 && n.length <= 240) {
+        if (cache.size >= 2000) cache.delete(cache.keys().next().value);
+        cache.set(n, r ?? null);
       }
     }
     if (r == null) { if (debug.on && depth === 0 && looksItalian(n)) debug.text.add(n); return s; }
@@ -235,13 +244,23 @@
     document.title = translate(titleOrig);
   }
 
+  const SKIP_FAST = ".md-body, .thinking-body, .tool-detail-pre, pre, code, textarea, [data-no-i18n]";
   const obs = new MutationObserver((list) => {
     // in Italian new text is already right: no work at every streamed token (a switch walks the page anyway)
     if (lang === "it" && !debug.on) return;
     for (const m of list) {
-      if (m.type === "characterData") { const p = m.target.parentElement; if (p && htmlOrig.has(p)) { doHtml(p); continue; } doText(m.target); }
-      else if (m.type === "attributes") doAttrs(m.target);
-      else m.addedNodes.forEach(walk);
+      if (m.type === "characterData") {
+        const p = m.target.parentElement;
+        if (!p || p.closest(SKIP_FAST)) continue;
+        if (htmlOrig.has(p)) { doHtml(p); continue; }
+        doText(m.target);
+      } else if (m.type === "attributes") {
+        if (!m.target.closest?.(SKIP_ATTR)) doAttrs(m.target);
+      } else {
+        const p = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        if (p && p.closest(SKIP_FAST) && !p.closest(".code-block")) continue;
+        m.addedNodes.forEach(walk);
+      }
     }
   });
 
