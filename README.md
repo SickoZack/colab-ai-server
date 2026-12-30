@@ -297,9 +297,10 @@ updating from an older version keeps your chats and settings.
 
 ## License
 
-Daemon is under the [Apache License 2.0](LICENSE): use it, change it and share it, also in a product you sell. Keep the licence and
-the [notice](NOTICE), and say which files you have changed. The name Daemon and Cornetti, its icon and mascot, are not part of the
-licence: a version of your own needs a name and a face of its own. The versions up to beta 1.1.17 were published under the MIT
-License, and stay under it.
+Daemon is under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`): you can use, study, modify and share it, provided
+any distributed derivative works are also released under the GPL-3.0 with their source code and keep the [notice](NOTICE). The name
+Daemon and Cornetti, its icon and mascot, are not part of the licence: a version of your own needs a name and a face of its own.
+Earlier versions keep the licence they were published under (MIT License up to beta 1.1.17, Apache License 2.0 from beta 1.1.18 to
+beta 1.1.25).
 
 The parts that come from other projects keep their own licences, listed in [`dist-ui/third-party.txt`](dist-ui/third-party.txt).
