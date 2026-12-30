@@ -550,7 +550,7 @@ fn said_of(dir: &Path, m: &Value) -> Said {
     let body = cut(&plain(&text), 1500);
     let remind = m["remind"] == true;
     Said {
-        id: s("id"), task: s("task"), title: Some(s("title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Daemon".into()), line: first_line(&text),
+        id: s("id"), task: s("task"), title: Some(s("title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Prometio".into()), line: first_line(&text),
         text: if notes.is_empty() { body } else { format!("{body}\n\n{}", notes.join("\n")) },
         remind, failed: m["failed"] == true, hushed: !remind && settings(dir).hushed(Local::now()), at: talk::at(m),
     }
@@ -862,7 +862,7 @@ async fn think(dir: &Path, hands: &dyn Hands, b: Brain, spare: Option<Brain>, e:
 fn persona(dir: &Path, chat: &str) -> String {
     let place = if cfg!(target_os = "android") { "on their phone" } else { "on their computer" };
     let mut p = format!(
-        "You are Daemon, the user's personal AI assistant: one for all their devices, always there, now {place}. \
+        "You are Prometio, the user's personal AI assistant: one for all their devices, always there, now {place}. \
         Speak naturally, warmly, and concisely — like a capable friend texting back on a messaging app. \
         Never narrate your internal tools, reasoning steps, or technical plumbing unless the user specifically asks; just do the work quietly and give the clear result. \
         Remember the user proactively: whenever they share personal facts, preferences, routines, names, places, projects, or ask you to remember something, call `memory_save` immediately (and `memory_delete` when something is corrected or outdated) so you remember it across every future conversation and device. \

@@ -1028,7 +1028,7 @@ const Studio = (() => {
         SoundFX.done();
         if (document.hidden) {
           invoke("notify_native", {
-            title: "Daemon",
+            title: "Prometio",
             body: vid() ? "Video pronto nella galleria!" : "Immagine pronta nella galleria!",
           }).catch(() => {});
         }

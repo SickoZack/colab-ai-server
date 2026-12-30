@@ -63,7 +63,7 @@ impl Hands for App {
     }
     fn asks(&self, q: &Ask) {
         let _ = self.0.emit("bot-asks", q);
-        if cfg!(target_os = "android") { phone::show("asks", &json!(q)); } else if !self.in_front() { crate::storage::notify_desktop("Daemon aspetta un tuo sì", &cut(&q.label, 300)); }
+        if cfg!(target_os = "android") { phone::show("asks", &json!(q)); } else if !self.in_front() { crate::storage::notify_desktop("Prometio aspetta un tuo sì", &cut(&q.label, 300)); }
     }
     fn asked(&self, id: &str) {
         let _ = self.0.emit("bot-asked", id);

@@ -370,9 +370,9 @@ function permissionWaiting(step, { id: chat, msg, open }) {
   }
   if (step.kind === "question") {
     if (window.AndroidPowerBridge?.askQuestion) window.AndroidPowerBridge.askQuestion(id, step.label, JSON.stringify(askOf(step).options));
-    else invoke("notify_native", { title: "Daemon ha una domanda", body: step.label }).catch(() => {});
+    else invoke("notify_native", { title: "Prometio ha una domanda", body: step.label }).catch(() => {});
   } else if (window.AndroidPowerBridge?.askPermission) window.AndroidPowerBridge.askPermission(id, step.label);
-  else invoke("notify_native", { title: "Daemon aspetta un permesso", body: step.label }).catch(() => {});
+  else invoke("notify_native", { title: "Prometio aspetta un permesso", body: step.label }).catch(() => {});
 }
 // answered from the Android notification
 window.onPermissionAnswer = (id, allow) => { invoke("tool_approval_answer", { id, allow: !!allow }).catch(() => {}); };

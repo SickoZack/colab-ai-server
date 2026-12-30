@@ -1346,12 +1346,12 @@ impl AppController {
                                     idle_warned = true;
                                     let msg = format!("Inattività GPU: spegnimento automatico tra 2 minuti (limite {limit_min} min) per risparmiare crediti Colab.");
                                     ctrl.append_log(&app, msg.clone()).await;
-                                    storage::notify_desktop("Daemon · Inattività", &msg);
+                                    storage::notify_desktop("Prometio · Inattività", &msg);
                                 } else if idle_secs >= limit_s {
                                     if let Some(ref asg) = assignment {
                                         let msg = format!("GPU inattiva da {limit_min} minuti: spegnimento automatico per risparmiare crediti Colab.");
                                         ctrl.append_log(&app, msg.clone()).await;
-                                        storage::notify_desktop("Daemon · GPU spenta", &msg);
+                                        storage::notify_desktop("Prometio · GPU spenta", &msg);
                                         let _ = ctrl.api.unassign(&asg.endpoint).await;
                                         {
                                             let mut st = ctrl.inner.lock().await;
@@ -1676,7 +1676,7 @@ pub const RELEASE_CHANNEL: &str = "beta";
 /// Not an error: the start ends because the user asked so.
 const START_CANCELLED: &str = "Avvio annullato dall'utente.";
 /// Colab answers HTTP 412 to /assign when the account already has as many GPUs on as it may.
-const GPU_BLOCKED_MSG: &str = "Google ha fermato le richieste di GPU da questo account, di solito per troppi tentativi ravvicinati. Daemon non riprova: aspetta qualche ora, poi prova dalla pagina di Colab. Se resta bloccato, scrivi a Google da lì (Guida → Invia feedback).";
+const GPU_BLOCKED_MSG: &str = "Google ha fermato le richieste di GPU da questo account, di solito per troppi tentativi ravvicinati. Prometio non riprova: aspetta qualche ora, poi prova dalla pagina di Colab. Se resta bloccato, scrivi a Google da lì (Guida → Invia feedback).";
 const GPU_LIMIT_MSG: &str = "Il tuo account Colab tiene accesa una sola GPU alla volta e ne hai già una accesa. Spegni l'altra sessione, oppure genera le immagini via API (Impostazioni → Immagini via API).";
 
 #[tauri::command]
@@ -2642,7 +2642,7 @@ async fn start_or_switch_server(
             ctrl.refresh_usage_internal(&app).await;
             ctrl.spawn_background_monitors(app.clone());
             storage::notify_desktop(
-                "Daemon pronto",
+                "Prometio pronto",
                 &format!("{} attivo su {}", model.badge_tag, assignment.accelerator),
             );
             Ok(())
@@ -3516,7 +3516,7 @@ fn get_undo_count(message_ids: Vec<String>) -> usize {
     crate::harness::undo_count(&message_ids)
 }
 
-const INTERNAL_ERROR: &str = "Errore interno di Daemon: questa operazione si è fermata, l'app resta aperta. Riprova; il dettaglio è nel log diagnostico.";
+const INTERNAL_ERROR: &str = "Errore interno di Prometio: questa operazione si è fermata, l'app resta aperta. Riprova; il dettaglio è nel log diagnostico.";
 
 /// Runs `f`; `None` if it hit an internal error (a panic, already written in app.log by the hook). The caller
 /// says so to the user and puts its own state right, instead of leaving something spinning for ever.

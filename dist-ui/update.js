@@ -4,7 +4,7 @@
 const Update = window.Update = (() => {
   let st = null, asked = false, wait = false; // `wait`: the user is in the page of Android where the permission is given
   const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0).replace(".", ",")} MB`;
-  const PAGE = () => st?.page || "https://github.com/SickoZack/daemon/releases/latest";
+  const PAGE = () => st?.page || "https://github.com/SickoZack/prometio/releases/latest";
 
   /** What the card says now: title, words under it, buttons, how far it is (0–1). null = no card. */
   function says() {
@@ -12,8 +12,8 @@ const Update = window.Update = (() => {
     if (!f) return null;
     if (st.stage === "downloading") return [`Scarico la versione ${v}`, `${mb(st.got)} di ${mb(f.size)}`, [["stop", "Ferma"]], Math.min(1, st.got / f.size)];
     if (st.stage === "error") return ["Aggiornamento non riuscito", st.error, [["get", "Riprova"], ["page", "Apri GitHub"]]];
-    if (st.stage === "installed") return [`La versione ${v} è pronta`, "Riavvia Daemon per usarla. Una GPU accesa resta accesa.", [["install", "Riavvia"]]];
-    if (st.stage === "ready") return [`La versione ${v} è pronta`, { apk: "Android ti chiede se aggiornare. Chat e impostazioni restano.", setup: "Daemon si chiude, si aggiorna e si riapre da solo." }[st.way] || "Si apre il programma di installazione del sistema.", [["install", "Installa"]]];
+    if (st.stage === "installed") return [`La versione ${v} è pronta`, "Riavvia Prometio per usarla. Una GPU accesa resta accesa.", [["install", "Riavvia"]]];
+    if (st.stage === "ready") return [`La versione ${v} è pronta`, { apk: "Android ti chiede se aggiornare. Chat e impostazioni restano.", setup: "Prometio si chiude, si aggiorna e si riapre da solo." }[st.way] || "Si apre il programma di installazione del sistema.", [["install", "Installa"]]];
     if (!f.here) return [`È uscita la versione ${v}`, `Hai la ${st.current}. Questa si scarica da GitHub.`, [["page", "Scarica"]]];
     return [`È uscita la versione ${v}`, `Hai la ${st.current} · ${mb(f.size)} da GitHub`, [["get", "Aggiorna"], ["news", "Novità"]]];
   }
@@ -42,7 +42,7 @@ const Update = window.Update = (() => {
     // said once, to who is somewhere else in the app
     if (now && now !== had && localStorage.getItem("updateTold") !== now) {
       localStorage.setItem("updateTold", now);
-      if (![...document.querySelectorAll(".up-card")].some((c) => c.getClientRects().length && !c.closest(".near"))) notify(`È uscita la versione ${now} di Daemon.`, "info", 9000, { label: "Vedi", run: () => Settings.open("info") });
+      if (![...document.querySelectorAll(".up-card")].some((c) => c.getClientRects().length && !c.closest(".near"))) notify(`È uscita la versione ${now} di Prometio.`, "info", 9000, { label: "Vedi", run: () => Settings.open("info") });
     }
     return v;
   }
@@ -59,7 +59,7 @@ const Update = window.Update = (() => {
       if (st?.way !== "apk" || !path) return;
       const r = String(window.AndroidFileBridge.installUpdate(path));
       wait = r === "ask";
-      if (wait) notify("Permetti a Daemon di installare gli aggiornamenti, poi torna qui.", "info", 9000);
+      if (wait) notify("Permetti a Prometio di installare gli aggiornamenti, poi torna qui.", "info", 9000);
       else if (r !== "ok") throw new Error(r.replace(/^err:/, ""));
     } catch (e) { notify(errText(e)); }
   }

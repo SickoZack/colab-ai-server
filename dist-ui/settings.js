@@ -9,7 +9,7 @@
   const t = (s) => (window.I18N ? I18N.t(s) : s);
   const isAndroid = () => !!(window.AndroidFileBridge || window.AndroidAgentBrowser);
   const SCALES = [80, 90, 100, 110, 120, 130];
-  const GITHUB = "https://github.com/SickoZack/daemon";
+  const GITHUB = "https://github.com/SickoZack/prometio";
 
   // ------------------------------------------------------------------ interface size
   // Linux/desktop: the webview's own zoom (everything scales, measures stay consistent).
@@ -114,7 +114,7 @@
     el("setCloseBox").hidden = el("setStaysRow").hidden = !v?.can;
     if (!v?.can) return;
     on("setStays", v.stays);
-    say("setStaysSub", t(!v.stays ? (v.bot ? "Chiudere la finestra chiude Daemon e ferma il bot" : "Chiudere la finestra chiude Daemon") : v.icon ? "L'icona vicino all'orologio riapre la finestra, o chiude tutto" : "Riapri Daemon per rivedere la finestra"));
+    say("setStaysSub", t(!v.stays ? (v.bot ? "Chiudere la finestra chiude Prometio e ferma il bot" : "Chiudere la finestra chiude Prometio") : v.icon ? "L'icona vicino all'orologio riapre la finestra, o chiude tutto" : "Riapri Prometio per rivedere la finestra"));
   }
 
   function sync() {
@@ -221,7 +221,7 @@
     });
     pick("setTheme", (v) => switchTheme(v));
     pick("setScale", async (v) => { localStorage.setItem("uiScale", v); await applyScale(+v); });
-    pick("setRefresh", (v) => { localStorage.setItem("refreshMode", v); applyRefresh().then((later) => (later ? say("setHzSub", t("Vale dalla prossima apertura di Daemon.")) : showHz())); });
+    pick("setRefresh", (v) => { localStorage.setItem("refreshMode", v); applyRefresh().then((later) => (later ? say("setHzSub", t("Vale dalla prossima apertura di Prometio.")) : showHz())); });
     change("setLang", (x) => chooseLang(x.value));
     change("setSound", () => el("btnSoundToggle")?.click());
     change("setHaptic", (x) => { localStorage.setItem("haptics", x.checked ? "1" : "0"); if (x.checked) window.Haptic?.fire("done"); }); // feel it right away

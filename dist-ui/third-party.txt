@@ -1,4 +1,4 @@
-DAEMON - CODE OF OTHER PROJECTS
+PROMETIO - CODE OF OTHER PROJECTS
 
 The bot has parts that come from two projects under the MIT licence, rewritten in Rust or changed for this app.
 Thank you to their authors.

@@ -33,7 +33,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--install") { return install(); }
     // two programs on the same files would write over each other
     let Ok(lock) = std::fs::File::create(dir.join("server.lock")) else { eprintln!("{}: {}", t("Non riesco a scrivere in", "Cannot write in"), dir.display()); return 1 };
-    if lock.try_lock().is_err() { eprintln!("{}", t("Daemon è già attivo qui.", "Daemon is already running here.")); return 1; }
+    if lock.try_lock().is_err() { eprintln!("{}", t("Prometio è già attivo qui.", "Prometio is already running here.")); return 1; }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime");
     rt.block_on(serve(dir))
 }
@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> i32 {
 async fn serve(dir: PathBuf) -> i32 {
     crate::journal::global().set_dir(dir.join("undo"));
     let ctrl = Arc::new(AppController::new(dir.clone()));
-    println!("Daemon {} · {}", env!("CARGO_PKG_VERSION"), t("senza finestra", "without a window"));
+    println!("Prometio {} · {}", env!("CARGO_PKG_VERSION"), t("senza finestra", "without a window"));
     // the first time this device is a home for the bot
     let new = !places(&dir).iter().any(|p| p.server && p.id.ends_with(&device(&dir)));
     if !ctrl.auth.is_signed_in().await && !sign_in(&ctrl).await { return 1; }
@@ -107,13 +107,13 @@ fn install() -> i32 {
     if !cfg!(target_os = "linux") { eprintln!("Linux only"); return 1; }
     let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::var_os("HOME")) else { return 1 };
     let unit = PathBuf::from(home).join(".config/systemd/user/daemon-bot.service");
-    let text = format!("[Unit]\nDescription=Daemon, the bot without a window\nAfter=network-online.target\n\n[Service]\nExecStart=\"{}\" --server\nRestart=always\nRestartSec=20\n\n[Install]\nWantedBy=default.target\n", exe.display());
+    let text = format!("[Unit]\nDescription=Prometio, the bot without a window\nAfter=network-online.target\n\n[Service]\nExecStart=\"{}\" --server\nRestart=always\nRestartSec=20\n\n[Install]\nWantedBy=default.target\n", exe.display());
     if unit.parent().map(std::fs::create_dir_all).is_none_or(|r| r.is_err()) || std::fs::write(&unit, text).is_err() { eprintln!("{}: {}", t("Non riesco a scrivere", "Cannot write"), unit.display()); return 1; }
     let run = |c: &str, a: &[&str]| std::process::Command::new(c).args(a).status().is_ok_and(|s| s.success());
     let ok = run("systemctl", &["--user", "daemon-reload"]) && run("systemctl", &["--user", "enable", "--now", "daemon-bot.service"]);
     // it goes on also after the user has logged out
     let stays = run("loginctl", &["enable-linger"]);
-    if ok { println!("{}", t("Fatto: Daemon parte da solo con questo computer.", "Done: Daemon starts by itself with this computer.")); } else { eprintln!("{}: {}", t("systemd non lo ha avviato. Il file è", "systemd did not start it. The file is"), unit.display()); }
+    if ok { println!("{}", t("Fatto: Prometio parte da solo con questo computer.", "Done: Prometio starts by itself with this computer.")); } else { eprintln!("{}: {}", t("systemd non lo ha avviato. Il file è", "systemd did not start it. The file is"), unit.display()); }
     if !stays { println!("{}", t("Per tenerlo attivo anche dopo l'uscita: sudo loginctl enable-linger $USER", "To keep it on after you log out: sudo loginctl enable-linger $USER")); }
     i32::from(!ok)
 }

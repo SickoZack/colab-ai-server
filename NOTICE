@@ -1,4 +1,4 @@
-Daemon
+Prometio (formerly Daemon)
 Copyright 2026 SickoZack
 
 This product is licensed under the GNU General Public License, Version 3 (see LICENSE).
@@ -7,9 +7,9 @@ It includes parts that come from moltis, nanobot and Silero VAD (MIT License), t
 fonts Google Sans Flex and Silkscreen (SIL Open Font License 1.1). Their notices are in dist-ui/third-party.txt, dist-ui/vendor
 and dist-ui/fonts.
 
-The name "Daemon" and "Cornetti", the small horned demon that is the icon and the mascot of the app (design/, src-tauri/icons and
-the drawing in dist-ui/mascot.js), are not covered by the licence. They may stay in copies of this app that are not changed. A
-version of your own needs a name and a face of its own.
+The names "Prometio", "Daemon" and "Cornetti", the small horned demon that is the icon and the mascot of the app (design/,
+src-tauri/icons and the drawing in dist-ui/mascot.js), are not covered by the licence. They may stay in copies of this app that
+are not changed. A version of your own needs a name and a face of its own.
 
 Earlier releases keep the licence they were published under: MIT License up to beta 1.1.17, and Apache License 2.0 from beta
 1.1.18 to beta 1.1.25.

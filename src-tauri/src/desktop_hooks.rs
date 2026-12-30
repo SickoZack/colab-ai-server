@@ -390,7 +390,7 @@ async fn dsh_door(listener: TcpListener, port: u16, target_port: u16, key: Strin
             };
             let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
             if !dsh_request_allowed(&head, port, &key) || !comes_from_this_user(peer.port(), port) {
-                const NO: &str = "<!doctype html><meta charset=utf-8><p>DeepSeek Harness si apre da Daemon: usa la sua scheda, o il pulsante per aprirlo nel browser.</p>";
+                const NO: &str = "<!doctype html><meta charset=utf-8><p>DeepSeek Harness si apre da Prometio: usa la sua scheda, o il pulsante per aprirlo nel browser.</p>";
                 let _ = client.write_all(format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{NO}", NO.len()).as_bytes()).await;
                 return;
             }

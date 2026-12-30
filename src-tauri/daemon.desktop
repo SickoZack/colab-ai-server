@@ -6,6 +6,6 @@ Comment={{comment}}
 Exec={{exec}}
 StartupWMClass={{exec}}
 Icon={{icon}}
-Name=Daemon
+Name=Prometio
 Terminal=false
 Type=Application

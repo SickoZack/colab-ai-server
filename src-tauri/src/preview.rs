@@ -203,7 +203,7 @@ async fn answer(mut client: TcpStream, site: &Site) -> std::io::Result<()> {
     }
     let known = r.headers.get("cookie").is_some_and(|c| c.split(';').any(|x| x.trim() == cookie));
     if !own || !known {
-        return say(&mut client, "403 Forbidden", "", "Questa pagina si apre da Daemon.").await;
+        return say(&mut client, "403 Forbidden", "", "Questa pagina si apre da Prometio.").await;
     }
     let mut file = find(site, &r.path);
     let route = !r.path.rsplit('/').next().unwrap_or("").contains('.') && r.headers.get("accept").is_some_and(|a| a.contains("text/html"));

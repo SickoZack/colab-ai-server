@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Daemon",
+  "productName": "Prometio",
   "app": {
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: gallery: http: https:; media-src 'self' data: blob: gallery: http: https:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost gallery: http://gallery.localhost data: blob:; worker-src 'self' blob:; frame-src visual: http://visual.localhost http: https:; object-src 'none'; base-uri 'none'; form-action 'none'",

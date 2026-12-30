@@ -18,7 +18,7 @@ fn keyed() -> reqwest::Client {
             let home = a.previous().last().is_some_and(|u| same_house(u.as_str(), a.url().as_str()) && (u.scheme() == a.url().scheme() || a.url().scheme() == "https"));
             if home && a.previous().len() < 6 { a.follow() } else { a.stop() }
         });
-        crate::http_client_builder().user_agent("Daemon").tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(20)).redirect(stay).build().unwrap_or_default()
+        crate::http_client_builder().user_agent("Prometio").tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(20)).redirect(stay).build().unwrap_or_default()
     }
     static ONE: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(new);
     // each test has a world of its own, that ends with it

@@ -42,8 +42,8 @@ else
   $BT/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android --out "$P/signed.apk" "$P/aligned.apk"
 fi
 rm -f dist/*.idsig
-N="daemon-beta-$(node -p "require('./package.json').version")"
-rm -f dist/colab-ai-server-* dist/daemon-*
+N="prometio-beta-$(node -p "require('./package.json').version")"
+rm -f dist/colab-ai-server-* dist/daemon-* dist/prometio-*
 cp src-tauri/target/release/colab-ai-server "dist/$N-linux"
 cp "$(ls -t src-tauri/target/release/bundle/deb/*.deb | head -1)" "dist/$N-linux.deb"
 mv "$P/signed.apk" "dist/$N-android.apk"

@@ -1652,7 +1652,7 @@ async function setWorkspace(path) {
 }
 async function pickPhoneFolder() {
   if (!window.AndroidFileBridge.hasFolderAccess() &&
-    !(await askConfirm("Per lavorare in una cartella del telefono, Android vuole l'\u201cAccesso a tutti i file\u201d: si apre la sua pagina, attivalo per Daemon e torna qui. Fuori dalla cartella scelta l'agente ti chiede sempre il permesso, anche solo per leggere.", "Continua", false))) return;
+    !(await askConfirm("Per lavorare in una cartella del telefono, Android vuole l'\u201cAccesso a tutti i file\u201d: si apre la sua pagina, attivalo per Prometio e torna qui. Fuori dalla cartella scelta l'agente ti chiede sempre il permesso, anche solo per leggere.", "Continua", false))) return;
   window.AndroidFileBridge.pickFolder();
 }
 // Android "Share with Daemon": the text goes in the message box, the files among the attachments
@@ -2355,7 +2355,7 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
   head.className = "assistant-head";
-  head.innerHTML = `<svg class="assistant-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c.6 4.6 2.8 6.8 7.4 7.4-4.6.6-6.8 2.8-7.4 7.4-.6-4.6-2.8-6.8-7.4-7.4C9.2 8.8 11.4 6.6 12 2z"/></svg><span class="assistant-name" data-no-i18n>${escapeHtml(msg.model || "Daemon")}</span>`;
+  head.innerHTML = `<svg class="assistant-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c.6 4.6 2.8 6.8 7.4 7.4-4.6.6-6.8 2.8-7.4 7.4-.6-4.6-2.8-6.8-7.4-7.4C9.2 8.8 11.4 6.6 12 2z"/></svg><span class="assistant-name" data-no-i18n>${escapeHtml(msg.model || "Prometio")}</span>`;
   el.appendChild(head);
 
   // Work timeline, in the order it happened (Claude style): thoughts, tools, progress notes, user add-ons.
@@ -3968,7 +3968,7 @@ askClose.words = () => {
   $("btnCloseKeepGpu").textContent = closeQuits ? "Lascia accesa ed esci" : "Lasciala accesa e chiudi la finestra";
   document.querySelector("#modalCloseConfirm .modal-desc").textContent = closeQuits
     ? "Se chiudi senza spegnere, la GPU continua a consumare crediti Colab in background (puoi comunque usarla da Android o riaprendo l'app)."
-    : "Daemon resta attivo vicino all'orologio. Se non la spegni, la GPU continua a consumare crediti Colab.";
+    : "Prometio resta attivo vicino all'orologio. Se non la spegni, la GPU continua a consumare crediti Colab.";
 };
 
 async function maybeAskFirstLanguage() {

@@ -109,7 +109,7 @@ class KeepAliveService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setContentTitle("Daemon")
+      .setContentTitle("Prometio")
       .setContentText(label)
       .setSmallIcon(R.drawable.ic_stat_daemon)
       .setOngoing(true)

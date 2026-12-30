@@ -1,10 +1,10 @@
 #!/bin/bash
 # The downloads page of this version on GitHub, with the packages of build-all.sh and the Windows installer of
-# windows-exe.sh: run it last. The notes are the message of the last commit that starts with "Daemon beta <version>".
+# windows-exe.sh: run it last. The notes are the message of the last commit that starts with "Prometio beta <version>".
 set -eo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 V="$(node -p "require('./package.json').version")"
-N="daemon-beta-$V"
+N="prometio-beta-$V"
 OUT="${OUT_DIR:-$(xdg-user-dir DOCUMENTS 2>/dev/null || echo "$HOME/Documents")/Colab AI Server}"
 git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "push the version first"; exit 1; }
@@ -22,7 +22,7 @@ done
 "$(ls -d "$HOME"/Android/Sdk/build-tools/* | tail -1)/apksigner" verify --print-certs "$OUT/$N-android.apk" 2>/dev/null | grep -q 'CN=Daemon$' \
   || { echo "STOP: the APK is not signed with the key of the app"; exit 1; }
 SIGNED="$(./sign-files.sh "$V" "${FILES[@]%%#*}")"
-NOTES="$(git log -1 --grep="^Daemon beta ${V//./\\.}" --format=%b | sed '/^Co-Authored-By:/d')
+NOTES="$(git log -1 --grep="^Prometio beta ${V//./\\.}" --format=%b | sed '/^Co-Authored-By:/d')
 
 ## Download
 
@@ -34,4 +34,4 @@ You need a Google account that can use Colab, or the key of an API provider. Upd
 beta 1.1.8 on the app tells you by itself when there is a new version, and installs it when you say so.
 
 $SIGNED"
-gh release create "v$V" "${FILES[@]}" --target "$(git rev-parse HEAD)" --title "Daemon beta $V" --latest --notes "$NOTES"
+gh release create "v$V" "${FILES[@]}" --target "$(git rev-parse HEAD)" --title "Prometio beta $V" --latest --notes "$NOTES"

@@ -396,7 +396,7 @@ async fn an_answer_from_the_notification() {
         json!({ "id": "n1", "at": now - 700, "role": "assistant", "own": true, "title": "Meteo", "content": "Domani piove" }),
     ]);
     let a = carry_out(&dir, &json!({ "do": "reply", "text": " ricordamelo " }), Some(&h)).await;
-    assert!(a["said"][0]["line"] == "Te lo ricordo tra mezz'ora." && a["said"][0]["failed"] == false && a["said"][0]["title"] == "Daemon", "{a}");
+    assert!(a["said"][0]["line"] == "Te lo ricordo tra mezz'ora." && a["said"][0]["failed"] == false && a["said"][0]["title"] == "Prometio", "{a}");
     let sent = r.body(0);
     let l: Vec<(String, String)> = sent["messages"].as_array().unwrap().iter().skip(1).map(|m| (m["role"].as_str().unwrap().into(), m["content"].as_str().unwrap().into())).collect();
     // one each, also where the bot has spoken twice in a row
@@ -460,7 +460,7 @@ async fn it_writes_first_only_with_a_reason() {
     save_settings(&dir, &Settings { list: "# Lista\n- il prezzo del volo\n".into(), ..settings(&dir) }).unwrap();
     heartbeat::event(&dir, "the job «Meteo» did not succeed".into());
     let said = heartbeat::round(&dir, &h).await.unwrap();
-    assert!(said.line.starts_with("Oggi hai l'esame") && said.title == "Daemon");
+    assert!(said.line.starts_with("Oggi hai l'esame") && said.title == "Prometio");
     let asked = last_text(&r.body(1));
     assert!(asked.contains("- il prezzo del volo") && !asked.contains("manda i file") && asked.contains("- the job «Meteo» did not succeed"), "{asked}");
     let m = talk::read(&dir).messages.pop().unwrap();
@@ -605,7 +605,7 @@ fn bot_memory_triggers_promptly_and_syncs_across_devices() {
 
     // 2. dream_due fires once >=2 user messages settle for >=2 min (not 20 hours + 5 messages!)
     let now = Local::now().timestamp_millis();
-    talk::add(&dir_pc, json!({ "id": "u1", "at": now - 4 * 60_000, "role": "user", "content": "Mi chiamo Benito" }));
+    talk::add(&dir_pc, json!({ "id": "u1", "at": now - 4 * 60_000, "role": "user", "content": "Mi chiamo Marco" }));
     assert!(!memory::dream_due(&dir_pc), "only 1 user message so far");
     talk::add(&dir_pc, json!({ "id": "u2", "at": now - 3 * 60_000, "role": "user", "content": "Preferisco risposte brevi" }));
     assert!(memory::dream_due(&dir_pc), "2 settled user messages should trigger dream");

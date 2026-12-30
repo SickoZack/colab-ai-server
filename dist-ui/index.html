@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="color-scheme" content="dark" />
-  <title>Daemon</title>
+  <title>Prometio</title>
   <!-- before anything is drawn: the theme, and the room of the bars of the phone -->
   <script src="platform.js"></script>
   <script src="bars.js"></script>
@@ -20,7 +20,7 @@
       <div class="brand">
         <div class="brand-dot" aria-hidden="true"></div>
         <div>
-          <div class="brand-title">Daemon</div>
+          <div class="brand-title">Prometio</div>
           <div class="brand-sub" id="platformBadge" data-no-i18n>beta</div>
         </div>
       </div>
@@ -668,7 +668,7 @@
           <div class="set-group"><h4 class="set-cap">Google</h4><div class="set-box">
             <div class="set-row" data-k="login accedi esci gmail colab account"><span class="set-row-main"><b>Account Google</b><small id="setGoogleSub"></small></span><button type="button" class="btn-chip" data-act="google" id="setGoogle"></button></div>
             <label class="set-row" data-k="sincronizzazione drive dispositivi telefono sync"><span class="set-row-main"><b>Sincronizza le chat</b><small>Con il tuo Google Drive. <span id="syncState"></span></small></span><input type="checkbox" role="switch" id="chkSyncChats"/></label>
-            <button type="button" class="set-row" data-act="drive" data-k="drive cartella file daemon galleria google"><span class="set-row-main"><b>Cartella su Google Drive</b><small>Una sola, «Daemon», con dentro dati e galleria</small></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <button type="button" class="set-row" data-act="drive" data-k="drive cartella file prometio daemon galleria google"><span class="set-row-main"><b>Cartella su Google Drive</b><small>Una sola cartella con dentro dati e galleria</small></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
           </div></div>
           <div class="set-group"><h4 class="set-cap">Modelli via internet</h4><div class="set-box">
             <button type="button" class="set-row" data-act="providers" data-k="api chiave modelli internet openrouter gemini openai key"><span class="set-row-main"><b>Provider API</b><small>OpenRouter, Google AI Studio, DeepSeek, Groq…</small></span><span class="set-row-val" id="setProvVal"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
@@ -745,8 +745,8 @@
           <div class="set-group"><div class="set-box">
             <div class="set-row" data-k="versione aggiornamento release"><span class="set-row-main"><b>Versione</b></span><span class="set-row-val" id="setVersion" data-no-i18n></span></div>
             <div class="set-row" data-k="aggiorna aggiornamenti nuova versione update scarica github"><span class="set-row-main"><b>Aggiornamenti</b><small id="setUpSub"></small></span><button type="button" class="btn-chip" data-act="update">Controlla</button></div>
-            <label class="set-row" data-k="avviso novità notifica update automatico"><span class="set-row-main"><b>Avvisami delle versioni nuove</b><small>Daemon guarda su GitHub ogni tanto. Installa solo quando lo dici tu.</small></span><input type="checkbox" role="switch" id="setUpdates"/></label>
-            <button type="button" class="set-row" data-act="github" data-k="github sorgente licenza"><span class="set-row-main"><b>Codice e novità</b><small>Daemon su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
+            <label class="set-row" data-k="avviso novità notifica update automatico"><span class="set-row-main"><b>Avvisami delle versioni nuove</b><small>Prometio guarda su GitHub ogni tanto. Installa solo quando lo dici tu.</small></span><input type="checkbox" role="switch" id="setUpdates"/></label>
+            <button type="button" class="set-row" data-act="github" data-k="github sorgente licenza"><span class="set-row-main"><b>Codice e novità</b><small>Prometio su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
             <button type="button" class="set-row" data-act="issue" data-k="bug errore aiuto assistenza"><span class="set-row-main"><b>Segnala un problema</b><small>Si apre su GitHub</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
             <button type="button" class="set-row" data-act="third" data-k="licenze licenza mit open source crediti progetti"><span class="set-row-main"><b>Progetti usati</b><small>moltis, nanobot, pdf.js e le loro licenze</small></span><span class="set-row-val"></span><span class="set-chev"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></span></button>
           </div></div>

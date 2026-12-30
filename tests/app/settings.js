@@ -29,8 +29,8 @@
     await flip("setSmooth"); ok("smooth text", localStorage.getItem("smoothText") === "0" && !$("setSmooth").checked); await flip("setSmooth");
     // what the X does (a computer only)
     if ((await invoke("window_close")).can) {
-      await wait(200); ok("the X closes the app, until one says otherwise", !$("setStaysRow").hidden && !$("setStays").checked && /chiude Daemon/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
-      await flip("setStays"); await wait(300); ok("closed, it can stay at work", (await invoke("window_close")).stays && $("setStays").checked && !/chiude Daemon/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
+      await wait(200); ok("the X closes the app, until one says otherwise", !$("setStaysRow").hidden && !$("setStays").checked && /chiude Prometio/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
+      await flip("setStays"); await wait(300); ok("closed, it can stay at work", (await invoke("window_close")).stays && $("setStays").checked && !/chiude Prometio/.test($("setStaysSub").textContent), $("setStaysSub").textContent);
       await flip("setStays"); await wait(300); ok("and back", !(await invoke("window_close")).stays);
       askClose(false); const near = $("btnCloseStopGpu").textContent; askClose(true); const quits = $("btnCloseStopGpu").textContent; $("modalCloseConfirm").style.display = "none";
       ok("with a GPU on it says what each button does", /finestra/.test(near) && /esci/.test(quits), [near, quits]);

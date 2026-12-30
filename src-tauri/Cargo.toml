@@ -1,10 +1,10 @@
 [package]
 name = "colab-ai-server"
-version = "1.1.25"
-description = "Daemon — Colab GPU AI server: LLM chat, images and video, for Windows, Linux & Android"
+version = "1.1.26"
+description = "Prometio — Bring the fire of cloud GPUs and frontier AI to Linux, Windows & Android"
 authors = ["SickoZack"]
 license = "GPL-3.0-only"
-repository = "https://github.com/SickoZack/daemon"
+repository = "https://github.com/SickoZack/prometio"
 edition = "2021"
 
 [lib]

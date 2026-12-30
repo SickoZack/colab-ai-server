@@ -127,7 +127,7 @@ impl Conn {
         };
         let mut c = Conn { plugin, link, next: AtomicU64::new(1), tools: vec![] };
         let hello = c
-            .request("initialize", json!({ "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": { "name": "Daemon", "version": env!("CARGO_PKG_VERSION") } }), CONNECT_WAIT)
+            .request("initialize", json!({ "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": { "name": "Prometio", "version": env!("CARGO_PKG_VERSION") } }), CONNECT_WAIT)
             .await?;
         #[allow(irrefutable_let_patterns)] // on the phone there is no other kind of link
         if let Link::Http { version, .. } = &c.link {

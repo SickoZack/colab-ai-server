@@ -148,7 +148,7 @@ pub fn init_logging(data_dir: &Path) {
             }
             prev_hook(info);
         }));
-        log_event("INFO", "app", &format!("Avvio Daemon v{}", env!("CARGO_PKG_VERSION")));
+        log_event("INFO", "app", &format!("Avvio Prometio v{}", env!("CARGO_PKG_VERSION")));
     }
 }
 
@@ -216,7 +216,7 @@ pub fn notify_desktop(title: &str, body: &str) {
             .unwrap_or_else(|| "colab-ai-server".into());
         std::thread::spawn(move || {
             let _ = std::process::Command::new("notify-send")
-                .args(["-a", "Daemon", "-i", &icon, &t, &b])
+                .args(["-a", "Prometio", "-i", &icon, &t, &b])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

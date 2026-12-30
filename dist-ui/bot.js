@@ -112,14 +112,14 @@ window.Bot = (() => {
   function top() {
     const [state, words_] = status(), on = data.settings.on;
     const tab = (v, icon, name) => `<button type="button" role="tab" data-view="${v}" class="${view === v ? "selected" : ""}" aria-selected="${view === v}" aria-label="${name}" title="${name}">${svg(icon, 18)}<span>${name}</span></button>`;
-    return `<div class="bot-top${on ? " on" : ""}${state === "busy" ? " busy" : ""}"><span class="bot-face" aria-hidden="true"><i></i><i></i></span><span class="bot-who"><b><span data-no-i18n>Daemon</span><i class="bot-beta">Beta</i></b><small class="${state}" data-no-i18n>${escapeHtml(words_)}</small></span>
+    return `<div class="bot-top${on ? " on" : ""}${state === "busy" ? " busy" : ""}"><span class="bot-face" aria-hidden="true"><i></i><i></i></span><span class="bot-who"><b><span data-no-i18n>Prometio</span><i class="bot-beta">Beta</i></b><small class="${state}" data-no-i18n>${escapeHtml(words_)}</small></span>
       <span class="set-seg bot-views" role="tablist" aria-label="Bot">${tab("chat", TALK, "Chat")}${tab("tasks", LIST, "Compiti")}</span><button type="button" class="icon-btn${view === "set" ? " selected" : ""}" data-view="set" aria-pressed="${view === "set"}" aria-label="Impostazioni del bot" title="Impostazioni del bot">${svg(GEAR)}</button></div>${stopped()}`;
   }
   /** On a phone the system can keep the bot from working: said at once, with the way to change it. */
   function stopped() {
     const why = data.settings.on ? window.AndroidPowerBridge?.botStopped?.() : "";
     if (!why) return "";
-    const [name, sub] = why === "battery" ? ["Android tiene fermo il bot", "Con l'app chiusa non può svegliarsi: metti la batteria di Daemon su «Ottimizzata»"] : ["Le notifiche sono spente", "Il bot non ha modo di avvisarti: accendile"];
+    const [name, sub] = why === "battery" ? ["Android tiene fermo il bot", "Con l'app chiusa non può svegliarsi: metti la batteria di Prometio su «Ottimizzata»"] : ["Le notifiche sono spente", "Il bot non ha modo di avvisarti: accendile"];
     return `<div class="set-box bot-stopped"><button type="button" class="set-row" data-act="fix" data-why="${why}"><span class="bot-kind">${svg(BELL)}</span><span class="set-row-main"><b>${name}</b><small>${sub}</small></span><span class="set-row-val">Apri</span></button></div>`;
   }
   /** From one of its pages to another. */
@@ -182,7 +182,7 @@ window.Bot = (() => {
     const own = [press("knows", BRAIN, "Cosa sa di te", data.knows ? (data.knows === 1 ? "1 ricordo" : `${data.knows} ricordi`) : "Ancora niente: impara parlando con te", "Apri"),
       `<button type="button" class="set-row" data-act="home"><span class="bot-kind">${svg(FOLDER)}</span><span class="set-row-main"><b>La sua cartella</b><small data-no-i18n>${escapeHtml(phone() ? "Bot" : data.folder)}</small></span>${phone() ? "" : '<span class="set-row-val">Apri</span>'}</button>`,
       press("clear", BIN, "Ricomincia da capo", "Vuota la chat su tutti i dispositivi. I ricordi e i compiti restano")];
-    if (!phone() && data.here && data.stays && s.on) own.push(press("quit", OFF, "Esci del tutto", "Chiude Daemon, bot compreso, fino alla prossima apertura"));
+    if (!phone() && data.here && data.stays && s.on) own.push(press("quit", OFF, "Esci del tutto", "Chiude Prometio, bot compreso, fino alla prossima apertura"));
     // "read:/home/x/Foto" = a folder, else a site
     const may = data.grants.map((g) => { const f = g.startsWith("read:"), name = f ? g.slice(5) : g; return `<div class="set-row"><span class="bot-kind">${svg(f ? FOLDER : GLOBE)}</span><span class="set-row-main"><b data-no-i18n>${escapeHtml(f ? name.split(/[\\/]/).pop() || name : name)}</b><small>${f ? "Può leggere questa cartella" : "Può collegarsi a questo sito"}</small></span><button type="button" class="btn-mini" data-forget="${escapeHtml(g)}">Togli</button></div>`; }).join("");
     const beta = `<p class="bot-hint bot-foot">Il bot è in versione beta: può sbagliare o saltare un orario. Per le cose importanti tieni anche un'altra sveglia.</p>`;
@@ -223,7 +223,7 @@ window.Bot = (() => {
     else if (act === "knows") Settings.open("chat");
     else if (act === "server") howServer();
     else if (act === "clear") askConfirm(T("Vuoto la chat del bot su tutti i dispositivi? I ricordi e i compiti restano."), T("Vuota")).then((y) => { if (y) invoke("bot_unsay", { ids: null }).then(() => go("chat")); });
-    else if (act === "quit") askConfirm(T("Chiudo Daemon del tutto? Il bot si ferma fino a quando lo riapri."), T("Esci del tutto")).then((y) => { if (y) invoke("bot_quit"); });
+    else if (act === "quit") askConfirm(T("Chiudo Prometio del tutto? Il bot si ferma fino a quando lo riapri."), T("Esci del tutto")).then((y) => { if (y) invoke("bot_quit"); });
   }
   const openHome = () => { if (phone()) notify("I file che fa li trovi nelle sue risposte, e lui li ritrova da una volta all'altra.", "ok", 4500); else openLocalPath(data.folder).catch((e) => notify(errText(e), "warn")); };
   const chooseBrain = (anchor = el("botBody").querySelector('[data-act="api"]') || el("chatInput")) => Picker.open({ anchor, cur: data.settings.brain || null, done: (v) => save({ brain: v || "gpu" }) });
@@ -231,7 +231,7 @@ window.Bot = (() => {
     if (id === data.home) return;
     const p = data.places.find((x) => x.id === id);
     await save({ home: id, on: true });
-    notify(p.me ? "Il bot adesso vive qui." : kindOf(p) === "phone" ? "Il bot adesso vive sul telefono." : "Fatto. Lì Daemon deve essere aperto: poi può restare a finestra chiusa.", "ok", 5000);
+    notify(p.me ? "Il bot adesso vive qui." : kindOf(p) === "phone" ? "Il bot adesso vive sul telefono." : "Fatto. Lì Prometio deve essere aperto: poi può restare a finestra chiusa.", "ok", 5000);
     if (typeof lookSoon === "function") lookSoon(1500);
   }
   /** A computer without a screen: the same program, in a terminal. */
@@ -248,7 +248,7 @@ window.Bot = (() => {
       document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !sheet.hidden) { e.preventDefault(); sheet.hidden = true; } });
     }
     el("botServer").querySelector(".bot-steps").innerHTML = `<p>Va bene un computer Linux sempre acceso: un mini PC in casa o un piccolo server in rete. Non si apre nessuna porta: i tuoi dispositivi si parlano attraverso il tuo Google Drive.</p>
-      <ol><li><b>Installa Daemon</b> con il pacchetto .deb della pagina GitHub.${line("sudo apt install ./daemon-beta-*-linux.deb")}</li>
+      <ol><li><b>Installa Prometio</b> con il pacchetto .deb della pagina GitHub.${line("sudo apt install ./prometio-beta-*-linux.deb")}</li>
       <li><b>Avvialo senza finestra</b> ed entra con lo stesso account Google: ti dà un indirizzo e ti chiede un codice.${line("colab-ai-server --server")}</li>
       <li><b>Fallo partire da solo</b> con il computer.${line("colab-ai-server --server --install")}</li></ol>
       <p>Al primo avvio il bot va a vivere lì, con i tuoi modelli, i compiti e i ricordi. Lo ritrovi in questa lista.</p>`;
@@ -608,7 +608,7 @@ window.Bot = (() => {
     await listen("bot-changed", () => { load(); refresh(); });
     await listen("bot-doing", ({ payload: p }) => { doings++; if (data) { data.doing = p?.title || ""; data.doingOs = p?.os || ""; render(); updateKeepAlive(snap || {}); } if (!p?.title) refresh(); });
     await listen("bot-begins", (e) => begins(e.payload));
-    await listen("bot-asks", () => { if (!inView() && document.hasFocus()) notify("Daemon aspetta un tuo sì.", "warn", 15000, openChat); });
+    await listen("bot-asks", () => { if (!inView() && document.hasFocus()) notify("Prometio aspetta un tuo sì.", "warn", 15000, openChat); });
     el("chatMessages").addEventListener("click", acts);
     await load();
     await refresh();

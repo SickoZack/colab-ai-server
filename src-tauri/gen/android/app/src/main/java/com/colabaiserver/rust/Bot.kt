@@ -145,7 +145,7 @@ object Bot {
    */
   fun without(ctx: Context, order: JSONObject) {
     if (order.optString("do") == "reply") {
-      BotNotice.show(ctx, JSONObject().put("title", "Daemon").put("line", "Android non mi lascia lavorare adesso.").put("text", "Android non mi lascia lavorare adesso. Apri Daemon e scrivimelo lì: «${order.optString("text").take(300)}»"), order.optString("tag"))
+      BotNotice.show(ctx, JSONObject().put("title", "Prometio").put("line", "Android non mi lascia lavorare adesso.").put("text", "Android non mi lascia lavorare adesso. Apri Prometio e scrivimelo lì: «${order.optString("text").take(300)}»"), order.optString("tag"))
       return
     }
     val said = ask(ctx, JSONObject().put("do", "remind"), 30 * 60 * 1000L).optJSONArray("said")
@@ -287,7 +287,7 @@ object BotNotice {
   /** More than one: together, under one that opens the bot. (Android makes a group by itself, but its one opens the app
    *  anywhere.) With a single notification nothing of it is seen. */
   private fun gather(ctx: Context) {
-    val head = base(ctx, NIGHT).setGroup(GROUP).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN).setContentTitle("Daemon").build()
+    val head = base(ctx, NIGHT).setGroup(GROUP).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN).setContentTitle("Prometio").build()
     (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(GROUP, ID, head)
   }
 
@@ -312,7 +312,7 @@ object BotNotice {
   /** The answer is being written: the notification stays, with what the user has just said. */
   fun thinking(ctx: Context, tag: String, text: String) {
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(tag, ID, base(ctx, NIGHT).setGroup(GROUP).setContentTitle("Daemon ci pensa…").setContentText(text).setOnlyAlertOnce(true).setProgress(0, 0, true).build())
+    nm.notify(tag, ID, base(ctx, NIGHT).setGroup(GROUP).setContentTitle("Prometio ci pensa…").setContentText(text).setOnlyAlertOnce(true).setProgress(0, 0, true).build())
   }
 
   /** `tag`: the notification it takes the place of (an answer to an answer). */
@@ -321,14 +321,14 @@ object BotNotice {
     val id = tag.ifEmpty { said.optString("task").ifEmpty { said.optString("id") } }.ifEmpty { System.currentTimeMillis().toString() }
     val (line, text) = said.optString("line") to said.optString("text")
     val b = base(ctx, if (remind) REMIND else if (said.optBoolean("hushed")) NIGHT else SAYS)
-      .setContentTitle(said.optString("title").ifEmpty { "Daemon" })
+      .setContentTitle(said.optString("title").ifEmpty { "Prometio" })
       .setContentText(line)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
       .setCategory(if (remind) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(if (remind) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
       .setWhen(said.optLong("at", System.currentTimeMillis())).setShowWhen(true)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setPublicVersion(NotificationCompat.Builder(ctx, SAYS).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle(if (remind) "Promemoria" else "Daemon ha qualcosa per te").build())
+      .setPublicVersion(NotificationCompat.Builder(ctx, SAYS).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle(if (remind) "Promemoria" else "Prometio ha qualcosa per te").build())
     if (remind) {
       b.addAction(0, "Fatto", press(ctx, BotReceiver.DONE, id, "", 11, PendingIntent.FLAG_IMMUTABLE))
       b.addAction(0, "Tra 10 minuti", press(ctx, BotReceiver.LATER, id, said.optString("task"), 12, PendingIntent.FLAG_IMMUTABLE))

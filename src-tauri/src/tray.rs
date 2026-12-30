@@ -29,28 +29,28 @@ pub fn stays(dir: &Path) -> bool {
 /// The words of the icon, in the language of the app.
 fn words(dir: &Path) -> (&'static str, &'static str) {
     match crate::sync::home::language(dir).as_str() {
-        "it" => ("Apri Daemon", "Esci del tutto"),
-        "es" => ("Abrir Daemon", "Salir del todo"),
-        "ru" => ("Открыть Daemon", "Выйти полностью"),
-        "zh" => ("打开 Daemon", "完全退出"),
-        "ja" => ("Daemon を開く", "完全に終了"),
-        _ => ("Open Daemon", "Quit completely"),
+        "it" => ("Apri Prometio", "Esci del tutto"),
+        "es" => ("Abrir Prometio", "Salir del todo"),
+        "ru" => ("Открыть Prometio", "Выйти полностью"),
+        "zh" => ("打开 Prometio", "完全退出"),
+        "ja" => ("Prometio を開く", "完全に終了"),
+        _ => ("Open Prometio", "Quit completely"),
     }
 }
 fn told(dir: &Path, icon: bool) -> (&'static str, &'static str) {
     match (crate::sync::home::language(dir).as_str(), icon) {
-        ("it", true) => ("Daemon resta attivo", "Lo trovi vicino all'orologio: da lì riapri la finestra o esci del tutto. Si cambia nelle Impostazioni, in Aspetto."),
-        ("it", false) => ("Daemon resta attivo", "Apri di nuovo Daemon per rivedere la finestra. Si cambia nelle Impostazioni, in Aspetto."),
-        ("es", true) => ("Daemon sigue activo", "Está junto al reloj: desde ahí vuelves a abrir la ventana o sales del todo. Se cambia en Ajustes, en Apariencia."),
-        ("es", false) => ("Daemon sigue activo", "Abre Daemon otra vez para volver a ver la ventana. Se cambia en Ajustes, en Apariencia."),
-        ("ru", true) => ("Daemon продолжает работать", "Он рядом с часами: оттуда можно открыть окно или выйти. Меняется в настройках, раздел «Внешний вид»."),
-        ("ru", false) => ("Daemon продолжает работать", "Откройте Daemon снова, чтобы вернуть окно. Меняется в настройках, раздел «Внешний вид»."),
-        ("zh", true) => ("Daemon 仍在运行", "它在时钟旁边：可以从那里重新打开窗口或完全退出。可在设置的“外观”中更改。"),
-        ("zh", false) => ("Daemon 仍在运行", "再次打开 Daemon 即可看到窗口。可在设置的“外观”中更改。"),
-        ("ja", true) => ("Daemon は動作中です", "時計の横にあります。そこからウィンドウを開くか、完全に終了できます。設定の「外観」で変更できます。"),
-        ("ja", false) => ("Daemon は動作中です", "もう一度 Daemon を開くとウィンドウが戻ります。設定の「外観」で変更できます。"),
-        (_, true) => ("Daemon is still running", "It is near the clock: open the window again or quit from there. You can change this in Settings, under Appearance."),
-        (_, false) => ("Daemon is still running", "Open Daemon again to see its window. You can change this in Settings, under Appearance."),
+        ("it", true) => ("Prometio resta attivo", "Lo trovi vicino all'orologio: da lì riapri la finestra o esci del tutto. Si cambia nelle Impostazioni, in Aspetto."),
+        ("it", false) => ("Prometio resta attivo", "Apri di nuovo Prometio per rivedere la finestra. Si cambia nelle Impostazioni, in Aspetto."),
+        ("es", true) => ("Prometio sigue activo", "Está junto al reloj: desde ahí vuelves a abrir la ventana o sales del todo. Se cambia en Ajustes, en Apariencia."),
+        ("es", false) => ("Prometio sigue activo", "Abre Prometio otra vez para volver a ver la ventana. Se cambia en Ajustes, en Apariencia."),
+        ("ru", true) => ("Prometio продолжает работать", "Он рядом с часами: оттуда можно открыть окно или выйти. Меняется в настройках, раздел «Внешний вид»."),
+        ("ru", false) => ("Prometio продолжает работать", "Откройте Prometio снова, чтобы вернуть окно. Меняется в настройках, раздел «Внешний вид»."),
+        ("zh", true) => ("Prometio 仍在运行", "它在时钟旁边：可以从那里重新打开窗口或完全退出。可在设置的“外观”中更改。"),
+        ("zh", false) => ("Prometio 仍在运行", "再次打开 Prometio 即可看到窗口。可在设置的“外观”中更改。"),
+        ("ja", true) => ("Prometio は動作中です", "時計の横にあります。そこからウィンドウを開くか、完全に終了できます。設定の「外観」で変更できます。"),
+        ("ja", false) => ("Prometio は動作中です", "もう一度 Prometio を開くとウィンドウが戻ります。設定の「外観」で変更できます。"),
+        (_, true) => ("Prometio is still running", "It is near the clock: open the window again or quit from there. You can change this in Settings, under Appearance."),
+        (_, false) => ("Prometio is still running", "Open Prometio again to see its window. You can change this in Settings, under Appearance."),
     }
 }
 
@@ -154,12 +154,12 @@ mod icon {
     impl Item {
         #[zbus(property)] fn category(&self) -> &str { "ApplicationStatus" }
         #[zbus(property)] fn id(&self) -> &str { "daemon" }
-        #[zbus(property)] fn title(&self) -> &str { "Daemon" }
+        #[zbus(property)] fn title(&self) -> &str { "Prometio" }
         #[zbus(property)] fn status(&self) -> &str { "Active" }
         #[zbus(property)] fn window_id(&self) -> i32 { 0 }
         #[zbus(property)] fn icon_name(&self) -> &str { "" }
         #[zbus(property)] fn icon_pixmap(&self) -> Pixels { pixels() }
-        #[zbus(property)] fn tool_tip(&self) -> (String, Pixels, String, String) { (String::new(), vec![], "Daemon".into(), String::new()) }
+        #[zbus(property)] fn tool_tip(&self) -> (String, Pixels, String, String) { (String::new(), vec![], "Prometio".into(), String::new()) }
         #[zbus(property)] fn item_is_menu(&self) -> bool { false }
         #[zbus(property)] fn menu(&self) -> ObjectPath<'_> { ObjectPath::from_static_str_unchecked("/MenuBar") }
         fn activate(&self, _x: i32, _y: i32) { self.open(); }
@@ -262,7 +262,7 @@ mod icon {
         Menu::with_items(app, &[&MenuItem::with_id(app, "open", open, true, None::<&str>)?, &PredefinedMenuItem::separator(app)?, &MenuItem::with_id(app, "quit", quit, true, None::<&str>)?])
     }
     fn begin(app: &AppHandle, dir: &Path) -> tauri::Result<()> {
-        TrayIconBuilder::with_id(ID).icon(tauri::include_image!("icons/32x32.png")).tooltip("Daemon").menu(&menu(app, dir)?).show_menu_on_left_click(false)
+        TrayIconBuilder::with_id(ID).icon(tauri::include_image!("icons/32x32.png")).tooltip("Prometio").menu(&menu(app, dir)?).show_menu_on_left_click(false)
             .on_menu_event(|app, e| match e.id().as_ref() { "open" => show(app), "quit" => quit(app), _ => {} })
             .on_tray_icon_event(|icon, e| if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show(icon.app_handle()) })
             .build(app).map(|_| ())

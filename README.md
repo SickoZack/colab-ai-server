@@ -1,14 +1,23 @@
-<p align="center"><img src="design/logo-1024.png" width="128" alt="Daemon icon"></p>
+<p align="center"><img src="design/logo-1024.png" width="128" alt="Prometio icon"></p>
 
-# Daemon
+# Prometio
 
-**An AI chat, an agent that does things and a bot that does them while you are away, on Windows, Linux and Android.** The models run on the GPUs of
-**Google Colab** with your own account, or at any API provider when you have no GPU running: give the app an address and a key,
-and it finds the rest by itself. Chats, settings, memory and pictures are the same on all your devices: start on the computer,
-go on from the phone.
+> **Bring the fire of cloud GPUs to your PC and phone.**
+> Run frontier LLMs, image & video generators, a sandboxed AI agent, a 24/7 personal bot, and offline voice dictation — all from one lightweight, open-source Rust/Tauri app for **Linux, Windows, and Android**.
 
-**[Download the beta](https://github.com/SickoZack/daemon/releases/latest)**: installer for Windows,
-APK for Android, `.deb` and program for Linux.
+No cloud lock-in, no subscriptions on top of your own hardware or API keys, and zero telemetry. Like Prometheus bringing fire to humanity, **Prometio** turns **Google Colab GPUs** (T4, L4, A100, H100, G4, B200) and any OpenAI-compatible API or local server into your private, cross-device AI workspace. Chats, long-term memory, bot tasks, models, and generated media stay synced automatically across every device: start on the computer, continue from the phone.
+
+**[Download the beta](https://github.com/SickoZack/prometio/releases/latest)**: installer for Windows,
+APK for Android, `.deb` and standalone binary for Linux.
+
+| | Prometio | Typical AI clients |
+|---|---|---|
+| **Platforms** | Linux, Windows, Android (1 native Rust/Tauri codebase) | Desktop-only or web-only |
+| **Compute** | Google Colab GPUs (`llama.cpp`, FreeToken, Strata, ComfyUI, Diffusers) + any API + local servers | Locked to one vendor or local GPU only |
+| **Agent safety** | OS-level sandbox, prompt-injection guards, granular permissions, file rewind | Unsandboxed shell or no local tools |
+| **Personal Bot** | Clean conversational thread, background tasks, reminders, synced memory & Android notifications | Stops when you close the tab |
+| **Voice input** | 100% offline on-device dictation (Telegram TinyASR, ~34 MB per language pack) | Cloud transcription |
+| **License** | GNU GPL v3.0 — free, open-source, zero telemetry | Proprietary or freemium |
 
 <p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>
 
@@ -58,7 +67,8 @@ browser and can ask you things from a notification. The one thing Android does n
 | Use your skills and your plugins (MCP) | web plugins and local programs | web plugins |
 | Remember what you tell it to, in every chat and on every device | yes | yes |
 | Ask you a question with answers to tap, or a permission | in the chat | in the chat and from the notification |
-| Work on what you share from another app | drag and drop | Share → Daemon |
+| Work on what you share from another app | drag and drop | Share → Prometio |
+| Dictate messages offline with your voice (Telegram TinyASR, ~34 MB, audio stays on-device) | yes | yes |
 
 Some things to ask it:
 
@@ -111,7 +121,7 @@ steps, and the `AGENTS.md` of a project is followed.
 An assistant you write to like to a person. It is one, the same on all your devices; it has a folder of its own, every tool of
 the agent, a memory, and it works by itself.
 
-- **One chat that never ends.** Write from the phone or from the computer: the chat, the tasks and what it knows about you are the same everywhere. See its steps live, add something while it works, stop it, also when it is working on another device.
+- **One clean chat that never ends.** Write from the phone or from the computer: the chat, the tasks and what it knows about you are the same everywhere. No raw chain-of-thought or noisy developer logs in the bot thread — just a calm status while it works, approval cards when confirmation is needed, and clean answers.
 - **It lives where you want**: on the phone, on a computer that stays on, or on [a small server without a screen](#the-bot-on-a-server-of-yours). There it does its jobs and answers what you write from every other device. If its home is off, the phone takes over by itself.
 - **Reminders and jobs**, just by asking: *"remind me in 40 minutes to water the plants"*, *"every morning at eight tell me the news"*, *"keep an eye on the price of this"*. Each one gets a card in the chat, to change it or pause it with a tap. Reminders need neither a model nor the network, and ring on all your devices.
 - **It writes first when it has a good reason.** Some times a day it goes over what you told it, its tasks and the list you gave it, and stays silent if there is nothing useful to say. You choose how often, or never; at night it makes no sound.
@@ -129,7 +139,7 @@ Any Linux computer that stays on will do (x86-64, for example a mini PC or a sma
 program without its window:
 
 ```bash
-sudo apt install ./daemon-beta-*-linux.deb
+sudo apt install ./prometio-beta-*-linux.deb
 colab-ai-server --server            # the first time it gives you a link to sign in with Google, and asks for the code
 colab-ai-server --server --install  # from then on it starts with the computer, as a systemd service of your user
 ```
@@ -150,11 +160,12 @@ one you are told in plain words which service has stopped and why; nothing is sp
 - **Search in all the chats**, folders, pinned chats, a draft kept for each one, versions of an answer, editing and going back to an earlier message.
 - **Web search and Deep Research** with one or several sources (academic, coding, social, news). The plan comes from the whole conversation, so *"look into it"* is enough, typos included: as few searches as the question needs, up to three researchers at work together, a report with citations. When it is not clear what to look for, it asks.
 - **Long conversations**: when the context fills up, the model writes a structured memory with the whole conversation in front of it and goes on from there. Nothing is deleted: the original messages stay in the chat, and the model can search them.
+- **Offline voice dictation (TinyASR)**: tap the microphone in Chat or Bot to dictate with streaming live text and punctuated second-pass accuracy — powered by [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0) and [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (~34 MB per language pack). Audio never leaves your device.
 - **Attachments**: documents, spreadsheets, PDF, archives, pictures.
 
 ## The same on every device
 
-Everything is in one folder of your Google Drive, "Daemon" (the app sees only the files it has made): chats, folders, chat settings, the tasks of the bot, the memory of the agent, skills, plugins, your models with
+Everything stays in one private folder of your Google Drive (the app sees only the files it has made): chats, folders, chat settings, the tasks of the bot, the memory of the agent, skills, plugins, your models with
 their settings, LoRAs, API providers, and the gallery of pictures and videos.
 
 **A chat at work on another device is there live.** Start something on the computer, open the same chat on the phone and see
@@ -168,7 +179,7 @@ opened on the computer.
 **One page, one button.** Choose the model, press Start: the page says in plain words what is going on, then shows the memory, the GPU and
 the disk of the machine. Everything else (which GPUs you accept, the private network, when it turns itself off, the full log) is one tap away.
 
-- **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves. There is no list of models to bring up to date: Daemon reads what the files say of themselves, finds the parts kept in files of their own, and brings in a newer llama.cpp when a model needs it.
+- **Language models** with llama.cpp: any GGUF model from Hugging Face, with context size and quantization picked for the GPU by themselves. There is no list of models to bring up to date: Prometio reads what the files say of themselves, finds the parts kept in files of their own, and brings in a newer llama.cpp when a model needs it.
 - **Other engines** for big mixture-of-experts models, chosen per model: [FreeToken](https://github.com/FlashML-org/FreeToken) (Apache-2.0) and [Strata](https://github.com/Niko1221/Strata) (MIT). They are downloaded from their authors onto the Colab machine at the first start; if one does not start, llama.cpp takes over.
 - **Settings for everybody**: the simple view has four choices (automatic, more context, more quality, faster) and says at once if they fit; the expert view has every number and every control.
 - **API models from any provider**: see below.
@@ -239,7 +250,7 @@ The mascot is also the icon: a small shadow demon drawn for this app. Its source
 
 ## On the computer, and new versions
 
-- **An icon near the clock**, on Windows and on Linux: a click brings the window back, its menu opens Daemon or quits it completely. In Settings → Appearance you choose whether closing the window closes Daemon or leaves it at work; with a GPU on it always asks first. (GNOME needs an extension to show such icons.)
+- **An icon near the clock**, on Windows and on Linux: a click brings the window back, its menu opens Prometio or quits it completely. In Settings → Appearance you choose whether closing the window closes Prometio or leaves it at work; with a GPU on it always asks first. (GNOME needs an extension to show such icons.)
 - **The app tells you when there is a new version** and, when you say so, downloads it from this page and installs it. The list of the files is signed: one that is not the original is not installed.
 
 ## Ideas from other projects
@@ -281,8 +292,8 @@ The Windows installer is also built and tested on a real Windows machine by the 
 installer there too, then `github-release.sh` publishes them all on the downloads page. The APK is signed with the key in the
 folder of `DAEMON_KEYS`; without it, with the debug key of your computer, and it does not install over the published one.
 
-The project was called Colab AI Server: the app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
-updating from an older version keeps your chats and settings.
+The project was previously called Colab AI Server and Daemon: the app keeps its internal identifier (`com.colabaiserver.rust`) and binary name (`colab-ai-server`), so
+updating from an older version keeps your chats, Drive sync and settings intact.
 
 ## Layout
 
@@ -297,9 +308,9 @@ updating from an older version keeps your chats and settings.
 
 ## License
 
-Daemon is under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`): you can use, study, modify and share it, provided
-any distributed derivative works are also released under the GPL-3.0 with their source code and keep the [notice](NOTICE). The name
-Daemon and Cornetti, its icon and mascot, are not part of the licence: a version of your own needs a name and a face of its own.
+Prometio is under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`): you can use, study, modify and share it, provided
+any distributed derivative works are also released under the GPL-3.0 with their source code and keep the [notice](NOTICE). The names
+Prometio, Daemon and Cornetti, its icon and mascot, are not part of the licence: a version of your own needs a name and a face of its own.
 Earlier versions keep the licence they were published under (MIT License up to beta 1.1.17, Apache License 2.0 from beta 1.1.18 to
 beta 1.1.25).
 

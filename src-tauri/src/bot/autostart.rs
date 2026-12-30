@@ -30,7 +30,7 @@ pub fn set(dir: &Path, on: bool) -> Result<(), String> {
     // the characters that have a meaning inside the quotes
     let exe = exe.to_string_lossy().chars().flat_map(|c| if matches!(c, '"' | '`' | '$' | '\\') { vec!['\\', c] } else { vec![c] }).collect::<String>();
     std::fs::create_dir_all(p.parent().ok_or("cartella")?).map_err(|e| e.to_string())?;
-    std::fs::write(&p, format!("[Desktop Entry]\nType=Application\nName=Daemon\nComment=The bot, without a window\nExec=\"{exe}\" {HIDDEN}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")).map_err(|e| e.to_string())
+    std::fs::write(&p, format!("[Desktop Entry]\nType=Application\nName=Prometio\nComment=The bot, without a window\nExec=\"{exe}\" {HIDDEN}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")).map_err(|e| e.to_string())
 }
 
 /// On Windows it is a line of the registry of the user.

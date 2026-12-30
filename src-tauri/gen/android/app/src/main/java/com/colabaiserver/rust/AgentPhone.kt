@@ -32,7 +32,7 @@ object PermissionNotice {
   /** `choices`: the answers suggested for a question; null = it is a permission. `bot`: the one who asks is the bot, maybe on
    *  another device, and there may be no page to give the answer to. */
   fun show(ctx: Context, askId: String, label: String, choices: List<String>? = null, bot: JSONObject? = null) {
-    val title = if (choices == null) "Daemon aspetta un permesso" else "Daemon ha una domanda"
+    val title = if (choices == null) "Prometio aspetta un permesso" else "Prometio ha una domanda"
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= 26) {
       nm.createNotificationChannel(NotificationChannel(CHANNEL, "Permessi dell'agente", NotificationManager.IMPORTANCE_HIGH))

@@ -199,7 +199,7 @@ pub fn state_of(v: &Value) -> State {
 /// A client for the files of a service: a link never leads to a device of the user's network.
 pub fn web() -> reqwest::Client {
     let policy = reqwest::redirect::Policy::custom(|a| if a.previous().len() > 5 || crate::guard::home_network(a.url().as_str()).is_some() { a.error("lontano") } else { a.follow() });
-    crate::http_client_builder().user_agent("Daemon").connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
+    crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
 }
 
 /// Who is asked: the house of the service and its key.
