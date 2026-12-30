@@ -1784,6 +1784,9 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 @media (hover: hover) { .bp-ask:hover { color: var(--on-selected); background: var(--selected); filter: brightness(1.12); } }
 .browser-panel { container-type: inline-size; } @container (max-width: 459px) { .bp-roomy { display: none; } }
 .bp-try { justify-content: space-between; }
+.bp-try-acts { display: flex; align-items: center; gap: 6px; }
+.bp-pick { gap: 6px; height: 34px; border-radius: 12px !important; }
+.bp-pick[aria-pressed="true"] { background: var(--accent) !important; color: var(--on-accent) !important; }
 .bp-try .set-seg button { min-height: 28px; padding: 3px 12px; color: var(--muted); }
 .bp-try .set-seg button.selected { color: var(--on-selected); }
 .bp-con { gap: 7px; height: 34px; border-radius: 12px !important; }

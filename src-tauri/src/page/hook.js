@@ -3,7 +3,7 @@
 (function () {
   if (window.__daemon || !/^(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1\])$|\.localhost$/.test(location.hostname)) return;
   const log = [];
-  const me = window.__daemon = { log, n: 0, seen: 0, agent: 0 };
+  const me = window.__daemon = { log, n: 0, seen: 0, agent: 0, picking: false, picked: null };
   const say = (kind, text) => {
     text = String(text).slice(0, 700);
     const last = log[log.length - 1];
@@ -55,4 +55,103 @@
       return a;
     };
   }
+
+  // Automatic live-reload when preview.rs detects that the agent edited any file in this app's folder.
+  // Uses the original unwrapped `get` so external servers without `/__daemon_stamp` (e.g. Vite) never log 404 noise.
+  if (get) {
+    let lastStamp = null, timer = null;
+    const pollStamp = () => {
+      if (document.hidden || me.picking || Date.now() < me.agent) return;
+      get.call(window, "/__daemon_stamp", { cache: "no-store", credentials: "same-origin" }).then((r) => {
+        if (!r.ok) { clearInterval(timer); timer = null; return; }
+        return r.text().then((s) => {
+          if (lastStamp !== null && s && s !== lastStamp) location.reload();
+          lastStamp = s;
+        });
+      }).catch(() => {});
+    };
+    timer = setInterval(pollStamp, 1500);
+    setTimeout(pollStamp, 600);
+  }
+
+  // Click-to-inspect ("Punta elemento"): highlights any element under the cursor and captures its selector,
+  // dimensions, key styles and outerHTML so the user can ask the agent to modify or debug that exact element.
+  let box = null, tip = null, cur = null, pickSeq = 0;
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return `#${el.id}`;
+    const parts = [];
+    for (let p = el; p && p.nodeType === 1 && parts.length < 5; p = p.parentElement) {
+      let s = p.tagName.toLowerCase();
+      if (p.id && /^[A-Za-z_][\w-]*$/.test(p.id)) { parts.unshift(`#${p.id}`); break; }
+      const cls = typeof p.className === "string" ? p.className.trim().split(/\s+/).filter((c) => c && !/^__daemon/.test(c)).slice(0, 2) : [];
+      if (cls.length) s += "." + cls.join(".");
+      const sib = p.parentElement ? [...p.parentElement.children].filter((c) => c.tagName === p.tagName) : [];
+      if (sib.length > 1) s += `:nth-of-type(${sib.indexOf(p) + 1})`;
+      parts.unshift(s);
+      if (s === "body" || s === "html") break;
+    }
+    return parts.join(" > ");
+  };
+  const showBox = (el) => {
+    if (!box || !tip) return;
+    if (!el || el.nodeType !== 1 || el === box || el === tip || el.id === "__daemon_pick_box" || el.id === "__daemon_pick_tip") {
+      box.style.display = tip.style.display = "none"; return;
+    }
+    const r = el.getBoundingClientRect();
+    box.style.display = tip.style.display = "block";
+    Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${Math.max(2, r.width)}px`, height: `${Math.max(2, r.height)}px` });
+    const cls = typeof el.className === "string" ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((c) => `.${c}`).join("") : "";
+    tip.textContent = `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ""}${cls} · ${Math.round(r.width)}×${Math.round(r.height)}`;
+    const ty = r.top >= 28 ? r.top - 26 : Math.min(innerHeight - 26, r.bottom + 4);
+    Object.assign(tip.style, { left: `${Math.max(4, Math.min(innerWidth - 220, r.left))}px`, top: `${Math.max(4, ty)}px` });
+  };
+  const onMove = (e) => { if (!me.picking) return; cur = e.target; showBox(cur); };
+  const onKey = (e) => { if (me.picking && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); me.pick(false); } };
+  const onClick = (e) => {
+    if (!me.picking) return;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    const el = e.target && e.target.nodeType === 1 ? e.target : cur;
+    if (el) {
+      const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+      me.picked = {
+        seq: ++pickSeq,
+        selector: cssPath(el),
+        tag: el.tagName.toLowerCase(),
+        text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 140),
+        w: Math.round(r.width), h: Math.round(r.height),
+        x: Math.round(r.left), y: Math.round(r.top),
+        style: `color:${cs.color}; bg:${cs.backgroundColor}; font:${cs.fontSize}`,
+        html: String(el.outerHTML || "").replace(/\s+/g, " ").trim().slice(0, 360),
+      };
+    }
+    me.pick(false);
+  };
+  me.pick = (on) => {
+    on = !!on;
+    if (on === me.picking) return me.picking;
+    me.picking = on;
+    if (on) {
+      if (!box) {
+        box = document.createElement("div"); box.id = "__daemon_pick_box";
+        box.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #d97757;background:rgba(217,119,87,.14);border-radius:4px;box-sizing:border-box;display:none;transition:left .04s,top .04s,width .04s,height .04s";
+        tip = document.createElement("div"); tip.id = "__daemon_pick_tip";
+        tip.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;background:#1f1d1c;color:#fff;font:600 11px/18px ui-monospace,monospace;padding:2px 7px;border-radius:6px;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,.35);display:none";
+        (document.body || document.documentElement).append(box, tip);
+      }
+      document.documentElement.style.cursor = "crosshair";
+      addEventListener("mousemove", onMove, true);
+      addEventListener("click", onClick, true);
+      addEventListener("keydown", onKey, true);
+    } else {
+      document.documentElement.style.cursor = "";
+      removeEventListener("mousemove", onMove, true);
+      removeEventListener("click", onClick, true);
+      removeEventListener("keydown", onKey, true);
+      if (box) box.style.display = "none";
+      if (tip) tip.style.display = "none";
+      cur = null;
+    }
+    return me.picking;
+  };
 })();

@@ -1528,6 +1528,15 @@ pub async fn try_page(path: String, app: AppHandle, ctrl: tauri::State<'_, Arc<A
     b_open(&Ui::from(&app), &url).await
 }
 
+/// "▶ Browser" on an HTML/SVG/JSX/TSX code block in chat: opens it directly in the integrated browser with console & viewport tools.
+#[tauri::command]
+pub async fn try_html(html: String, kind: Option<String>, app: AppHandle, ctrl: tauri::State<'_, Arc<AppController>>) -> Result<(), String> {
+    let url = crate::preview::address_html(&html, kind.as_deref(), &ctrl.data_dir).await?;
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::unhide(&app);
+    b_open(&Ui::from(&app), &url).await
+}
+
 /// The address of a site: only the web. A page or a model that asks for `file:`, `data:`, `javascript:`… gets nothing.
 fn web_address(u: &str) -> Result<String, String> {
     let u = u.trim();
@@ -2440,13 +2449,21 @@ pub async fn agent_browser_go(what: String, app: AppHandle) -> Result<(), String
     b_go(&Ui::from(&app), &what).await
 }
 
-/// What the console of a page of this device has said: [{n, kind, text, times}]. null = it is a site, nothing is kept.
+/// What the console of a page of this device has said: [{n, kind, text, times}], plus pick mode state. null = it is a site.
 #[tauri::command]
 pub async fn agent_browser_console(app: AppHandle) -> Result<Value, String> {
-    let raw = b_eval(&Ui::from(&app), "JSON.stringify(window.__daemon?{url:location.href,log:window.__daemon.log.slice(-200)}:null)").await?;
+    let raw = b_eval(&Ui::from(&app), "JSON.stringify(window.__daemon?{url:location.href,log:window.__daemon.log.slice(-200),picking:!!window.__daemon.picking,picked:window.__daemon.picked||null}:null)").await?;
     let mut v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if let Some(f) = v["url"].as_str().and_then(crate::preview::file_of) { v["file"] = json!(crate::places::usual(f).display().to_string()); }
     Ok(v)
+}
+
+/// Toggles visual element picker ("Punta elemento") in the in-app browser for local preview pages.
+#[tauri::command]
+pub async fn agent_browser_pick(on: bool, app: AppHandle) -> Result<bool, String> {
+    let js = format!("JSON.stringify(!!(window.__daemon&&window.__daemon.pick&&window.__daemon.pick({on})))");
+    let raw = b_eval(&Ui::from(&app), &js).await?;
+    Ok(raw.trim() == "true")
 }
 
 /// The script for the pages of this device (Android puts it in its own view).

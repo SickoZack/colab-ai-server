@@ -343,6 +343,21 @@ function codeBlock(code, lang, open) {
       pre.hidden = show;
       b.textContent = show ? "Codice" : "▶ Anteprima";
     });
+    if (typeof tryApp === "function") {
+      const b = document.createElement("button");
+      b.className = "btn-mini";
+      b.textContent = "▶ Browser";
+      b.title = "Apri e prova nel browser integrato (con console errori, Punta elemento e vista telefono/PC)";
+      b.addEventListener("click", () => tryApp({ html: code }));
+      actions.appendChild(b);
+    }
+  } else if (!open && (low === "jsx" || low === "tsx" || low === "react") && typeof tryApp === "function") {
+    const b = document.createElement("button");
+    b.className = "btn-mini";
+    b.textContent = "▶ Browser";
+    b.title = "Esegui e prova questo componente React nel browser integrato";
+    b.addEventListener("click", () => tryApp({ html: code, kind: "jsx" }));
+    actions.appendChild(b);
   }
   button("Copia", (b) => { navigator.clipboard?.writeText(code); b.textContent = "Copiato"; setTimeout(() => { b.textContent = "Copia"; }, 1400); });
   return wrap;

@@ -221,7 +221,7 @@ function wireBrowserPanel() {
 // says. preview.rs shows the files, page/hook.js keeps the console.
 const TRY_SIZE = { phone: [390, 844], tablet: [820, 1180], desktop: [1280, 800] }; // the same as set_view in agent_tools.rs
 const ofThisDevice = (url) => /^https?:\/\/(127\.0\.0\.1|localhost|[\w-]+\.localhost|\[::1\])(:\d+)?(\/|$)/i.test(url || "");
-let bpPage = null, bpTimer = null; // {url, file, log} of the page being tried
+let bpPage = null, bpTimer = null, bpPicking = false, bpLastPickKey = ""; // {url, file, log} of the page being tried
 
 let bpAt = "", bpWhere = null; // the page of now, and the clock that follows it
 /** An address as people read it. */
@@ -280,21 +280,38 @@ function bpAddress(url) {
   if (document.activeElement !== at) at.value = bpShown(url); // not under the fingers of who is writing
   at.title = url;
   $("bpTry").hidden = !mine;
-  if (!mine) $("bpLog").hidden = true;
+  if (!mine) { $("bpLog").hidden = true; bpSetPick(false); }
   bpDrawLog();
   bpFollow();
 }
-/** While the panel shows a page of this device its console is read now and then. */
+function bpSetPick(on) {
+  bpPicking = !!on;
+  const b = $("bpPick");
+  if (b) b.setAttribute("aria-pressed", String(bpPicking));
+}
+/** While the panel shows a page of this device its console (and element picker) is read now and then. */
 function bpFollow() {
   clearTimeout(bpTimer);
   if (!bpOpen || !ofThisDevice(bpPage?.url)) return;
   bpTimer = setTimeout(async () => {
     if (!document.hidden) {
       const page = await invoke("agent_browser_console").catch(() => null);
-      if (page && bpPage && ofThisDevice(page.url)) { bpPage = page; bpDrawLog(); }
+      if (page && bpPage && ofThisDevice(page.url)) {
+        bpPage = page;
+        if (typeof page.picking === "boolean" && page.picking !== bpPicking) bpSetPick(page.picking);
+        if (page.picked && page.picked.seq) {
+          const pickKey = `${page.url || ""}#${page.picked.seq}`;
+          if (pickKey !== bpLastPickKey) {
+            bpLastPickKey = pickKey;
+            bpSetPick(false);
+            askAboutPicked(page);
+          }
+        }
+        bpDrawLog();
+      }
     }
     bpFollow();
-  }, 1200);
+  }, bpPicking ? 350 : 1200);
 }
 const bpErrorCount = () => (bpPage?.log || []).reduce((n, x) => n + (x.kind === "error" ? 1 : 0), 0);
 function bpDrawLog() {
@@ -354,10 +371,35 @@ async function askToRepair() {
   box.dispatchEvent(new Event("input", { bubbles: true }));
   box.focus();
 }
-/** "Prova": a page the agent has made (its file), or the one served by a command (its address), in the browser of the app. */
-async function tryApp({ path, url }) {
+/** The element clicked with "Punta" goes straight to the message box so the user can describe the edit or bug. */
+function askAboutPicked(page) {
+  const p = page?.picked;
+  if (!p) return;
+  const where = page.file || page.url || "";
+  const lines = [
+    `${I18N.t("Elemento puntato nella pagina")}${where ? ` (${where})` : ""}:`,
+    `- Selettore: \`${p.selector}\` (${p.w}×${p.h} px)`,
+    p.text ? `- Testo: "${p.text}"` : "",
+    p.html ? `- HTML: \`${p.html}\`` : "",
+    "",
+    `${I18N.t("Cosa cambiare o bug riscontrato")}: `,
+  ].filter((x, i, a) => x !== "" || a[i - 1] !== "");
+  const say = lines.join("\n");
+  const box = $("chatInput");
+  switchToTab("chat");
+  if (page.file && !/preview_snippets[\\/]/.test(page.file) && !agentModeEnabled) $("btnAgentMode").click();
+  box.value = box.value.trim() ? `${box.value.trim()}\n\n${say}` : say;
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  SoundFX?.click?.();
+}
+/** "Prova": a page the agent has made (its file), an HTML/JSX snippet from chat, or the one served by a command (its address), in the browser of the app. */
+async function tryApp({ path, url, html, kind }) {
   try {
-    if (url) await invoke("open_agent_browser", { url }); else await invoke("try_page", { path });
+    if (html != null) await invoke("try_html", { html, kind: kind || null });
+    else if (url) await invoke("open_agent_browser", { url });
+    else await invoke("try_page", { path });
     window.AndroidAgentBrowser?.show(true);
   } catch (e) { notify(errText(e)); }
 }
@@ -378,6 +420,14 @@ function wireTry() {
     if (b) invoke("agent_browser_view", { kind: b.dataset.size === bpSize ? "" : b.dataset.size }).catch((x) => notify(errText(x)));
   });
   $("bpConsole").addEventListener("click", () => { $("bpLog").hidden = !$("bpLog").hidden; $("bpLogList").dataset.now = ""; bpDrawLog(); });
+  $("bpPick")?.addEventListener("click", async () => {
+    try {
+      const on = await invoke("agent_browser_pick", { on: !bpPicking });
+      bpSetPick(on);
+      bpFollow();
+      if (on) notify("Clicca un elemento nella pagina del browser per puntarlo (Esc per annullare).", "info", 3500);
+    } catch (e) { notify(errText(e), "warn"); }
+  });
   $("bpFix").addEventListener("click", askToRepair);
   $("bpCopy").addEventListener("click", () => {
     const text = (bpPage?.log || []).map((x) => `[${x.kind}] ${x.text}`).join("\n");

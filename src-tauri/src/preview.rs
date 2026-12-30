@@ -99,6 +99,148 @@ pub async fn address(file: &Path, workspace: &Path) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// Saves a standalone HTML/SVG/JSX/TSX snippet into an isolated `<data_dir>/preview_snippets/` folder and returns
+/// its local preview URL so any code block in chat can be played in the integrated browser with console & viewport tools.
+pub async fn address_html(html: &str, kind: Option<&str>, data_dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    const MAX_SNIPPET: usize = 5 * 1024 * 1024;
+    if html.len() > MAX_SNIPPET {
+        return Err("Snippet troppo grande (massimo 5 MB).".into());
+    }
+    let dir = data_dir.join("preview_snippets");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Impossibile creare cartella anteprima: {e}"))?;
+    let is_jsx = matches!(kind.map(|k| k.to_ascii_lowercase()).as_deref(), Some("jsx" | "tsx" | "react"));
+    let full = if is_jsx {
+        wrap_jsx(html)
+    } else {
+        let low = html.chars().take(512).collect::<String>().to_ascii_lowercase();
+        if low.contains("<!doctype") || low.contains("<html") {
+            html.to_string()
+        } else {
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>html,body{{margin:0;padding:12px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}}svg{{max-width:100%;height:auto}}</style></head><body>{html}</body></html>"
+            )
+        }
+    };
+    let hash: String = Sha256::digest(full.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let file = dir.join(format!("page_{hash}.html"));
+    std::fs::write(&file, full.as_bytes()).map_err(|e| format!("Impossibile salvare lo snippet: {e}"))?;
+    // Keep only the 10 most recent snippets so disk stays clean
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("html") { return None; }
+                let m = e.metadata().ok()?.modified().ok()?;
+                Some((m, p))
+            })
+            .collect();
+        if entries.len() > 10 {
+            entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old) in entries.into_iter().skip(10) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    address(&file, &dir).await
+}
+
+/// Wraps a React/JSX/TSX code block into a self-contained preview page using React 18 + Babel Standalone (MIT).
+fn wrap_jsx(code: &str) -> String {
+    let encoded = serde_json::to_string(code).unwrap_or_else(|_| "\"\"".into()).replace("</", "<\\/");
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Anteprima React</title>
+<style>
+  html,body{{margin:0;padding:0;min-height:100%;font:14px/1.5 system-ui,-apple-system,sans-serif;background:#fff;color:#111}}
+  #root{{min-height:100vh}}
+  #__jsx_err{{margin:16px;padding:14px 16px;border-radius:10px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;display:none}}
+</style>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<pre id="__jsx_err"></pre>
+<script>
+(function(){{
+  var showErr = function(e) {{
+    var msg = (e && (e.stack || e.message)) ? String(e.stack || e.message) : String(e);
+    console.error(msg);
+    var box = document.getElementById("__jsx_err");
+    if (box) {{ box.textContent = msg; box.style.display = "block"; }}
+  }};
+  try {{
+    if (!window.React || !window.ReactDOM || !window.Babel) {{
+      throw new Error("Impossibile caricare React/Babel (serve connessione internet per eseguire snippet JSX al volo).");
+    }}
+    var src = {encoded};
+    // Strip standard ESM react imports and turn `export default` into a variable we can mount
+    var cleaned = src
+      .replace(/^\s*import\s+[\s\S]*?from\s+['"]react(?:-dom(?:\/client)?)?['"];?\s*$/gm, "")
+      .replace(/^\s*import\s+['"][^'"]+\.css['"];?\s*$/gm, "")
+      .replace(/export\s+default\s+function\s+([A-Za-z_$][\w$]*)/, "function $1")
+      .replace(/export\s+default\s+class\s+([A-Za-z_$][\w$]*)/, "class $1")
+      .replace(/export\s+default\s+/, "var __DefaultExport = ")
+      .replace(/^\s*export\s+(?=(?:const|let|var|function|class)\b)/gm, "");
+    var defName = (src.match(/export\s+default\s+(?:function|class)\s+([A-Za-z_$][\w$]*)/) || [])[1]
+      || (src.match(/(?:function|const|class)\s+(App|Main|Page|Demo|Component)\b/) || [])[1] || "";
+    var prelude = "const {{useState,useEffect,useRef,useMemo,useCallback,useReducer,useContext,createContext,Fragment}} = React;\n";
+    var epilogue = "\n;return (typeof __DefaultExport !== 'undefined' ? __DefaultExport : "
+      + (defName ? "(typeof " + defName + " !== 'undefined' ? " + defName + " : null)" : "null") + ");";
+    var compiled = Babel.transform(prelude + cleaned + epilogue, {{ presets: ["react", "typescript"], filename: "snippet.tsx" }}).code;
+    var factory = new Function("React", "ReactDOM", compiled);
+    var Comp = factory(window.React, window.ReactDOM);
+    var rootEl = document.getElementById("root");
+    if (typeof Comp === "function") {{
+      ReactDOM.createRoot(rootEl).render(React.createElement(Comp));
+    }} else if (React.isValidElement(Comp)) {{
+      ReactDOM.createRoot(rootEl).render(Comp);
+    }} else if (!rootEl.childNodes.length) {{
+      throw new Error("Nessun componente React trovato: esporta un componente (es. `export default function App() {{ ... }}`).");
+    }}
+  }} catch (e) {{ showErr(e); }}
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
+
+/// Fast modification stamp of web assets inside `root` (max depth 3) for automatic live-reload in the in-app browser.
+fn dir_stamp(root: &Path) -> String {
+    fn walk(dir: &Path, depth: u8, max_ns: &mut u128, count: &mut u64) {
+        if depth > 3 { return; }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with('.') || matches!(s.as_ref(), "node_modules" | "target" | ".git") { continue; }
+            let p = e.path();
+            if let Ok(md) = e.metadata() {
+                if md.is_dir() {
+                    walk(&p, depth + 1, max_ns, count);
+                } else if kind(&p).is_some() {
+                    *count += 1;
+                    if let Ok(t) = md.modified().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).map_err(|_| std::io::Error::other(""))) {
+                        let ns = t.as_nanos();
+                        if ns > *max_ns { *max_ns = ns; }
+                    }
+                }
+            }
+        }
+    }
+    let (mut max_ns, mut count) = (0u128, 0u64);
+    walk(root, 0, &mut max_ns, &mut count);
+    format!("{max_ns}:{count}")
+}
+
 /// The file behind an address of ours, to say its name instead of a number of port.
 pub fn file_of(url: &str) -> Option<PathBuf> {
     let u = url::Url::parse(url).ok()?;
@@ -204,6 +346,10 @@ async fn answer(mut client: TcpStream, site: &Site) -> std::io::Result<()> {
     let known = r.headers.get("cookie").is_some_and(|c| c.split(';').any(|x| x.trim() == cookie));
     if !own || !known {
         return say(&mut client, "403 Forbidden", "", "Questa pagina si apre da Prometio.").await;
+    }
+    if r.path == "/__daemon_stamp" {
+        let stamp = dir_stamp(&site.root);
+        return say(&mut client, "200 OK", "", &stamp).await;
     }
     let mut file = find(site, &r.path);
     let route = !r.path.rsplit('/').next().unwrap_or("").contains('.') && r.headers.get("accept").is_some_and(|a| a.contains("text/html"));
@@ -365,5 +511,35 @@ mod tests {
         assert!(!wait_for(&url, 0).await);
         tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_millis(500)).await; let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap(); let _ = l.accept().await; });
         assert!(wait_for(&url, 5).await);
+    }
+
+    #[tokio::test]
+    async fn snippet_html_is_wrapped_and_served_in_isolated_dir() {
+        let dir = std::env::temp_dir().join(format!("daemon-snip-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret.txt"), "PRIVATE").unwrap();
+        let url = address_html("<h1>Play!</h1><script>console.log('ok')</script>", None, &dir).await.unwrap();
+        let u = url::Url::parse(&url).unwrap();
+        let port = u.port().unwrap();
+        let first = ask(port, &format!("{}?{}", u.path(), u.query().unwrap()), "").await;
+        assert_eq!(first.status, 302);
+        let cookie = first.headers.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string();
+        let c = format!("Cookie: {cookie}\r\n");
+        let page = ask(port, u.path(), &c).await;
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("<!doctype html>") && page.body.contains("<h1>Play!</h1>"));
+        let stamp1 = ask(port, "/__daemon_stamp", &c).await;
+        assert_eq!(stamp1.status, 200);
+        assert!(stamp1.body.contains(':'));
+        assert_eq!(ask(port, "/../secret.txt", &c).await.status, 404);
+        // JSX/React snippet wraps with React + Babel and updates stamp
+        let jsx_url = address_html("export default function App(){ return <h1>Ciao React</h1>; }", Some("jsx"), &dir).await.unwrap();
+        let ju = url::Url::parse(&jsx_url).unwrap();
+        let jpage = ask(port, ju.path(), &c).await;
+        assert_eq!(jpage.status, 200);
+        assert!(jpage.body.contains("Babel.transform") && jpage.body.contains("Ciao React"));
+        let stamp2 = ask(port, "/__daemon_stamp", &c).await;
+        assert_ne!(stamp1.body, stamp2.body, "stamp updates when a new file is written");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
