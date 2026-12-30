@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.1.27"
+version = "1.1.28"
 description = "Prometio — Bring the fire of cloud GPUs and frontier AI to Linux, Windows & Android"
 authors = ["SickoZack"]
 license = "GPL-3.0-only"
@@ -31,7 +31,7 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 chrono = "0.4"
 bytes = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 dom_smoothie = "0.20"
@@ -80,4 +80,4 @@ jni = "0.21" # the bot with the app closed: the one tauri uses
 libc = "0.2"
 
 [target.'cfg(any(windows, target_os = "android"))'.dependencies]
-lopdf = { version = "0.38", default-features = false }
+lopdf = { version = "0.48", default-features = false }

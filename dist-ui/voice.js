@@ -229,6 +229,16 @@
     }
   }
 
+  function abortSync() {
+    if (state !== "listening") return;
+    state = "idle";
+    prefix = "";
+    stopMic();
+    showBar("");
+    updateBtn();
+    invoke("asr_cancel").catch(() => {});
+  }
+
   function toggle() {
     if (state === "idle") start();
     else if (state === "listening") stop(true);
@@ -240,11 +250,20 @@
     if (permResolve) { const r = permResolve; permResolve = null; r(!!granted); }
   };
 
-  window.Voice = { toggle, stop, active: () => state === "listening" };
+  window.Voice = { toggle, stop, abort: abortSync, active: () => state === "listening" };
 
   document.addEventListener("DOMContentLoaded", () => {
     const btn = el("btnVoice");
     if (btn) btn.addEventListener("click", toggle);
+    // If the user sends the dictated message directly (Enter or Send button) or switches navigation tab,
+    // close the mic synchronously in capture phase so late chunks never re-populate the cleared input box.
+    el("btnSendChat")?.addEventListener("click", () => { if (state === "listening") abortSync(); }, true);
+    el("chatInput")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && state === "listening") abortSync();
+    }, true);
+    document.querySelector(".bottom-nav")?.addEventListener("click", (ev) => {
+      if (ev.target.closest?.(".nav-btn") && state === "listening") abortSync();
+    }, true);
     // Download progress from Rust
     if (typeof listen === "function") {
       listen("asr-progress", (ev) => {

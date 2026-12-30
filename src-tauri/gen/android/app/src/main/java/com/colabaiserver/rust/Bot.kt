@@ -118,8 +118,9 @@ object Bot {
   }
 
   /** Is there something new where the bot lives? What it has said and what it asks are shown. */
-  fun look(ctx: Context) {
-    val said = ask(ctx, JSONObject().put("do", "look")).optJSONArray("said")
+  fun look(ctx: Context, quick: Boolean = false) {
+    val req = JSONObject().put("do", "look").put("quick", quick)
+    val said = ask(ctx, req).optJSONArray("said")
     for (i in 0 until (said?.length() ?: 0)) show("says", said!!.getJSONObject(i).toString())
   }
 
@@ -162,13 +163,15 @@ class BotAlarm : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val ctx = context.applicationContext
     val due = JSONObject().put("do", "due")
-    // a look takes some seconds: no service, and no notification that comes and goes every time
+    // a look takes a few seconds over mobile network: prefer an expedited JobService (no 10s BroadcastReceiver cap,
+    // full Doze network access, no visible "working" notification), falling back to goAsync() only if JobScheduler rejects
     if (intent.action == RING && intent.getBooleanExtra("look", false)) {
+      if (BotLook.now(ctx)) return
       val wait = goAsync()
       val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
       val wl = try { pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot-look").apply { setReferenceCounted(false); acquire(15_000L) } } catch (_: Exception) { null }
       Thread {
-        try { Bot.look(ctx) } finally {
+        try { Bot.look(ctx, quick = true) } finally {
           try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
           wait.finish()
         }
@@ -191,8 +194,13 @@ class BotAlarm : BroadcastReceiver() {
 class BotLook : JobService() {
   override fun onStartJob(p: JobParameters): Boolean {
     val ctx = applicationContext
+    val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+    val wl = try { pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot-look").apply { setReferenceCounted(false); acquire(45_000L) } } catch (_: Exception) { null }
     Thread {
-      try { Bot.look(ctx) } finally { jobFinished(p, false) }
+      try { Bot.look(ctx, quick = false) } finally {
+        try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
+        jobFinished(p, false)
+      }
     }.start()
     return true
   }
@@ -200,11 +208,25 @@ class BotLook : JobService() {
 
   companion object {
     private const val ID = 4742
+    private const val ID_NOW = 4743
+
+    /** Immediate one-shot sync triggered by BotAlarm: gets full network access in Doze without 10s BroadcastReceiver limits. */
+    fun now(ctx: Context): Boolean {
+      return try {
+        val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+        val b = JobInfo.Builder(ID_NOW, ComponentName(ctx, BotLook::class.java))
+          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+        if (Build.VERSION.SDK_INT >= 31) b.setExpedited(true) else b.setOverrideDeadline(0L)
+        js.schedule(b.build()) == JobScheduler.RESULT_SUCCESS
+      } catch (_: Throwable) {
+        false
+      }
+    }
 
     /** `away`: the bot lives on another device, and speaks from there: a look every quarter of an hour, else every hour. */
     fun keep(ctx: Context, on: Boolean, away: Boolean) {
       val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-      if (!on) { js.cancel(ID); return }
+      if (!on) { js.cancel(ID); js.cancel(ID_NOW); return }
       val every = (if (away) 15 else 60) * 60 * 1000L
       if (js.allPendingJobs.any { it.id == ID && it.intervalMillis == every }) return
       try {
@@ -248,7 +270,8 @@ class BotReceiver : BroadcastReceiver() {
 
 object BotNotice {
   const val ID = 4740
-  private const val SAYS = "daemon_bot"
+  private const val SAYS = "daemon_bot_v2"
+  private const val SAYS_OLD = "daemon_bot"
   private const val NIGHT = "daemon_bot_night"
   private const val REMIND = "daemon_remind"
   const val WORK = "daemon_bot_work"
@@ -256,10 +279,11 @@ object BotNotice {
   fun channels(ctx: Context) {
     if (Build.VERSION.SDK_INT < 26) return
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    try { nm.deleteNotificationChannel(SAYS_OLD) } catch (_: Exception) {}
     nm.createNotificationChannels(
       listOf(
         NotificationChannel(REMIND, "Promemoria", NotificationManager.IMPORTANCE_HIGH),
-        NotificationChannel(SAYS, "Bot", NotificationManager.IMPORTANCE_DEFAULT),
+        NotificationChannel(SAYS, "Bot", NotificationManager.IMPORTANCE_HIGH).apply { description = "Risposte e aggiornamenti del bot" },
         NotificationChannel(NIGHT, "Bot, di notte", NotificationManager.IMPORTANCE_LOW).apply { description = "Senza suono, nelle ore di silenzio" },
         NotificationChannel(WORK, "Bot al lavoro", NotificationManager.IMPORTANCE_MIN).apply { setShowBadge(false) },
       )
@@ -325,7 +349,7 @@ object BotNotice {
       .setContentText(line)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
       .setCategory(if (remind) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_MESSAGE)
-      .setPriority(if (remind) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+      .setPriority(if (said.optBoolean("hushed") && !remind) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
       .setWhen(said.optLong("at", System.currentTimeMillis())).setShowWhen(true)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setPublicVersion(NotificationCompat.Builder(ctx, SAYS).setSmallIcon(R.drawable.ic_stat_daemon).setContentTitle(if (remind) "Promemoria" else "Prometio ha qualcosa per te").build())

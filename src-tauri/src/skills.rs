@@ -135,7 +135,7 @@ pub fn parse(md: &str, fallback: &str) -> Skill {
 fn parse_zip(bytes: Vec<u8>) -> Result<Skill, String> {
     use std::io::Read;
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "Non è un file ZIP valido.".to_string())?;
-    let names: Vec<String> = z.file_names().map(String::from).collect();
+    let names: Vec<String> = z.file_names().collect::<Result<Vec<_>, _>>().map_err(|_| "Non è un file ZIP valido.".to_string())?.into_iter().map(|n| n.into_owned()).collect();
     let main = names
         .iter()
         .filter(|n| n.rsplit('/').next().is_some_and(|f| f.eq_ignore_ascii_case("skill.md")))

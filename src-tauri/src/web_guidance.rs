@@ -61,13 +61,17 @@ async fn download(d: &Path) -> Result<(), String> {
 }
 
 fn unpack(bytes: &[u8], d: &Path, stamp: bool) -> Result<(), String> {
+    use std::io::Read;
+    const MAX_FILE: u64 = 2 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 32 * 1024 * 1024;
     let tmp = d.with_extension("new");
     let _ = std::fs::remove_dir_all(&tmp);
     {
+        let mut total: u64 = 0;
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() {
+            if f.is_dir() || f.is_symlink() {
                 continue;
             }
             let Some(name) = f.enclosed_name() else { continue };
@@ -82,7 +86,13 @@ fn unpack(bytes: &[u8], d: &Path, stamp: bool) -> Result<(), String> {
                 std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
             let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-            std::io::copy(&mut f, &mut w).map_err(|e| e.to_string())?;
+            let mut limited = (&mut f).take(MAX_FILE + 1);
+            let copied = std::io::copy(&mut limited, &mut w).map_err(|e| e.to_string())?;
+            total = total.saturating_add(copied);
+            if copied > MAX_FILE || total > MAX_TOTAL {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err("Archivio delle guide fuori limite.".into());
+            }
         }
     }
     if !tmp.join("skills/modern-web-guidance/guides").is_dir() {

@@ -119,7 +119,7 @@ window.Bot = (() => {
   function stopped() {
     const why = data.settings.on ? window.AndroidPowerBridge?.botStopped?.() : "";
     if (!why) return "";
-    const [name, sub] = why === "battery" ? ["Android tiene fermo il bot", "Con l'app chiusa non può svegliarsi: metti la batteria di Prometio su «Ottimizzata»"] : ["Le notifiche sono spente", "Il bot non ha modo di avvisarti: accendile"];
+    const [name, sub] = why === "battery" ? ["Android può bloccare le notifiche", "Con l'app chiusa Android può fermare il bot: metti la batteria di Prometio su «Senza restrizioni»"] : ["Le notifiche sono spente", "Il bot non ha modo di avvisarti: accendile"];
     return `<div class="set-box bot-stopped"><button type="button" class="set-row" data-act="fix" data-why="${why}"><span class="bot-kind">${svg(BELL)}</span><span class="set-row-main"><b>${name}</b><small>${sub}</small></span><span class="set-row-val">Apri</span></button></div>`;
   }
   /** From one of its pages to another. */

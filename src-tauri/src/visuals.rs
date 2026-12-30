@@ -36,6 +36,10 @@ pub fn serve(req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/html; charset=utf-8"));
     // without the app also if it were opened outside of its frame
     h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("sandbox allow-scripts"));
+    h.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        header::HeaderValue::from_static("microphone=(), camera=(), geolocation=(), display-capture=()"),
+    );
     r
 }
 

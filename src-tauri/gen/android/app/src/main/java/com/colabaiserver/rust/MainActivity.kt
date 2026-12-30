@@ -364,14 +364,16 @@ class PowerBridge(private val activity: Activity) {
     if (!on) {
       Bot.schedule(ctx, 0L)
     } else if (away) {
-      // Bot lives on another device (PC/server): always keep a periodic wakeup to fetch what it says or asks
-      val lookAt = now + 5 * 60 * 1000L
-      Bot.schedule(ctx, if (at > 0L && at <= lookAt) at else lookAt, look = true)
-    } else if (at > 0L) {
-      Bot.schedule(ctx, at, look = false)
+      // Bot lives on another device (PC/server): keep a fast periodic wakeup for replies/updates,
+      // and use look = false whenever a local reminder or failover job is due before then.
+      val lookAt = now + 2 * 60 * 1000L
+      val localDue = at > 0L && at <= lookAt
+      Bot.schedule(ctx, if (localDue) at else lookAt, look = !localDue)
     } else {
-      // Bot lives here with no imminent local task: still wake every 15 min so tasks created on PC arrive on time
-      Bot.schedule(ctx, now + 15 * 60 * 1000L, look = true)
+      // Bot lives here: wake on time for local tasks/reminders, and at least every 15 min to pick up PC edits.
+      val syncAt = now + 15 * 60 * 1000L
+      val localDue = at > 0L && at <= syncAt
+      Bot.schedule(ctx, if (localDue) at else syncAt, look = !localDue)
     }
     BotLook.keep(ctx, on, away)
   }
@@ -391,12 +393,15 @@ class PowerBridge(private val activity: Activity) {
     activity.runOnUiThread { ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4712) }
   }
 
-  /** What stops the bot on this phone: "battery" = with the app closed Android holds its alarms (its battery is on
-   *  "restricted"), "notices" = its notifications are off. "" = nothing. */
+  /** What stops the bot on this phone: "notices" = its notifications are off, "battery" = Android battery
+   *  optimization / background restriction can hold or drop alarms when the app is closed. "" = nothing. */
   @JavascriptInterface
   fun botStopped(): String {
-    val held = Build.VERSION.SDK_INT >= 28 && (activity.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).isBackgroundRestricted
-    return if (held) "battery" else if (!androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()) "notices" else ""
+    if (!androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()) return "notices"
+    val restricted = Build.VERSION.SDK_INT >= 28 && (activity.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).isBackgroundRestricted
+    val pm = activity.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    val optimized = Build.VERSION.SDK_INT >= 23 && !pm.isIgnoringBatteryOptimizations(activity.packageName)
+    return if (restricted || optimized) "battery" else ""
   }
 
   /** The page of the system where the user can change that. */

@@ -102,34 +102,37 @@ pub async fn order(dir: &Path, o: &Value) -> Value {
     let hands: &dyn Hands = match (&app, &alone) { (Some(a), _) => a, (_, Some(x)) => x, _ => return json!({}) };
     if let Some(a) = &alone { machine::leftover(dir, &a.ctrl.api).await; }
     // what is new on the other devices: a task taken away on the computer is not done, what the bot has said there is told here
-    let quick = o["do"] == "look";
-    let mut said = meet(dir, hands, quick).await;
+    let is_look = o["do"] == "look";
+    let quick = o["quick"] == true; // true only inside BroadcastReceiver goAsync() 10s fallback
+    let (mut said, cached_access) = meet(dir, hands, quick).await;
     let mut r = carry_out(dir, o, Some(hands)).await;
-    if !quick { said.extend(meet(dir, hands, false).await); }
+    if !is_look { said.extend(meet(dir, hands, false).await.0); }
     if let Some(l) = r["said"].as_array_mut() { for s in said { l.push(json!(s)); } }
-    let (next, look) = next_look(dir, hands, quick).await;
+    let (next, look) = next_look(dir, hands, quick, cached_access).await;
     (r["next"], r["look"]) = (json!(next), json!(look));
     // the program may sleep, or end, from here on
     if let Some(a) = &alone { machine::off(dir, &a.ctrl.api).await; }
     r
 }
 
-/// Meets the other devices, with a phone that may have no network: at most some seconds.
-/// `quick` = called from a BroadcastReceiver (`goAsync` has a 10 s Android limit), so keep it short.
-async fn meet(dir: &Path, hands: &dyn Hands, quick: bool) -> Vec<Said> {
-    let (auth_s, sync_s) = if quick { (3, 4) } else { (15, 25) };
-    let Some(access) = tokio::time::timeout(Duration::from_secs(auth_s), drive(hands)).await.ok().flatten() else { return vec![] };
-    match tokio::time::timeout(Duration::from_secs(sync_s), link::meet(dir, &access)).await { Ok(Ok(m)) => news(dir, &m.news), _ => vec![] }
+/// Meets the other devices, with a phone that may have no network: returns any new notifications and the Drive token
+/// so `next_look` does not repeat the OAuth roundtrip.
+/// `quick` = called from BroadcastReceiver `goAsync` fallback (~10s Android limit); `BotLook` JobService passes `false`.
+async fn meet(dir: &Path, hands: &dyn Hands, quick: bool) -> (Vec<Said>, Option<link::Access>) {
+    let (auth_s, sync_s) = if quick { (4, 5) } else { (12, 22) };
+    let Some(access) = tokio::time::timeout(Duration::from_secs(auth_s), drive(hands)).await.ok().flatten() else { return (vec![], None) };
+    let said = match tokio::time::timeout(Duration::from_secs(sync_s), link::meet(dir, &access)).await { Ok(Ok(m)) => news(dir, &m.news), _ => vec![] };
+    (said, Some(access))
 }
 
 /// How often a phone looks at a bot that lives elsewhere: while it is at work, now and then, and when it is night or the battery is low.
 const WORKING: i64 = 60_000;
-const OFTEN: i64 = 5 * 60_000;
+const OFTEN: i64 = 3 * 60_000;
 const SELDOM: i64 = 15 * 60_000;
 
 /// When to wake up, and if it is only to look: what the bot asks or finds where it lives has to be told while it is still of
 /// use, also with the phone asleep. The jobs of the system for this (BotLook) can be put off for hours.
-async fn next_look(dir: &Path, hands: &dyn Hands, quick: bool) -> (i64, bool) {
+async fn next_look(dir: &Path, hands: &dyn Hands, quick: bool, cached_access: Option<link::Access>) -> (i64, bool) {
     let next = next_at(dir).unwrap_or(0);
     if !settings(dir).on { return (0, false); }
     let now = chrono::Utc::now().timestamp_millis();
@@ -139,13 +142,14 @@ async fn next_look(dir: &Path, hands: &dyn Hands, quick: bool) -> (i64, bool) {
         return if next > 0 && next <= sync_at { (next, false) } else { (sync_at, true) };
     }
     let home = home_of(dir);
-    let live = if quick {
-        match tokio::time::timeout(Duration::from_secs(2), drive(hands)).await.ok().flatten() {
-            Some(a) => tokio::time::timeout(Duration::from_secs(2), link::live(&a, &home)).await.ok().flatten(),
-            None => None,
-        }
-    } else {
-        match drive(hands).await { Some(a) => link::live(&a, &home).await, None => None }
+    let access = match cached_access {
+        Some(a) => Some(a),
+        None if quick => None, // already timed out in meet(); don't burn another roundtrip inside goAsync
+        None => tokio::time::timeout(Duration::from_secs(10), drive(hands)).await.ok().flatten(),
+    };
+    let live = match access {
+        Some(a) => tokio::time::timeout(Duration::from_secs(if quick { 3 } else { 10 }), link::live(&a, &home)).await.ok().flatten(),
+        None => None,
     };
     let busy = live.as_ref().is_some_and(|(v, age)| *age < 100_000 && v["chats"].as_array().is_some_and(|l| l.iter().any(|c| c["chat"]["id"].as_str().is_some_and(is_chat) && c["state"]["done"] == false)));
     if let Some((v, _)) = &live { questions(v, &home, hands, &mut lock(&SHOWN)); }

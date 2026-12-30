@@ -23,6 +23,9 @@ const VAD_GZ: &str = "silero_vad.onnx.gz";
 const VAD_FILE: &str = "silero_vad.onnx";
 /// Maximum decoded audio samples per single IPC chunk (~5 seconds at 16 kHz) to bound memory.
 const MAX_CHUNK_SAMPLES: usize = 16_000 * 5;
+/// Hard bounds on model archive download and gzip decompression to prevent disk exhaustion / gzip bombs.
+const MAX_DOWNLOAD_BYTES: u64 = 120 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = 220 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PackSpec {
@@ -104,8 +107,14 @@ pub(crate) fn decode_pcm_i16_b64(b64: &str) -> Result<Vec<f32>, String> {
 // ---------------------------------------------------------------- cached models + live worker
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static MIC_ALLOWED: AtomicBool = AtomicBool::new(false);
 static LOADED: Mutex<Option<(String, Arc<tinyasr::Models>)>> = Mutex::new(None);
 static SESSION: Mutex<Option<mpsc::SyncSender<Cmd>>> = Mutex::new(None);
+
+/// True only while an explicit user dictation session is active; used to gate WebView microphone requests.
+pub fn mic_allowed() -> bool {
+    MIC_ALLOWED.load(Ordering::SeqCst)
+}
 
 enum Cmd {
     Push(Vec<f32>, oneshot::Sender<Result<TranscriptChunk, String>>),
@@ -208,6 +217,11 @@ async fn download_and_gunzip(
             format!("Errore scrittura modello vocale: {e}")
         })?;
         downloaded += data.len() as u64;
+        if downloaded > MAX_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_gz);
+            return Err("Archivio modello vocale troppo grande.".into());
+        }
         if total > 0 {
             let frac = ((downloaded as f64 / total as f64).min(1.0) * f64::from(pct_span)) as u8;
             let pct = pct_base.saturating_add(frac).min(95);
@@ -241,6 +255,12 @@ async fn download_and_gunzip(
             }
             out_file.write_all(&buf[..n]).map_err(|e| format!("Errore scrittura decompressione: {e}"))?;
             written += n as u64;
+            if written > MAX_DECOMPRESSED_BYTES {
+                drop(out_file);
+                let _ = std::fs::remove_file(&gz_path);
+                let _ = std::fs::remove_file(&out_path);
+                return Err("Modello vocale decompresso oltre il limite consentito.".into());
+            }
         }
         out_file.flush().map_err(|e| format!("Errore flush decompressione: {e}"))?;
         drop(out_file);
@@ -343,6 +363,7 @@ fn spawn_session_worker(models: Arc<tinyasr::Models>, lang: String) -> Result<mp
 }
 
 fn stop_active_session() {
+    MIC_ALLOWED.store(false, Ordering::SeqCst);
     if let Some(tx) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = tx.try_send(Cmd::Cancel);
     }
@@ -419,6 +440,7 @@ pub async fn asr_start(lang: Option<String>, ctrl: State<'_, Arc<AppController>>
         .map_err(|e| format!("Errore caricamento modello vocale: {e}"))??;
     let tx = spawn_session_worker(models, spec.lang.to_string())?;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    MIC_ALLOWED.store(true, Ordering::SeqCst);
     Ok(AsrStatus {
         ready: true,
         downloading: false,
@@ -444,6 +466,7 @@ pub async fn asr_push(samples_b64: String) -> Result<TranscriptChunk, String> {
 
 #[tauri::command]
 pub async fn asr_finish() -> Result<String, String> {
+    MIC_ALLOWED.store(false, Ordering::SeqCst);
     let tx = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(tx) = tx else {
         return Ok(String::new());

@@ -179,7 +179,7 @@ pub fn extract_office_zip_bytes(doc_name: &str, ext: &str, data: &[u8]) -> Resul
             target_paths.push("word/document.xml".into());
             for i in 0..archive.len() {
                 if let Ok(f) = archive.by_index(i) {
-                    let n = f.name().to_string();
+                    let Ok(n) = f.name().map(|s| s.into_owned()) else { continue };
                     if (n.starts_with("word/header")
                         || n.starts_with("word/footer")
                         || n == "word/footnotes.xml")
@@ -195,7 +195,7 @@ pub fn extract_office_zip_bytes(doc_name: &str, ext: &str, data: &[u8]) -> Resul
             let mut slides: Vec<String> = Vec::new();
             for i in 0..archive.len() {
                 if let Ok(f) = archive.by_index(i) {
-                    let n = f.name().to_string();
+                    let Ok(n) = f.name().map(|s| s.into_owned()) else { continue };
                     if n.starts_with("ppt/slides/slide") && n.ends_with(".xml") {
                         slides.push(n);
                     }
@@ -209,7 +209,7 @@ pub fn extract_office_zip_bytes(doc_name: &str, ext: &str, data: &[u8]) -> Resul
             let mut sheets: Vec<String> = Vec::new();
             for i in 0..archive.len() {
                 if let Ok(f) = archive.by_index(i) {
-                    let n = f.name().to_string();
+                    let Ok(n) = f.name().map(|s| s.into_owned()) else { continue };
                     if n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml") {
                         sheets.push(n);
                     }
@@ -328,7 +328,9 @@ pub fn extract_zip_bytes(archive_name: &str, data: &[u8]) -> Result<String, Stri
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
-        let fname = file.name().to_string();
+        let Ok(fname) = file.name().map(|s| s.into_owned()) else {
+            continue;
+        };
         if file.is_dir() {
             continue;
         }
@@ -448,7 +450,7 @@ pub fn extract_embedded_images(name: &str, data: &[u8]) -> (Vec<EmbeddedImage>, 
     let mut total = 0usize;
     let mut skipped = 0usize;
     let mut names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| archive.by_index(i).ok().and_then(|f| f.name().ok().map(|s| s.into_owned())))
         .collect();
     names.sort(); // document order: image1, image2, ...
     for entry in names {
@@ -661,7 +663,10 @@ pub fn edit_docx_text(path: &Path, find: &str, replace: &str) -> Result<usize, S
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Errore lettura voce .docx: {e}"))?;
-            let name = entry.name().to_string();
+            let name = entry
+                .name()
+                .map_err(|e| format!("Nome voce .docx non valido: {e}"))?
+                .into_owned();
             if entry.is_dir() {
                 continue;
             }

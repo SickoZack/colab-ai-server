@@ -2315,9 +2315,8 @@ function morphChildren(oldEl, newEl) {
       if (a.getAttribute("srcdoc") !== b.getAttribute("srcdoc") || a.getAttribute("src") !== b.getAttribute("src")) oldEl.replaceChild(b, a);
       continue;
     }
-    // Avoid O(depth * N) recursive isEqualNode() walks on large streaming containers:
-    // only use isEqualNode() as a fast-path on small leaf/near-leaf nodes; recurse directly on containers.
-    if (a.childNodes.length <= 2 && b.childNodes.length <= 2 && a.childElementCount === 0 && b.childElementCount === 0 && a.isEqualNode(b)) continue;
+    // Skip recursive isEqualNode() only on large containers (.md-body, big lists/code/details); keep fast subtree equality on small nodes.
+    if (!a.classList?.contains("md-body") && a.childElementCount <= 8 && (a.textContent?.length || 0) < 800 && a.isEqualNode(b)) continue;
     for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
     for (const at of [...b.attributes]) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
     morphChildren(a, b);
@@ -2896,7 +2895,7 @@ const PLAIN = /^[\p{L}\p{N} ,.;?!'’"“”«»…]+$/u;
 function growText(msg, from, to) {
   let piece = msg.content.slice(from, to);
   const tail = msg.content.slice(Math.max(0, from - 8), from), words = tail.trimEnd();
-  if (words.length < 4 || !PLAIN.test(tail) || !PLAIN.test(piece)) return false;
+  if (words.length < 4 || /\s$/.test(piece) || !PLAIN.test(tail) || !PLAIN.test(piece)) return false;
   let at = document.querySelector(`#chatMessages > [data-msg-id="${msg.id}"] > .md-body`);
   while (at && at.nodeType === 1) { at = at.lastChild; while (at && (at.nodeType === 1 ? at.classList.contains("stream-dot") : !at.data?.trim())) at = at.previousSibling; }
   if (at?.nodeType !== 3 || at.parentElement.closest("pre, code, a, .katex, .cite, table")) return false;
@@ -2914,6 +2913,10 @@ function smoothText(msg) {
     smoothLast = now;
     const m = chatHistory.find((x) => x.isStreaming && x._shown != null && x._shown < (x.content || "").length);
     if (!m) { smoothLast = smoothPart = 0; return; }
+    if (pendingStreamMsgId === m.id && (streamTimer != null || streamRafId != null)) {
+      const gap = lastPatchCost > 8 ? Math.min(250, lastPatchCost * 3) : 0;
+      if (performance.now() - lastStreamPatch < gap) { smoothRaf = requestAnimationFrame(tick); return; }
+    }
     // an even pace: on a fast screen a letter does not come at every frame, and the part of it that is due is kept
     smoothPart += Math.max(dt * 0.03, (m.content.length - m._shown) * dt / SMOOTH_CATCHUP_MS);
     const n = Math.floor(smoothPart), from = m._shown;
@@ -2921,29 +2924,40 @@ function smoothText(msg) {
       smoothPart -= n;
       m._shown = Math.min(m.content.length, from + n);
       if (now - smoothWhole < WHOLE_EVERY_MS && m.id && growText(m, from, m._shown)) chatStickToBottom($("chatScroll"));
-      else if (m.id) { smoothWhole = now; scheduleStreamingRender(m.id); }
+      else if (m.id) { smoothWhole = now; scheduleStreamingRender(m.id, true); }
     }
     smoothRaf = requestAnimationFrame(tick);
   };
   smoothRaf = requestAnimationFrame(tick);
 }
 
+function runStreamingPatch() {
+  const t0 = performance.now();
+  const id = pendingStreamMsgId;
+  pendingStreamMsgId = null;
+  if (id) patchStreamingMessage(id);
+  lastStreamPatch = performance.now();
+  lastPatchCost = lastStreamPatch - t0;
+}
+
 const drawWhatWaits = () => { if (pendingStreamMsgId) scheduleStreamingRender(pendingStreamMsgId); };
-function scheduleStreamingRender(msgId) {
+function scheduleStreamingRender(msgId, inRaf = false) {
   pendingStreamMsgId = msgId;
-  if (streamRafId != null || streamTimer != null || chatGlide) return;
+  if (chatGlide) return;
   const gap = lastPatchCost > 8 ? Math.min(250, lastPatchCost * 3) : 0;
   const wait = Math.max(0, gap - (performance.now() - lastStreamPatch));
+  if (inRaf && wait <= 0) {
+    if (streamRafId != null) { cancelAnimationFrame(streamRafId); streamRafId = null; }
+    if (streamTimer != null) { clearTimeout(streamTimer); streamTimer = null; }
+    runStreamingPatch();
+    return;
+  }
+  if (streamRafId != null || streamTimer != null) return;
   streamTimer = setTimeout(() => {
     streamTimer = null;
     streamRafId = requestAnimationFrame(() => {
       streamRafId = null;
-      const t0 = performance.now();
-      const id = pendingStreamMsgId;
-      pendingStreamMsgId = null;
-      if (id) patchStreamingMessage(id);
-      lastStreamPatch = performance.now();
-      lastPatchCost = lastStreamPatch - t0;
+      runStreamingPatch();
     });
   }, wait);
 }

@@ -55,8 +55,10 @@ impl Hands for App {
         self.moved();
     }
     fn heard(&self, ev: &ChatDeltaEvent) {
-        // Coalesce rapid plain text/reasoning deltas (~25 ms) so fast Bot streaming never floods WebView IPC
-        static BOT_DELTA: Mutex<(Option<ChatDeltaEvent>, Option<std::time::Instant>)> = Mutex::new((None, None));
+        // Coalesce rapid plain text/reasoning bursts (~16 ms) so fast Bot streaming never floods WebView IPC,
+        // with zero added latency at normal speeds and a one-shot timer so trailing tokens never wait.
+        static BOT_DELTA: Mutex<(Option<ChatDeltaEvent>, Option<std::time::Instant>, bool)> = Mutex::new((None, None, false));
+        const WIN: Duration = Duration::from_millis(16);
         let plain = !ev.done
             && ev.error.is_none()
             && ev.tool_step.is_none()
@@ -75,6 +77,11 @@ impl Hands for App {
             if ev.done { self.moved(); }
             return;
         }
+        if guard.0.is_none() && guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
+            guard.1 = Some(now);
+            let _ = self.0.emit("chat-delta", ev);
+            return;
+        }
         match &mut guard.0 {
             Some(p) if p.message_id == ev.message_id => {
                 p.content_delta.push_str(&ev.content_delta);
@@ -87,15 +94,28 @@ impl Hands for App {
                 let prev = std::mem::replace(p, ev.clone());
                 let _ = self.0.emit("chat-delta", prev);
                 guard.1 = Some(now);
-                return;
             }
             None => guard.0 = Some(ev.clone()),
         }
-        if guard.1.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(25)) {
+        if guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
             if let Some(pending) = guard.0.take() {
                 let _ = self.0.emit("chat-delta", pending);
                 guard.1 = Some(now);
             }
+        } else if guard.0.is_some() && !guard.2 {
+            guard.2 = true;
+            let elapsed = guard.1.map(|t| now.duration_since(t)).unwrap_or(Duration::ZERO);
+            let wait = WIN.saturating_sub(elapsed);
+            let app = self.0.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let mut g = lock(&BOT_DELTA);
+                g.2 = false;
+                if let Some(pending) = g.0.take() {
+                    let _ = app.emit("chat-delta", pending);
+                    g.1 = Some(std::time::Instant::now());
+                }
+            });
         }
     }
     fn patience(&self) -> Option<Duration> {

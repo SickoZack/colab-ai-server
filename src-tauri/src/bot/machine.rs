@@ -111,7 +111,8 @@ fn unpack(ws: &Path, zip: &[u8], done: &Done) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
     for i in 0..z.len() {
         let mut f = z.by_index(i).map_err(|e| e.to_string())?;
-        let rel = f.name().to_string();
+        if f.is_dir() || f.is_symlink() { continue; }
+        let rel = f.name().map_err(|e| e.to_string())?.into_owned();
         if !inside(&rel) || !done.new.contains(&rel) || f.size() > ONE { continue; }
         let mut data = Vec::new();
         f.by_ref().take(ONE + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;

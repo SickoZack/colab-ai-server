@@ -2915,21 +2915,24 @@ async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: St
     Ok(())
 }
 
-/// Coalesces rapid per-token `chat-delta` events (~40 Hz) before dispatching them to the WebView so
-/// fast GPUs (100-250+ tok/s) or multi-agent swarms never saturate GTK/WebView2 IPC and starve keyboard input.
+/// Coalesces ultra-rapid per-token `chat-delta` bursts (>120 Hz) before dispatching them to the WebView so
+/// fast GPUs (150-300+ tok/s) or multi-agent swarms never saturate GTK/WebView2 IPC and starve keyboard input,
+/// while adding zero latency at normal token rates and zero idle timer wakeups.
 /// Structural events (`tool_step`, `replace_content`, `sources`, `created_files`, `done`, `error`) flush immediately.
 struct DeltaCoalescer {
     app: AppHandle,
     run: Arc<chat_runs::Run>,
-    state: std::sync::Mutex<(Option<ChatDeltaEvent>, std::time::Instant)>,
+    state: std::sync::Mutex<(Option<ChatDeltaEvent>, std::time::Instant, bool)>,
 }
 
 impl DeltaCoalescer {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+
     fn new(app: AppHandle, run: Arc<chat_runs::Run>) -> Self {
         let past = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(50))
             .unwrap_or_else(std::time::Instant::now);
-        Self { app, run, state: std::sync::Mutex::new((None, past)) }
+        Self { app, run, state: std::sync::Mutex::new((None, past, false)) }
     }
 
     fn is_plain_delta(ev: &ChatDeltaEvent) -> bool {
@@ -2944,19 +2947,25 @@ impl DeltaCoalescer {
             && ev.written.is_none()
     }
 
-    fn push(&self, ev: ChatDeltaEvent) {
+    fn push(self: &Arc<Self>, ev: ChatDeltaEvent) {
         self.run.state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
         let plain = Self::is_plain_delta(&ev);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
         if !plain {
             if let Some(pending) = guard.0.take() {
                 let _ = self.app.emit("chat-delta", pending);
             }
-            guard.1 = std::time::Instant::now();
+            guard.1 = now;
             let _ = self.app.emit("chat-delta", ev);
             return;
         }
-        let now = std::time::Instant::now();
+        // Fast path: nothing buffered and outside the 8 ms burst window -> emit with zero latency
+        if guard.0.is_none() && now.duration_since(guard.1) >= Self::WINDOW {
+            guard.1 = now;
+            let _ = self.app.emit("chat-delta", ev);
+            return;
+        }
         match &mut guard.0 {
             Some(p) if p.message_id == ev.message_id => {
                 p.content_delta.push_str(&ev.content_delta);
@@ -2969,17 +2978,33 @@ impl DeltaCoalescer {
                 let prev = std::mem::replace(p, ev);
                 let _ = self.app.emit("chat-delta", prev);
                 guard.1 = now;
-                return;
             }
             None => {
                 guard.0 = Some(ev);
             }
         }
-        if now.duration_since(guard.1) >= std::time::Duration::from_millis(16) {
+        if now.duration_since(guard.1) >= Self::WINDOW {
             if let Some(pending) = guard.0.take() {
                 let _ = self.app.emit("chat-delta", pending);
                 guard.1 = now;
             }
+        } else if guard.0.is_some() && !guard.2 {
+            guard.2 = true;
+            let wait = Self::WINDOW.saturating_sub(now.duration_since(guard.1));
+            let c = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                c.flush_timer();
+            });
+        }
+    }
+
+    fn flush_timer(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.2 = false;
+        if let Some(pending) = guard.0.take() {
+            let _ = self.app.emit("chat-delta", pending);
+            guard.1 = std::time::Instant::now();
         }
     }
 
@@ -3001,21 +3026,6 @@ impl Drop for DeltaCoalescer {
 /// Waits for the turn of this chat, then writes its answer. True = the GPU could not be reached.
 async fn answer_chat(app: &AppHandle, ctrl: &Arc<AppController>, run: &Arc<chat_runs::Run>, mut request: ChatRequest, effort: &str, model: ChatModel) -> bool {
     let coalescer = Arc::new(DeltaCoalescer::new(app.clone(), Arc::clone(run)));
-    let flusher = {
-        let c = Arc::clone(&coalescer);
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(std::time::Duration::from_millis(16));
-            loop {
-                iv.tick().await;
-                c.flush();
-            }
-        })
-    };
-    struct StopFlusher(tokio::task::AbortHandle);
-    impl Drop for StopFlusher {
-        fn drop(&mut self) { self.0.abort(); }
-    }
-    let _stop_flusher = StopFlusher(flusher.abort_handle());
     let send = {
         let c = Arc::clone(&coalescer);
         move |ev: ChatDeltaEvent| c.push(ev)
@@ -3753,11 +3763,12 @@ pub fn run() {
                         let Ok(um) = req.clone().downcast::<webkit2gtk::UserMediaPermissionRequest>() else {
                             return false;
                         };
-                        let own = v.uri().map(|u| {
-                            let s = u.as_str();
-                            s.starts_with("tauri://") || s.starts_with("http://tauri.localhost") || s.starts_with("https://tauri.localhost") || s.starts_with("http://127.0.0.1")
-                        }).unwrap_or(false);
-                        if own && um.is_for_audio_device() && !um.is_for_video_device() {
+                        let own = v.uri().and_then(|u| url::Url::parse(u.as_str()).ok()).is_some_and(|u| {
+                            (u.scheme() == "tauri" && u.host_str() == Some("localhost"))
+                                || (matches!(u.scheme(), "http" | "https") && u.host_str() == Some("tauri.localhost"))
+                                || (cfg!(debug_assertions) && u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))
+                        });
+                        if own && asr::mic_allowed() && um.is_for_audio_device() && !um.is_for_video_device() {
                             req.allow();
                         } else {
                             req.deny();

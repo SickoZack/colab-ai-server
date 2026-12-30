@@ -1178,7 +1178,7 @@ const Studio = (() => {
       if (isVidName(it.name)) {
         const badge = document.createElement("span");
         badge.className = "st-play";
-        badge.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>${it.opts?.seconds ? `${it.opts.seconds} s` : "Video"}`;
+        badge.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>${it.opts?.seconds ? `${esc(it.opts.seconds)} s` : "Video"}`;
         b.appendChild(badge);
       }
       b.addEventListener("click", () => { SoundFX.click(); onPick(it, b); });
@@ -1311,7 +1311,7 @@ const Studio = (() => {
   const num = (v) => String(v).replace(".", ",");
   function tipText(key) {
     const c = info?.caps || {};
-    const rec = (t) => `<br><b>Consigliato:</b> ${t}`;
+    const rec = (t) => `<br><b>Consigliato:</b> ${esc(t)}`;
     const top = biggest();
     const T = {
       prompt: (vid()

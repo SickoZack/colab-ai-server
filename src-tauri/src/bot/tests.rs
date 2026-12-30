@@ -584,12 +584,29 @@ fn the_programs_of_the_phone() {
 fn a_phone_looks_often_enough_to_be_of_use() {
     use super::phone::sooner;
     let (now, m) = (1_000_000_000, 60_000);
-    assert_eq!(sooner(0, now, false, false), (now + 5 * m, true), "nothing is due here: it looks all the same");
+    assert_eq!(sooner(0, now, false, false), (now + 3 * m, true), "nothing is due here: it looks all the same");
     assert_eq!(sooner(0, now, true, true), (now + m, true), "the bot is at work: also at night it may ask something");
     assert_eq!(sooner(0, now, false, true), (now + 15 * m, true));
     assert_eq!(sooner(now + 2 * m, now, false, false), (now + 2 * m, false), "something is due before: it is that alarm that rings");
-    assert_eq!(sooner(now + 90 * m, now, false, false), (now + 5 * m, true));
+    assert_eq!(sooner(now + 90 * m, now, false, false), (now + 3 * m, true));
     assert!(hands::PATIENCE.as_millis() as i64 > 15 * m && LONGEST > hands::PATIENCE && LEASE > LONGEST.as_millis() as i64, "the phone sees the question before the bot gives up");
+}
+
+#[test]
+fn news_notifies_reminders_and_phone_replies_even_when_pc_marked_read() {
+    let phone = folder();
+    let now = Local::now().timestamp_millis();
+    // Simulate PC already having marked chat as read up to now + 1000
+    talk::change(&phone, |t| t.read = now + 1000);
+    talk::add(&phone, json!({ "id": "u-ph", "at": now - 5000, "role": "user", "by": device(&phone), "content": "Ciao" }));
+    let incoming = vec![
+        json!({ "id": "b-reply", "at": now, "role": "assistant", "by": "pc", "to": ["u-ph"], "content": "Risposta dal PC" }),
+        json!({ "id": "b-rem", "at": now, "role": "assistant", "by": "pc", "own": true, "remind": true, "title": "Acqua", "content": "Bevi acqua" }),
+    ];
+    let got: Vec<String> = news(&phone, &incoming).into_iter().map(|s| s.id).collect();
+    assert_eq!(got, ["b-reply", "b-rem"], "phone replies and reminders must notify even if PC window marked t.read");
+    assert!(news(&phone, &incoming).is_empty(), "first_time prevents duplicate notifications");
+    std::fs::remove_dir_all(phone).unwrap();
 }
 
 #[test]

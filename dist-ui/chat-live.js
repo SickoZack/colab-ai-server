@@ -50,6 +50,7 @@ function keepDrawn() {
 }
 /** Before another chat takes the screen: this one, if it is at work, goes on aside. */
 function leaveChat() {
+  window.Voice?.abort?.();
   cancelPendingStreamFrame();
   keepDraft();
   if (currentChatId && !remoteOpen() && !window.Bot?.here() && (chatBusy() || unfinished())) {

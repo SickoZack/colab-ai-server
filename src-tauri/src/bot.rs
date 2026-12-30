@@ -569,10 +569,22 @@ fn first_time(dir: &Path, id: &str) -> bool {
 
 /// What the bot has said on another device, that the user has not seen: by itself, or in answer to something written here
 /// (the program that was waiting for it may have been closed). It is notified here too.
+/// Reminders, replies to messages sent from this device, and (on Android) proactive Bot messages never get silenced just
+/// because another device (e.g. an unattended PC left on the Bot tab) updated `t.read`: `first_time` still guarantees
+/// each device notifies at most once.
 pub fn news(dir: &Path, l: &[Value]) -> Vec<Said> {
     let (now, t, me) = (Local::now().timestamp_millis(), talk::read(dir), device(dir));
     let written_here = |m: &Value| m["to"].as_array().is_some_and(|to| t.messages.iter().any(|x| x["by"] == me.as_str() && to.contains(&x["id"])));
-    l.iter().filter(|m| m["role"] == "assistant" && m["by"] != me.as_str() && (m["own"] == true || written_here(m)) && talk::at(m) > (now - NEWS).max(t.read)).filter(|m| first_time(dir, m["id"].as_str().unwrap_or(""))).map(|m| said_of(dir, m)).collect()
+    l.iter()
+        .filter(|m| {
+            let reply_here = written_here(m);
+            let remind = m["remind"] == true;
+            let cutoff = if remind || reply_here || cfg!(target_os = "android") { now - NEWS } else { (now - NEWS).max(t.read) };
+            m["role"] == "assistant" && m["by"] != me.as_str() && (m["own"] == true || reply_here) && talk::at(m) > cutoff
+        })
+        .filter(|m| first_time(dir, m["id"].as_str().unwrap_or("")))
+        .map(|m| said_of(dir, m))
+        .collect()
 }
 
 // ---------------------------------------------------------------- the work
