@@ -2780,9 +2780,8 @@ function wireChatFolds() {
   list.addEventListener("click", (e) => {
     const host = e.target.closest("[data-msg-id]");
     const msg = host && chatHistory.find((m) => m.id === host.dataset.msgId);
-    if (!msg) return;
     const det = e.target.closest("summary")?.parentElement;
-    if (det?.dataset.openKey) {
+    if (msg && det?.dataset.openKey) {
       if (!msg.openSteps) msg.openSteps = {};
       const opening = !det.open;
       msg.openSteps[det.dataset.openKey] = opening; // read before the browser flips it
@@ -2793,7 +2792,7 @@ function wireChatFolds() {
       return;
     }
     const head = e.target.closest(".todo-card .todo-head");
-    if (head) {
+    if (msg && head) {
       const card = head.closest(".todo-card");
       msg.todoOpen = card.classList.contains("collapsed");
       card.classList.toggle("collapsed", !msg.todoOpen);
@@ -2802,11 +2801,12 @@ function wireChatFolds() {
       try { SoundFX.click(); } catch (_) {}
       return;
     }
-    if (e.target.closest('[data-action="more-steps"]')) {
+    if (msg && e.target.closest('[data-action="more-steps"]')) {
       msg.showAllSteps = !msg.showAllSteps;
       if (msg.isStreaming) patchStreamingMessage(msg.id); else renderChat(true);
       return;
     }
+    // these do not need the message: a block of code can also be in the memory of the chat
     const cite = e.target.closest("button.cite[data-url]");
     if (cite) { openExternal(cite.dataset.url); return; }
     const allowBtn = e.target.closest(".perm-card button[data-allow]");
@@ -3110,6 +3110,7 @@ function renderChat(preserveScroll = false, again = null) {
   const container = $("chatMessages");
   const scroller = $("chatScroll");
   setupChatScrollTracking();
+  wireChatFolds(); // an empty chat too
   if (!preserveScroll) chatAutoStick = true; // opening / switching a chat starts at its end
   syncReading();
   const bot = window.Bot?.here() ? Bot : null; // the chat of the bot: who made it write, the days, the tasks it has made

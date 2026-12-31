@@ -79,16 +79,26 @@ const Motion = (() => {
 // "paused": one clock moves them all, ten times a second, and only while there is one.
 (() => {
   const SLOW = new Set(["activityShimmer", "bot-look", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "stBlink", "stflow", "streamDot", "svBusy", "svRun", "v2sweep"]);
-  // Only query document.getAnimations() when something animated can actually be on screen; avoids a 10Hz full-document style flush while idle.
-  const MAY_SPIN = ".activity-live, .stream-dot, .sv.busy, .sv.on, .bot-top.busy, .st-prog.busy, .br-spin, .br-pulse, .gpu-ask, .lc-breath, .prov-breath, .v2sweep";
-  let idleTicks = 0;
-  setInterval(() => {
-    if (document.hidden) return;
-    if (idleTicks > 0 && --idleTicks > 0) return;
-    if (!document.body?.classList.contains("at-work") && !document.querySelector(MAY_SPIN)) {
-      idleTicks = 5; // check every ~500ms while idle instead of forcing getAnimations() 10x/sec
-      return;
+  // Asking the page for its animations makes it work out every style: at rest, first a look at whether anything that may move
+  // is there. What may move is read from the style sheets themselves, so a new sign cannot be forgotten here.
+  const names = new RegExp(`animation(-name)?:[^;}]*(^|[\\s,:])(${[...SLOW].join("|")})(?![\\w-])`);
+  const found = (rules, to) => {
+    for (const r of rules) {
+      if (r.selectorText && names.test(r.style.cssText)) to.push(r.selectorText.replace(/(^|[\s>+~,(])::?(before|after)/g, "$1*").replace(/::?(before|after)/g, ""));
+      if (r.cssRules?.length && !/keyframes/i.test(r.constructor.name)) found(r.cssRules, to);
     }
+    return to;
+  };
+  let movers = null, rest = 0;
+  const mayMove = () => {
+    try {
+      if (!movers && document.readyState === "complete") movers = [...document.styleSheets].reduce((to, sheet) => found(sheet.cssRules, to), []).join(", ");
+      return !movers || !!document.querySelector(movers);
+    } catch (_) { return true; }
+  };
+  setInterval(() => {
+    if (document.hidden || --rest > 0) return;
+    if (!mayMove()) { rest = 3; return; }
     const now = performance.now();
     for (const a of document.getAnimations()) if (SLOW.has(a.animationName)) a.currentTime = now;
   }, 100);

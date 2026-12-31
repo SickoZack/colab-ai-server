@@ -47,18 +47,10 @@
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
     else if (typeof updateSendButton === "function") updateSendButton();
   }
-  let dataSig = "";
   async function load() {
-    try {
-      const fresh = await invoke("providers_get");
-      if (fresh) {
-        const sig = JSON.stringify(fresh);
-        if (sig === dataSig) return;
-        dataSig = sig;
-        data = fresh;
-      }
-    } catch (_) {}
-    setTarget();
+    const fresh = await invoke("providers_get").catch(() => null);
+    // against what is held now, not what the last reading said: every choice made meanwhile has changed it
+    if (fresh && JSON.stringify(fresh) !== JSON.stringify(data)) { data = fresh; setTarget(); }
     freshen();
   }
   // Lists saved by an older version lack what the app finds today, and providers change their models: the one in use is read

@@ -60,9 +60,15 @@
     switchToTab("chat"); await wait(1200);
     const endless = () => document.getAnimations().filter((a) => a.playState === "running" && a.effect.getComputedTiming().iterations === Infinity).map((a) => a.animationName || "js");
     ok("at rest no animation goes on without an end", !endless().length, endless());
-    const sign = add(Object.assign(document.createElement("span"), { className: "activity-live", textContent: "at work" })), x = () => getComputedStyle(sign).backgroundPosition, x1 = x(); await wait(450);
+    const sign = add(Object.assign(document.createElement("span"), { className: "activity-live", textContent: "at work" })), x = () => getComputedStyle(sign).backgroundPosition, x1 = x(); await wait(900);
     const calm = matchMedia("(prefers-reduced-motion: reduce)").matches; // a system that wants nothing to move is obeyed
     ok("a sign of work moves, without keeping the window awake", (x() !== x1) === !calm && !endless().length, [x1, x(), endless()]); sign.remove();
+    // each kind of sign, alone on the page: not only the ones of the chat
+    for (const [name, html] of [["a wait", '<p class="prov-wait">…</p>'], ["a GPU that is asked for", '<div class="gpu-tile asking"><i></i></div>'], ["a model that is tried", '<div data-state="work"><i class="lc-mark"></i></div>']]) {
+      const one = add(document.createElement("div")); one.innerHTML = html; await wait(60);
+      const move = one.getAnimations({ subtree: true })[0], t = move?.currentTime;
+      ok(`${name} moves too`, calm || (move && await till(() => move.currentTime !== t, 1500)), [t, move?.currentTime]); one.remove(); await wait(350);
+    }
     ok("nothing of the whole app is refused", !refused.length, refused);
   } catch (e) { out.push(`NO error: ${e} ${e.stack || ""}`); }
   window.__report = out.join("\n");
