@@ -199,6 +199,10 @@ impl PublicApi {
             let next = self.call(token, &project, Method::GET, &path, &[("timeout", "20s")], None);
             match tokio::select! { biased; _ = &mut gone => { self.withdraw(token, &project, &id).await; return cancelled(); }, r = next => r } {
                 Ok(v) => op = v,
+                Err(e) if matches!(e.http, 400 | 401 | 403 | 404) => {
+                    self.withdraw(token, &project, &id).await;
+                    return Asked::Refused(ColabError { code: e.http, message: format!("HTTP {}: {}", e.http, e.text.chars().take(200).collect::<String>()) });
+                }
                 // the phone changed network: the GPU goes on arriving
                 Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
             }

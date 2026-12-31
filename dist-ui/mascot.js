@@ -399,8 +399,6 @@ const Mascot = (() => {
     return true;
   }
   const answers = () => typeof answering === "function" && answering(), busy = () => document.body.classList.contains("at-work") || answers();
-  let was = false;
-  setInterval(() => { if (document.hidden) return; const a = answers(); if (was && !a) happy(); was = a; }, 400);
   setInterval(() => {
     if (document.hidden) return;
     settle(); // nothing to do, nearly always

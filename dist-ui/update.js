@@ -2,7 +2,7 @@
 // downloads it, checks it and puts it in its own place. The same card is on the first page of the chat and in the Settings;
 // a dot on the gear says it from everywhere else.
 const Update = window.Update = (() => {
-  let st = null, asked = false, wait = false; // `wait`: the user is in the page of Android where the permission is given
+  let st = null, wait = false; // `wait`: the user is in the page of Android where the permission is given
   const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0).replace(".", ",")} MB`;
   const PAGE = () => st?.page || "https://github.com/SickoZack/prometio/releases/latest";
 
@@ -10,7 +10,7 @@ const Update = window.Update = (() => {
   function says() {
     const f = st?.found, v = f?.version;
     if (!f) return null;
-    if (st.stage === "downloading") return [`Scarico la versione ${v}`, `${mb(st.got)} di ${mb(f.size)}`, [["stop", "Ferma"]], Math.min(1, st.got / f.size)];
+    if (st.stage === "downloading") return [`Scarico la versione ${v}`, `${mb(st.got)} di ${mb(f.size)}`, [["stop", "Ferma"]], f.size > 0 ? Math.min(1, st.got / f.size) : 0];
     if (st.stage === "error") return ["Aggiornamento non riuscito", st.error, [["get", "Riprova"], ["page", "Apri GitHub"]]];
     if (st.stage === "installed") return [`La versione ${v} è pronta`, "Riavvia Prometio per usarla. Una GPU accesa resta accesa.", [["install", "Riavvia"]]];
     if (st.stage === "ready") return [`La versione ${v} è pronta`, { apk: "Android ti chiede se aggiornare. Chat e impostazioni restano.", setup: "Prometio si chiude, si aggiorna e si riapre da solo." }[st.way] || "Si apre il programma di installazione del sistema.", [["install", "Installa"]]];

@@ -104,6 +104,7 @@ fn report(ctrl: &AppController, known: &mut HashMap<String, Value>) -> Vec<Value
 /// Follows the work of this device for as long as the app is open. Where the bot lives it is always there: the others know
 /// that it is on, and give it what the user writes.
 pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
+    SHARED.store(shared(&ctrl.data_dir), Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         let mut known: HashMap<String, Value> = HashMap::new();
         let (mut file, mut said, mut at, mut quiet) = (None::<String>, String::new(), Instant::now(), None::<Instant>);

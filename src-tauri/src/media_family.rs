@@ -411,20 +411,42 @@ fn walk(b: &[u8], p: &mut usize, meta: &mut Map<String, Value>, out: &mut Map<St
                 }
             }
             9 => {
-                let et = u32_at(b, p)?;
-                let n = u64_at(b, p)? as usize;
-                if et == 8 {
-                    for _ in 0..n {
-                        let l = u64_at(b, p)? as usize;
-                        take(b, p, l)?;
+                fn skip_arr(b: &[u8], p: &mut usize, et: u32, n: usize, depth: u8) -> Option<()> {
+                    if depth > 8 || n > b.len().saturating_sub(*p) {
+                        return None;
                     }
-                } else {
+                    match et {
+                        8 => {
+                            for _ in 0..n {
+                                let l = usize::try_from(u64_at(b, p)?).ok()?;
+                                take(b, p, l)?;
+                            }
+                        }
+                        9 => {
+                            for _ in 0..n {
+                                let sub_et = u32_at(b, p)?;
+                                let sub_n = usize::try_from(u64_at(b, p)?).ok()?;
+                                skip_arr(b, p, sub_et, sub_n, depth + 1)?;
+                            }
+                        }
+                        _ => {
+                            let w = width(et)?;
+                            take(b, p, n.checked_mul(w)?)?;
+                        }
+                    }
+                    Some(())
+                }
+                let et = u32_at(b, p)?;
+                let n = usize::try_from(u64_at(b, p)?).ok()?;
+                if et != 8 && et != 9 {
                     let w = width(et)?;
                     let raw = take(b, p, n.checked_mul(w)?)?;
                     // shapes GGUF can't express (5D convolutions) are stored apart by ComfyUI's converter
                     if let Some(name) = k.strip_prefix("comfy.gguf.orig_shape.") {
                         orig.insert(name.to_string(), raw.chunks(w).map(|c| c.iter().rev().fold(0u64, |a, x| (a << 8) | *x as u64)).collect());
                     }
+                } else {
+                    skip_arr(b, p, et, n, 0)?;
                 }
             }
             t => {

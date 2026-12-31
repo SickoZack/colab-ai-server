@@ -200,26 +200,33 @@ async fn download_and_gunzip(
         return Err(format!("Download modello vocale rifiutato (HTTP {}).", resp.status()));
     }
 
+    struct TempGuard(Option<std::path::PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
     let total = resp.content_length().unwrap_or(0);
-    let mut file = std::fs::File::create(&tmp_gz)
+    let mut gz_guard = TempGuard(Some(tmp_gz.clone()));
+    let mut file = tokio::fs::File::create(&tmp_gz)
+        .await
         .map_err(|e| format!("Impossibile salvare il modello vocale: {e}"))?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = pct_base;
 
+    use tokio::io::AsyncWriteExt;
     while let Some(chunk) = stream.next().await {
-        let data = chunk.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_gz);
-            format!("Connessione interrotta durante il download vocale: {e}")
-        })?;
-        file.write_all(&data).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_gz);
-            format!("Errore scrittura modello vocale: {e}")
-        })?;
+        let data = chunk.map_err(|e| format!("Connessione interrotta durante il download vocale: {e}"))?;
+        file.write_all(&data)
+            .await
+            .map_err(|e| format!("Errore scrittura modello vocale: {e}"))?;
         downloaded += data.len() as u64;
         if downloaded > MAX_DOWNLOAD_BYTES {
             drop(file);
-            let _ = std::fs::remove_file(&tmp_gz);
             return Err("Archivio modello vocale troppo grande.".into());
         }
         if total > 0 {
@@ -231,7 +238,9 @@ async fn download_and_gunzip(
             }
         }
     }
-    file.flush().map_err(|e| format!("Errore flush modello vocale: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("Errore flush modello vocale: {e}"))?;
     drop(file);
 
     let _ = app.emit("asr-progress", ProgressEvent { stage: "extract", percent: 96, pack });
@@ -240,7 +249,10 @@ async fn download_and_gunzip(
     let gz_path = tmp_gz.clone();
     let out_path = tmp_out.clone();
     let final_path = dest.to_path_buf();
+    gz_guard.0 = None;
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _gz_cleanup = TempGuard(Some(gz_path.clone()));
+        let mut out_cleanup = TempGuard(Some(out_path.clone()));
         let gz_file = std::fs::File::open(&gz_path)
             .map_err(|e| format!("Impossibile aprire archivio modello vocale: {e}"))?;
         let mut decoder = GzDecoder::new(gz_file);
@@ -256,23 +268,16 @@ async fn download_and_gunzip(
             out_file.write_all(&buf[..n]).map_err(|e| format!("Errore scrittura decompressione: {e}"))?;
             written += n as u64;
             if written > MAX_DECOMPRESSED_BYTES {
-                drop(out_file);
-                let _ = std::fs::remove_file(&gz_path);
-                let _ = std::fs::remove_file(&out_path);
                 return Err("Modello vocale decompresso oltre il limite consentito.".into());
             }
         }
         out_file.flush().map_err(|e| format!("Errore flush decompressione: {e}"))?;
         drop(out_file);
-        let _ = std::fs::remove_file(&gz_path);
         if written < 10_000 {
-            let _ = std::fs::remove_file(&out_path);
             return Err("File modello vocale vuoto o danneggiato.".into());
         }
-        std::fs::rename(&out_path, &final_path).map_err(|e| {
-            let _ = std::fs::remove_file(&out_path);
-            format!("Errore finalizzazione modello vocale: {e}")
-        })?;
+        std::fs::rename(&out_path, &final_path).map_err(|e| format!("Errore finalizzazione modello vocale: {e}"))?;
+        out_cleanup.0 = None;
         Ok(())
     })
     .await

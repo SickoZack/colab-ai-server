@@ -157,8 +157,7 @@ const Pics = (() => {
       const here = [...new Set(chatHistory.flatMap(made))];
       if (!here.length) return;
       for (const n of here) if (!small.has(n)) asked.delete(n);
-      await where(here);
-      redraw(here);
+      if (await where(here)) redraw(here);
     });
     ready.then(() => { const l = [...new Set(chatHistory.flatMap(made))]; if (l.length) redraw(l); });
   }

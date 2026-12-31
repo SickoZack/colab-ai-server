@@ -94,20 +94,21 @@ pub fn follow(app: &AppHandle, dir: &Path) {
     if stays(dir) { icon::put(app, dir) } else { icon::take(app) }
 }
 
-fn view(dir: &Path) -> Value {
-    json!({ "can": !cfg!(target_os = "android"), "stays": stays(dir), "icon": icon::possible(), "bot": crate::bot::hands::lives_here(dir) })
+async fn view(dir: &Path) -> Value {
+    let icon = tokio::task::spawn_blocking(icon::possible).await.unwrap_or(false);
+    json!({ "can": !cfg!(target_os = "android"), "stays": stays(dir), "icon": icon, "bot": crate::bot::hands::lives_here(dir) })
 }
 
 #[tauri::command]
 pub async fn window_close(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     follow(&app, &ctrl.data_dir); // the words of its menu are in the language of now
-    Ok(view(&ctrl.data_dir))
+    Ok(view(&ctrl.data_dir).await)
 }
 
 #[tauri::command]
 pub async fn window_close_set(stays: bool, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     choose(&app, &ctrl.data_dir, stays)?;
-    Ok(view(&ctrl.data_dir))
+    Ok(view(&ctrl.data_dir).await)
 }
 pub fn choose(app: &AppHandle, dir: &Path, on: bool) -> Result<(), String> {
     write(dir, "stays", json!(on))?;

@@ -78,18 +78,18 @@ pub fn init(data_dir: &std::path::Path) {
 }
 
 fn save() -> Result<(), String> {
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(p) = STORE_PATH.get() else { return Ok(()) };
-    let data = serde_json::to_vec_pretty(&*STORE.read().unwrap_or_else(|e| e.into_inner())).unwrap_or_default();
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| format!("Catalogo non salvato: {e}"))?;
-    std::fs::rename(&tmp, p).map_err(|e| format!("Catalogo non salvato: {e}"))
+    let _g = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data = serde_json::to_string_pretty(&*STORE.read().unwrap_or_else(|e| e.into_inner())).unwrap_or_else(|_| "[]".into());
+    crate::storage::atomic_write_str(p, &data, false).map_err(|e| format!("Catalogo non salvato: {e}"))
 }
 
 /// Custom models as synced entries (`updatedAt` = when they were added, in ms).
 pub fn sync_values() -> Vec<Value> {
     STORE
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter_map(|m| {
             let mut v = serde_json::to_value(m).ok()?;
@@ -1368,7 +1368,20 @@ pub async fn llm_file_check(repo: &str, quants: &[Quant], token: &str) -> Result
         s if s >= 400 => return Ok(None),
         _ => {}
     }
-    let Ok(b) = resp.bytes().await else { return Ok(None) };
+    use futures_util::StreamExt;
+    let mut b = Vec::with_capacity(65_536);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { return Ok(None) };
+        let need = 65_536usize.saturating_sub(b.len());
+        if need == 0 {
+            break;
+        }
+        b.extend_from_slice(&chunk[..chunk.len().min(need)]);
+        if b.len() >= 65_536 {
+            break;
+        }
+    }
     if !b.starts_with(b"GGUF") {
         return Err("Il file di questo repository non è un vero GGUF: non si può avviare.".into());
     }
@@ -2394,7 +2407,7 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
     }
     let todo: Vec<CustomModel> = STORE
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|m| (m.kind == "image" || m.kind == "video") && m.media_spec.as_ref().and_then(|s| s.get("checked")).and_then(|v| v.as_i64()).unwrap_or(0) < MEDIA_CHECK_VERSION)
         .cloned()
@@ -2704,7 +2717,7 @@ pub async fn hub_check_media(ctrl: State<'_, Arc<AppController>>) -> Result<usiz
 pub async fn hub_list() -> Result<Vec<Value>, String> {
     Ok(STORE
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|m| {
             let kind = if m.kind.is_empty() { "llm" } else { m.kind.as_str() };

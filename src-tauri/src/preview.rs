@@ -348,7 +348,8 @@ async fn answer(mut client: TcpStream, site: &Site) -> std::io::Result<()> {
         return say(&mut client, "403 Forbidden", "", "Questa pagina si apre da Prometio.").await;
     }
     if r.path == "/__daemon_stamp" {
-        let stamp = dir_stamp(&site.root);
+        let root = site.root.clone();
+        let stamp = tokio::task::spawn_blocking(move || dir_stamp(&root)).await.unwrap_or_default();
         return say(&mut client, "200 OK", "", &stamp).await;
     }
     let mut file = find(site, &r.path);
@@ -356,7 +357,7 @@ async fn answer(mut client: TcpStream, site: &Site) -> std::io::Result<()> {
     if file.is_none() && route {
         // the address of a page that only the JavaScript of the app knows (React Router…)
         let entry = site.entry.lock().unwrap_or_else(|e| e.into_inner()).join("index.html");
-        file = Some(entry).filter(|e| e.is_file());
+        file = std::fs::canonicalize(&entry).ok().filter(|p| p.starts_with(&site.root) && p.is_file());
     }
     let Some(file) = file else {
         return say(&mut client, "404 Not Found", "", &format!("Non c'è: {}", r.path)).await;

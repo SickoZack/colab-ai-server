@@ -406,11 +406,6 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .work-timeline .steer-bubble { background: var(--bg) !important; border-radius: 12px; padding: 8px 10px; font-size: 14px; margin: 4px 0; }
 
 /* ---------- server state: when ready the status tile turns into the dark "selected" tile ---------- */
-@keyframes ready-pop {
-  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--orange) 55%, transparent); }
-  60% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--orange) 0%, transparent); }
-  100% { box-shadow: none; }
-}
 
 /* phone: the tiles fade out softly above the bottom bar instead of being cut by a straight edge */
 @media (max-width: 900px) {
@@ -1513,7 +1508,7 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 :is(.bot-top.on, .bot-hello) .bot-face { background: var(--selected); }
 :is(.bot-top.on, .bot-hello) .bot-face i { background: var(--on-selected); transform: none; }
 .bot-top.busy .bot-face { background: var(--orange); }
-.bot-top.busy .bot-face i { background: var(--on-orange, #1d1a19); animation: bot-look 2.6s infinite var(--move); }
+.bot-top.busy .bot-face i { background: var(--on-orange, #1d1a19); animation: bot-look 2.6s infinite var(--move) paused; }
 @keyframes bot-look { 0%, 100% { transform: translateX(-4px); } 45%, 55% { transform: translateX(4px); } }
 /* its chat: nothing to choose for each message, only what to write */
 #tab-chat.of-bot :is(#btnTools, #modeChip, #effortBtn, .assistant-head, #btnUndoEdit, .composer-left > .dd-wrap, .in-tools:not(#btnAttach), .goal-bar, .remote-bar, .todo-pinned) { display: none !important; }
@@ -1814,11 +1809,11 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
 .dd-item .dd-plan-badge { border: none; background: var(--surface-2); border-radius: 8px; padding: 2px 8px; line-height: 16px; }
 #effortMenu { left: auto; right: 0; }
 /* the messages fade under the bar instead of being cut */
-#chatScroll:not(:has(.chat-welcome))::before { content: ""; position: sticky; top: -16px; z-index: 3; display: block; flex: none; height: 20px; margin: -16px 0 -4px; background: linear-gradient(var(--bg), transparent); pointer-events: none; } /* drawn over them: a mask would cost at every frame */
+#tab-chat:not(.has-welcome) #chatScroll::before { content: ""; position: sticky; top: -16px; z-index: 3; display: block; flex: none; height: 20px; margin: -16px 0 -4px; background: linear-gradient(var(--bg), transparent); pointer-events: none; } /* drawn over them: a mask would cost at every frame */
 /* and so at the other end, above the box. It belongs to the box, under the mascot that looks out from behind it: drawn by the
    chat itself, in WebKit it was over its head. At the end of the chat it lies in the empty space after the last word */
 .composer-wrap::before { content: ""; position: absolute; z-index: -2; left: 0; right: var(--chat-bar, 0px); bottom: 100%; height: 20px; background: linear-gradient(transparent, var(--bg)); pointer-events: none; }
-#tab-chat:has(.chat-welcome, .bot-hello) .composer-wrap::before { display: none; }
+#tab-chat:is(.has-welcome, .has-hello) .composer-wrap::before { display: none; }
 /* the model in use: a tag with a soft point, all of it drawn behind the words so that a finger has room around it */
 .chat-model-btn { clip-path: none; background: none !important; position: relative; isolation: isolate; overflow: visible !important; }
 .chat-model-btn::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: 12px 0 0 12px; background: var(--selected); -webkit-mask: linear-gradient(#000 0 0) 0 0 / calc(100% - 27px) 100% no-repeat, var(--tip) 100% 0 / 28px 100% no-repeat; mask: linear-gradient(#000 0 0) 0 0 / calc(100% - 27px) 100% no-repeat, var(--tip) 100% 0 / 28px 100% no-repeat; }
@@ -1836,7 +1831,7 @@ button.bot-tag:focus-visible, .bot-again:focus-visible { outline: 2px solid var(
   .chat-header .chat-model-btn { padding: 0 24px 0 16px !important; font-size: 14px; } .chat-header .chat-model-btn > svg { display: none; }
   .chat-header .ctx-pill .ctx-ring { width: 36px !important; height: 36px !important; } #ctxPillTxt { font-size: 11px !important; }
   #tab-server, #tab-hub { padding-top: 4px !important; }
-  #chatScroll:has(.chat-welcome) { padding-top: 0 !important; } .chat-messages:has(.chat-welcome) { padding-top: 4px !important; } .chat-welcome { padding-top: 0 !important; margin-top: 0 !important; }
+  #tab-chat.has-welcome #chatScroll { padding-top: 0 !important; } #tab-chat.has-welcome .chat-messages { padding-top: 4px !important; } .chat-welcome { padding-top: 0 !important; margin-top: 0 !important; }
   .composer-wrap { --btn: 40px; } .chat-status { padding: 0 10px; height: 20px; }
   .bottom-nav { padding: 4px !important; }
   .nav-btn { min-height: 48px; font-size: 12px !important; line-height: 16px !important; gap: 0 !important; padding: 2px 0 !important; }
@@ -1943,7 +1938,7 @@ label[for="stPrompt"] { position: relative; } #seatMedia { position: absolute; r
 /* it peeps out from behind the message box, or from behind what is over the box: always the highest thing */
 .composer-wrap { isolation: isolate; } #seatChat { position: absolute; z-index: -1; top: -32px; left: calc(var(--edge) + 24px + max(0px, (100% - 2 * var(--edge) - var(--chat-bar, 0px) - var(--chat-col)) / 2)); width: 38px; height: 44.7px; display: none; }
 .composer-wrap:has(> .quote-chip:not([hidden])) #seatChat { top: 16px; } /* the words that are quoted are in the middle: nothing to look out from */
-#tab-chat:not(.of-bot):not(:has(.chat-welcome)) #seatChat { display: block; } #tab-chat:not(.of-bot):not(:has(.chat-welcome)) .chat-messages { padding-bottom: 46px !important; }
+#tab-chat:not(.of-bot):not(.has-welcome) #seatChat { display: block; } #tab-chat:not(.of-bot):not(.has-welcome) .chat-messages { padding-bottom: 46px !important; }
 .seat.stroll { position: absolute; top: -37px; width: 32px; height: 37.6px; z-index: 2; }
 
 @media (prefers-reduced-motion: reduce) { :root.wave::view-transition-new(root), .grow-in { animation: none; } *, *::before, *::after { transition-duration: 0s !important; } }

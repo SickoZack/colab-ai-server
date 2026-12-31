@@ -63,7 +63,8 @@ pub async fn refresh_if_old() {
     if fresh {
         return;
     }
-    let Ok(http) = crate::http_client_builder().timeout(Duration::from_secs(60)).build() else { return };
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    let Some(http) = CLIENT.get_or_init(|| crate::http_client_builder().timeout(Duration::from_secs(60)).build().ok()) else { return };
     let Ok(resp) = http.get(LIST_URL).send().await else { return };
     if !resp.status().is_success() {
         return;
@@ -157,11 +158,14 @@ pub fn apply_webkit(view: &webkit2gtk::WebView) {
         unsafe { webkit2gtk::glib::gobject_ffi::g_object_unref(ucm_ptr as *mut _) };
         return;
     }
-    let Some(dir) = DATA_DIR.get().map(|d| d.join("adblock_webkit")) else { return };
+    let Some(dir) = DATA_DIR.get().map(|d| d.join("adblock_webkit")) else {
+        unsafe { webkit2gtk::glib::gobject_ffi::g_object_unref(ucm_ptr as *mut _) };
+        return;
+    };
     let _ = std::fs::create_dir_all(&dir);
     // a new list gets a new identifier (and a new compile); the old compiled one is replaced on disk
     let id = format!("hosts-{}", hosts.len());
-    struct Job { ucm: *mut webkit2gtk::ffi::WebKitUserContentManager, rules: String, id: String }
+    struct Job { ucm: *mut webkit2gtk::ffi::WebKitUserContentManager, hosts: Vec<String>, id: String }
     unsafe extern "C" fn saved(store: *mut webkit2gtk::glib::gobject_ffi::GObject, res: *mut webkit2gtk::gio::ffi::GAsyncResult, data: webkit2gtk::glib::ffi::gpointer) {
         let job: Box<Job> = Box::from_raw(data as *mut Job);
         let mut err = std::ptr::null_mut();
@@ -190,18 +194,18 @@ pub fn apply_webkit(view: &webkit2gtk::WebView) {
             webkit2gtk::glib::ffi::g_error_free(err);
         }
         // not compiled yet: compile it now (the store keeps it for the next starts)
-        let bytes = webkit2gtk::glib::ffi::g_bytes_new(job.rules.as_ptr() as *const _, job.rules.len());
+        let rules = webkit_rules(&job.hosts);
+        let bytes = webkit2gtk::glib::ffi::g_bytes_new(rules.as_ptr() as *const _, rules.len());
         let cid = std::ffi::CString::new(job.id.clone()).unwrap_or_default();
         let raw = Box::into_raw(job);
         webkit2gtk::ffi::webkit_user_content_filter_store_save(store as *mut _, cid.as_ptr(), bytes, std::ptr::null_mut(), Some(saved), raw as *mut _);
         webkit2gtk::glib::ffi::g_bytes_unref(bytes);
     }
-    let rules = webkit_rules(&hosts);
     let cdir = std::ffi::CString::new(dir.display().to_string()).unwrap_or_default();
     let cid = std::ffi::CString::new(id.clone()).unwrap_or_default();
     unsafe {
         let store = webkit2gtk::ffi::webkit_user_content_filter_store_new(cdir.as_ptr());
-        let job = Box::into_raw(Box::new(Job { ucm: ucm_ptr, rules, id }));
+        let job = Box::into_raw(Box::new(Job { ucm: ucm_ptr, hosts, id }));
         webkit2gtk::ffi::webkit_user_content_filter_store_load(store, cid.as_ptr(), std::ptr::null_mut(), Some(loaded), job as *mut _);
     }
 }

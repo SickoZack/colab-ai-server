@@ -15,11 +15,14 @@ pub(crate) mod home;
 pub(crate) const FILE_NAME: &str = "colab-ai-chats.json";
 
 fn http() -> reqwest::Client {
-    crate::http_client_builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .unwrap_or_default()
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        crate::http_client_builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_default()
+    });
+    CLIENT.clone()
 }
 
 /// Where Drive answers.
@@ -833,7 +836,9 @@ pub async fn gallery_fetch(ctrl: &AppController, name: &str, thumb: bool) -> Res
     if dst.is_file() { return Ok(()); }
     let (token, qp) = drive_auth(ctrl).await?;
     let bytes = drive_download(&token, qp.as_deref(), &id).await?;
-    let part = dst.with_extension("part");
+    let mut part = dst.as_os_str().to_os_string();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
     tokio::fs::write(&part, &bytes).await.map_err(|e| format!("File non salvato: {e}"))?;
     tokio::fs::rename(&part, &dst).await.map_err(|e| format!("File non salvato: {e}"))
 }
@@ -960,15 +965,14 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
     let cutoff = chrono::Utc::now().timestamp_millis() - 60 * 24 * 3600 * 1000;
     tomb.retain(|_, t| *t > cutoff);
     write_tombstones(ctrl, &tomb);
-    let merged_json = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
-    let changed_remote = serde_json::to_string(&remote).unwrap_or_default() != merged_json
-        || serde_json::to_string(&remote_loras).unwrap_or_default() != serde_json::to_string(&loras).unwrap_or_default()
-        || serde_json::to_string(&remote_settings).unwrap_or_default() != serde_json::to_string(&msettings).unwrap_or_default()
-        || serde_json::to_string(&remote_custom).unwrap_or_default() != serde_json::to_string(&custom).unwrap_or_default()
-        || serde_json::to_string(&remote_prefs).unwrap_or_default() != serde_json::to_string(&prefs).unwrap_or_default()
-        || serde_json::to_string(&remote_memories).unwrap_or_default() != serde_json::to_string(&memories).unwrap_or_default()
+    let changed_remote = remote != merged
+        || remote_loras != loras
+        || remote_settings != msettings
+        || remote_custom != custom
+        || remote_prefs != prefs
+        || remote_memories != memories
         || remote_hints != hints
-        || serde_json::to_string(&remote_gallery).unwrap_or_default() != serde_json::to_string(&gallery).unwrap_or_default();
+        || remote_gallery != gallery;
     if id.is_none() || changed_remote || remote.len() != had {
         upload(&token, quota_project.as_deref(), id.as_deref(), FILE_NAME, &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
     }

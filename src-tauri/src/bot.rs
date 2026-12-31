@@ -590,6 +590,8 @@ pub fn news(dir: &Path, l: &[Value]) -> Vec<Said> {
 // ---------------------------------------------------------------- the work
 /// Two alarms, or an alarm and the app, do not do the same things twice.
 static AT_WORK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Urgent reminders have their own lock so they never wait behind a long-running bot job.
+static REMIND_WORK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Nobody to think with: enough for a reminder.
 struct Nobody;
@@ -643,7 +645,7 @@ fn first_due(dir: &Path, now: DateTime<Local>, only_reminders: bool) -> Option<(
 }
 
 async fn due(dir: &Path, hands: &dyn Hands, only_reminders: bool) -> Vec<Said> {
-    let _one = AT_WORK.lock().await;
+    let _one = if only_reminders { REMIND_WORK.lock().await } else { AT_WORK.lock().await };
     let mut out = Vec::new();
     // one at a time, and looking again: a job can take minutes
     for _ in 0..20 {
@@ -1062,7 +1064,8 @@ fn when_of(a: &Value, now: DateTime<Local>) -> Option<Result<When, String>> {
     let text = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let days: Vec<u8> = match &a["days"] { Value::Array(l) => l.iter().filter_map(|d| day(&d.as_str().map(String::from).unwrap_or_else(|| d.to_string()))).collect(), Value::String(s) => s.split([',', ' ']).filter_map(day).collect(), _ => vec![] };
     let w = if let Some(n) = num("in_minutes") {
-        When { at: Some(now.timestamp_millis() + n * 60_000), ..Default::default() }
+        let mins = n.clamp(1, 525_600);
+        When { at: Some(now.timestamp_millis().saturating_add(mins.saturating_mul(60_000))), ..Default::default() }
     } else if let Some(t) = text("at") {
         let t = t.replace('T', " ");
         let Some(d) = ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"].iter().find_map(|f| NaiveDateTime::parse_from_str(&t, f).ok()).and_then(moment) else { return Some(Err(format!("`at` is written like 2026-12-31 18:30, not `{t}`"))) };

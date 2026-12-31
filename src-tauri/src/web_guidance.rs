@@ -47,11 +47,16 @@ pub async fn ensure() -> Result<PathBuf, String> {
 }
 
 async fn download(d: &Path) -> Result<(), String> {
-    let c = reqwest::Client::builder()
-        .user_agent("colab-ai-server")
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| e.to_string())?;
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let c = CLIENT
+        .get_or_init(|| {
+            crate::http_client_builder()
+                .user_agent("colab-ai-server")
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()?;
     let resp = c.get(ZIP_URL).send().await.map_err(|_| "GitHub non raggiungibile.".to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Download guide non riuscito (HTTP {}).", resp.status().as_u16()));

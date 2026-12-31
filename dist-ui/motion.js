@@ -78,9 +78,17 @@ const Motion = (() => {
 // alone keeps the whole window awake at every frame of the screen, 144 times a second on some. In the style sheets they are
 // "paused": one clock moves them all, ten times a second, and only while there is one.
 (() => {
-  const SLOW = new Set(["activityShimmer", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "stBlink", "stflow", "streamDot", "svBusy", "svRun", "v2sweep"]);
+  const SLOW = new Set(["activityShimmer", "bot-look", "brPulse", "brSpin", "gpu-ask", "lcBreath", "prov-breath", "stBlink", "stflow", "streamDot", "svBusy", "svRun", "v2sweep"]);
+  // Only query document.getAnimations() when something animated can actually be on screen; avoids a 10Hz full-document style flush while idle.
+  const MAY_SPIN = ".activity-live, .stream-dot, .sv.busy, .sv.on, .bot-top.busy, .st-prog.busy, .br-spin, .br-pulse, .gpu-ask, .lc-breath, .prov-breath, .v2sweep";
+  let idleTicks = 0;
   setInterval(() => {
     if (document.hidden) return;
+    if (idleTicks > 0 && --idleTicks > 0) return;
+    if (!document.body?.classList.contains("at-work") && !document.querySelector(MAY_SPIN)) {
+      idleTicks = 5; // check every ~500ms while idle instead of forcing getAnimations() 10x/sec
+      return;
+    }
     const now = performance.now();
     for (const a of document.getAnimations()) if (SLOW.has(a.animationName)) a.currentTime = now;
   }, 100);

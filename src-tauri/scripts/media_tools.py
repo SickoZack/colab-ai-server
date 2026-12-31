@@ -199,25 +199,39 @@ def finish_file(name: str, path: str, size: tuple[int, int], fps: float, scale: 
 
 
 # ------------------------------------------------------------------------------------------------ clips (ffmpeg of the machine)
+def _probe_num(v, default: float = 0.0) -> float:
+    try:
+        x = float(v)
+        return x if x == x and x not in (float("inf"), float("-inf")) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def probe(path: str) -> dict:
     """Size, pace, frames and sound of a clip."""
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,nb_frames,duration:format=duration", "-of", "json", path], capture_output=True, text=True, timeout=60)
     d = json.loads(r.stdout or "{}")
     v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), None)
-    if not v:
+    if not v or not v.get("width") or not v.get("height"):
         raise ValueError("Il video non è leggibile.")
     a, _, b = str(v.get("avg_frame_rate") or "24/1").partition("/")
-    fps = float(a) / float(b or 1) if float(b or 1) and float(a) else 24.0
-    secs = float(v.get("duration") or (d.get("format") or {}).get("duration") or 0)
-    return {"w": int(v["width"]), "h": int(v["height"]), "fps": fps, "frames": int(v.get("nb_frames") or round(secs * fps)), "seconds": secs,
+    na, nb = _probe_num(a, 0.0), _probe_num(b or 1, 1.0)
+    fps = (na / nb) if (na > 0 and nb > 0) else 24.0
+    secs = _probe_num(v.get("duration"), 0.0) or _probe_num((d.get("format") or {}).get("duration"), 0.0)
+    nb_f = int(_probe_num(v.get("nb_frames"), 0.0))
+    return {"w": int(v["width"]), "h": int(v["height"]), "fps": fps, "frames": nb_f or round(secs * fps), "seconds": secs,
             "sound": any(s.get("codec_type") == "audio" for s in d.get("streams", []))}
 
 
 def last_frame(video: str, out: str) -> str:
     """The last picture of a clip: the next one starts from it."""
     for back in ("-0.2", "-1", "-3"):
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-sseof", back, "-i", video, "-update", "1", "-q:v", "1", out], capture_output=True, timeout=120)
-        if os.path.isfile(out) and os.path.getsize(out) > 100:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-sseof", back, "-i", video, "-update", "1", "-q:v", "1", out], capture_output=True, timeout=120)
+        if r.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 100:
             return out
     raise ValueError("Non riesco a leggere l'ultimo fotogramma del video.")
 

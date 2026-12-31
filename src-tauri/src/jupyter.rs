@@ -127,7 +127,11 @@ impl ColabJupyterClient {
                     .filter(|k| ids.contains(k) && ids.first() != Some(k))
                     .or_else(|| ids.get(1).cloned());
                 if let Some(sid) = sid {
-                    self.side_kernels.lock().await.insert(base.to_string(), sid.clone());
+                    let mut guard = self.side_kernels.lock().await;
+                    if guard.len() > 8 {
+                        guard.clear();
+                    }
+                    guard.insert(base.to_string(), sid.clone());
                     return Ok(sid);
                 }
                 if ids.is_empty() {
@@ -247,10 +251,11 @@ impl ColabJupyterClient {
             .append_pair("token", proxy_token)
             .append_pair("colab-runtime-proxy-token", proxy_token);
 
-        let mut env_prefix = String::from("import os\nos.makedirs('/content', exist_ok=True)\nos.chdir('/content')\n");
-        for (k, v) in env_vars {
-            let esc = v.replace('\\', "\\\\").replace('\'', "\\'");
-            env_prefix.push_str(&format!("os.environ['{k}'] = '{esc}'\n"));
+        let mut env_prefix = String::from("import json as _j, os\nos.makedirs('/content', exist_ok=True)\nos.chdir('/content')\n");
+        if !env_vars.is_empty() {
+            let env_json = serde_json::to_string(env_vars).unwrap_or_else(|_| "{}".into());
+            let env_lit = serde_json::to_string(&env_json).unwrap_or_else(|_| "\"{}\"".into());
+            env_prefix.push_str(&format!("os.environ.update({{str(k): str(v) for k, v in _j.loads({env_lit}).items()}})\n"));
         }
         let full_code = format!("{env_prefix}{script_body}");
 

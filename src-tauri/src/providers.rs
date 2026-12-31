@@ -518,7 +518,10 @@ pub async fn providers_set_target(target: String) -> Result<Value, String> {
 }
 
 fn http() -> Result<reqwest::Client, String> {
-    crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string()))
+        .clone()
 }
 
 fn saved(id: &str) -> Option<Value> {

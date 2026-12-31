@@ -321,45 +321,30 @@ function codeBlock(code, lang, open) {
   const wrap = document.createElement("div");
   wrap.className = "code-block";
   const low = lang.toLowerCase();
+  wrap._code = code;
+  wrap._lang = low;
   wrap.innerHTML = `<div class="code-head"><span>${escapeHtml(lang === "visual" ? "Spiegazione interattiva" : lang || "codice")}</span><div class="code-head-actions"></div></div><pre></pre>`;
   const pre = wrap.lastChild, actions = wrap.querySelector(".code-head-actions");
   // while it arrives without colours: thousands of coloured words compared at every frame would slow the phone down
   if (low === "diff" || low === "patch") { pre.className = "diff-pre"; pre.innerHTML = renderDiffLinesHtml(code); } else if (open) growingText(pre, code, true); else pre.innerHTML = colouredPieces(colourCode(code, low));
-  const button = (label, run) => { const b = document.createElement("button"); b.className = "btn-mini"; b.textContent = label; b.addEventListener("click", () => run(b)); actions.appendChild(b); };
-  if (!open && (low === "html" || low === "svg" || low === "xml" && code.trim().startsWith("<svg"))) {
-    let frame = null;
-    button("▶ Anteprima", (b) => {
-      if (!frame) {
-        frame = document.createElement("iframe");
-        frame.className = "code-preview-frame";
-        fillFrame(frame, /<!doctype|<html/i.test(code)
-          ? /<\/body>/i.test(code) ? code.replace(/<\/body>/i, () => PAGE_SIZE + "</body>") : code + PAGE_SIZE
-          : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:10px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}svg{max-width:100%;height:auto}</style></head><body>${code}${PAGE_SIZE}</body></html>`);
-        wrap.appendChild(frame);
-        frame.hidden = true;
-      }
-      const show = frame.hidden;
-      frame.hidden = !show;
-      pre.hidden = show;
-      b.textContent = show ? "Codice" : "▶ Anteprima";
-    });
-    if (typeof tryApp === "function") {
-      const b = document.createElement("button");
-      b.className = "btn-mini";
-      b.textContent = "▶ Browser";
-      b.title = "Apri e prova nel browser integrato (con console errori, Punta elemento e vista telefono/PC)";
-      b.addEventListener("click", () => tryApp({ html: code }));
-      actions.appendChild(b);
-    }
-  } else if (!open && (low === "jsx" || low === "tsx" || low === "react") && typeof tryApp === "function") {
+  const button = (label, act, title = "", kind = "") => {
     const b = document.createElement("button");
     b.className = "btn-mini";
-    b.textContent = "▶ Browser";
-    b.title = "Esegui e prova questo componente React nel browser integrato";
-    b.addEventListener("click", () => tryApp({ html: code, kind: "jsx" }));
+    b.textContent = label;
+    b.dataset.codeAct = act;
+    if (title) b.title = title;
+    if (kind) b.dataset.codeKind = kind;
     actions.appendChild(b);
+  };
+  if (!open && (low === "html" || low === "svg" || low === "xml" && code.trim().startsWith("<svg"))) {
+    button("▶ Anteprima", "preview");
+    if (typeof tryApp === "function") {
+      button("▶ Browser", "browser", "Apri e prova nel browser integrato (con console errori, Punta elemento e vista telefono/PC)");
+    }
+  } else if (!open && (low === "jsx" || low === "tsx" || low === "react") && typeof tryApp === "function") {
+    button("▶ Browser", "browser", "Esegui e prova questo componente React nel browser integrato", "jsx");
   }
-  button("Copia", (b) => { navigator.clipboard?.writeText(code); b.textContent = "Copiato"; setTimeout(() => { b.textContent = "Copia"; }, 1400); });
+  button("Copia", "copy");
   return wrap;
 }
 

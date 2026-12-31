@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -481,10 +482,19 @@ def _download_civitai(url: str, dst_path: str, token: str) -> None:
     if not done:
         r = subprocess.run(["curl", "-sfL", "--retry", "3", "--retry-delay", "2", "-H", auth_hdr, "-o", tmp_path, url], check=False)
         if r.returncode != 0:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             raise RuntimeError(f"Download CivitAI fallito (curl codice {r.returncode}): controlla il token CivitAI.")
-    head = open(tmp_path, "rb").read(64).lstrip()
+    with open(tmp_path, "rb") as tf:
+        head = tf.read(64).lstrip()
     if head.startswith((b"<!DOCTYPE", b"<html", b"<HTML")) or os.path.getsize(tmp_path) < 500_000_000:
-        os.remove(tmp_path)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
         raise RuntimeError("Download CivitAI fallito o token non valido (ricevuta pagina HTML invece del modello).")
     os.replace(tmp_path, dst_path)
     dt = max(time.time() - t0, 0.1)
@@ -559,7 +569,18 @@ def _wait_cf_dns_authoritative(tunnel_url: str, max_wait: float = 25.0) -> bool:
     return False
 
 
+_ACTIVE_STOP_METRICS: threading.Event | None = None
+
+
 def main() -> None:
+    try:
+        _main()
+    finally:
+        if _ACTIVE_STOP_METRICS is not None:
+            _ACTIVE_STOP_METRICS.set()
+
+
+def _main() -> None:
     ts_start_bg(log)  # Tailscale (if on) joins while the model loads
     model_family = _resolve_model_family()
     civitai_token = os.environ.get("CIVITAI_TOKEN", "").strip()
@@ -571,7 +592,9 @@ def main() -> None:
 
     gpu_name, vram_str = [x.strip() for x in smi.split(",")]
     vram_mb = int(vram_str.split()[0])
+    global _ACTIVE_STOP_METRICS
     _stop_metrics = threading.Event()
+    _ACTIVE_STOP_METRICS = _stop_metrics
 
     def _metrics_loop() -> None:
         while not _stop_metrics.is_set():
@@ -607,34 +630,18 @@ def main() -> None:
     log(f"GPU rilevata: {gpu_name} ({vram_mb} MB VRAM · RAM: {ram_total_gb:.1f} GB) · Disco libero: {free_gb:.1f} GB · Modello: {model_family}")
 
     clip_loader = "CLIPLoaderGGUF"
-    clip_repo = ""
-    clip_remote = ""
-    clip_l_repo = ""
-    clip_l_remote = ""
     clip_l_name = ""
-    clip_vision_repo = ""
-    clip_vision_remote = ""
     clip_vision_name = ""
     base_precision = "bf16"
     quantization = "disabled"
     load_device = "main_device"
     fuse_lora = True
     gpu_memory_preservation = 6.0
-    civitai_url = ""
-    vae_repo = ""
-    vae_remote = ""
     vae_local = ""
     unet_weight_dtype = "default"
-    unet_low_repo = ""
-    unet_low_remote = ""
     unet_low_local = ""
-    lora_repo = ""
-    lora_high_remote = ""
     lora_high_local = ""
-    lora_low_remote = ""
     lora_low_local = ""
-    unet_repo = ""
-    unet_remote = ""
     unet_local = ""
     unet_loader = "UNETLoader"
     clip_name = ""
@@ -1134,6 +1141,8 @@ wait
         url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(filename)}"
         dst_dir = os.path.dirname(dst_path)
         dst_name = os.path.basename(dst_path)
+        part_name = f".{dst_name}.{os.getpid()}.{threading.get_ident()}.part"
+        part_path = os.path.join(dst_dir, part_name)
         if has_aria2:
             cmd = [
                 "aria2c",
@@ -1146,7 +1155,7 @@ wait
                 "--console-log-level=error",
                 "--summary-interval=0",
                 "-d", dst_dir,
-                "-o", dst_name,
+                "-o", part_name,
             ]
             hf_tok_env = os.environ.get("HF_TOKEN", "").strip()
             if hf_tok_env:
@@ -1154,14 +1163,24 @@ wait
             cmd.append(url)
             t0 = time.time()
             rc = subprocess.run(cmd, check=False).returncode
-            if rc == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 1024:
+            if rc == 0 and os.path.exists(part_path) and os.path.getsize(part_path) > 1024:
+                os.replace(part_path, dst_path)
                 size = os.path.getsize(dst_path)
                 dt = max(0.1, time.time() - t0)
                 log(f"✓ Scaricato {dst_name} ({size/(1024**3):.2f} GiB in {dt:.0f} s, {size/dt/1e6:.0f} MB/s)")
                 return
-        dl = hf_download(repo_id, filename, "/content/hf_cache")
-        shutil.move(dl, dst_path)
-        shutil.rmtree("/content/hf_cache", ignore_errors=True)
+            for p in (part_path, part_path + ".aria2"):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        cache_dir = tempfile.mkdtemp(dir="/content", prefix="hf_cache_")
+        try:
+            dl = hf_download(repo_id, filename, cache_dir)
+            shutil.move(dl, dst_path)
+        finally:
+            shutil.rmtree(cache_dir, ignore_errors=True)
         log(f"✓ Scaricato {dst_name}")
 
     def _fetch_parallel(tasks: list[tuple[str, str, str]]) -> None:

@@ -33,6 +33,7 @@ pub struct Screen {
     user: Mutex<X>,
     on: Arc<AtomicBool>,
     door: PathBuf,
+    wall: PathBuf,
     programs: Mutex<Vec<(Arc<Job>, usize)>>,
     /// The last picture the agent has been told about, and where its mouse is
     last: Mutex<Option<Shot>>,
@@ -108,6 +109,7 @@ pub async fn open(ws: &Path, chat: &str) -> Result<Arc<Screen>, String> {
     let started = shell::start_with(ws, &cmd, chat, &reach, shell::Extra { env, door: Some(door.as_raw_fd()), hidden: true }).await;
     drop(door); // from here on only the server has it: when it goes, nobody waits at a door that nobody opens
     let door = doors.join(format!("X{n}"));
+    let wall_path = back.join(format!("w{n}"));
     let made = async {
         let server = started?;
         let (d, o) = (door.clone(), on.clone());
@@ -117,7 +119,7 @@ pub async fn open(ws: &Path, chat: &str) -> Result<Arc<Screen>, String> {
             Ok((agent, user))
         }).await.map_err(|e| e.to_string());
         match x {
-            Ok(Ok((agent, user))) => Ok(Arc::new(Screen { chat: chat.into(), no: n, server, agent: Mutex::new(agent), user: Mutex::new(user), on: on.clone(), door: door.clone(), programs: Mutex::default(), last: Mutex::default(), mouse: Mutex::new((SIZE.0 / 2, SIZE.1 / 2)) })),
+            Ok(Ok((agent, user))) => Ok(Arc::new(Screen { chat: chat.into(), no: n, server, agent: Mutex::new(agent), user: Mutex::new(user), on: on.clone(), door: door.clone(), wall: wall_path.clone(), programs: Mutex::default(), last: Mutex::default(), mouse: Mutex::new((SIZE.0 / 2, SIZE.1 / 2)) })),
             r => {
                 server.stop().await;
                 Err(format!("Error: the screen of the agent does not open ({}).\n{}", r.map_or_else(|e| e, |r| r.map_or_else(|e| e.to_string(), |_| String::new())), server.output().trim()))
@@ -133,6 +135,7 @@ pub async fn open(ws: &Path, chat: &str) -> Result<Arc<Screen>, String> {
         Err(e) => {
             on.store(false, Ordering::SeqCst);
             let _ = std::fs::remove_file(&door);
+            let _ = std::fs::remove_file(&wall_path);
             Err(e)
         }
     }
@@ -151,6 +154,7 @@ impl Screen {
         self.on.store(false, Ordering::SeqCst);
         self.server.stop().await;
         let _ = std::fs::remove_file(&self.door);
+        let _ = std::fs::remove_file(&self.wall);
         lock(&SCREENS).retain(|s| s.no != self.no);
     }
 

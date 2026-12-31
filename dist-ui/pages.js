@@ -215,7 +215,7 @@ const Pages = (() => {
     const a = g.log[0], b = g.log.at(-1), vx = t - b[0] < 70 && b[0] > a[0] ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
     if (g.edge) { // nothing beyond: it comes back
       let x = g.now || 0, v = 0, last = performance.now();
-      const back = () => { const t = performance.now(); for (let dt = Math.min(48, t - last); dt > 0; dt -= 4) { v += (-.0004 * x - .036 * v) * 4; x += v * 4; } last = t; if (Math.abs(x) < .3) { slide(0); window.Mascot?.bump(0); } else { slide(x); edge = requestAnimationFrame(back); } };
+      const back = () => { const t = performance.now(); for (let dt = Math.min(48, t - last); dt > 0; dt -= 4) { const h = Math.min(4, dt); v += (-.0004 * x - .036 * v) * h; x += v * h; } last = t; if (Math.abs(x) < .3) { slide(0); window.Mascot?.bump(0); } else { slide(x); edge = requestAnimationFrame(back); } };
       return back();
     }
     if (!S) return;

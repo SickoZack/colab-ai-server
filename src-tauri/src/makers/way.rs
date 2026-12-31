@@ -432,8 +432,16 @@ fn put(out: &mut Value, at: &str, v: Value) {
     here[steps[steps.len() - 1]] = v;
 }
 
+fn safe_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    let lo = if lo.is_finite() { lo } else { f64::MIN };
+    let hi = if hi.is_finite() { hi } else { f64::MAX };
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let v = if v.is_finite() { v } else { lo };
+    v.clamp(lo, hi)
+}
+
 fn whole(f: &Field, n: f64) -> Value {
-    let n = n.clamp(f.min.unwrap_or(f64::MIN), f.max.unwrap_or(f64::MAX));
+    let n = safe_clamp(n, f.min.unwrap_or(f64::MIN), f.max.unwrap_or(f64::MAX));
     if !f.options.is_empty() { return f.options.iter().filter_map(|o| Some((o, (seconds_of(o)? - n).abs()))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0.clone()).unwrap_or(Value::Null); }
     if f.kind == 's' { json!(format!("{}", n as i64)) } else { json!(n as i64) }
 }
@@ -447,10 +455,10 @@ fn time(f: &Field, s: u32) -> Value {
 }
 
 fn side(f: &Field, n: u32) -> Value {
-    if n == 0 { return if f.must { json!(f.max.unwrap_or(1024.0).min(1024.0) as i64) } else { Value::Null }; }
+    if n == 0 { return if f.must { json!(f.max.filter(|x| x.is_finite()).unwrap_or(1024.0).min(1024.0) as i64) } else { Value::Null }; }
     if !f.options.is_empty() { return whole(f, n as f64); }
-    let n = (n as f64).clamp(f.min.unwrap_or(64.0), f.max.unwrap_or(16384.0));
-    json!(((n / 16.0).round() * 16.0).clamp(f.min.unwrap_or(16.0), f.max.unwrap_or(16384.0)) as i64)
+    let n = safe_clamp(n as f64, f.min.unwrap_or(64.0), f.max.unwrap_or(16384.0));
+    json!(safe_clamp((n / 16.0).round() * 16.0, f.min.unwrap_or(16.0), f.max.unwrap_or(16384.0)) as i64)
 }
 
 fn size(f: &Field, w: &Wish) -> Value {

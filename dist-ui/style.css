@@ -701,10 +701,6 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border-color: rgba(56, 189, 248, 0.55);
   color: var(--cyan);
 }
-@keyframes pulseDot {
-  0%, 100% { opacity: 0.35; transform: scale(0.85); }
-  50% { opacity: 1; transform: scale(1.2); }
-}
 
 /* Clickable Sources Strip */
 .sources-strip {

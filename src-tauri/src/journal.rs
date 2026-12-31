@@ -61,6 +61,9 @@ struct Entry {
     /// Folders made for it, the inner ones first: they go away with it, when nothing else is inside
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     folders: Vec<PathBuf>,
+    /// Cached byte size of the backup copy (avoids per-entry stat() on save)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
 }
 impl Entry {
     /// The same file, whatever way it was called ("a.txt", "sub/../a.txt").
@@ -134,11 +137,20 @@ impl State {
         let old = now() - MAX_AGE_MS;
         let mut total = 0u64;
         let mut keep_from = 0usize;
-        for (i, e) in self.list.iter().enumerate().rev() {
+        let len = self.list.len();
+        for (i, e) in self.list.iter_mut().enumerate().rev() {
             if let Before::Saved(f) = &e.before {
-                total += std::fs::metadata(self.dir.join(f)).map(|m| m.len()).unwrap_or(0);
+                let sz = match e.size {
+                    Some(n) => n,
+                    None => {
+                        let n = std::fs::metadata(self.dir.join(f)).map(|m| m.len()).unwrap_or(0);
+                        e.size = Some(n);
+                        n
+                    }
+                };
+                total += sz;
             }
-            if total > MAX_TOTAL || e.at < old || self.list.len() - i > MAX_ENTRIES {
+            if total > MAX_TOTAL || e.at < old || len - i > MAX_ENTRIES {
                 keep_from = i + 1;
                 break;
             }
@@ -156,18 +168,23 @@ impl State {
     fn push(&mut self, path: &Path, action: &str, msg: &str, copy_from: Option<&Path>, lost: bool) -> u64 {
         let seq = self.next;
         self.next += 1;
-        let before = match copy_from {
-            _ if lost => Before::Lost,
-            None => Before::Missing,
+        let (before, size) = match copy_from {
+            _ if lost => (Before::Lost, None),
+            None => (Before::Missing, None),
             Some(src) => {
                 // a link to a key is not a text to keep
-                let small = std::fs::metadata(src).map(|m| m.len() <= MAX_FILE).unwrap_or(false) && !crate::permissions::secret_place(&crate::permissions::real(src).to_string_lossy());
+                let src_len = std::fs::metadata(src).ok().map(|m| m.len());
+                let small = src_len.is_some_and(|n| n <= MAX_FILE) && !crate::permissions::secret_place(&crate::permissions::real(src).to_string_lossy());
                 let name = format!("{seq}.bak");
                 let _ = std::fs::create_dir_all(&self.dir);
-                if small && std::fs::copy(src, self.dir.join(&name)).is_ok() { Before::Saved(name) } else { Before::Lost }
+                if small && std::fs::copy(src, self.dir.join(&name)).is_ok() {
+                    (Before::Saved(name), src_len)
+                } else {
+                    (Before::Lost, None)
+                }
             }
         };
-        self.list.push(Entry { seq, msg: msg.to_string(), path: path.to_path_buf(), real: Some(crate::permissions::real(path)), action: action.to_string(), before, at: now(), after: None, folders: vec![] });
+        self.list.push(Entry { seq, msg: msg.to_string(), path: path.to_path_buf(), real: Some(crate::permissions::real(path)), action: action.to_string(), before, at: now(), after: None, folders: vec![], size });
         seq
     }
 

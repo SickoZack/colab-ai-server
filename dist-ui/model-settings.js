@@ -69,8 +69,11 @@
         modelId: modelId(), vramMb: Math.round(vramOf(gpu) * 1024), quant: quant || null,
         engine: engine || "auto", useRam: engine === "ram", freetoken: engine === "freetoken",
       })
-        .then((a) => a || { error: "nessun dato sul modello" })
-        .catch((e) => ({ error: errText(e) })));
+        .then((a) => {
+          if (!a || a.error) { arch.delete(key); return a || { error: "nessun dato sul modello" }; }
+          return a;
+        })
+        .catch((e) => { arch.delete(key); return { error: errText(e) }; }));
     }
     return arch.get(key);
   }
@@ -299,6 +302,8 @@
     shape = key;
     list.forEach((e) => { e.classList.remove("alone"); e.style.order = ""; });
     if (!wide) return;
+    // Measure heights in a single read pass before mutating order/classes
+    const heights = new Map(list.map((e) => [e, e.scrollHeight]));
     let n = 0;
     const alone = [];
     for (const h of [...new Set(list.map((e) => e.dataset.h))]) {
@@ -307,13 +312,13 @@
       while (l.length > 1) {
         const [a, b] = l.splice(0, 2);
         a.style.order = b.style.order = String(++n);
-        if (Math.abs(a.scrollHeight - b.scrollHeight) > 28) { a.classList.add("alone"); b.classList.add("alone"); } // too different: one after the other
+        if (Math.abs(heights.get(a) - heights.get(b)) > 28) { a.classList.add("alone"); b.classList.add("alone"); } // too different: one after the other
       }
       alone.push(...l);
     }
     // those left over from different groups keep company to each other, if they are as tall
     while (alone.length) {
-      const a = alone.shift(), k = a.dataset.h === "wide" ? -1 : alone.findIndex((b) => b.dataset.h !== "wide" && Math.abs(a.scrollHeight - b.scrollHeight) <= 28);
+      const a = alone.shift(), k = a.dataset.h === "wide" ? -1 : alone.findIndex((b) => b.dataset.h !== "wide" && Math.abs(heights.get(a) - heights.get(b)) <= 28);
       a.style.order = String(++n);
       if (k < 0) a.classList.add("alone"); else alone.splice(k, 1)[0].style.order = String(n);
     }
@@ -609,7 +614,6 @@
     addEventListener("resize", () => { if (!el("msetSheet").hidden) pairs(); });
     setTimeout(reload, 1500);
     setInterval(() => { if (!document.hidden) reload(); }, 60000);
-    setInterval(() => { if (!document.hidden) updateState(); }, 2000);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();

@@ -47,8 +47,17 @@
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
     else if (typeof updateSendButton === "function") updateSendButton();
   }
+  let dataSig = "";
   async function load() {
-    try { data = (await invoke("providers_get")) || data; } catch (_) {}
+    try {
+      const fresh = await invoke("providers_get");
+      if (fresh) {
+        const sig = JSON.stringify(fresh);
+        if (sig === dataSig) return;
+        dataSig = sig;
+        data = fresh;
+      }
+    } catch (_) {}
     setTarget();
     freshen();
   }

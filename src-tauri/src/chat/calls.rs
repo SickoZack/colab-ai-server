@@ -235,7 +235,7 @@ fn arguments(def: &Value, args: Value) -> Map<String, Value> {
     if let Some(n) = out.remove("limit").filter(|_| !out.contains_key("end_line")).and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())).filter(|n| *n > 0) {
         let from = out.get("start_line").and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(1).max(1);
         out.insert("start_line".into(), json!(from));
-        out.insert("end_line".into(), json!(from + n - 1));
+        out.insert("end_line".into(), json!(from.saturating_add(n - 1)));
     }
     // null, or {} for a text: not given
     out.retain(|k, v| required.contains(&k.as_str()) || !(v.is_null() || v.as_object().is_some_and(Map::is_empty) && props.get(k).is_some_and(|p| p["type"] != "object")));

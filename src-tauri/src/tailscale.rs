@@ -60,12 +60,15 @@ pub fn is_ts(url: &str) -> bool {
 
 /// Can THIS device reach the address? (false when Tailscale is off/not installed here)
 pub async fn reachable(url: &str, is_llm: bool) -> bool {
+    static PROBE_HTTP: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
     let probe = format!("{}{}", url.trim_end_matches('/'), if is_llm { "/health" } else { "/" });
-    let Ok(client) = crate::http_client_builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
+    let Some(client) = PROBE_HTTP.get_or_init(|| {
+        crate::http_client_builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .ok()
+    }) else {
         return false;
     };
     matches!(client.get(&probe).send().await, Ok(r) if r.status().as_u16() < 500)

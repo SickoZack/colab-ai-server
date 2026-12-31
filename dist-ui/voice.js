@@ -192,6 +192,11 @@
       state = "listening";
       if (window.AndroidPowerBridge?.voiceStart) await startAndroidMic();
       else await startDesktopMic();
+      if (state !== "listening") {
+        stopMic();
+        try { await invoke("asr_cancel"); } catch (_) {}
+        return;
+      }
       showBar(T("Ti ascolto… tocca di nuovo per fermare"));
       updateBtn();
       SoundFX?.click?.();

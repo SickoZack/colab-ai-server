@@ -90,8 +90,14 @@ fn limits(text: &str) -> (Option<f64>, Option<f64>) {
     static MOST: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i)(?:less than or equal to|<=|≤|at most|no more than|(?:must |can)?not exceed|cannot exceed|exceeds?(?: the)?(?: maximum)?(?: of)?|maximum(?: value| allowed| number| duration| length)?(?: is| of|:)?|max(?: is|:)?|up to|smaller than or equal to)\D{0,12}?(\d+(?:\.\d+)?)"));
     static LEAST: LazyLock<regex::Regex> = LazyLock::new(|| re(r"(?i)(?:greater than or equal to|>=|≥|at least|no less than|minimum(?: value| allowed| number)?(?: is| of|:)?|min(?: is|:)?|larger than or equal to)\D{0,12}?(\d+(?:\.\d+)?)"));
     let n = |c: Option<regex::Captures>, i: usize| c.and_then(|c| c[i].parse().ok());
-    if let Some(c) = BETWEEN.captures(text) { return (c[1].parse().ok(), c[2].parse().ok()); }
-    (n(LEAST.captures(text), 1), n(MOST.captures(text), 1))
+    if let Some(c) = BETWEEN.captures(text) {
+        let a: Option<f64> = c[1].parse().ok().filter(|x: &f64| x.is_finite());
+        let b: Option<f64> = c[2].parse().ok().filter(|x: &f64| x.is_finite());
+        return match (a, b) { (Some(x), Some(y)) if x > y => (Some(y), Some(x)), pair => pair };
+    }
+    let a = n(LEAST.captures(text), 1).filter(|x: &f64| x.is_finite());
+    let b = n(MOST.captures(text), 1).filter(|x: &f64| x.is_finite());
+    match (a, b) { (Some(x), Some(y)) if x > y => (Some(y), Some(x)), pair => pair }
 }
 
 /// What was sent under a word ("input.size").

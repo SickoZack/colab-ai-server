@@ -730,7 +730,7 @@ fn app_data(text: &str) -> bool {
 fn vital(target: &str) -> bool {
     let t = target.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/").replace("${HOME}", "$HOME").replace("$env:USERPROFILE", "$HOME").replace("$env:userprofile", "$HOME");
     let t = t.trim_end_matches('*').trim_end_matches('.').trim_end_matches('/');
-    let home = std::env::var("HOME").unwrap_or_default().replace('\\', "/");
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default().replace('\\', "/");
     let full = match t.strip_prefix("$HOME").or_else(|| t.strip_prefix('~')) {
         Some(r) => format!("{home}{r}"),
         None => t.to_string(),
@@ -903,16 +903,24 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
             return Some(ask_for(format!("Posso {what}?"), ""));
         }
         // the photos go to the model that changes them, also to a service on the web: the ones outside of the folder are asked for
-        // as when a file is read
-        "generate_image" | "generate_video" if photo_outside(m, args).is_some() => {
-            let p = photo_outside(m, args).unwrap_or_default();
-            let folder = p.parent().map(Path::to_path_buf).unwrap_or_default();
-            let what = format!("{}{}", if ask { format!("{}\n\n", clip(&s("prompt"), 600)) } else { String::new() }, "È fuori dalla cartella di lavoro, e la foto viene mandata al modello che la modifica. Il sì vale per tutta la cartella, in questa chat.");
-            return Some(Question { grants: vec![folder_grant(&folder)], ..ask_for(format!("Posso usare la foto {}?", tilde(&p)), what) });
-        }
+        // as when a file is read; paid API confirmation is always merged so outside-photo never bypasses it
         "generate_image" | "generate_video" => {
             let film = name == "generate_video";
-            if let Some(q) = making(m, film, crate::makers::studio::who_makes(film), &clip(&s("prompt"), 600)) { return Some(q); }
+            let paid = making(m, film, crate::makers::studio::who_makes(film), &clip(&s("prompt"), 600));
+            if let Some(p) = photo_outside(m, args) {
+                let folder = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                let mut grants = vec![folder_grant(&folder)];
+                let paid_note = match paid {
+                    Some(q) => {
+                        grants.extend(q.grants);
+                        format!("\n\n{}\n{}", q.label, q.detail)
+                    }
+                    None => String::new(),
+                };
+                let what = format!("{}{}{paid_note}", if ask { format!("{}\n\n", clip(&s("prompt"), 600)) } else { String::new() }, "È fuori dalla cartella di lavoro, e la foto viene mandata al modello che la modifica. Il sì vale per tutta la cartella, in questa chat.");
+                return Some(Question { grants, ..ask_for(format!("Posso usare la foto {}?", tilde(&p)), what) });
+            }
+            if let Some(q) = paid { return Some(q); }
         }
         // a task is done later with nobody in front: it must come from the user, not from a page that was read
         "bot_task" if (ask || m.outside_read) && s("action") != "list" => {

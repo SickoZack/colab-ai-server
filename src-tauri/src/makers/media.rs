@@ -198,8 +198,11 @@ pub fn state_of(v: &Value) -> State {
 
 /// A client for the files of a service: a link never leads to a device of the user's network.
 pub fn web() -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(|a| if a.previous().len() > 5 || crate::guard::home_network(a.url().as_str()).is_some() { a.error("lontano") } else { a.follow() });
-    crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        let policy = reqwest::redirect::Policy::custom(|a| if a.previous().len() > 5 || crate::guard::home_network(a.url().as_str()).is_some() { a.error("lontano") } else { a.follow() });
+        crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
+    });
+    CLIENT.clone()
 }
 
 /// Who is asked: the house of the service and its key.
@@ -234,11 +237,16 @@ async fn look(http: &reqwest::Client, u: &str, pass: &Pass, heads: &[(String, St
     // a job kept on the disk, or an answer, could say to look somewhere else: nothing is asked there
     if !super::houses::same_service(u, &pass.house) { return Err(404); }
     let r = heads.iter().fold(door::signed(http.get(u), &pass.sign, &pass.key), |r, (k, v)| r.header(k, v)).timeout(Duration::from_secs(600)).send().await.map_err(|_| 0u16)?;
-    let r = match door::elsewhere(&r) { Some(to) => http.get(to).timeout(Duration::from_secs(600)).send().await.map_err(|_| 0u16)?, None => r };
+    let mut r = match door::elsewhere(&r) { Some(to) => http.get(to).timeout(Duration::from_secs(600)).send().await.map_err(|_| 0u16)?, None => r };
     let code = r.status().as_u16();
     if !r.status().is_success() { return Err(code); }
-    let b = r.bytes().await.map_err(|_| 0u16)?;
-    if kind_of(&b).is_some() { return Ok(Ok(b.to_vec())); }
+    if r.content_length().is_some_and(|n| n as usize > MOST) { return Err(413); }
+    let mut b = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|_| 0u16)? {
+        b.extend_from_slice(&c);
+        if b.len() > MOST { return Err(413); }
+    }
+    if kind_of(&b).is_some() { return Ok(Ok(b)); }
     serde_json::from_slice(&b).map(Err).map_err(|_| 404)
 }
 

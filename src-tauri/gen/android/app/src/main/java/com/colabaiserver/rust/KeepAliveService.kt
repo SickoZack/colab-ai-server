@@ -33,10 +33,15 @@ class KeepAliveService : Service() {
     }
     val label = intent?.getStringExtra(EXTRA_LABEL) ?: "Lavoro in corso"
     val notification = buildNotification(label)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-    } else {
-      startForeground(NOTIF_ID, notification)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+      } else {
+        startForeground(NOTIF_ID, notification)
+      }
+    } catch (_: RuntimeException) {
+      stopEverything()
+      return START_NOT_STICKY
     }
     acquireLocks()
     return START_NOT_STICKY
@@ -53,13 +58,11 @@ class KeepAliveService : Service() {
   }
 
   private fun acquireLocks() {
-    if (wakeLock?.isHeld != true) {
-      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ColabAI:generation").apply {
-        setReferenceCounted(false)
-        acquire(2 * 60 * 60 * 1000L)
-      }
-    }
+    val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ColabAI:generation")
+      .apply { setReferenceCounted(false) }
+      .also { wakeLock = it }
+    wl.acquire(2 * 60 * 60 * 1000L)
     if (wifiLock?.isHeld != true) {
       val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
       val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

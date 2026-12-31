@@ -33,7 +33,7 @@ const SLASH = [
     if (!a) { notify("Scrivi cosa ricordare dopo /ricorda", "info", 2500); return; }
     try { await invoke("memory_put", { text: a, category: "preferenze" }); if (typeof refreshMemoryList === "function") refreshMemoryList(); scheduleSync(800); notify("Salvato nella memoria persistente", "ok", 2500); } catch (e) { notify(errText(e), "warn"); }
   } },
-  { cmd: "/undo", desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => $("btnUndoEdit")?.click() || invoke("undo_last_agent_edit", { messageIds: answerIds() }).then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")) },
+  { cmd: "/undo", desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => { const b = $("btnUndoEdit"); if (b) b.click(); else invoke("undo_last_agent_edit", { messageIds: answerIds() }).then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")); } },
   { cmd: "/piano", args: "<compito>", desc: "Prima crea la lista dei passi (to-do), poi esegui", send: (a) => `Prima crea il piano con todo_write, poi eseguilo passo per passo:\n${a}` },
   { cmd: "/cerca", args: "<domanda>", desc: "Ricerca web approfondita con fonti", send: (a) => `Cerca sul web in modo approfondito (più query, leggi le pagine) e rispondi con le fonti:\n${a}`, web: true },
   { cmd: "/browser", args: "<url o compito>", desc: "Usa il browser integrato", send: (a) => `Usa il browser integrato (browser_open ecc.) per: ${a}` },
@@ -81,7 +81,7 @@ function showSlashMenu(prefix, all) {
   const items = [...SLASH, ...(window.Addons?.slash() || [])].filter((x) => all || x.cmd.startsWith(q.split(/\s/)[0]));
   if (!items.length || (!all && /\s/.test(q))) { hideSlashMenu(); return; }
   slashSel = Math.min(slashSel, items.length - 1);
-  box.innerHTML = items.map((x, i) => `<button class="slash-item${i === slashSel ? " sel" : ""}" data-cmd="${x.cmd}"><b>${x.cmd}</b>${x.args ? ` <i>${escapeHtml(x.args)}</i>` : ""}<span>${escapeHtml(x.desc)}</span></button>`).join("");
+  box.innerHTML = items.map((x, i) => `<button class="slash-item${i === slashSel ? " sel" : ""}" data-cmd="${escapeHtml(x.cmd)}"><b>${escapeHtml(x.cmd)}</b>${x.args ? ` <i>${escapeHtml(x.args)}</i>` : ""}<span>${escapeHtml(x.desc)}</span></button>`).join("");
   box.hidden = false;
   box.querySelectorAll(".slash-item").forEach((b) => b.addEventListener("mousedown", (e) => {
     e.preventDefault();
@@ -170,6 +170,7 @@ function renderPinnedTodo() {
 // ```visual blocks: a self-contained HTML page shown in a sandboxed frame (scripts allowed, no access
 // to the app, no network to the app). Height follows the content.
 const pageAddresses = new Map(); // page → its address
+const pagePending = new Map(); // page → in-flight promise
 let pagesSize = 0;
 /** Shows a page written by the model, apart from everything of the app. It has an address of its own (visuals.rs): the
  *  app's page refuses the scripts of others, and a frame filled from here would inherit that. */
@@ -180,15 +181,22 @@ function fillFrame(frame, html) {
   const show = (src) => { frame.style.height = `${pageHeights.get(src) || 320}px`; frame.src = src; };
   if (pageAddresses.has(html)) return show(pageAddresses.get(html));
   frame.style.height = "320px";
-  invoke("visual_page", { html }).then((id) => {
-    if ((pagesSize += html.length) > 12e6) { pageAddresses.clear(); pagesSize = html.length; } // the app keeps the last 40 MB
-    pageAddresses.set(html, address(id, "visual"));
-    show(pageAddresses.get(html));
-  }).catch(() => {});
+  let p = pagePending.get(html);
+  if (!p) {
+    p = invoke("visual_page", { html }).then((id) => {
+      if ((pagesSize += html.length) > 12e6) { pageAddresses.clear(); pagesSize = html.length; } // the app keeps the last 40 MB
+      const src = address(id, "visual");
+      pageAddresses.set(html, src);
+      return src;
+    }).finally(() => pagePending.delete(html));
+    pagePending.set(html, p);
+  }
+  p.then(show).catch(() => {});
 }
 function renderVisualBlock(code) {
   const wrap = document.createElement("div");
   wrap.className = "visual-block";
+  wrap._code = code;
   const frame = document.createElement("iframe");
   frame.loading = "lazy";
   const dark = document.documentElement.dataset.theme !== "light";
@@ -201,8 +209,8 @@ function renderVisualBlock(code) {
   lbl.textContent = "Spiegazione interattiva";
   const src = document.createElement("button");
   src.className = "btn-mini";
+  src.dataset.codeAct = "visual-copy";
   src.textContent = "Codice";
-  src.addEventListener("click", () => { navigator.clipboard?.writeText(code); src.textContent = "Copiato"; setTimeout(() => (src.textContent = "Codice"), 1400); });
   bar.append(lbl, src);
   wrap.appendChild(bar);
   return wrap;
@@ -278,12 +286,12 @@ function startEditMessage(idx, el) {
   show();
   chatAutoStick = false; // the chat stays here while the message is changed
   updateJumpButton();
-  cancel.addEventListener("click", () => { renderChat(true); updateJumpButton(); });
+  cancel.addEventListener("click", () => { window.removeEventListener("resize", show); renderChat(true); updateJumpButton(); });
   ok.addEventListener("click", async () => {
     const t = ta.value.trim();
     if (!t || ok.disabled) return;
     ok.disabled = true;
-    if (await filesBefore(idx)) await resendFrom(idx, t);
+    if (await filesBefore(idx)) { window.removeEventListener("resize", show); await resendFrom(idx, t); }
     else ok.disabled = false;
   });
 }

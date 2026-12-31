@@ -59,7 +59,9 @@ impl X {
         let at = 32 + (u16_at(&b, 16) as usize).next_multiple_of(4) + *b.get(21).unwrap_or(&0) as usize * 8;
         if b.len() < at + 40 { return Err(bad("the screen has no shape")); }
         let (min, max) = (b[26].max(8), b[27]);
-        let mut x = X { wire, seq: 0, base: u32_at(&b, 4), made: 0, root: u32_at(&b, at), size: (u16_at(&b, at + 20), u16_at(&b, at + 22)), test: 0, board: 0, keys: Keys::default(), events: VecDeque::new(), atoms: HashMap::new() };
+        let size = (u16_at(&b, at + 20), u16_at(&b, at + 22));
+        if size.0 == 0 || size.1 == 0 { return Err(bad("the screen has zero size")); }
+        let mut x = X { wire, seq: 0, base: u32_at(&b, 4), made: 0, root: u32_at(&b, at), size, test: 0, board: 0, keys: Keys::default(), events: VecDeque::new(), atoms: HashMap::new() };
         let e = x.with_name(98, b"XTEST")?;
         if e.get(8) != Some(&1) { return Err(bad("the screen has no hands")); }
         x.test = e[9];
@@ -206,7 +208,9 @@ impl X {
     }
 
     pub fn point(&mut self, x: i32, y: i32) -> io::Result<()> {
-        self.fake(6, 0, x.clamp(0, self.size.0 as i32 - 1), y.clamp(0, self.size.1 as i32 - 1))
+        let max_x = (self.size.0 as i32).saturating_sub(1);
+        let max_y = (self.size.1 as i32).saturating_sub(1);
+        self.fake(6, 0, x.clamp(0, max_x), y.clamp(0, max_y))
     }
     /// 1 left, 2 middle, 3 right, 4-7 the wheel.
     pub fn button(&mut self, b: u8, down: bool) -> io::Result<()> { self.fake(if down { 4 } else { 5 }, b.clamp(1, 9), 0, 0)?; self.sync() }

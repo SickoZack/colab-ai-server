@@ -140,7 +140,7 @@ impl LlmChatClient {
         loop {
             let written = compact::word_count(&text);
             let mut now = String::new();
-            let mut last = std::time::Instant::now() - Duration::from_secs(5);
+            let mut last: Option<std::time::Instant> = None;
             let mut show = |ev: ChatDeltaEvent| {
                 let label = match &ev.tool_step {
                     Some(s) if s.label.starts_with("Lettura del prompt: ") => format!("Rileggo la conversazione: {}%", s.label["Lettura del prompt: ".len()..].split('%').next().unwrap_or("")),
@@ -148,16 +148,16 @@ impl LlmChatClient {
                     Some(_) => return,
                     None if !ev.content_delta.is_empty() => {
                         now.push_str(&ev.content_delta);
-                        if last.elapsed() < Duration::from_millis(400) { return; }
+                        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) { return; }
                         format!("Scrivo la memoria: {} parole", written + compact::word_count(&now))
                     }
                     None if !ev.reasoning_delta.is_empty() => {
-                        if last.elapsed() < Duration::from_millis(1500) { return; }
+                        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) { return; }
                         "Decido cosa ricordare…".into()
                     }
                     None => return,
                 };
-                last = std::time::Instant::now();
+                last = Some(std::time::Instant::now());
                 on(label);
             };
             let r = self.run_turn_resilient(endpoint, body.clone(), effort, true, "memoria", rx, None, &mut counter, &mut show).await;

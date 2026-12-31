@@ -62,7 +62,10 @@ fn index_path(ctrl: &AppController) -> PathBuf {
     gallery_dir(ctrl).join("index.json")
 }
 
+static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn read_index(ctrl: &AppController) -> Vec<Value> {
+    let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     crate::storage::read_json_with_backup::<Vec<Value>>(&index_path(ctrl)).unwrap_or_default()
 }
 
@@ -88,9 +91,11 @@ pub fn index_for_sync(ctrl: &AppController) -> Vec<Value> {
 
 /// After a sync: the merged index is saved, and files of entries deleted on another device are removed.
 pub fn apply_synced_index(ctrl: &AppController, merged: &[Value]) {
+    let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let keep: std::collections::HashSet<String> = merged.iter().filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(String::from)).collect();
     let dir = gallery_dir(ctrl);
-    for v in read_index(ctrl) {
+    let cur: Vec<Value> = crate::storage::read_json_with_backup(&index_path(ctrl)).unwrap_or_default();
+    for v in cur {
         if let Some(n) = v.get("name").and_then(|n| n.as_str()) {
             if !keep.contains(n) {
                 let _ = std::fs::remove_file(dir.join(n));
@@ -103,7 +108,8 @@ pub fn apply_synced_index(ctrl: &AppController, merged: &[Value]) {
 
 /// Updates one entry in place (Drive ids after an upload), bumping its change time so it syncs.
 pub fn update_entry(ctrl: &AppController, name: &str, f: impl FnOnce(&mut Value)) {
-    let mut idx = read_index(ctrl);
+    let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idx: Vec<Value> = crate::storage::read_json_with_backup(&index_path(ctrl)).unwrap_or_default();
     if let Some(v) = idx.iter_mut().find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name)) {
         f(v);
         v["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
@@ -212,10 +218,13 @@ pub async fn save_result(ctrl: &AppController, name: String, meta: Value) -> Res
     item["name"] = json!(name);
     item["saved_ts"] = json!(chrono::Utc::now().timestamp());
     item["updatedAt"] = json!(chrono::Utc::now().timestamp_millis());
-    let mut idx = read_index(ctrl);
-    idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
-    idx.insert(0, item.clone());
-    write_index(ctrl, &idx)?;
+    {
+        let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx: Vec<Value> = crate::storage::read_json_with_backup(&index_path(ctrl)).unwrap_or_default();
+        idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
+        idx.insert(0, item.clone());
+        write_index(ctrl, &idx)?;
+    }
     Ok(item)
 }
 
@@ -285,10 +294,14 @@ pub async fn media_local_delete(name: String, ctrl: State<'_, Arc<AppController>
     let dir = gallery_dir(&ctrl);
     let _ = std::fs::remove_file(dir.join(&name));
     let _ = std::fs::remove_file(dir.join("thumbs").join(format!("{name}.jpg")));
-    let mut idx = read_index(&ctrl);
-    let gone: Vec<Value> = idx.iter().filter(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str())).cloned().collect();
-    idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
-    write_index(&ctrl, &idx)?;
+    let gone: Vec<Value> = {
+        let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx: Vec<Value> = crate::storage::read_json_with_backup(&index_path(&ctrl)).unwrap_or_default();
+        let gone: Vec<Value> = idx.iter().filter(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str())).cloned().collect();
+        idx.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name.as_str()));
+        write_index(&ctrl, &idx)?;
+        gone
+    };
     // removed on every device, and from Drive
     crate::sync::add_tombstone(&ctrl, &gallery_id(&name));
     let ids: Vec<String> = gone.iter().flat_map(|v| [v.get("driveId"), v.get("driveThumbId")]).flatten().filter_map(|x| x.as_str().map(String::from)).collect();
@@ -355,9 +368,9 @@ pub async fn media_export(name: String, ctrl: State<'_, Arc<AppController>>) -> 
         return Err("File non trovato sul dispositivo.".into());
     }
     let dir = export_dir(is_video_name(&name));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Cartella {} non creabile: {e}", dir.display()))?;
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("Cartella {} non creabile: {e}", dir.display()))?;
     let dst = dir.join(&name);
-    std::fs::copy(&src, &dst).map_err(|e| format!("Copia non riuscita in {}: {e}", dir.display()))?;
+    tokio::fs::copy(&src, &dst).await.map_err(|e| format!("Copia non riuscita in {}: {e}", dir.display()))?;
     Ok(dst.to_string_lossy().to_string())
 }
 

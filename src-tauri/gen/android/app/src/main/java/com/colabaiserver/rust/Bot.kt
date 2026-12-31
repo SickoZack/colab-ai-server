@@ -68,8 +68,9 @@ object Bot {
 
   // ---------------------------------------------------------------- the browser with the app closed
   private val ui = Handler(Looper.getMainLooper())
-  private var web: AgentBrowserBridge? = null
+  @Volatile private var web: AgentBrowserBridge? = null
   @Volatile private var app: Context? = null
+  private val activeAsks = java.util.concurrent.atomic.AtomicInteger(0)
 
   /** Called by the engine: something for the page the bot is working on. */
   @JvmStatic
@@ -108,11 +109,15 @@ object Bot {
   /** `rest`: the next alarm does not ring before so many milliseconds. */
   fun ask(ctx: Context, order: JSONObject, rest: Long = 0): JSONObject {
     app = ctx
-    val b = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-    order.put("battery", b.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)).put("charging", b.isCharging)
-      .put("page", Page.web?.get() != null) // the app is there, with its page
-    val r = try { JSONObject(run(dir(ctx), order.toString())) } catch (_: Exception) { JSONObject() }
-    if (web != null) closeBrowser()
+    activeAsks.incrementAndGet()
+    val r = try {
+      val b = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+      order.put("battery", b.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)).put("charging", b.isCharging)
+        .put("page", Page.web?.get() != null) // the app is there, with its page
+      try { JSONObject(run(dir(ctx), order.toString())) } catch (_: Exception) { JSONObject() }
+    } finally {
+      if (activeAsks.decrementAndGet() == 0 && web != null) closeBrowser()
+    }
     if (r.has("next")) { r.optLong("next").let { schedule(ctx, if (it > 0) maxOf(it, System.currentTimeMillis() + rest) else it, r.optBoolean("look")) }; BotLook.keep(ctx, r.optBoolean("on"), r.optBoolean("away")) }
     return r
   }
@@ -194,11 +199,8 @@ class BotAlarm : BroadcastReceiver() {
 class BotLook : JobService() {
   override fun onStartJob(p: JobParameters): Boolean {
     val ctx = applicationContext
-    val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val wl = try { pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot-look").apply { setReferenceCounted(false); acquire(45_000L) } } catch (_: Exception) { null }
     Thread {
       try { Bot.look(ctx, quick = false) } finally {
-        try { if (wl?.isHeld == true) wl.release() } catch (_: Exception) {}
         jobFinished(p, false)
       }
     }.start()
@@ -275,9 +277,10 @@ object BotNotice {
   private const val NIGHT = "daemon_bot_night"
   private const val REMIND = "daemon_remind"
   const val WORK = "daemon_bot_work"
+  @Volatile private var channelsReady = false
 
   fun channels(ctx: Context) {
-    if (Build.VERSION.SDK_INT < 26) return
+    if (Build.VERSION.SDK_INT < 26 || channelsReady) return
     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     try { nm.deleteNotificationChannel(SAYS_OLD) } catch (_: Exception) {}
     nm.createNotificationChannels(
@@ -288,6 +291,7 @@ object BotNotice {
         NotificationChannel(WORK, "Bot al lavoro", NotificationManager.IMPORTANCE_MIN).apply { setShowBadge(false) },
       )
     )
+    channelsReady = true
   }
 
   private fun press(ctx: Context, action: String, tag: String, task: String, code: Int, can: Int) = PendingIntent.getBroadcast(
@@ -371,7 +375,9 @@ object BotNotice {
 /** The work: one order at a time, then it goes away. */
 class BotService : Service() {
   private val line = Executors.newSingleThreadExecutor()
+  private val ui = Handler(Looper.getMainLooper())
   private var orders = 0
+  private var lastStartId = 0
   private var lock: PowerManager.WakeLock? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -386,10 +392,13 @@ class BotService : Service() {
       stopSelf(startId)
       return START_NOT_STICKY
     }
-    if (lock?.isHeld != true) {
-      lock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot").apply { setReferenceCounted(false); acquire(30 * 60 * 1000L) }
-    }
+    val wl = lock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daemon:bot")
+      .apply { setReferenceCounted(false) }
+      .also { lock = it }
+    wl.acquire(30 * 60 * 1000L)
     orders++
+    lastStartId = startId
     val ctx = applicationContext
     line.execute {
       try {
@@ -405,7 +414,7 @@ class BotService : Service() {
         Page.run("window.onBotWorked&&window.onBotWorked()")
       } catch (_: Exception) {
       } finally {
-        Handler(mainLooper).post { if (--orders <= 0) stopSelf() }
+        ui.post { if (--orders <= 0) stopSelf(lastStartId) }
       }
     }
     return START_NOT_STICKY

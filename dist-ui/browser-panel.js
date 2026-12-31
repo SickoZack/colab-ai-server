@@ -207,12 +207,14 @@ function wireBrowserPanel() {
       grip.classList.remove("drag");
       grip.removeEventListener("pointermove", move);
       grip.removeEventListener("pointerup", up);
+      grip.removeEventListener("pointercancel", up);
       const w = parseInt(getComputedStyle($("browserPanel")).width, 10);
       if (w) localStorage.setItem("browserWidth", String(w));
       bpCovered = false; bpReport();
     };
     grip.addEventListener("pointermove", move);
     grip.addEventListener("pointerup", up);
+    grip.addEventListener("pointercancel", up);
   });
 }
 

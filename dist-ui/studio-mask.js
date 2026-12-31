@@ -104,9 +104,11 @@ window.MaskEditor = (() => {
         look.x += n.x - pinch.x; look.y += n.y - pinch.y;
         zoom(n.x, n.y, n.far / Math.max(1, pinch.far)); pinch = n; return;
       }
-      spot = at(e);
+      const rect = c.getBoundingClientRect(), d = c.width / rect.width;
+      const toPt = (ev) => ({ x: ((ev.clientX - rect.left) * d - look.x) / look.k, y: ((ev.clientY - rect.top) * d - look.y) / look.k });
+      spot = toPt(e);
       const all = e.getCoalescedEvents?.() || []; // the points between two frames: a smooth line
-      if (last) for (const m of all.length ? all : [e]) stroke(at(m)); else draw();
+      if (last) for (const m of all.length ? all : [e]) stroke(toPt(m)); else draw();
     });
     const up = (e) => {
       if (!fingers.delete(e.pointerId)) return;

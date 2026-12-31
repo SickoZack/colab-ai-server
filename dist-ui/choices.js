@@ -10,6 +10,9 @@ const CHOICES = {
   smoothText: () => {},
   reasoningEffort: () => tellEffort(),
   recentModels: () => {},
+  recentFilms: () => {},
+  recentPictures: () => {},
+  studioKind: () => {},
   modelView: () => window.ModelSettings?.look(),
 };
 /** Changed here by the user: saved, and sent to the other devices. */

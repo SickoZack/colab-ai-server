@@ -129,7 +129,11 @@ const Viewer = (() => {
     for (const i of slides.keys()) lay(i);
     put(); show();
     const b = s.box.getBoundingClientRect();
-    if (!still() && b.width) s.fly = s.box.animate([{ transform: `translate(${a.left + a.width / 2 - b.left - b.width / 2}px, ${a.top + a.height / 2 - b.top - b.height / 2}px) scale(${a.width / b.width})` }, { transform: "none" }], { duration: 300, easing: curve("--enter") });
+    if (!still() && b.width) {
+      const aFly = s.box.animate([{ transform: `translate(${a.left + a.width / 2 - b.left - b.width / 2}px, ${a.top + a.height / 2 - b.top - b.height / 2}px) scale(${a.width / b.width})` }, { transform: "none" }], { duration: 300, easing: curve("--enter") });
+      s.fly = aFly;
+      aFly.finished.then(() => { if (s.fly === aFly) s.fly = null; }, () => {});
+    }
   }
 
   // ---------- one after the other ----------
@@ -163,11 +167,17 @@ const Viewer = (() => {
     if (!s || s.asked) return;
     s.asked = true;
     try {
-      if (s.video) { s.video.src = await Pics.film(s.name); if (i === at && opened) s.video.play().catch(() => {}); }
+      if (s.video) {
+        const u = await Pics.film(s.name);
+        if (slides.get(i) !== s || !opened) return;
+        s.video.src = u;
+        if (i === at && opened) s.video.play().catch(() => {});
+      }
       else {
         const img = new Image();
         img.alt = String(item(i).prompt || "").slice(0, 200); img.draggable = false; img.src = await Pics.picture(s.name);
         await img.decode();
+        if (slides.get(i) !== s || !opened) return;
         s.full = true; s.px = Math.max(s.px, img.naturalWidth);
         if (Math.abs(img.naturalWidth / img.naturalHeight / s.ratio - 1) > 0.02) { s.ratio = img.naturalWidth / img.naturalHeight; lay(i); }
         s.box.replaceChildren(img);
@@ -226,7 +236,7 @@ const Viewer = (() => {
     f.x = e.clientX; f.y = e.clientY;
     if (act === "pinch") {
       if (fingers.size < 2) return;
-      const m = middle(), z = start.k * m.d / start.d, top = most(), g = z < 1 ? 1 - (1 - z) * 0.55 : z > top ? top * (z / top) ** 0.3 : z;
+      const m = middle(), z = start.k * m.d / Math.max(1, start.d), top = most(), g = z < 1 ? 1 - (1 - z) * 0.55 : z > top ? top * (z / top) ** 0.3 : z;
       const a = fit(), ox = start.x - a.W / 2, oy = start.y - a.H / 2 - a.cy;
       k = g; x = m.x - a.W / 2 - (ox - start.px) / start.k * g; y = m.y - a.H / 2 - a.cy - (oy - start.py) / start.k * g;
       put(); show();
@@ -444,7 +454,7 @@ const Viewer = (() => {
       if (opened) {
         if (list.length < 2) close();
         else {
-          slides.forEach((s) => s.node.remove()); slides = new Map();
+          slides.forEach((s) => { if (s.video) { s.video.pause(); s.video.removeAttribute("src"); s.video.load(); } s.node.remove(); }); slides = new Map();
           list.splice(at, 1); at = Math.min(at, list.length - 1); k = 1; x = y = 0;
           settle();
           Motion.fresh(slide()?.box);

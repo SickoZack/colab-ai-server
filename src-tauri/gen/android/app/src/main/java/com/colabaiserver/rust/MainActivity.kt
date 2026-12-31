@@ -147,6 +147,8 @@ class MainActivity : TauriActivity() {
   private var page: WebView? = null
 
   override fun onDestroy() {
+    browser?.end()
+    browser = null
     // the bot knows from this that the app is closed (another window may have come meanwhile)
     if (Page.web?.get() === page) Page.web = null
     super.onDestroy()
@@ -237,17 +239,21 @@ class Door private constructor(private val real: Any) {
   fun call(word: String, name: String, args: String): String {
     val way = ways[name]
     if (word != WORD || way == null) return "{}"
-    val given = JSONArray(args)
-    val values = way.parameterTypes.mapIndexed { i, t ->
-      when (t) {
-        Boolean::class.javaPrimitiveType -> given.optBoolean(i)
-        Int::class.javaPrimitiveType -> given.optInt(i)
-        Long::class.javaPrimitiveType -> given.optLong(i)
-        else -> given.optString(i)
+    return try {
+      val given = JSONArray(args)
+      val values = way.parameterTypes.mapIndexed { i, t ->
+        when (t) {
+          Boolean::class.javaPrimitiveType -> given.optBoolean(i)
+          Int::class.javaPrimitiveType -> given.optInt(i)
+          Long::class.javaPrimitiveType -> given.optLong(i)
+          else -> given.optString(i)
+        }
       }
+      val out = way.invoke(real, *values.toTypedArray())
+      JSONObject().put("v", if (out is Boolean || out is String) out else JSONObject.NULL).toString()
+    } catch (_: Exception) {
+      "{}"
     }
-    val out = way.invoke(real, *values.toTypedArray())
-    return JSONObject().put("v", if (out is Boolean || out is String) out else JSONObject.NULL).toString()
   }
 
   companion object {
@@ -287,8 +293,8 @@ fun applyRefreshMode(activity: Activity) {
 
 /** Lets the web UI keep the app alive (foreground service + locks) while work is in progress. */
 class PowerBridge(private val activity: Activity) {
-  private var busy = false
-  private var askedNotif = false
+  @Volatile private var busy = false
+  @Volatile private var askedNotif = false
 
   /** "auto" = follow the screen's highest refresh rate, "60" = fixed 60 Hz. */
   @JavascriptInterface
@@ -504,6 +510,12 @@ class FileBridge(private val activity: Activity) {
   private fun sharedCopy(f: File): File {
     val dir = File(activity.cacheDir, "shared")
     dir.mkdirs()
+    val cutoff = System.currentTimeMillis() - 24 * 3600 * 1000L
+    dir.listFiles()?.let { files ->
+      files.filter { it.lastModified() < cutoff }.forEach { it.delete() }
+      val remain = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+      remain.drop(16).forEach { it.delete() }
+    }
     val dst = File(dir, f.name)
     if (f.canonicalPath != dst.canonicalPath) f.copyTo(dst, overwrite = true)
     return dst
@@ -522,7 +534,7 @@ class FileBridge(private val activity: Activity) {
         .setDataAndType(contentUri(target), mimeOf(target))
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       val chooser = Intent.createChooser(view, "Apri ${target.name} con")
-      activity.runOnUiThread { activity.startActivity(chooser) }
+      activity.runOnUiThread { try { activity.startActivity(chooser) } catch (_: Exception) {} }
       "ok"
     } catch (e: Exception) {
       "err:" + (e.message ?: e.javaClass.simpleName)
@@ -539,7 +551,7 @@ class FileBridge(private val activity: Activity) {
         .setType(mimeOf(target))
         .putExtra(Intent.EXTRA_STREAM, contentUri(target))
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      activity.runOnUiThread { activity.startActivity(Intent.createChooser(send, "Condividi ${target.name}")) }
+      activity.runOnUiThread { try { activity.startActivity(Intent.createChooser(send, "Condividi ${target.name}")) } catch (_: Exception) {} }
       "ok"
     } catch (e: Exception) {
       "err:" + (e.message ?: e.javaClass.simpleName)
@@ -565,7 +577,7 @@ class FileBridge(private val activity: Activity) {
       val i = Intent(Intent.ACTION_VIEW)
         .setDataAndType(contentUri(f), "application/vnd.android.package-archive")
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      activity.runOnUiThread { activity.startActivity(i) }
+      activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
       "ok"
     } catch (e: Exception) {
       "err:" + (e.message ?: e.javaClass.simpleName)
@@ -587,8 +599,16 @@ class FileBridge(private val activity: Activity) {
         val resolver = activity.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
           ?: return "err:Impossibile creare il file in Download"
-        val out = resolver.openOutputStream(uri) ?: return "err:Impossibile scrivere in Download"
-        out.use { o -> src.inputStream().use { it.copyTo(o) } }
+        try {
+          val out = resolver.openOutputStream(uri) ?: run {
+            resolver.delete(uri, null, null)
+            return "err:Impossibile scrivere in Download"
+          }
+          out.use { o -> src.inputStream().use { it.copyTo(o) } }
+        } catch (e: Exception) {
+          try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+          throw e
+        }
         "ok:Download/ColabAI/${src.name}"
       } else {
         // Android 7-9: app-specific external Downloads folder (no storage permission needed)
@@ -624,8 +644,16 @@ class FileBridge(private val activity: Activity) {
         }
         val uri = resolver.insert(collection, values)
           ?: return "err:Impossibile salvare nella galleria"
-        val out = resolver.openOutputStream(uri) ?: return "err:Impossibile scrivere il file"
-        out.use { o -> src.inputStream().use { it.copyTo(o) } }
+        try {
+          val out = resolver.openOutputStream(uri) ?: run {
+            resolver.delete(uri, null, null)
+            return "err:Impossibile scrivere il file"
+          }
+          out.use { o -> src.inputStream().use { it.copyTo(o) } }
+        } catch (e: Exception) {
+          try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+          throw e
+        }
         "ok:${if (isVideo) "Movies" else "Pictures"}/Colab AI/${src.name}"
       } else {
         val baseDir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
@@ -690,7 +718,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     Thread {
       try {
         val f = java.io.File(path)
-        if (f.exists()) blocked = f.readLines().filter { it.isNotBlank() }.toHashSet()
+        if (f.exists()) blocked = f.useLines { seq -> seq.filter { it.isNotBlank() }.toHashSet() }
       } catch (_: Exception) {}
     }.start()
   }
@@ -1012,9 +1040,9 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   fun open(req: Long, url: String) {
     ui.post {
       try {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) { reply(req, false, "Il browser apre solo indirizzi http e https."); return@post }
         val w = ensure()
         applyMode() // never brought to the front by the agent: only the user's globe button shows it
-        if (!url.startsWith("http://") && !url.startsWith("https://")) { reply(req, false, "Il browser apre solo indirizzi http e https."); return@post }
         w.loadUrl(url)
         reply(req, true, "ok")
       } catch (e: Exception) {
@@ -1041,6 +1069,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   // ---------------------------------------------------------------- screenshot, real touches and keys
   private val dls = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
   private val ui = Handler(Looper.getMainLooper())
+  private val shotExec = java.util.concurrent.Executors.newSingleThreadExecutor()
   private fun dens(): Float = ctx.resources.displayMetrics.density
 
   private fun visibleWeb(req: Long): WebView? {
@@ -1063,14 +1092,23 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
         val c = Canvas(bmp)
         c.translate(-w.scrollX.toFloat(), -w.scrollY.toFloat())
         w.draw(c)
-        // as wide as asked: a site made for computers must stay readable
         val tw = minOf(w.width.toFloat(), arg.toFloatOrNull() ?: 1280f).toInt().coerceAtLeast(1)
         val th = maxOf(1, (cssH * tw / cssW).toInt())
-        val sc = Bitmap.createScaledBitmap(bmp, tw, th, true)
-        val bos = ByteArrayOutputStream()
-        sc.compress(Bitmap.CompressFormat.JPEG, 75, bos)
-        val b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
-        reply(req, true, JSONObject().put("img", "data:image/jpeg;base64,$b64").put("w", tw).put("h", th).put("cssW", cssW.toDouble()).toString())
+        shotExec.execute {
+          var sc: Bitmap? = null
+          try {
+            sc = Bitmap.createScaledBitmap(bmp, tw, th, true)
+            val bos = ByteArrayOutputStream()
+            sc.compress(Bitmap.CompressFormat.JPEG, 75, bos)
+            val b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+            reply(req, true, JSONObject().put("img", "data:image/jpeg;base64,$b64").put("w", tw).put("h", th).put("cssW", cssW.toDouble()).toString())
+          } catch (e: Exception) {
+            reply(req, false, e.message ?: "foto non riuscita")
+          } finally {
+            if (sc != null && sc !== bmp) sc.recycle()
+            bmp.recycle()
+          }
+        }
       } catch (e: Exception) {
         reply(req, false, e.message ?: "foto non riuscita")
       }
@@ -1141,8 +1179,10 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       val a = try { JSONObject(arg) } catch (e: Exception) { JSONObject() }
       val d = dens()
       val x = a.optDouble("x", w.width / d / 2.0).toFloat() * d
-      var left = a.optDouble("dy", 0.0).toFloat() * d
-      val span = w.height * 0.7f
+      val rawDy = a.optDouble("dy", 0.0)
+      if (!rawDy.isFinite()) { reply(req, true, "ok"); return@post }
+      val span = maxOf(w.height * 0.7f, 100f)
+      var left = (rawDy.toFloat() * d).coerceIn(-span * 20f, span * 20f)
       fun next() {
         if (kotlin.math.abs(left) < 4f) { reply(req, true, "ok"); return }
         val step = left.coerceIn(-span, span)
@@ -1279,7 +1319,13 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
 
   /** The work of the bot is over: the page, and the memory it took, go away. */
   fun end() {
+    userShown = false
+    ui.removeCallbacksAndMessages(null)
+    dls.clear()
+    shotExec.shutdown()
     ui.post {
+      (panel?.parent as? ViewGroup)?.removeView(panel)
+      panel = null
       web?.apply { stopLoading(); loadUrl("about:blank"); onPause(); destroy() }
       web = null
     }
@@ -1309,6 +1355,7 @@ object VoiceRecorder {
   private var rec: android.media.AudioRecord? = null
   private var worker: Thread? = null
 
+  @Synchronized
   fun start(activity: Activity): String {
     if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
       activity.runOnUiThread {
@@ -1346,7 +1393,9 @@ object VoiceRecorder {
     try {
       audio.startRecording()
     } catch (e: Exception) {
-      stop()
+      running = false
+      rec = null
+      try { audio.release() } catch (_: Exception) {}
       return "err:${e.message ?: "Impossibile avviare la registrazione"}"
     }
     worker = Thread({
@@ -1374,6 +1423,7 @@ object VoiceRecorder {
     return "ok"
   }
 
+  @Synchronized
   fun stop() {
     running = false
     val r = rec

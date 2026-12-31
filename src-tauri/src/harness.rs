@@ -38,7 +38,7 @@ pub fn resolve_path(workspace: &Path, raw: &str) -> PathBuf {
         return workspace.to_path_buf();
     }
     if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\").filter(|_| cfg!(windows))) {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             return PathBuf::from(home).join(rest);
         }
     }
@@ -477,8 +477,12 @@ pub fn extract_embedded_images(name: &str, data: &[u8]) -> (Vec<EmbeddedImage>, 
         if f.size() > MAX_ONE || f.size() < 2048 {
             continue; // tiny = bullets/spacers, huge = would not fit anyway
         }
-        let mut buf = Vec::with_capacity(f.size() as usize);
-        if f.read_to_end(&mut buf).is_ok() {
+        let mut buf = Vec::with_capacity(f.size().min(MAX_ONE) as usize);
+        if f.by_ref().take(MAX_ONE + 1).read_to_end(&mut buf).is_ok() {
+            if buf.len() as u64 > MAX_ONE {
+                skipped += 1;
+                continue;
+            }
             total += buf.len();
             out.push(EmbeddedImage { name: entry.clone(), mime, data: buf });
         }
@@ -659,6 +663,10 @@ pub fn edit_docx_text(path: &Path, find: &str, replace: &str) -> Result<usize, S
         let find_esc = xml_escape(find);
         let repl_esc = xml_escape(replace);
 
+        const MAX_DOCX_ENTRY: u64 = 32 << 20;
+        const MAX_DOCX_TOTAL: usize = 128 << 20;
+        let mut total_unpacked: usize = 0;
+
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
@@ -672,8 +680,17 @@ pub fn edit_docx_text(path: &Path, find: &str, replace: &str) -> Result<usize, S
             }
             let mut content = Vec::new();
             entry
+                .by_ref()
+                .take(MAX_DOCX_ENTRY + 1)
                 .read_to_end(&mut content)
                 .map_err(|e| format!("Errore lettura {name}: {e}"))?;
+            if content.len() as u64 > MAX_DOCX_ENTRY {
+                return Err(format!("Voce .docx troppo grande ({name})."));
+            }
+            total_unpacked = total_unpacked.saturating_add(content.len());
+            if total_unpacked > MAX_DOCX_TOTAL {
+                return Err("Archivio .docx decompresso oltre il limite consentito.".into());
+            }
 
             if name == "word/document.xml" {
                 let xml = String::from_utf8_lossy(&content).to_string();
@@ -875,6 +892,16 @@ pub fn tool_read_file_range(
     }
     if !p.is_file() {
         return Err(not_found("File non trovato", workspace, &p));
+    }
+    const MAX_READ_FILE_BYTES: u64 = 64 << 20;
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if meta.len() > MAX_READ_FILE_BYTES {
+            return Err(format!(
+                "File troppo grande ({:.1} MB, limite 64 MB): {}",
+                meta.len() as f64 / (1024.0 * 1024.0),
+                p.display()
+            ));
+        }
     }
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let data = std::fs::read(&p).map_err(|e| format!("Errore lettura {}: {e}", p.display()))?;

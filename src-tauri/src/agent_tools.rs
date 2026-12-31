@@ -1379,8 +1379,11 @@ async fn target_point(app: &Ui, a: &Value, el_key: &str, xk: &str, yk: &str) -> 
     if let Some(id) = a.get(el_key).and_then(|v| v.as_u64()) {
         let r = b_eval(app, &center_js(id)).await?;
         let v: Vec<f64> = serde_json::from_str(&r).map_err(|_| r.clone())?;
+        let [x, y, ..] = v.as_slice() else {
+            return Err("Coordinate elemento non valide".into());
+        };
         tokio::time::sleep(Duration::from_millis(250)).await; // after scrolling into view
-        return Ok((v[0], v[1]));
+        return Ok((*x, *y));
     }
     match (a.get(xk).and_then(|v| v.as_f64()), a.get(yk).and_then(|v| v.as_f64())) {
         (Some(x), Some(y)) => Ok(from_shot(x, y)),
@@ -1983,9 +1986,13 @@ async fn act(app: &Ui, ctrl: &Arc<AppController>, ws: &std::path::Path, name: &s
             let up = s("direction") == "up";
             let amount = args.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.1, 10.0);
             let vp: Vec<f64> = serde_json::from_str(&b_eval(app, "JSON.stringify([innerWidth,innerHeight])").await?).unwrap_or_else(|_| vec![800.0, 600.0]);
-            let (cx, cy) = if args.get("x").is_some() { target_point(app, args, "element", "x", "y").await? } else { (vp[0] / 2.0, vp[1] / 2.0) };
+            let (vw, vh) = match vp.as_slice() {
+                [w, h, ..] if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 => (*w, *h),
+                _ => (800.0, 600.0),
+            };
+            let (cx, cy) = if args.get("x").is_some() { target_point(app, args, "element", "x", "y").await? } else { (vw / 2.0, vh / 2.0) };
             glide(app, (cx, cy)).await;
-            let dy = vp[1] * amount * if up { -1.0 } else { 1.0 };
+            let dy = vh * amount * if up { -1.0 } else { 1.0 };
             // the part of the page under the pointer that scrolls: if the wheel did not move it, move it directly
             let find = format!("(function(x,y){{let e=document.elementFromPoint(x,y);const r=document.scrollingElement;while(e&&e!==document.body&&e!==r&&!(e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)))e=e.parentElement;window.__abScroll=(!e||e===document.body)?r:e;return String(window.__abScroll?.scrollTop??0)}})({cx},{cy})");
             let at = b_eval(app, &find).await.unwrap_or_default();
@@ -2115,9 +2122,7 @@ async fn generate_media(ctrl: &AppController, ws: &std::path::Path, name: &str, 
             break p;
         }
     };
-    if p.get("job_id") != Some(&job) && !job.is_null() {
-        // finished job is not ours (rare race): still report what is there
-    }
+    let _ = &job;
     let items = p.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     if items.is_empty() {
         let why = p.pointer("/info/title").and_then(|v| v.as_str()).unwrap_or("nessun risultato");

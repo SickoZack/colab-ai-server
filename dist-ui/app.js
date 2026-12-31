@@ -541,9 +541,14 @@ function renderTsUi() {
   }
   // step 2: key
   $("tsStepKey").classList.toggle("done", tsPref.hasKey);
-  $("tsKeyInfo").innerHTML = tsPref.hasKey
+  const tsKeyHtml = tsPref.hasKey
     ? "Chiave salvata ✓: le GPU si collegano da sole. È sincronizzata sugli altri dispositivi."
     : "Facoltativa. Senza chiave, a ogni avvio si apre una pagina Tailscale dove approvi la GPU con un clic. Con la chiave (“Generate auth key” con <b>Reusable</b> ed <b>Ephemeral</b>) si collega da sola.";
+  const tsKeyEl = $("tsKeyInfo");
+  if (tsKeyEl && tsKeyEl.dataset.drawn !== tsKeyHtml) {
+    tsKeyEl.dataset.drawn = tsKeyHtml;
+    tsKeyEl.innerHTML = tsKeyHtml;
+  }
   // step 3: use
   const ready = $("tsStepReady");
   ready.classList.toggle("done", tsDeviceOk());
@@ -999,8 +1004,8 @@ function updateContextMeter(hintText = null) {
   $("ctxFrom").hidden = !window.apiTarget;
   if (window.apiTarget) $("ctxFromTxt").textContent = CTX_FROM[ci.from ?? ""];
   const bd = $("ctxBreakdown");
-  const ctxOpen = !!(bd && bd.offsetParent);
-  if (bd && (ctxOpen || !answering())) {
+  const ctxOpen = !!$("ctxPop")?.classList.contains("open");
+  if (bd && ctxOpen) {
     const b = chatHistory.length || pendingAttachments.length ? contextBreakdown() : { sys: 0, conv: 0, att: 0 };
     const tot = Math.max(1, b.sys + b.conv + b.att);
     const scale = used / tot; // keep the parts consistent with the total shown
@@ -1219,20 +1224,22 @@ function placeToastHost() {
   if (window.innerWidth <= 600) { host.style.right = ""; host.style.top = ""; return; }
   const panel = document.querySelector(".tab-panel.active");
   if (!panel) return;
-  const vis = (e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.top < window.innerHeight; };
+  const rectOf = (e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.top < window.innerHeight ? b : null; };
   const bar = document.querySelector(".topbar");
   let floor = (bar ? bar.getBoundingClientRect().bottom : 56) - 12; // the top bar has inner padding: tiles may start a bit above its box
   let right = 0, top = Infinity;
   const col = panel.querySelector(".composer-card"); // chat: the message column, under the chat header
-  if (col && vis(col)) {
-    right = col.getBoundingClientRect().right;
+  const colRect = col && rectOf(col);
+  if (colRect) {
+    right = colRect.right;
     const head = panel.querySelector(".chat-header");
-    if (head && vis(head)) floor = head.getBoundingClientRect().bottom + 8;
+    const headRect = head && rectOf(head);
+    if (headRect) floor = headRect.bottom + 8;
     top = floor;
   } else {
     for (const c of panel.children) {
-      if (!vis(c)) continue;
-      const b = c.getBoundingClientRect();
+      const b = rectOf(c);
+      if (!b) continue;
       right = Math.max(right, b.right);
       top = Math.min(top, b.top);
     }
@@ -1241,7 +1248,8 @@ function placeToastHost() {
   host.style.right = `${Math.max(12, Math.round(window.innerWidth - right))}px`;
   host.style.top = `${Math.round(Math.max(floor, Math.min(top, floor + 40)))}px`;
 }
-window.addEventListener("resize", () => placeToastHost());
+let toastResizeRaf = 0;
+window.addEventListener("resize", () => { if (!toastResizeRaf) toastResizeRaf = requestAnimationFrame(() => { toastResizeRaf = 0; placeToastHost(); }); });
 
 /** `act`: what a tap on it does, or { label, run } for a button of its own. */
 function notify(message, level = "error", ms = null, act = null) {
@@ -1679,12 +1687,14 @@ async function handleNativeDroppedPaths(paths) {
       if (item.kind === "image" && item.dataUrl) {
         try {
           const resized = await resizeDataUrl(item.dataUrl, 1280);
-          pendingAttachments.push({ kind: "image", name: item.name || "immagine.jpg", dataUrl: resized });
+          pendingAttachments.push({ id: `att-${++attSeq}`, status: "ready", kind: "image", name: item.name || "immagine.jpg", dataUrl: resized });
         } catch (_) {
-          pendingAttachments.push({ kind: "image", name: item.name || "immagine.jpg", dataUrl: item.dataUrl });
+          pendingAttachments.push({ id: `att-${++attSeq}`, status: "ready", kind: "image", name: item.name || "immagine.jpg", dataUrl: item.dataUrl });
         }
       } else if (item.textContent != null) {
         pendingAttachments.push({
+          id: `att-${++attSeq}`,
+          status: "ready",
           kind: "text",
           name: item.name || "file.txt",
           textContent: item.textContent,
@@ -1824,55 +1834,58 @@ async function processPdfAttachment(file, a, buf) {
   let unreadScans = 0;
   let read = 0;
   let stoppedAt = 0;
-  for (let p = 1; p <= n; p++) {
-    if (a.cancelled) return;
-    a.detail = `Pagina ${p}/${n}`;
-    a.progress = (p - 1) / n;
-    renderAttachments();
-    const page = await doc.getPage(p);
-    const tc = await page.getTextContent();
-    const txt = tc.items.map((it) => (it.str || "") + (it.hasEOL ? "\n" : " ")).join("").replace(/[ \t]+\n/g, "\n").trim();
-    let hasPictures = false;
-    if (vision && txt.length < 2500) {
-      try {
-        const ops = await page.getOperatorList();
-        const pic = new Set([pdfjs.OPS.paintImageXObject, pdfjs.OPS.paintInlineImageXObject, pdfjs.OPS.paintImageMaskXObject]);
-        hasPictures = ops.fnArray.some((f) => pic.has(f));
-      } catch (_) { /* no operator list: rely on the text length only */ }
-    }
-    // a page goes to the model as a picture only if it has scans/figures, or (almost) no text at all
-    // (vector drawings); plain text pages stay text, which costs a fraction of the context
-    const asImage = vision && (hasPictures || txt.length < 40);
-    if (asImage) {
-      const vp0 = page.getViewport({ scale: 1 });
-      const scale = 1100 / Math.max(vp0.width, vp0.height);
-      const vp = page.getViewport({ scale });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(vp.width);
-      canvas.height = Math.round(vp.height);
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#fff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      const tokens = imageTokens(canvas.width, canvas.height) + Math.ceil(txt.length / 3.8);
-      if (tokens > attachmentBudgetLeft(a)) { stoppedAt = p; page.cleanup(); break; }
-      a.images.push({ dataUrl: canvas.toDataURL("image/jpeg", 0.85), tokens: imageTokens(canvas.width, canvas.height), label: `p.${p}` });
-      parts.push(`\n--- Pagina ${p} (allegata come immagine n.${a.images.length}${txt ? ", testo estratto sotto" : ""}) ---${txt ? "\n" + txt : ""}`);
-      scanPages++;
-    } else {
-      if (!txt) { unreadScans++; parts.push(`\n--- Pagina ${p}: solo immagine, non letta (il modello non vede le immagini) ---`); }
-      else {
-        if (Math.ceil(txt.length / 3.8) > attachmentBudgetLeft(a)) { stoppedAt = p; page.cleanup(); break; }
-        parts.push(`\n--- Pagina ${p} ---\n${txt}`);
-        textPages++;
+  try {
+    for (let p = 1; p <= n; p++) {
+      if (a.cancelled) return;
+      a.detail = `Pagina ${p}/${n}`;
+      a.progress = (p - 1) / n;
+      renderAttachments();
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      const txt = tc.items.map((it) => (it.str || "") + (it.hasEOL ? "\n" : " ")).join("").replace(/[ \t]+\n/g, "\n").trim();
+      let hasPictures = false;
+      if (vision && txt.length < 2500) {
+        try {
+          const ops = await page.getOperatorList();
+          const pic = new Set([pdfjs.OPS.paintImageXObject, pdfjs.OPS.paintInlineImageXObject, pdfjs.OPS.paintImageMaskXObject]);
+          hasPictures = ops.fnArray.some((f) => pic.has(f));
+        } catch (_) { /* no operator list: rely on the text length only */ }
+      }
+      // a page goes to the model as a picture only if it has scans/figures, or (almost) no text at all
+      // (vector drawings); plain text pages stay text, which costs a fraction of the context
+      const asImage = vision && (hasPictures || txt.length < 40);
+      if (asImage) {
+        const vp0 = page.getViewport({ scale: 1 });
+        const scale = 1100 / Math.max(vp0.width, vp0.height);
+        const vp = page.getViewport({ scale });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        const tokens = imageTokens(canvas.width, canvas.height) + Math.ceil(txt.length / 3.8);
+        if (tokens > attachmentBudgetLeft(a)) { stoppedAt = p; page.cleanup(); break; }
+        a.images.push({ dataUrl: canvas.toDataURL("image/jpeg", 0.85), tokens: imageTokens(canvas.width, canvas.height), label: `p.${p}` });
+        parts.push(`\n--- Pagina ${p} (allegata come immagine n.${a.images.length}${txt ? ", testo estratto sotto" : ""}) ---${txt ? "\n" + txt : ""}`);
+        scanPages++;
+      } else {
+        if (!txt) { unreadScans++; parts.push(`\n--- Pagina ${p}: solo immagine, non letta (il modello non vede le immagini) ---`); }
+        else {
+          if (Math.ceil(txt.length / 3.8) > attachmentBudgetLeft(a)) { stoppedAt = p; page.cleanup(); break; }
+          parts.push(`\n--- Pagina ${p} ---\n${txt}`);
+          textPages++;
+        }
+        a.textContent = parts.join("\n");
       }
       a.textContent = parts.join("\n");
+      read = p;
+      page.cleanup();
     }
-    a.textContent = parts.join("\n");
-    read = p;
-    page.cleanup();
+  } finally {
+    await doc.destroy().catch(() => {});
   }
-  await doc.destroy();
   await copy;
   if (stoppedAt && read === 0) {
     throw new Error("nemmeno la prima pagina entra nel contesto rimasto: apri una nuova chat o compatta il contesto.");
@@ -2243,9 +2256,9 @@ function linkCitations(root, sources) {
         const src = sources[k - 1];
         const a = document.createElement("button");
         a.className = "cite";
+        a.dataset.url = src.url;
         a.title = `${src.title}\n${src.url}`;
         a.textContent = src.domain.replace(/^(www|m|en|it)\./, "").split(".").slice(-2, -1)[0] || src.domain;
-        a.addEventListener("click", () => openExternal(src.url));
         frag.appendChild(a);
       }
       last = m.index + m[0].length;
@@ -2273,7 +2286,7 @@ function timelineOf(msg) {
 }
 
 function patchOrRender(msg, el, idx) {
-  buildAssistantInner(el, msg, idx, label, null);
+  buildAssistantInner(el, msg, idx, el);
   persistChats();
 }
 
@@ -2315,6 +2328,7 @@ function morphChildren(oldEl, newEl) {
       if (a.getAttribute("srcdoc") !== b.getAttribute("srcdoc") || a.getAttribute("src") !== b.getAttribute("src")) oldEl.replaceChild(b, a);
       continue;
     }
+    if (b._code !== undefined) { a._code = b._code; a._lang = b._lang; }
     // Skip recursive isEqualNode() only on large containers (.md-body, big lists/code/details); keep fast subtree equality on small nodes.
     if (!a.classList?.contains("md-body") && a.childElementCount <= 8 && (a.textContent?.length || 0) < 800 && a.isEqualNode(b)) continue;
     for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
@@ -2361,7 +2375,7 @@ function mergeRetries(list, stepOf = (x) => x) {
   });
 }
 const timesHtml = (x) => (x.times > 1 ? `<span class="step-times" data-no-i18n>×${x.times}</span>` : "");
-function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
+function buildAssistantInner(el, msg, idx, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
   head.className = "assistant-head";
@@ -2386,14 +2400,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
         const [askId, ...rest] = String(st.detail || "").split("\u0001");
         const card = document.createElement("div");
         card.className = "perm-card";
+        card.dataset.askId = askId;
         card.innerHTML = `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(st.label)}</span></div>` +
           (rest.join("\u0001") ? `<pre class="perm-detail">${escapeHtml(rest.join("\u0001"))}</pre>` : "") +
           `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
-        card.querySelectorAll("button[data-allow]").forEach((b) => b.addEventListener("click", () => {
-          card.querySelectorAll("button").forEach((x) => (x.disabled = true));
-          SoundFX.click();
-          answerStep(askId, { allow: b.dataset.allow === "1" });
-        }));
         wrap.appendChild(card);
       }
       if (!msg.content && !pending.length) {
@@ -2526,14 +2536,10 @@ function buildAssistantInner(el, msg, idx, prevThinkingState, host = el) {
           const [askId, ...rest] = String(st.detail || "").split("\u0001");
           const card = document.createElement("div");
           card.className = "perm-card";
+          card.dataset.askId = askId;
           card.innerHTML = `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(st.label)}</span></div>` +
             (rest.join("\u0001") ? `<pre class="perm-detail">${escapeHtml(rest.join("\u0001"))}</pre>` : "") +
             `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
-          card.querySelectorAll("button[data-allow]").forEach((b) => b.addEventListener("click", () => {
-            card.querySelectorAll("button").forEach((x) => (x.disabled = true));
-            SoundFX.click();
-            answerStep(askId, { allow: b.dataset.allow === "1" });
-          }));
           wrap.appendChild(card);
           return;
         }
@@ -2799,6 +2805,76 @@ function wireChatFolds() {
     if (e.target.closest('[data-action="more-steps"]')) {
       msg.showAllSteps = !msg.showAllSteps;
       if (msg.isStreaming) patchStreamingMessage(msg.id); else renderChat(true);
+      return;
+    }
+    const cite = e.target.closest("button.cite[data-url]");
+    if (cite) { openExternal(cite.dataset.url); return; }
+    const allowBtn = e.target.closest(".perm-card button[data-allow]");
+    if (allowBtn) {
+      const card = allowBtn.closest(".perm-card");
+      const askId = card?.dataset.askId;
+      if (askId) {
+        card.querySelectorAll("button").forEach((x) => (x.disabled = true));
+        SoundFX.click();
+        answerStep(askId, { allow: allowBtn.dataset.allow === "1" });
+      }
+      return;
+    }
+    const askOpt = e.target.closest(".ask-card .ask-option, .ask-card .ask-skip");
+    if (askOpt) {
+      const card = askOpt.closest(".ask-card");
+      const askId = card?.dataset.askId;
+      if (askId && !card.classList.contains("sent")) {
+        if (askOpt.classList.contains("ask-option")) askOpt.classList.add("picked");
+        card.classList.add("sent");
+        card.querySelectorAll("button, input").forEach((x) => (x.disabled = true));
+        answerQuestion(askId, askOpt.classList.contains("ask-skip") ? "" : askOpt.textContent);
+      }
+      return;
+    }
+    const codeBtn = e.target.closest("[data-code-act]");
+    if (codeBtn) {
+      const act = codeBtn.dataset.codeAct;
+      const blk = codeBtn.closest(".code-block, .visual-block");
+      const code = blk?._code ?? blk?.querySelector("pre")?.textContent ?? "";
+      if (act === "copy" || act === "visual-copy") {
+        navigator.clipboard?.writeText(code);
+        const orig = act === "visual-copy" ? "Codice" : "Copia";
+        codeBtn.textContent = "Copiato";
+        setTimeout(() => { codeBtn.textContent = orig; }, 1400);
+      } else if (act === "browser" && typeof tryApp === "function") {
+        const kind = codeBtn.dataset.codeKind;
+        tryApp(kind ? { html: code, kind } : { html: code });
+      } else if (act === "preview" && blk) {
+        const pre = blk.querySelector("pre");
+        let frame = blk.querySelector("iframe.code-preview-frame");
+        if (!frame) {
+          frame = document.createElement("iframe");
+          frame.className = "code-preview-frame";
+          fillFrame(frame, /<!doctype|<html/i.test(code)
+            ? /<\/body>/i.test(code) ? code.replace(/<\/body>/i, () => PAGE_SIZE + "</body>") : code + PAGE_SIZE
+            : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:10px;background:#fff;color:#111;font:14px/1.5 system-ui,sans-serif}svg{max-width:100%;height:auto}</style></head><body>${code}${PAGE_SIZE}</body></html>`);
+          blk.appendChild(frame);
+          frame.hidden = true;
+        }
+        const show = frame.hidden;
+        frame.hidden = !show;
+        if (pre) pre.hidden = show;
+        codeBtn.textContent = show ? "Codice" : "▶ Anteprima";
+      }
+    }
+  });
+  list.addEventListener("submit", (e) => {
+    const form = e.target.closest(".ask-card form.ask-own");
+    if (!form) return;
+    e.preventDefault();
+    const card = form.closest(".ask-card");
+    const askId = card?.dataset.askId;
+    const t = form.querySelector("input")?.value.trim();
+    if (askId && t && !card.classList.contains("sent")) {
+      card.classList.add("sent");
+      card.querySelectorAll("button, input").forEach((x) => (x.disabled = true));
+      answerQuestion(askId, t);
     }
   });
 }
@@ -2852,12 +2928,8 @@ function patchStreamingMessage(msgId) {
     return;
   }
   const scroller = $("chatScroll");
-  const existingDet = null;
-  const prevThinkingState = existingDet
-    ? { userToggled: existingDet.dataset.userToggled === "1", open: existingDet.open }
-    : null;
   const fresh = el.cloneNode(false);
-  buildAssistantInner(fresh, msg, idx, prevThinkingState, el);
+  buildAssistantInner(fresh, msg, idx, el);
   // a picture has come: its place is made first, so that everything else keeps its own
   const pics = fresh.querySelector(":scope > .cm");
   if (pics && !el.querySelector(":scope > .cm")) el.insertBefore(document.createElement("div"), el.children[[...fresh.children].indexOf(pics)] || null);
@@ -3041,6 +3113,9 @@ function renderChat(preserveScroll = false, again = null) {
   if (!preserveScroll) chatAutoStick = true; // opening / switching a chat starts at its end
   syncReading();
   const bot = window.Bot?.here() ? Bot : null; // the chat of the bot: who made it write, the days, the tasks it has made
+  const chatTab = $("tab-chat");
+  chatTab?.classList.toggle("has-welcome", chatHistory.length === 0 && !bot);
+  chatTab?.classList.toggle("has-hello", chatHistory.length === 0 && !!bot);
   if (chatHistory.length === 0) {
     drawnChat = null;
     if (bot) return bot.welcome(container);
@@ -3069,7 +3144,7 @@ function renderChat(preserveScroll = false, again = null) {
     if (msgHeights.has(msg.id)) el.style.containIntrinsicSize = `auto 260px auto ${msgHeights.get(msg.id)}px`;
 
     if (msg.role === "assistant") {
-      buildAssistantInner(el, msg, idx, null);
+      buildAssistantInner(el, msg, idx);
     } else if (msg.role === "compacted") {
       el.appendChild(memoryCard(msg, idx));
     } else {
@@ -3197,8 +3272,8 @@ function switchToTab(tabName) {
   if (tabName === "bot") Pages.rest().then(() => window.Bot?.load());
   if (tabName === "media") Studio.shown();
   if (tabName === "dsh") {
-    const curLlmUrl = (snap?.isRunning && snap?.activeUrl) ? snap.activeUrl : "";
-    if (!dshLoaded || (curLlmUrl && dshSyncedUrl && curLlmUrl !== dshSyncedUrl)) {
+    const curLlmKey = (snap?.isRunning && snap?.activeUrl) ? `${snap.activeUrl}|${snap.activeModelId || snap.selectedModelId || ""}` : "";
+    if (!dshLoaded || (curLlmKey && curLlmKey !== dshSyncedUrl)) {
       loadEmbeddedDsh(dshLoaded);
     }
   }
@@ -3222,7 +3297,7 @@ async function runEmbeddedDsh(forceRestart) {
   try {
     const url = await invoke("open_deepseek_harness");
     dshLoaded = true;
-    dshSyncedUrl = snap?.activeUrl || "";
+    dshSyncedUrl = (snap?.isRunning && snap?.activeUrl) ? `${snap.activeUrl}|${snap.activeModelId || snap.selectedModelId || ""}` : "";
     dshProxyUrl = url;
     $("dshStatus").textContent = `DeepSeek Harness · ${new URL(url).origin}`;
     $("dshLoading").style.display = "none";
@@ -3524,7 +3599,6 @@ async function init() {
     switchTheme(themeWanted === "dark" ? "light" : "dark");
     SoundFX.click();
   });
-  setupDropdown("btnMoreMenu", "moreMenu");
   setupDropdown("effortBtn", "effortMenu");
   setupDropdown("permBtn", "permMenu");
   document.querySelectorAll("#permMenu .dd-item[data-perm]").forEach((c) => c.addEventListener("click", () => { closeDropdown(); SoundFX.click(); pickPerm(c.dataset.perm); }));
@@ -3591,10 +3665,14 @@ async function init() {
     if (!ta.clientWidth) { ta.style.height = ""; return; }
     const chat = $("chatScroll"), top = chat?.scrollTop;
     ta.style.height = "auto";
-    if (ta.scrollHeight > ta.clientHeight + 8) card.classList.add("tall");
+    let sh = ta.scrollHeight;
+    if (sh > ta.clientHeight + 8) {
+      card.classList.add("tall");
+      sh = ta.scrollHeight;
+    }
     const max = Math.round(window.innerHeight * 0.33);
-    ta.style.height = `${Math.min(max, ta.scrollHeight)}px`;
-    ta.style.overflowY = ta.scrollHeight > max ? "auto" : "hidden";
+    ta.style.height = `${Math.min(max, sh)}px`;
+    ta.style.overflowY = sh > max ? "auto" : "hidden";
     // measured on one line, the box left more room to the chat for a moment, and WebKit had moved it
     if (chat && chat.scrollTop !== top) chat.scrollTop = top;
   };
@@ -3949,19 +4027,24 @@ async function init() {
   renderChat();
   window.Bot?.start();
   invoke("refresh_status").catch(() => {});
-  resyncAfterResume();
+  resyncAfterResume(true);
 }
 
 // --- Resync after the app was in background (Android screen off, network change, WebView recreated) ---
 let resyncRunning = false;
-async function resyncAfterResume() {
-  if (resyncRunning) return;
+let lastResyncAt = 0;
+async function resyncAfterResume(skipInitState = false) {
+  const now = Date.now();
+  if (resyncRunning || (!skipInitState && now - lastResyncAt < 600)) return;
   resyncRunning = true;
+  lastResyncAt = now;
   try {
     try {
-      const st = await invoke("get_initial_state");
-      if (st?.logs) syncServerLogs(st.logs);
-      if (st?.snapshot) renderSnapshot(st.snapshot);
+      if (!skipInitState) {
+        const st = await invoke("get_initial_state");
+        if (st?.logs) syncServerLogs(st.logs);
+        if (st?.snapshot) renderSnapshot(st.snapshot);
+      }
       const ms = await invoke("get_media_state");
       if (ms && typeof renderMediaSession === "function") renderMediaSession(ms);
     } catch (_) {}

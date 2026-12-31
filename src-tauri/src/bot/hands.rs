@@ -69,51 +69,62 @@ impl Hands for App {
             && ev.think_tokens.is_none()
             && ev.written.is_none();
         let now = std::time::Instant::now();
-        let mut guard = lock(&BOT_DELTA);
-        if !plain {
-            if let Some(pending) = guard.0.take() { let _ = self.0.emit("chat-delta", pending); }
-            guard.1 = Some(now);
-            let _ = self.0.emit("chat-delta", ev);
-            if ev.done { self.moved(); }
-            return;
-        }
-        if guard.0.is_none() && guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
-            guard.1 = Some(now);
-            let _ = self.0.emit("chat-delta", ev);
-            return;
-        }
-        match &mut guard.0 {
-            Some(p) if p.message_id == ev.message_id => {
-                p.content_delta.push_str(&ev.content_delta);
-                p.reasoning_delta.push_str(&ev.reasoning_delta);
-                if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
-                if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
-                if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
-            }
-            Some(p) => {
-                let prev = std::mem::replace(p, ev.clone());
-                let _ = self.0.emit("chat-delta", prev);
+        let (emit_first, emit_second, spawn_wait): (Option<ChatDeltaEvent>, Option<ChatDeltaEvent>, Option<Duration>) = {
+            let mut guard = lock(&BOT_DELTA);
+            if !plain {
+                let pending = guard.0.take();
                 guard.1 = Some(now);
-            }
-            None => guard.0 = Some(ev.clone()),
-        }
-        if guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
-            if let Some(pending) = guard.0.take() {
-                let _ = self.0.emit("chat-delta", pending);
+                (pending, Some(ev.clone()), None)
+            } else if guard.0.is_none() && guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
                 guard.1 = Some(now);
+                (Some(ev.clone()), None, None)
+            } else {
+                let mut prev_out = None;
+                match &mut guard.0 {
+                    Some(p) if p.message_id == ev.message_id => {
+                        p.content_delta.push_str(&ev.content_delta);
+                        p.reasoning_delta.push_str(&ev.reasoning_delta);
+                        if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
+                        if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
+                        if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
+                    }
+                    Some(p) => {
+                        prev_out = Some(std::mem::replace(p, ev.clone()));
+                        guard.1 = Some(now);
+                    }
+                    None => guard.0 = Some(ev.clone()),
+                }
+                let mut flush_out = None;
+                let mut wait_out = None;
+                if guard.1.is_none_or(|t| now.duration_since(t) >= WIN) {
+                    if let Some(pending) = guard.0.take() {
+                        flush_out = Some(pending);
+                        guard.1 = Some(now);
+                    }
+                } else if guard.0.is_some() && !guard.2 {
+                    guard.2 = true;
+                    let elapsed = guard.1.map(|t| now.duration_since(t)).unwrap_or(Duration::ZERO);
+                    wait_out = Some(WIN.saturating_sub(elapsed));
+                }
+                (prev_out, flush_out, wait_out)
             }
-        } else if guard.0.is_some() && !guard.2 {
-            guard.2 = true;
-            let elapsed = guard.1.map(|t| now.duration_since(t)).unwrap_or(Duration::ZERO);
-            let wait = WIN.saturating_sub(elapsed);
+        };
+        if let Some(first) = emit_first { let _ = self.0.emit("chat-delta", first); }
+        if let Some(second) = emit_second { let _ = self.0.emit("chat-delta", second); }
+        if !plain && ev.done { self.moved(); }
+        if let Some(wait) = spawn_wait {
             let app = self.0.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(wait).await;
-                let mut g = lock(&BOT_DELTA);
-                g.2 = false;
-                if let Some(pending) = g.0.take() {
+                let pending = {
+                    let mut g = lock(&BOT_DELTA);
+                    g.2 = false;
+                    let p = g.0.take();
+                    if p.is_some() { g.1 = Some(std::time::Instant::now()); }
+                    p
+                };
+                if let Some(pending) = pending {
                     let _ = app.emit("chat-delta", pending);
-                    g.1 = Some(std::time::Instant::now());
                 }
             });
         }

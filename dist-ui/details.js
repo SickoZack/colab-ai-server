@@ -134,7 +134,7 @@ const Details = (() => {
     box.dataset.noI18n = ""; box.append(now, old); el.replaceChildren(box);
     const to = el.offsetHeight; // one line more, or one less: what is below moves along
     if (Math.abs(to - tall) > 2) el.animate([{ height: `${tall}px` }, { height: `${to}px` }], { duration: 260, delay: to > tall ? 0 : was.length * room + (pixels ? n * 26 : 260) - 60, easing: "cubic-bezier(.3, 0, .1, 1)", fill: "backwards" });
-    if (pixels) old.style.textIndent = `${now.firstElementChild.getBoundingClientRect().left - el.getBoundingClientRect().left}px`; // after the small square
+    if (pixels && now.firstElementChild) old.style.textIndent = `${now.firstElementChild.getBoundingClientRect().left - el.getBoundingClientRect().left}px`; // after the small square
     let last = null;
     for (const [x, i, gone] of turning) {
       const a = gone ? x.animate(pixels ? [{ transform: "none" }, { transform: `translateY(${-h}px)` }] : [{ transform: "none", opacity: 1 }, { transform: "translateY(-.7em)", opacity: 0 }], o(i, "both"))

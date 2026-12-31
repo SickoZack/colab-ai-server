@@ -492,12 +492,23 @@ fn prune_old_files(dir: &Path) {
 pub fn approx_tokens(messages: &[Value]) -> usize {
     messages.iter().map(tokens_of).sum()
 }
+fn value_char_len(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(_) => 8,
+        Value::String(s) => s.chars().count() + 2,
+        Value::Array(a) => a.iter().map(value_char_len).sum::<usize>() + a.len() + 2,
+        Value::Object(o) => o.iter().map(|(k, val)| k.chars().count() + 4 + value_char_len(val)).sum::<usize>() + 2,
+    }
+}
+
 pub fn tokens_of(m: &Value) -> usize {
     // a picture is not its characters
     if let Some(a) = m["content"].as_array() {
         return a.iter().map(|p| if p["type"] == "image_url" { 1024 } else { p["text"].as_str().unwrap_or("").chars().count() * 2 / 7 }).sum::<usize>() + 8;
     }
-    m.to_string().chars().count() * 2 / 7
+    value_char_len(m) * 2 / 7
 }
 
 /// Everything here that reads text from outside, for the tests with broken data (fuzz.rs).

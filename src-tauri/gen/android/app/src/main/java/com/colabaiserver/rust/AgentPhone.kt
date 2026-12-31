@@ -199,6 +199,7 @@ object PhoneFolder {
 object ShareInbox {
   private val texts = mutableListOf<String>()
   private val files = mutableListOf<String>()
+  private val SAFE_NAME = Regex("[/\\\\:\\x00-\\x1f]")
   private const val MAX = 60L * 1024 * 1024
 
   fun receive(a: Activity, i: Intent?) {
@@ -221,42 +222,54 @@ object ShareInbox {
     }.start()
   }
 
-  private fun copy(ctx: Context, u: Uri, dir: File): String? = try {
-    // only what the other app really shares: a file:// link could point inside this very app
-    if (u.scheme != "content" || u.authority == "${ctx.packageName}.fileprovider") null else {
-      var name = "file"
-      ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { name = it } }
-      name = name.replace(Regex("[/\\\\:\\x00-\\x1f]"), "_").trim('.', ' ').take(120).ifEmpty { "file" }
-      if (!name.contains('.')) {
-        android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(ctx.contentResolver.getType(u))?.let { name += ".$it" }
-      }
-      dir.mkdirs()
-      var f = File(dir, name)
-      var n = 1
-      while (f.exists()) f = File(dir, "${n++}-$name")
-      var total = 0L
-      ctx.contentResolver.openInputStream(u)?.use { input ->
-        f.outputStream().use { out ->
-          val buf = ByteArray(64 * 1024)
-          while (true) {
-            val r = input.read(buf)
-            if (r < 0) break
-            total += r
-            if (total > MAX) throw IllegalStateException("too big")
-            out.write(buf, 0, r)
-          }
+  private fun copy(ctx: Context, u: Uri, dir: File): String? {
+    var outFile: File? = null
+    return try {
+      // only what the other app really shares: a file:// link could point inside this very app
+      if (u.scheme != "content" || u.authority == "${ctx.packageName}.fileprovider") null else {
+        var name = "file"
+        ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { name = it } }
+        name = name.replace(SAFE_NAME, "_").trim('.', ' ').take(120).ifEmpty { "file" }
+        if (!name.contains('.')) {
+          android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(ctx.contentResolver.getType(u))?.let { name += ".$it" }
         }
-      } ?: throw IllegalStateException("no stream")
-      f.absolutePath
+        dir.mkdirs()
+        var f = File(dir, name)
+        var n = 1
+        while (f.exists()) f = File(dir, "${n++}-$name")
+        outFile = f
+        var total = 0L
+        ctx.contentResolver.openInputStream(u)?.use { input ->
+          f.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+              val r = input.read(buf)
+              if (r < 0) break
+              total += r
+              if (total > MAX) throw IllegalStateException("too big")
+              out.write(buf, 0, r)
+            }
+          }
+        } ?: throw IllegalStateException("no stream")
+        f.absolutePath
+      }
+    } catch (_: Exception) {
+      try { outFile?.delete() } catch (_: Exception) {}
+      null
     }
-  } catch (_: Exception) { null }
+  }
 
   /** {"text": "...", "files": ["/path", ...]}, once. Copies older than two days are removed. */
-  fun take(ctx: Context): String = synchronized(this) {
-    val old = System.currentTimeMillis() - 2 * 24 * 3600 * 1000L
-    File(ctx.cacheDir, "shared-in").listFiles()?.filter { (it.name.toLongOrNull() ?: 0L) < old }?.forEach { it.deleteRecursively() }
-    val j = JSONObject().put("text", texts.joinToString("\n\n")).put("files", JSONArray(files))
-    texts.clear(); files.clear()
-    j.toString()
+  fun take(ctx: Context): String {
+    val out = synchronized(this) {
+      val j = JSONObject().put("text", texts.joinToString("\n\n")).put("files", JSONArray(files))
+      texts.clear(); files.clear()
+      j.toString()
+    }
+    Thread {
+      val old = System.currentTimeMillis() - 2 * 24 * 3600 * 1000L
+      File(ctx.cacheDir, "shared-in").listFiles()?.filter { (it.name.toLongOrNull() ?: 0L) < old }?.forEach { it.deleteRecursively() }
+    }.start()
+    return out
   }
 }

@@ -179,8 +179,11 @@ fn github_parts(url: &str) -> Option<(String, String, String, String)> {
 }
 
 async fn from_github(url: &str) -> Result<Skill, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     let (o, r, b, dir) = github_parts(url).ok_or("Serve un link GitHub alla cartella della skill o al suo SKILL.md.")?;
-    let http = crate::http_client_builder().timeout(Duration::from_secs(20)).user_agent("daemon-app").build().map_err(|e| e.to_string())?;
+    let http = CLIENT
+        .get_or_init(|| crate::http_client_builder().timeout(Duration::from_secs(20)).user_agent("daemon-app").build().map_err(|e| e.to_string()))
+        .clone()?;
     let raw = |p: &str| format!("https://raw.githubusercontent.com/{o}/{r}/{b}/{p}");
     let at = |f: &str| if dir.is_empty() { f.to_string() } else { format!("{dir}/{f}") };
     let get = |u: String| {

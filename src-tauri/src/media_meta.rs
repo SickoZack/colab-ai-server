@@ -1667,7 +1667,21 @@ async fn fetch_head(client: &reqwest::Client, url: &str, bearer: &str, n: usize)
         };
         let st = resp.status();
         if st.is_success() {
-            return resp.bytes().await.map(|b| b.to_vec()).map_err(|_| "Lettura header interrotta.".to_string());
+            use futures_util::StreamExt;
+            let mut out = Vec::with_capacity(n.min(2 << 20));
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| "Lettura header interrotta.".to_string())?;
+                let need = n.saturating_sub(out.len());
+                if need == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                if out.len() >= n {
+                    break;
+                }
+            }
+            return Ok(out);
         }
         last = format!("Header HTTP {}", st.as_u16());
         if st.as_u16() != 429 && !st.is_server_error() {
@@ -1729,57 +1743,52 @@ pub fn parse_gguf_arch_bytes(b: &[u8]) -> Option<String> {
         return None;
     }
     let mut p = 4usize;
+    let take = |p: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = p.checked_add(n)?;
+        let s = b.get(*p..end)?;
+        *p = end;
+        Some(s)
+    };
     let u32_le = |p: &mut usize| -> Option<u32> {
-        let s = b.get(*p..*p + 4)?;
-        *p += 4;
-        Some(u32::from_le_bytes(s.try_into().ok()?))
+        Some(u32::from_le_bytes(take(p, 4)?.try_into().ok()?))
     };
     let u64_le = |p: &mut usize| -> Option<u64> {
-        let s = b.get(*p..*p + 8)?;
-        *p += 8;
-        Some(u64::from_le_bytes(s.try_into().ok()?))
+        Some(u64::from_le_bytes(take(p, 8)?.try_into().ok()?))
     };
     let read_str = |p: &mut usize| -> Option<String> {
-        let n = u64_le(p)? as usize;
+        let n = usize::try_from(u64_le(p)?).ok()?;
         if n > 1 << 20 {
             return None;
         }
-        let s = b.get(*p..*p + n)?;
-        *p += n;
-        Some(String::from_utf8_lossy(s).into_owned())
+        Some(String::from_utf8_lossy(take(p, n)?).into_owned())
     };
-    fn skip_val(b: &[u8], p: &mut usize, t: u32) -> Option<()> {
+    fn skip_val(b: &[u8], p: &mut usize, t: u32, depth: u8) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        let adv = |p: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = p.checked_add(n)?;
+            let s = b.get(*p..end)?;
+            *p = end;
+            Some(s)
+        };
         match t {
-            0 | 1 | 7 => {
-                b.get(*p..*p + 1)?;
-                *p += 1;
-            }
-            2 | 3 => {
-                b.get(*p..*p + 2)?;
-                *p += 2;
-            }
-            4..=6 => {
-                b.get(*p..*p + 4)?;
-                *p += 4;
-            }
-            10..=12 => {
-                b.get(*p..*p + 8)?;
-                *p += 8;
-            }
+            0 | 1 | 7 => { adv(p, 1)?; }
+            2 | 3 => { adv(p, 2)?; }
+            4..=6 => { adv(p, 4)?; }
+            10..=12 => { adv(p, 8)?; }
             8 => {
-                let s = b.get(*p..*p + 8)?;
-                *p += 8;
-                let n = u64::from_le_bytes(s.try_into().ok()?) as usize;
-                b.get(*p..*p + n)?;
-                *p += n;
+                let n = usize::try_from(u64::from_le_bytes(adv(p, 8)?.try_into().ok()?)).ok()?;
+                adv(p, n)?;
             }
             9 => {
-                let et = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?);
-                *p += 4;
-                let n = u64::from_le_bytes(b.get(*p..*p + 8)?.try_into().ok()?) as usize;
-                *p += 8;
+                let et = u32::from_le_bytes(adv(p, 4)?.try_into().ok()?);
+                let n = usize::try_from(u64::from_le_bytes(adv(p, 8)?.try_into().ok()?)).ok()?;
+                if n > b.len().saturating_sub(*p) {
+                    return None;
+                }
                 for _ in 0..n {
-                    skip_val(b, p, et)?;
+                    skip_val(b, p, et, depth + 1)?;
                 }
             }
             _ => return None,
@@ -1796,7 +1805,7 @@ pub fn parse_gguf_arch_bytes(b: &[u8]) -> Option<String> {
         if k == "general.architecture" && t == 8 {
             return read_str(&mut p);
         }
-        skip_val(b, &mut p, t)?;
+        skip_val(b, &mut p, t, 0)?;
     }
     None
 }

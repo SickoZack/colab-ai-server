@@ -1299,7 +1299,7 @@ impl AppController {
             let hb_in_flight = Arc::new(AtomicBool::new(false));
             let hb_down_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let hb_tunnel_fails = Arc::new(std::sync::atomic::AtomicU32::new(0));
-            let mut idle_secs: u64 = 0;
+            let mut idle_since = std::time::Instant::now();
             let mut idle_warned = false;
 
             loop {
@@ -1335,14 +1335,13 @@ impl AppController {
                             || gen_active
                             || gpu_util.unwrap_or(0) >= 8;
                         if active_now {
-                            idle_secs = 0;
+                            idle_since = std::time::Instant::now();
                             idle_warned = false;
-                        } else {
-                            idle_secs += 1;
                         }
                         if tick_count.is_multiple_of(15) {
                             let limit_min = read_idle_shutdown_minutes(&ctrl.data_dir);
                             if limit_min > 0 {
+                                let idle_secs = idle_since.elapsed().as_secs();
                                 let limit_s = limit_min * 60;
                                 if !idle_warned && limit_s > 120 && idle_secs >= limit_s - 120 && idle_secs < limit_s {
                                     idle_warned = true;
@@ -1705,13 +1704,15 @@ fn launch_hint_get(dir: &std::path::Path, key: &str) -> Option<Value> {
 }
 
 fn launch_hint_put(dir: &std::path::Path, key: &str, mut hint: Value) {
+    static LOCK: std::sync::LazyLock<std::sync::Mutex<()>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hint["updatedAt"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
     let p = dir.join("launch_hints.json");
-    let mut v: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Object(Default::default()));
+    let mut v: Value = storage::read_json_with_backup(&p).unwrap_or(Value::Object(Default::default()));
     if let Some(o) = v.as_object_mut() {
         o.insert(key.to_string(), hint);
     }
-    let _ = std::fs::write(p, v.to_string());
+    let _ = storage::atomic_write_str(&p, &v.to_string(), false);
 }
 
 pub const PREBUILT_LLAMA_REPO: &str = "SickoZack/colab-ai-llamacpp";
@@ -2893,13 +2894,29 @@ fn queue_label(places: usize, ahead: usize) -> String {
     }
 }
 
+fn chat_send_lock(chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = map.get(chat_id).and_then(|w| w.upgrade()) {
+        return existing;
+    }
+    let m = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(chat_id.to_string(), Arc::downgrade(&m));
+    m
+}
+
 #[tauri::command]
 async fn send_chat_message(request: ChatRequest, chat_id: String, message_id: String, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<(), String> {
     let ctrl = Arc::clone(&ctrl_state);
     let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
     let model = chat_model(&ctrl).await?;
+    let send_guard = chat_send_lock(&chat_id);
+    let _chat_turn = send_guard.lock().await;
     finish_previous_answer(&app, &ctrl, &chat_id).await;
     let run = ctrl.runs.add(&chat_id, &message_id, ctrl.chat.for_answer(), &model.line(), model.places());
+    drop(_chat_turn);
     ctrl.emit_snapshot(&app).await;
     let mine = Arc::clone(&run);
     let task = tokio::spawn(async move {
@@ -2950,47 +2967,56 @@ impl DeltaCoalescer {
     fn push(self: &Arc<Self>, ev: ChatDeltaEvent) {
         self.run.state.lock().unwrap_or_else(|e| e.into_inner()).apply(&ev);
         let plain = Self::is_plain_delta(&ev);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
-        if !plain {
-            if let Some(pending) = guard.0.take() {
-                let _ = self.app.emit("chat-delta", pending);
-            }
-            guard.1 = now;
-            let _ = self.app.emit("chat-delta", ev);
-            return;
-        }
-        // Fast path: nothing buffered and outside the 8 ms burst window -> emit with zero latency
-        if guard.0.is_none() && now.duration_since(guard.1) >= Self::WINDOW {
-            guard.1 = now;
-            let _ = self.app.emit("chat-delta", ev);
-            return;
-        }
-        match &mut guard.0 {
-            Some(p) if p.message_id == ev.message_id => {
-                p.content_delta.push_str(&ev.content_delta);
-                p.reasoning_delta.push_str(&ev.reasoning_delta);
-                if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
-                if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
-                if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
-            }
-            Some(p) => {
-                let prev = std::mem::replace(p, ev);
-                let _ = self.app.emit("chat-delta", prev);
+        let (emit_first, emit_second, spawn_wait): (Option<ChatDeltaEvent>, Option<ChatDeltaEvent>, Option<std::time::Duration>) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !plain {
+                let pending = guard.0.take();
                 guard.1 = now;
-            }
-            None => {
-                guard.0 = Some(ev);
-            }
-        }
-        if now.duration_since(guard.1) >= Self::WINDOW {
-            if let Some(pending) = guard.0.take() {
-                let _ = self.app.emit("chat-delta", pending);
+                (pending, Some(ev), None)
+            } else if guard.0.is_none() && now.duration_since(guard.1) >= Self::WINDOW {
+                // Fast path: nothing buffered and outside the 8 ms burst window -> emit with zero latency
                 guard.1 = now;
+                (Some(ev), None, None)
+            } else {
+                let mut prev_out = None;
+                match &mut guard.0 {
+                    Some(p) if p.message_id == ev.message_id => {
+                        p.content_delta.push_str(&ev.content_delta);
+                        p.reasoning_delta.push_str(&ev.reasoning_delta);
+                        if ev.tokens_per_sec.is_some() { p.tokens_per_sec = ev.tokens_per_sec; }
+                        if ev.total_tokens.is_some() { p.total_tokens = ev.total_tokens; }
+                        if ev.prompt_tokens.is_some() { p.prompt_tokens = ev.prompt_tokens; }
+                    }
+                    Some(p) => {
+                        prev_out = Some(std::mem::replace(p, ev));
+                        guard.1 = now;
+                    }
+                    None => {
+                        guard.0 = Some(ev);
+                    }
+                }
+                let mut flush_out = None;
+                let mut wait_out = None;
+                if now.duration_since(guard.1) >= Self::WINDOW {
+                    if let Some(pending) = guard.0.take() {
+                        flush_out = Some(pending);
+                        guard.1 = now;
+                    }
+                } else if guard.0.is_some() && !guard.2 {
+                    guard.2 = true;
+                    wait_out = Some(Self::WINDOW.saturating_sub(now.duration_since(guard.1)));
+                }
+                (prev_out, flush_out, wait_out)
             }
-        } else if guard.0.is_some() && !guard.2 {
-            guard.2 = true;
-            let wait = Self::WINDOW.saturating_sub(now.duration_since(guard.1));
+        };
+        if let Some(first) = emit_first {
+            let _ = self.app.emit("chat-delta", first);
+        }
+        if let Some(second) = emit_second {
+            let _ = self.app.emit("chat-delta", second);
+        }
+        if let Some(wait) = spawn_wait {
             let c = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
@@ -3000,19 +3026,31 @@ impl DeltaCoalescer {
     }
 
     fn flush_timer(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.2 = false;
-        if let Some(pending) = guard.0.take() {
+        let pending = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.2 = false;
+            let p = guard.0.take();
+            if p.is_some() {
+                guard.1 = std::time::Instant::now();
+            }
+            p
+        };
+        if let Some(pending) = pending {
             let _ = self.app.emit("chat-delta", pending);
-            guard.1 = std::time::Instant::now();
         }
     }
 
     fn flush(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = guard.0.take() {
+        let pending = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let p = guard.0.take();
+            if p.is_some() {
+                guard.1 = std::time::Instant::now();
+            }
+            p
+        };
+        if let Some(pending) = pending {
             let _ = self.app.emit("chat-delta", pending);
-            guard.1 = std::time::Instant::now();
         }
     }
 }
@@ -3162,14 +3200,18 @@ async fn save_chats(json_data: String, ctrl: State<'_, Arc<AppController>>) -> R
 }
 
 #[tauri::command]
-fn read_diagnostic_logs(max_lines: Option<usize>) -> String {
-    let raw = storage::read_recent_logs(96 * 1024);
-    let Some(limit) = max_lines.filter(|&n| n > 0) else {
-        return raw;
-    };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    lines[start..].join("\n")
+async fn read_diagnostic_logs(max_lines: Option<usize>) -> String {
+    tokio::task::spawn_blocking(move || {
+        let raw = storage::read_recent_logs(96 * 1024);
+        let Some(limit) = max_lines.filter(|&n| n > 0) else {
+            return raw;
+        };
+        let lines: Vec<&str> = raw.lines().collect();
+        let start = lines.len().saturating_sub(limit);
+        lines[start..].join("\n")
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -3285,24 +3327,28 @@ async fn set_workspace_dir(
 
 /// The folders inside `path`, for the menu that chooses where the agent works (PC). Empty path = the drives (Windows).
 #[tauri::command]
-fn list_folders(path: String) -> Result<Value, String> {
-    let entry = |name: String, p: &std::path::Path| serde_json::json!({ "name": name, "path": p.to_string_lossy() });
-    if path.trim().is_empty() {
-        let roots: Vec<_> = if cfg!(windows) { ('A'..='Z').map(|c| format!("{c}:\\")).collect() } else { vec!["/".to_string()] };
-        let dirs: Vec<_> = roots.iter().map(std::path::Path::new).filter(|p| p.is_dir()).map(|p| entry(p.to_string_lossy().into(), p)).collect();
-        return Ok(serde_json::json!({ "path": "", "parent": null, "dirs": dirs }));
-    }
-    let dir = std::path::PathBuf::from(path.trim());
-    let list = std::fs::read_dir(&dir).map_err(|e| format!("Non riesco ad aprire la cartella {}: {e}", dir.display()))?;
-    let mut names: Vec<_> = list
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-        .filter(|(n, _)| !n.starts_with(['.', '$']))
-        .collect();
-    names.sort_by_key(|(n, _)| n.to_lowercase());
-    let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or_else(|| cfg!(windows).then(String::new));
-    Ok(serde_json::json!({ "path": dir.to_string_lossy(), "parent": parent, "dirs": names.into_iter().take(500).map(|(n, p)| entry(n, &p)).collect::<Vec<_>>() }))
+async fn list_folders(path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let entry = |name: String, p: &std::path::Path| serde_json::json!({ "name": name, "path": p.to_string_lossy() });
+        if path.trim().is_empty() {
+            let roots: Vec<_> = if cfg!(windows) { ('A'..='Z').map(|c| format!("{c}:\\")).collect() } else { vec!["/".to_string()] };
+            let dirs: Vec<_> = roots.iter().map(std::path::Path::new).filter(|p| p.is_dir()).map(|p| entry(p.to_string_lossy().into(), p)).collect();
+            return Ok(serde_json::json!({ "path": "", "parent": null, "dirs": dirs }));
+        }
+        let dir = std::path::PathBuf::from(path.trim());
+        let list = std::fs::read_dir(&dir).map_err(|e| format!("Non riesco ad aprire la cartella {}: {e}", dir.display()))?;
+        let mut names: Vec<_> = list
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+            .filter(|(n, _)| !n.starts_with(['.', '$']))
+            .collect();
+        names.sort_by_key(|(n, _)| n.to_lowercase());
+        let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or_else(|| cfg!(windows).then(String::new));
+        Ok(serde_json::json!({ "path": dir.to_string_lossy(), "parent": parent, "dirs": names.into_iter().take(500).map(|(n, p)| entry(n, &p)).collect::<Vec<_>>() }))
+    })
+    .await
+    .map_err(|e| format!("Errore lettura cartelle: {e}"))?
 }
 
 /// Would opening this file start it? The agent downloads and writes files: a click on one of them must not run it.
@@ -3356,7 +3402,11 @@ async fn open_local_file(path: String, app: AppHandle) -> Result<(), String> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map(|_| ());
+            .map(|mut child| {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            });
         #[cfg(windows)]
         let r = app.opener().open_path(p.to_string_lossy(), None::<&str>);
         r.map_err(|e| format!("Impossibile aprire {path}: {e}"))
@@ -3624,13 +3674,17 @@ async fn shell_job_stop(id: u32) {
 
 /// The last change to the files made by these answers (the ones of the chat on the screen).
 #[tauri::command]
-fn undo_last_agent_edit(message_ids: Vec<String>) -> Result<String, String> {
-    crate::harness::undo_last(&message_ids)
+async fn undo_last_agent_edit(message_ids: Vec<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || crate::harness::undo_last(&message_ids))
+        .await
+        .map_err(|e| format!("Errore annullamento: {e}"))?
 }
 
 #[tauri::command]
-fn get_undo_count(message_ids: Vec<String>) -> usize {
-    crate::harness::undo_count(&message_ids)
+async fn get_undo_count(message_ids: Vec<String>) -> usize {
+    tokio::task::spawn_blocking(move || crate::harness::undo_count(&message_ids))
+        .await
+        .unwrap_or(0)
 }
 
 const INTERNAL_ERROR: &str = "Errore interno di Prometio: questa operazione si è fermata, l'app resta aperta. Riprova; il dettaglio è nel log diagnostico.";
@@ -4832,19 +4886,19 @@ mod open_tests {
 
 #[cfg(test)]
 mod folder_tests {
-    #[test]
-    fn folders_listed_without_files_and_hidden_ones() {
+    #[tokio::test]
+    async fn folders_listed_without_files_and_hidden_ones() {
         let d = std::env::temp_dir().join(format!("daemon-cartelle-{}", std::process::id()));
         for n in ["b", "A", ".nascosta"] {
             std::fs::create_dir_all(d.join(n)).unwrap();
         }
         std::fs::write(d.join("file.txt"), "x").unwrap();
-        let v = super::list_folders(d.to_string_lossy().into()).unwrap();
+        let v = super::list_folders(d.to_string_lossy().into()).await.unwrap();
         let names: Vec<_> = v["dirs"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["A", "b"]);
         assert_eq!(v["parent"].as_str().unwrap(), d.parent().unwrap().to_string_lossy());
-        assert!(super::list_folders(d.join("non-esiste").to_string_lossy().into()).is_err());
-        assert!(!super::list_folders(String::new()).unwrap()["dirs"].as_array().unwrap().is_empty());
+        assert!(super::list_folders(d.join("non-esiste").to_string_lossy().into()).await.is_err());
+        assert!(!super::list_folders(String::new()).await.unwrap()["dirs"].as_array().unwrap().is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -164,7 +164,7 @@ pub(super) async fn dream(dir: &Path, hands: &dyn Hands) -> bool {
 /// One answer that belongs to no chat. None = it did not succeed.
 async fn aside(dir: &Path, hands: &dyn Hands, who: &str, order: String, host: Option<Arc<dyn ToolHost>>) -> Option<String> {
     let (b, spare) = brain(dir, hands).await.ok()?;
-    let client = LlmChatClient::new();
+    let client = hands.engine().map_or_else(LlmChatClient::new, |c| c.chat.for_answer());
     client.set_options(ChatOptions { chat: talk::JOB.into(), host, model_name: b.name.clone(), alone: true, spare, ..Default::default() });
     let state = Mutex::new(ChatStreamState::start(&new_id()));
     let id = lock(&state).message_id.clone();

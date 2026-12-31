@@ -145,8 +145,6 @@ const Studio = (() => {
     if (!quiet) attach();
   }
 
-  const PIC = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="1.8"/><path d="M21 15l-4.5-4.5L5.5 21"/></svg>';
-  const FILM = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="13" height="14" rx="3.5"/><path d="M15.5 11l6-3.5v9l-6-3.5"/></svg>';
   /** On top: pictures or films, and who makes them. */
   function paintHead() {
     const native = mode === "native" && !forceWeb, web = !byKey() && !!src;
@@ -354,7 +352,7 @@ const Studio = (() => {
       bt.setAttribute("role", "radio");
       bt.innerHTML = an === LIKE
         ? `<span class="st-asp-box"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Foto</span>`
-        : `<span class="st-asp-box"><i style="width:${iw}px;height:${ih}px"></i></span><span>${an}</span>`;
+        : `<span class="st-asp-box"><i style="width:${iw}px;height:${ih}px"></i></span><span>${esc(an)}</span>`;
       if (an === LIKE) bt.title = "Le stesse proporzioni della foto";
       bt.addEventListener("click", () => { if (an === LIKE) { S.like = true; S.custom = false; syncForm(); saveSettings(); SoundFX.click(); } else { S.like = false; pickSize(an, null); } });
       box.appendChild(bt);
@@ -412,7 +410,7 @@ const Studio = (() => {
       for (const z of tiers) {
         const b = document.createElement("button");
         b.dataset.tier = z.tier;
-        b.innerHTML = `<span data-no-i18n>${z.tier}</span><small data-no-i18n>${label(z)}</small>`;
+        b.innerHTML = `<span data-no-i18n>${esc(z.tier)}</span><small data-no-i18n>${esc(label(z))}</small>`;
         b.addEventListener("click", () => pickSize(z.aspect, z.tier));
         tb.appendChild(b);
       }
@@ -993,30 +991,32 @@ const Studio = (() => {
   }
 
   // ---------- progress polling ----------
-  function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
+  let pollSeq = 0;
+  function stopPolling() { pollSeq++; clearTimeout(pollTimer); pollTimer = null; }
   function poll(now) {
     stopPolling();
-    pollTimer = setTimeout(tick, now ? 0 : 800);
+    const seq = pollSeq;
+    pollTimer = setTimeout(() => tick(seq), now ? 0 : 800);
   }
-  async function tick() {
-    if (mode !== "native") return;
+  async function tick(seq = pollSeq) {
+    if (mode !== "native" || seq !== pollSeq) return;
     const at = url;
     let p;
     try {
       p = await api("progress");
       pollFails = 0;
     } catch (e) {
-      if (at !== url) return;
+      if (at !== url || seq !== pollSeq) return;
       pollFails++;
       if (pollFails >= 3) setProgMeta(`Connessione con la GPU instabile, riprovo… (${errText(e)})`);
-      pollTimer = setTimeout(tick, Math.min(5000, 800 * pollFails));
+      pollTimer = setTimeout(() => tick(seq), Math.min(5000, 800 * pollFails));
       return;
     }
-    if (at !== url) return;
+    if (at !== url || seq !== pollSeq) return;
     renderProgress(p);
     if (p.running) {
       if (myJob == null) myJob = p.job_id;
-      pollTimer = setTimeout(tick, document.hidden ? 3000 : 700);
+      pollTimer = setTimeout(() => tick(seq), document.hidden ? 3000 : 700);
       return;
     }
     stopPolling();
@@ -1132,34 +1132,42 @@ const Studio = (() => {
     });
   }
 
+  let resultSeq = 0;
   async function showResults(names) {
+    const seq = ++resultSeq;
     lastShown = names;
     const grid = el("stResultGrid");
     grid.innerHTML = "";
     grid.classList.toggle("multi", names.length > 1);
     el("stResult").hidden = false;
     for (const n of names) {
+      if (seq !== resultSeq) return;
       if (isVidName(n)) {
         const v = document.createElement("video");
         v.controls = true; v.loop = true; v.playsInline = true;
-        thumbUrl(n).then((u) => { v.poster = u; }).catch(() => {});
+        thumbUrl(n).then((u) => { if (seq === resultSeq) v.poster = u; }).catch(() => {});
         grid.appendChild(v);
-        try { v.src = await Pics.film(n); } catch (_) {}
+        try { const u = await Pics.film(n); if (seq === resultSeq) v.src = u; } catch (_) {}
         continue;
       }
       const img = document.createElement("img");
       img.alt = "Immagine generata";
       img.dataset.name = n;
       grid.appendChild(img);
-      try { img.src = await Pics.picture(n); } catch (_) {}
+      try { const u = await Pics.picture(n); if (seq === resultSeq) img.src = u; } catch (_) {}
       img.addEventListener("click", () => openByName(n, img));
     }
   }
 
+  let gallerySig = "";
   async function refreshGallery() {
     try { gallery = await invoke("media_local_list"); } catch (_) { gallery = []; }
     window.dispatchEvent(new CustomEvent("gallery-changed", { detail: gallery }));
-    renderGrid(el("stGallery"), gallery, (it, b) => openByName(it.name, b));
+    const sig = gallery.map((g) => `${g.name}:${g.saved_ts || 0}`).join("|");
+    if (sig !== gallerySig) {
+      gallerySig = sig;
+      renderGrid(el("stGallery"), gallery, (it, b) => openByName(it.name, b));
+    }
     el("stGalEmpty").hidden = gallery.length > 0;
     el("stGalCount").textContent = gallery.length ? `${gallery.length}` : "";
   }
@@ -1417,7 +1425,7 @@ const Studio = (() => {
     }, true);
     root.addEventListener("focusin", (e) => { if (e.target.classList?.contains("tip-i")) showTip(e.target); });
     root.addEventListener("focusout", (e) => { if (e.target.classList?.contains("tip-i")) hideTip(); });
-    window.addEventListener("scroll", hideTip, true);
+    window.addEventListener("scroll", () => { if (tipFor) hideTip(); }, { capture: true, passive: true });
   }
 
   // ---------- events ----------
@@ -1442,8 +1450,10 @@ const Studio = (() => {
       if (forceWeb) { loadedMediaUrl = ""; } else { el("mediaFrame").src = "about:blank"; loadedMediaUrl = ""; }
       if (snap) renderSnapshot(snap);
     });
-    el("stPrompt").addEventListener("input", () => { S.prompt = el("stPrompt").value; saveSettings(); });
-    el("stNeg").addEventListener("input", () => { S.negative = el("stNeg").value; saveSettings(); });
+    let saveTimer = 0;
+    const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveSettings, 300); };
+    el("stPrompt").addEventListener("input", () => { S.prompt = el("stPrompt").value; saveSoon(); });
+    el("stNeg").addEventListener("input", () => { S.negative = el("stNeg").value; saveSoon(); });
     el("stPrompt").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); } });
     const dim = (id, key) => el(id).addEventListener("change", () => {
       const st = info?.size_step || 16;
@@ -1552,7 +1562,6 @@ const Studio = (() => {
     el("stPickerClose").addEventListener("click", () => { el("stPicker").hidden = true; });
     el("stPicker").addEventListener("click", (e) => { if (e.target === el("stPicker")) el("stPicker").hidden = true; });
 
-    document.addEventListener("visibilitychange", () => { if (!document.hidden && mode === "native") poll(true); });
     // local gallery is visible even without a GPU (e.g. to browse old images): loaded once at start
     refreshGallery();
   }

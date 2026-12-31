@@ -32,6 +32,8 @@ pub struct Book {
     /// The same model at every provider: short name → what each one says
     #[serde(skip)]
     index: HashMap<String, Vec<(usize, String)>>,
+    #[serde(skip)]
+    loose_index: HashMap<String, Vec<(usize, String)>>,
 }
 
 /// "nvidia/Nemotron-3_5-Super:free" and "nemotron-3.5-super" are the same model.
@@ -73,8 +75,12 @@ impl Book {
     }
     fn ready(mut self) -> Book {
         self.index.clear();
+        self.loose_index.clear();
         for (i, s) in self.shops.iter().enumerate() {
-            for id in s.models.keys() { self.index.entry(short(id)).or_default().push((i, id.clone())); }
+            for id in s.models.keys() {
+                self.index.entry(short(id)).or_default().push((i, id.clone()));
+                self.loose_index.entry(loose(id)).or_default().push((i, id.clone()));
+            }
         }
         self
     }
@@ -103,7 +109,7 @@ impl Book {
             most(all.iter().map(|k| k.1.clone()).filter(|t| !t.is_empty())).unwrap_or_default(),
             most(all.iter().map(|k| k.2.clone()).filter(|t| !t.is_empty())).unwrap_or_default(), String::new(), most(all.iter().filter_map(|k| k.4))));
         let same: Vec<&Known> = self.index.get(&name).into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).collect();
-        everywhere(same).or_else(|| everywhere(self.index.values().flatten().filter(|(_, m)| loose(m) == bare).filter_map(|(i, m)| self.shops[*i].models.get(m)).collect()))
+        everywhere(same).or_else(|| everywhere(self.loose_index.get(&bare).into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).collect()))
     }
 
     /// The same model at another provider: its shapes, how long, how many photos.
@@ -131,7 +137,14 @@ pub async fn book(http: &reqwest::Client, hours: i64) -> Option<Arc<Book>> {
     }
     let new = if had.as_ref().is_some_and(|b| fresh(b)) { None } else { download(http).await };
     if let Some(b) = &new {
-        if let (Some(f), Ok(bytes)) = (file, serde_json::to_vec(&**b)) { let _ = crate::storage::atomic_write(&f, &bytes, false); }
+        if let Some(f) = file {
+            let b = Arc::clone(b);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(bytes) = serde_json::to_vec(&*b) {
+                    let _ = crate::storage::atomic_write(&f, &bytes, false);
+                }
+            }).await;
+        }
     }
     let b = new.or(had)?;
     *BOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(b.clone());

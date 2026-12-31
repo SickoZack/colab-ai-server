@@ -116,6 +116,7 @@ fn unpack(ws: &Path, zip: &[u8], done: &Done) -> Result<(), String> {
         if !inside(&rel) || !done.new.contains(&rel) || f.size() > ONE { continue; }
         let mut data = Vec::new();
         f.by_ref().take(ONE + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() > ONE as usize { continue; }
         let to = ws.join(&rel);
         let j = crate::journal::global();
         let seqs = j.record(std::slice::from_ref(&to), "computer_run");
@@ -229,10 +230,10 @@ fn sleep_later(dir: &Path, api: &Arc<ColabApiClient>) {
             let mut on = ON.lock().await;
             if on.as_ref().is_none_or(|m| m.used.elapsed() > IDLE) {
                 if on.take().is_some() { release(&dir, &api).await; }
+                WATCH.store(false, SeqCst);
                 break;
             }
         }
-        WATCH.store(false, SeqCst);
     });
 }
 

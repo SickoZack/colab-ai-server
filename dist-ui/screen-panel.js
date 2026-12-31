@@ -32,21 +32,25 @@ const AgentScreen = (() => {
     document.querySelector(".app-shell").classList.toggle("browser-open", on || bpOpen);
     $("btnScreen").classList.toggle("br-shown", on);
     clearTimeout(paint);
+    frameSeq++;
     mark = 0;
-    if (on) frame();
+    if (on) frame(frameSeq);
     requestAnimationFrame(bpNarrow);
   }
+  let frameSeq = 0;
   /** The picture, only when it has changed; slower and slower while nothing moves. */
-  async function frame() {
+  async function frame(seq = frameSeq) {
     clearTimeout(paint);
     const s = mine();
-    if (!open || !s) return;
+    if (!open || !s || seq !== frameSeq) return;
     if (!document.hidden) {
       try {
         const b = await invoke("agent_screen_frame", { chat: s.chat, have: mark });
+        if (seq !== frameSeq || !open) return;
         const v = new DataView(b instanceof ArrayBuffer ? b : new Uint8Array(b).buffer);
         if (v.byteLength > 8) {
           const pic = await createImageBitmap(new Blob([new Uint8Array(v.buffer, 8)], { type: "image/png" }));
+          if (seq !== frameSeq || !open) { pic.close(); return; }
           mark = v.getUint32(0, true); still = 0;
           $("spCanvas").getContext("2d").drawImage(pic, 0, 0);
           pic.close();
@@ -54,7 +58,7 @@ const AgentScreen = (() => {
         } else still += 1;
       } catch (_) { still += 5; }
     }
-    if (open) paint = setTimeout(frame, still < 12 ? 70 : still < 40 ? 180 : 400);
+    if (open && seq === frameSeq) paint = setTimeout(() => frame(seq), still < 12 ? 70 : still < 40 ? 180 : 400);
   }
   function pointer(x, y) {
     const m = $("spMouse");
@@ -70,7 +74,7 @@ const AgentScreen = (() => {
     if (!s) return;
     still = 0;
     hands = hands.then(() => invoke("agent_screen_do", { chat: s.chat, what })).catch(() => {});
-    clearTimeout(paint); paint = setTimeout(frame, 40);
+    clearTimeout(paint); frameSeq++; const seq = frameSeq; paint = setTimeout(() => frame(seq), 40);
   }
   function at(e) {
     const r = $("spCanvas").getBoundingClientRect();

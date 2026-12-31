@@ -601,7 +601,7 @@ mod desktop {
     /// it), and has the keys they gave it, not the others. On the net it goes where it wants: that is its work.
     pub fn spawn_owned(command: &str, env: &[(String, String)], inside: Option<&str>) -> Result<(tokio::process::Child, Owned), String> {
         #[cfg(target_os = "linux")]
-        let Ready { mut c, cage, held, .. } = match inside.filter(|_| crate::fence::available()) {
+        let Ready { mut c, cage, held, made } = match inside.filter(|_| crate::fence::available()) {
             None => shell_command(Path::new("/"), command, "", &crate::fence::Reach::Free)?,
             Some(name) => {
                 let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -631,6 +631,8 @@ mod desktop {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Il programma del plugin non parte: {e}"))?;
+        #[cfg(target_os = "linux")]
+        drop(made);
         #[cfg(target_os = "linux")]
         if let Some(h) = &held { h.follow(); }
         #[cfg(target_os = "linux")]
@@ -715,10 +717,23 @@ mod desktop {
             let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
         }
         fn remove(&self) {
-            // who has just been closed needs a moment to go
-            for _ in 0..40 {
-                if std::fs::remove_dir(&self.0).is_ok() || !self.0.exists() { return; }
-                std::thread::sleep(Duration::from_millis(3));
+            if std::fs::remove_dir(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            let dir = self.0.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    for _ in 0..40 {
+                        if std::fs::remove_dir(&dir).is_ok() || !dir.exists() { return; }
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                });
+            } else {
+                // who has just been closed needs a moment to go
+                for _ in 0..40 {
+                    if std::fs::remove_dir(&dir).is_ok() || !dir.exists() { return; }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
             }
         }
     }

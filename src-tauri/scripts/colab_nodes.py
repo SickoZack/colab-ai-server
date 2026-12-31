@@ -105,7 +105,9 @@ class CLIPLoaderGGUFAny:
         gg, _, _ = _gguf_pkg()
         base = gg.CLIPLoaderGGUF()
         path = folder_paths.get_full_path("clip", clip_name)
-        if not path.endswith(".gguf") or _has_arch(path):
+        if not path and "clip_gguf" in folder_paths.folder_names_and_paths:
+            path = folder_paths.get_full_path("clip_gguf", clip_name)
+        if not path or not path.endswith(".gguf") or _has_arch(path):
             return base.load_clip(clip_name, type)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (base.load_patcher([path], clip_type, [_raw_sd(path, text=True)]),)
@@ -125,7 +127,9 @@ class UnetLoaderGGUFAny:
     def load_unet(self, unet_name):
         gg, _, _ = _gguf_pkg()
         path = folder_paths.get_full_path("unet", unet_name)
-        if not path.endswith(".gguf") or _known_image_arch(path):
+        if not path and "unet_gguf" in folder_paths.folder_names_and_paths:
+            path = folder_paths.get_full_path("unet_gguf", unet_name)
+        if not path or not path.endswith(".gguf") or _known_image_arch(path):
             return gg.UnetLoaderGGUF().load_unet(unet_name)
         ops = gg.GGMLOps()
         ops.Linear.dequant_dtype = None
@@ -164,22 +168,26 @@ class DaemonFinish:
         import comfy.utils as cu
         if interp_model is None:
             times = 1
-        total = (images.shape[0] if images is not None else self._count(file)) * times
+        src_info = None if images is not None else self._look(file)
+        total = (images.shape[0] if images is not None else src_info[2]) * times
         folder, name, n, sub, _ = folder_paths.get_save_image_path("video/daemon", folder_paths.get_output_directory(), width, height)
         out = os.path.join(folder, f"{name}_{n:05}_.mp4")
-        sound = file if images is None else self._wav(audio)
-        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps * times:.6f}", "-i", "-"]
-        if sound:
-            cmd += ["-i", sound, "-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
-        bar = cu.ProgressBar(max(1, total))
+        sound = None
         hook = cu.PROGRESS_BAR_HOOK
-        cu.set_progress_bar_global_hook(None)  # the nodes used inside would count their own pieces
-        enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        enc = None
+        err_file = tempfile.TemporaryFile()
         try:
+            sound = file if images is None else self._wav(audio)
+            cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps * times:.6f}", "-i", "-"]
+            if sound:
+                cmd += ["-i", sound, "-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k"]
+            cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
+            bar = cu.ProgressBar(max(1, total))
+            cu.set_progress_bar_global_hook(None)  # the nodes used inside would count their own pieces
+            enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_file)
             ready = False
-            for part in self._smooth(self._frames(images, file), interp_model, times):
+            for part in self._smooth(self._frames(images, file, src_info), interp_model, times):
                 if upscale_model is not None and (interp_model is not None or not ready):  # the other model may have taken its place
                     mm.load_models_gpu([upscale_model.patcher], memory_required=2 * 1024**3, force_full_load=True)
                     ready = True
@@ -189,17 +197,40 @@ class DaemonFinish:
                     enc.stdin.write((f[0].clamp(0, 1) * 255.0).round().to(torch.uint8).cpu().numpy().tobytes())
                     bar.update(1)
             enc.stdin.close()
-            err = enc.stderr.read().decode("utf-8", "replace")
-            if enc.wait() != 0:
+            rc = enc.wait()
+            err_file.seek(0)
+            err = err_file.read().decode("utf-8", "replace")
+            if rc != 0:
                 raise RuntimeError(f"Il video non è stato scritto: {err[-300:]}")
         except BrokenPipeError:
-            raise RuntimeError(f"Il video non è stato scritto: {enc.stderr.read().decode('utf-8', 'replace')[-300:]}")
+            if enc is not None and enc.poll() is None:
+                try:
+                    enc.wait(timeout=5)
+                except Exception:
+                    pass
+            err_file.seek(0)
+            err = err_file.read().decode("utf-8", "replace")
+            raise RuntimeError(f"Il video non è stato scritto: {err[-300:]}")
         finally:
             cu.set_progress_bar_global_hook(hook)
-            if enc.poll() is None:
-                enc.kill()
-            if sound and sound != file:
-                os.remove(sound)
+            if enc is not None:
+                try:
+                    if enc.stdin and not enc.stdin.closed:
+                        enc.stdin.close()
+                except Exception:
+                    pass
+                if enc.poll() is None:
+                    enc.kill()
+                try:
+                    enc.wait(timeout=5)
+                except Exception:
+                    pass
+            err_file.close()
+            if sound and sound != file and os.path.exists(sound):
+                try:
+                    os.remove(sound)
+                except OSError:
+                    pass
         return {"ui": {"images": [{"filename": os.path.basename(out), "subfolder": sub, "type": "output"}], "animated": (True,)}}
 
     @staticmethod
@@ -208,15 +239,12 @@ class DaemonFinish:
         w, h, n = (int(v) for v in r.stdout.strip().split("\n")[0].split(",")[:3])
         return w, h, n
 
-    def _count(self, file):
-        return self._look(file)[2]
-
-    def _frames(self, images, file):
+    def _frames(self, images, file, src_info=None):
         if images is not None:
             for i in range(images.shape[0]):
                 yield images[i:i + 1, ..., :3].float()
             return
-        w, h, _ = self._look(file)
+        w, h, _ = src_info if src_info is not None else self._look(file)
         dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", file, "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
         try:
             while True:
@@ -225,7 +253,17 @@ class DaemonFinish:
                     return
                 yield torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(1, h, w, 3).float() / 255.0
         finally:
-            dec.kill()
+            try:
+                if dec.stdout and not dec.stdout.closed:
+                    dec.stdout.close()
+            except Exception:
+                pass
+            if dec.poll() is None:
+                dec.kill()
+            try:
+                dec.wait(timeout=5)
+            except Exception:
+                pass
 
     @staticmethod
     def _smooth(frames, model, times):

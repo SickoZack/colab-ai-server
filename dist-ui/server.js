@@ -195,6 +195,7 @@ const ServerPage = (() => {
     const to = kind(next);
     const badge = el("statusBadge"), start = () => { const g = document.createRange(); g.selectNodeContents(badge.querySelector(".new") || badge); return g.getBoundingClientRect().left; };
     if (to === sv.dataset.now && s && seen() && !still()) { // only other words: in the middle of the tile they begin somewhere else
+      if (next.badgeText === s.badgeText) { shape(to); draw(); return; }
       const said = badge.dataset.said, x = start(); shape(to); draw();
       if (badge.dataset.said !== said) { const dx = x - start(); if (Math.abs(dx) > 1) badge.animate([{ transform: `translateX(${dx}px)` }, { transform: "none" }], { duration: 300, easing: EASE }); }
       return;
@@ -264,7 +265,7 @@ const ServerPage = (() => {
     const url = s.activeUrl || "", net = /^http:\/\/100\./.test(url);
     el("urlRow").hidden = el("urlActs").hidden = !url; write(el("svVia"), net ? "Nella tua rete Tailscale" : "Passa da Cloudflare");
     el("svHwRow").hidden = !s.activeHardware; el("sessionRow").hidden = !s.sessionCostText;
-    write(el("ddGpuTxt"), gpuSaid(s)); second(); words(); room();
+    write(el("ddGpuTxt"), gpuSaid(s)); second(); words();
   }
   /** Longer than the screen: what goes under the bar of the pages fades there, instead of being cut. */
   const page = el("tab-server"), room = () => { if (s) shape(kind(s)); if (page.clientHeight) page.classList.toggle("long", sv.offsetHeight > page.clientHeight - 8); };

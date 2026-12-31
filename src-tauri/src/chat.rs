@@ -651,7 +651,8 @@ pub fn body_for(url: &str, body: &Value) -> Value {
         b.get_mut("messages").and_then(|m| m.as_array_mut()).into_iter().flatten().for_each(|m| { drop_thoughts(m); });
     }
     if crate::providers::is_external(url) {
-        return body_for_api(url, &b, &crate::providers::thinking_for(url, model));
+        let thinks = crate::providers::thinking_for(url, model);
+        return body_for_api(url, b, &thinks);
     }
     if is_plain(url, model) {
         if let Some(o) = b.as_object_mut() {
@@ -665,8 +666,7 @@ pub fn body_for(url: &str, body: &Value) -> Value {
 /// - OpenRouter: `reasoning: {effort}`, or `{enabled}` for a model that only goes on and off;
 /// - DeepSeek: `thinking: {type}` is the switch, `reasoning_effort` the level;
 /// - Google AI Studio and the others (OpenAI-compatible): `reasoning_effort`, with "none" for off.
-fn body_for_api(url: &str, body: &Value, thinks: &crate::providers::Thinking) -> Value {
-    let mut b = body.clone();
+fn body_for_api(url: &str, mut b: Value, thinks: &crate::providers::Thinking) -> Value {
     for m in b.get_mut("messages").and_then(|m| m.as_array_mut()).into_iter().flatten().filter(|m| m["role"] == "assistant") {
         if url.contains("deepseek.com") && m["tool_calls"].is_array() && m[THOUGHTS[0]].is_null() {
             m[THOUGHTS[0]] = json!(""); // DeepSeek refuses a call without its thoughts, also when there were none
@@ -1424,29 +1424,21 @@ pub fn parse_hn_algolia_sources(body: &str, limit: usize) -> Vec<WebSource> {
 
 /// Parses DuckDuckGo Lite HTML results as a free no-API-key fallback search engine.
 pub fn parse_ddg_lite_html(html: &str, limit: usize) -> Vec<WebSource> {
-    let Ok(anchor_re) = regex::Regex::new(r#"(?is)<a\s+([^>]+)>(.*?)</a>"#) else {
-        return Vec::new();
-    };
-    let Ok(href_re) = regex::Regex::new(r#"(?is)href=["']([^"']+)["']"#) else {
-        return Vec::new();
-    };
-    let snip_re = regex::Regex::new(r#"(?is)<td[^>]+class=["'][^"']*result-snippet[^"']*["'][^>]*>(.*?)</td>"#).ok();
-    let snippets: Vec<String> = snip_re
-        .as_ref()
-        .map(|re| {
-            re.captures_iter(html)
-                .map(|c| strip_html_tags(&c[1]).split_whitespace().collect::<Vec<_>>().join(" "))
-                .collect()
-        })
-        .unwrap_or_default();
+    static ANCHOR_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?is)<a\s+([^>]+)>(.*?)</a>"#).unwrap());
+    static HREF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?is)href=["']([^"']+)["']"#).unwrap());
+    static SNIP_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?is)<td[^>]+class=["'][^"']*result-snippet[^"']*["'][^>]*>(.*?)</td>"#).unwrap());
+    let snippets: Vec<String> = SNIP_RE
+        .captures_iter(html)
+        .map(|c| strip_html_tags(&c[1]).split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
     let mut out = Vec::new();
     let mut idx = 0usize;
-    for cap in anchor_re.captures_iter(html) {
+    for cap in ANCHOR_RE.captures_iter(html) {
         let attrs = &cap[1];
         if !attrs.to_ascii_lowercase().contains("result-link") {
             continue;
         }
-        let Some(hcap) = href_re.captures(attrs) else { continue };
+        let Some(hcap) = HREF_RE.captures(attrs) else { continue };
         let raw_href = decode_entities(&hcap[1]);
         let url = if raw_href.contains("uddg=") {
             url::Url::parse(&if raw_href.starts_with("//") { format!("https:{raw_href}") } else { raw_href.clone() })
@@ -2443,6 +2435,7 @@ pub struct LlmChatClient {
     in_sub: std::sync::atomic::AtomicBool,
     live: std::sync::Mutex<Option<LiveTurn>>,
     answer_notify: tokio::sync::Notify,
+    cancel_notify: tokio::sync::Notify,
 }
 
 impl LlmChatClient {
@@ -2466,17 +2459,10 @@ impl LlmChatClient {
     }
 
     pub fn new() -> Self {
-        let mut builder = Client::builder()
+        let builder = crate::http_client_builder()
             .http1_only()
             .tcp_keepalive(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(20));
-        if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
-            if let Ok(pem) = std::fs::read(ca_path) {
-                if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-        }
         Self::with(builder.build().expect("reqwest chat client"), "", ChatOptions::default(), false)
     }
 
@@ -2491,6 +2477,7 @@ impl LlmChatClient {
             in_sub: std::sync::atomic::AtomicBool::new(sub),
             live: std::sync::Mutex::new(None),
             answer_notify: tokio::sync::Notify::new(),
+            cancel_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -2780,20 +2767,37 @@ impl LlmChatClient {
     /// Ends when Stop is pressed, also before the answer has started.
     pub async fn until_cancelled(&self) {
         while !self.is_stopped() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let n = self.cancel_notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.is_stopped() {
+                break;
+            }
+            n.await;
         }
     }
 
     /// Ends when Stop is pressed.
     async fn until_stopped(&self, rx: &watch::Receiver<bool>) {
-        while !self.stop_asked(rx) {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut rx = rx.clone();
+        while !self.stop_asked(&rx) {
+            let n = self.cancel_notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.stop_asked(&rx) {
+                break;
+            }
+            tokio::select! {
+                _ = n => {}
+                _ = rx.changed() => {}
+            }
         }
     }
 
     /// Stop: ends the answer of this client, for good.
     pub async fn cancel(&self) {
         self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
         let mut guard = self.cancel_tx.lock().await;
         if let Some(tx) = guard.take() {
             let _ = tx.send(true);
@@ -3610,21 +3614,19 @@ impl LlmChatClient {
                 }
                 retried = true;
             }
-            if err_txt.contains("timings_per_token") {
-                if let Some(obj) = body.as_object_mut() { obj.remove("timings_per_token"); }
+            if err_txt.contains("timings_per_token")
+                && body.as_object_mut().is_some_and(|obj| obj.remove("timings_per_token").is_some())
+            {
                 retried = true;
             }
-            if err_txt.contains("return_progress") {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("return_progress");
-                }
+            if err_txt.contains("return_progress")
+                && body.as_object_mut().is_some_and(|obj| obj.remove("return_progress").is_some())
+            {
                 retried = true;
             }
-            if err_txt.to_lowercase().contains("tool") {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("tools");
-                    obj.remove("tool_choice");
-                }
+            if low_err.contains("tool")
+                && body.as_object_mut().is_some_and(|obj| obj.remove("tools").is_some() | obj.remove("tool_choice").is_some())
+            {
                 retried = true;
             }
             if !retried {
@@ -3692,9 +3694,11 @@ impl LlmChatClient {
         let prefill_step = |label: String, done: bool| step_event(message_id, &prefill_id, "read", label, None, done, None);
         let mut prefill_shown = false;
         let mut prefill_closed = false;
-        let mut prefill_last_emit = std::time::Instant::now() - Duration::from_secs(5);
+        let mut prefill_last_emit: Option<std::time::Instant> = None;
         let mut stall_waits = 0u32;
+        let mut saw_tool_xml = false;
         let health_url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
+        const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
 
         'stream_loop: loop {
             let next_chunk = tokio::select! {
@@ -3715,7 +3719,12 @@ impl LlmChatClient {
                     // 90s without data. A model with experts in RAM can read a long prompt that slowly: while
                     // nothing was written yet and the server still answers, keep waiting (up to ~15 minutes)
                     // instead of dropping the request and sending a new one (the old one would keep a slot busy).
-                    if meter.nothing() && turn_content.is_empty() && raw_tool_calls.is_empty() && stall_waits < 9 {
+                    if !crate::providers::is_external(endpoint)
+                        && meter.nothing()
+                        && turn_content.is_empty()
+                        && raw_tool_calls.is_empty()
+                        && stall_waits < 9
+                    {
                         let alive = tokio::time::timeout(Duration::from_secs(10), signed(self.http.get(&health_url), endpoint).send())
                             .await
                             .ok()
@@ -3758,9 +3767,11 @@ impl LlmChatClient {
                 }
                 Ok(Some(Ok(bytes))) => {
                     buf.extend_from_slice(&bytes);
-                    while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
-                        let line = String::from_utf8_lossy(&buf[..idx]).trim().to_string();
-                        buf.drain(..=idx);
+                    let mut start = 0usize;
+                    while let Some(rel) = buf[start..].iter().position(|b| *b == b'\n') {
+                        let idx = start + rel;
+                        let line = String::from_utf8_lossy(&buf[start..idx]).trim().to_string();
+                        start = idx + 1;
                         if !line.starts_with("data:") {
                             continue;
                         }
@@ -3795,9 +3806,9 @@ impl LlmChatClient {
                                     if finished_prompt && prefill_shown {
                                         prefill_closed = true;
                                         on_event(prefill_step(format!("Prompt letto ({total} token)"), true));
-                                    } else if !finished_prompt && prefill_last_emit.elapsed() >= Duration::from_millis(700) {
+                                    } else if !finished_prompt && prefill_last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(700)) {
                                         prefill_shown = true;
-                                        prefill_last_emit = std::time::Instant::now();
+                                        prefill_last_emit = Some(std::time::Instant::now());
                                         let pct = (done_n as f64 / total as f64 * 100.0).round() as u64;
                                         on_event(prefill_step(
                                             format!("Lettura del prompt: {pct}% ({done_n}/{total} token)"),
@@ -3910,9 +3921,17 @@ impl LlmChatClient {
                                     meter_told = now;
 
                                     // Compute visible content cleanly without leaking raw <tool_use>/<tool_call> tags
-                                    let has_xml_marker = turn_content.contains("<tool_use>")
-                                        || turn_content.contains("<tool_call>");
-                                    if has_xml_marker {
+                                    if !saw_tool_xml && !content_delta.is_empty() {
+                                        let mut tail = turn_content.len().saturating_sub(content_delta.len() + 12);
+                                        while tail > 0 && !turn_content.is_char_boundary(tail) {
+                                            tail -= 1;
+                                        }
+                                        let slice = &turn_content[tail..];
+                                        if slice.contains("<tool_use>") || slice.contains("<tool_call>") {
+                                            saw_tool_xml = true;
+                                        }
+                                    }
+                                    if saw_tool_xml {
                                         let visible_now = strip_tool_xml_for_display(&turn_content);
                                         if visible_now.len() != emitted_visible_len || !reasoning_delta.is_empty() {
                                             emitted_visible_len = visible_now.len();
@@ -3970,6 +3989,13 @@ impl LlmChatClient {
                                 }
                             }
                         }
+                    }
+                    if start > 0 {
+                        buf.drain(..start);
+                    }
+                    if buf.len() > MAX_SSE_LINE_BYTES {
+                        fatal_error = Some("Linea SSE troppo grande dal server LLM.".into());
+                        break 'stream_loop;
                     }
                 }
             }
@@ -5847,7 +5873,7 @@ mod reliability_tests {
         let sent = |url: &str, has: &str, level: &str| {
             let mut b = json!({"model": "m", "reasoning_control": true});
             apply_reasoning_for_model(&mut b, level, &[]);
-            let mut b = body_for_api(url, &b, &crate::providers::thinking_from(Some(has)));
+            let mut b = body_for_api(url, b, &crate::providers::thinking_from(Some(has)));
             b.as_object_mut().unwrap().remove("model");
             b
         };
@@ -5872,7 +5898,7 @@ mod reliability_tests {
         let google = |model: &str, has: &str, level: &str| {
             let mut b = json!({ "model": model });
             apply_reasoning_for_model(&mut b, level, &[]);
-            let b = body_for_api("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", &b, &crate::providers::thinking_from(Some(has)));
+            let b = body_for_api("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", b, &crate::providers::thinking_from(Some(has)));
             assert!(b["extra_body"].is_null() || b["reasoning_effort"].is_null(), "both together are refused");
             b.pointer("/extra_body/google/thinking_config").cloned().unwrap_or_else(|| b["reasoning_effort"].clone())
         };

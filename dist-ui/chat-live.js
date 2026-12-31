@@ -194,7 +194,7 @@ function answerOver({ id, msg, open }, error) {
     msg.versionIdx = vi;
   }
   if (error) { SoundFX.error(); Access.fromMessage(error); }
-  else SoundFX.done();
+  else { SoundFX.done(); if (open) window.Mascot?.happy(); }
   if (msg.routed) noteRealModel(msg).then(() => { persistChats(id); if (id === currentChatId) patchStreamingMessage(msg.id); });
   if (!open) {
     persistChats(id);

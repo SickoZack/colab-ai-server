@@ -142,7 +142,10 @@ fn now(stage: &'static str, got: u64, error: &str) {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    crate::http_client_builder().user_agent("Daemon").connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(40)).build().map_err(|e| e.to_string())
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::http_client_builder().user_agent("Daemon").connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(40)).build().map_err(|e| e.to_string()))
+        .clone()
 }
 
 /// At the start of the app. What was downloaded for a version that is this one now is not needed any more.
@@ -318,11 +321,14 @@ pub async fn update_install(app: AppHandle, ctrl: State<'_, Arc<AppController>>)
     #[cfg(windows)]
     let _held = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).map_err(|e| e.to_string())? };
     let (g, p) = (f.clone(), file.clone());
-    if let Err(e) = tokio::task::spawn_blocking(move || whole(&p, &g).map(|_| ())).await.map_err(|e| e.to_string())? {
-        now("error", 0, &e);
-        let _ = app.emit("update", view(&dir));
-        return Err(e);
-    }
+    let verified = match tokio::task::spawn_blocking(move || whole(&p, &g)).await.map_err(|e| e.to_string())? {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            now("error", 0, &e);
+            let _ = app.emit("update", view(&dir));
+            return Err(e);
+        }
+    };
     match way() {
         Way::Apk => return Ok(file.to_string_lossy().into_owned()),
         Way::Setup => {
@@ -336,9 +342,12 @@ pub async fn update_install(app: AppHandle, ctrl: State<'_, Arc<AppController>>)
             #[cfg(target_os = "linux")]
             let file = {
                 let to = crate::agent_tools::downloads_dir().join(&f.file);
-                hand_over(&whole(&file, &f)?, &to)?;
+                let to_write = to.clone();
+                tokio::task::spawn_blocking(move || hand_over(&verified, &to_write)).await.map_err(|e| e.to_string())??;
                 to
             };
+            #[cfg(not(target_os = "linux"))]
+            let _ = verified;
             tauri_plugin_opener::open_path(&file, None::<&str>).map_err(|e| format!("Nessun programma apre i pacchetti: {e}"))?;
         }
     }

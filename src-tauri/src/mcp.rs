@@ -232,6 +232,9 @@ async fn read_answer(res: reqwest::Response, id: u64, sse: bool) -> Result<Value
             if let Some(d) = line.strip_prefix("data:") {
                 data.push_str(d.strip_prefix(' ').unwrap_or(d));
                 data.push('\n');
+                if data.len() > 20_000_000 {
+                    return Err("La risposta del plugin è troppo grande.".into());
+                }
             } else if line.is_empty() && !data.is_empty() {
                 if let Some(m) = serde_json::from_str(&data).ok().and_then(find) {
                     return Ok(m);
@@ -550,22 +553,36 @@ mod program {
         }
 
         pub async fn send(&self, msg: &Value, id: Option<u64>) -> Result<Value, String> {
+            struct WaitGuard<'a> {
+                map: &'a Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+                id: Option<u64>,
+            }
+            impl Drop for WaitGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(id) = self.id.take() {
+                        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    }
+                }
+            }
             let rx = id.map(|id| {
                 let (tx, rx) = oneshot::channel();
                 self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
                 rx
             });
+            let mut guard = WaitGuard { map: &self.waiting, id };
             let sent = self.input.lock().await.write_all(format!("{msg}\n").as_bytes()).await;
             if sent.is_err() || self.dead() {
                 return Err(self.why().await);
             }
-            match rx {
+            let res = match rx {
                 Some(rx) => match rx.await {
                     Ok(v) => Ok(v),
                     Err(_) => Err(self.why().await),
                 },
                 None => Ok(Value::Null),
-            }
+            };
+            guard.id = None;
+            res
         }
 
         async fn why(&self) -> String {

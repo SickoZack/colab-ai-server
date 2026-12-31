@@ -58,10 +58,12 @@ window.Bot = (() => {
   }
   /** The first time: it thinks with the model of the chat, else with the one that is there. */
   async function anyBrain() {
+    if (!data) await load();
+    if (!data?.settings) return false;
     if (data.settings.brain) return true;
     const at = window.apiTarget && !window.apiTarget.isImage ? Providers.target() : "";
     await save({ brain: at || (chatSnap()?.isRunning || !Providers.count() ? "gpu" : "") });
-    return !!data.settings.brain;
+    return !!data?.settings?.brain;
   }
   async function turn(on) {
     if (on) { await anyBrain(); window.AndroidPowerBridge?.askNotices?.(); }
@@ -310,9 +312,9 @@ window.Bot = (() => {
     const d = draft, seg = (f, l) => `<span class="set-seg bot-seg" role="radiogroup">${l.map(([v, name]) => `<button type="button" role="radio" data-set="${f}" data-v="${v}" class="${String(d[f]) === String(v) ? "selected" : ""}" aria-checked="${String(d[f]) === String(v)}">${name}</button>`).join("")}</span>`;
     const EVERY = [[15, "15 minuti"], [30, "30 minuti"], [60, "1 ora"], [120, "2 ore"], [180, "3 ore"], [360, "6 ore"], [720, "12 ore"]];
     if (!EVERY.some(([n]) => n === +d.every)) EVERY.push([+d.every, +d.every % 60 ? `${d.every} minuti` : `${d.every / 60} ore`]);
-    const when = d.how === "once" ? `<input type="datetime-local" data-f="at" value="${d.at}" aria-label="Quando">`
+    const when = d.how === "once" ? `<input type="datetime-local" data-f="at" value="${escapeHtml(d.at)}" aria-label="Quando">`
       : d.how === "every" ? `<div class="set-chips">${EVERY.sort((a, b) => a[0] - b[0]).map(([n, name]) => `<button type="button" class="bot-chip${n === +d.every ? " selected" : ""}" data-set="every" data-v="${n}">${name}</button>`).join("")}</div>`
-      : `<div class="bot-day"><input type="time" data-f="time" value="${d.time}" aria-label="Ora" required><div class="bot-days" role="group" aria-label="Giorni">${[1, 2, 3, 4, 5, 6, 7].map((n) => { const on = !d.days.length || d.days.includes(n); return `<button type="button" data-day="${n}" class="${on ? "selected" : ""}" aria-pressed="${on}" aria-label="${dayName(n, "long")}" data-no-i18n>${dayName(n, "narrow")}</button>`; }).join("")}</div></div>`;
+      : `<div class="bot-day"><input type="time" data-f="time" value="${escapeHtml(d.time)}" aria-label="Ora" required><div class="bot-days" role="group" aria-label="Giorni">${[1, 2, 3, 4, 5, 6, 7].map((n) => { const on = !d.days.length || d.days.includes(n); return `<button type="button" data-day="${n}" class="${on ? "selected" : ""}" aria-pressed="${on}" aria-label="${dayName(n, "long")}" data-no-i18n>${dayName(n, "narrow")}</button>`; }).join("")}</div></div>`;
     el("botForm").innerHTML = `${seg("remind", [[false, "Un lavoro"], [true, "Un promemoria"]])}
       <p class="bot-hint">${d.remind ? "All'ora giusta ti mostra queste parole, anche senza rete e senza modello." : "Lo fa l'agente da solo: cerca sul web, legge pagine e file, poi ti scrive."}</p>
       <textarea id="botWhat" data-f="what" rows="3" maxlength="4000" placeholder="${d.remind ? "Per esempio: compra il pane" : "Per esempio: guarda se è uscita una nuova versione di llama.cpp e dimmi cosa cambia"}">${escapeHtml(d.what)}</textarea>
@@ -338,8 +340,9 @@ window.Bot = (() => {
     if (!what) { notify(d.remind ? "Scrivi che cosa ti deve ricordare." : "Scrivi che cosa deve fare.", "warn", 3000); el("botWhat").focus(); return; }
     const when = d.how === "once" ? { at: new Date(d.at).getTime() } : d.how === "every" ? { every: +d.every } : { time: d.time, days: d.days };
     if (d.how === "once" && !(when.at > Date.now())) { notify("Quel momento è già passato: scegline uno che deve ancora venire.", "warn", 3500); return; }
+    if (!data) await load();
     // the first task switches the bot on
-    if (!data.settings.on && !d.id) await turn(true);
+    if (!data?.settings?.on && !d.id) await turn(true);
     if (await put({ ...d, what, title: d.title.trim(), when, on: true })) { close(); notify(`${T(d.id ? "Salvato" : "Ci penso io")}: ${whenText(when)}`, "ok", 3000); }
   }
   async function del(id) {
@@ -486,9 +489,9 @@ window.Bot = (() => {
     renderAttachments();
     chatAutoStick = true;
     SoundFX.send();
-    if (!data.settings.on) window.AndroidPowerBridge?.askNotices?.();
+    if (!data?.settings?.on) window.AndroidPowerBridge?.askNotices?.();
     try { await invoke("bot_say", { text, images, files }); await refresh(); } catch (e) { box.value = text; notify(errText(e), "warn"); }
-    if (!data.here && typeof lookSoon === "function") lookSoon(2500);
+    if (!data?.here && typeof lookSoon === "function") lookSoon(2500);
   }
   async function say(text) {
     openChat();
@@ -499,7 +502,7 @@ window.Bot = (() => {
   function stop() {
     for (const m of chatHistory.filter((x) => x.isStreaming && !x.stopping)) {
       m.stopping = true;
-      const chat = m.chat || CHAT, at = m.device || (m.id === WAIT && data.doingOs ? data.home : "");
+      const chat = m.chat || CHAT, at = m.device || (m.id === WAIT && data?.doingOs ? data.home : "");
       (at ? invoke("live_ask", { device: at, order: { chat, kind: "stop" } }) : invoke("stop_chat_stream", { chatId: chat })).catch((e) => notify(errText(e), "warn"));
     }
     updateSendButton();
@@ -614,7 +617,14 @@ window.Bot = (() => {
     await refresh();
     if (window.AndroidPowerBridge?.takeOpen?.() === "bot") openChat();
   }
-  for (const ev of ["visibilitychange", "focus"]) (ev === "focus" ? window : document).addEventListener(ev, () => { if (!document.hidden) { load(); refresh(); } });
+  let lastResumeAt = 0;
+  for (const ev of ["visibilitychange", "focus"]) (ev === "focus" ? window : document).addEventListener(ev, () => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastResumeAt < 600) return;
+    lastResumeAt = now;
+    load(); refresh();
+  });
   window.addEventListener("backupchange", () => load());
   window.onBotWorked = () => { load(); refresh(); };
   window.onOpenBot = () => { if (data && window.AndroidPowerBridge?.takeOpen?.() === "bot") openChat(); }; // else start() finds it

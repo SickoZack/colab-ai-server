@@ -156,7 +156,6 @@ def _save_to_library(src: str) -> str | None:
     try:
         if not src or not src.lower().endswith(_LIB_EXT) or not os.path.isfile(src):
             return None
-        import hashlib
         with open(src, "rb") as f:
             h = hashlib.md5(f.read()).hexdigest()[:12]
         dst = os.path.join(LIB_DIR, f"{h}{os.path.splitext(src)[1].lower()}")
@@ -479,17 +478,20 @@ def install_lora_from_url(src_spec: str, token_in: str = ""):
     else:
         fallback_name = os.path.basename(urllib.parse.urlparse(dl_url).path) or f"lora_{uuid.uuid4().hex[:6]}.safetensors"
 
-    if "civitai.com" in dl_url and tok and "token=" not in dl_url:
-        sep = "&" if "?" in dl_url else "?"
-        dl_url = f"{dl_url}{sep}token={urllib.parse.quote(tok)}"
-
     hdr_path = f"/tmp/lora_hdr_{uuid.uuid4().hex[:8]}.txt"
     tmp_path = os.path.join(LORAS_DIR, f".tmp_{uuid.uuid4().hex[:8]}.part")
     try:
-        subprocess.run(["curl", "-fsSL", "--retry", "3", "-D", hdr_path, "-o", tmp_path, dl_url], check=True)
+        cmd = ["curl", "-fsSL", "--retry", "3", "-D", hdr_path, "-o", tmp_path]
+        if "civitai.com" in dl_url and tok:
+            cmd.extend(["-H", f"Authorization: Bearer {tok}"])
+        cmd.append(dl_url)
+        r = subprocess.run(cmd, check=False, timeout=600)
+        if r.returncode != 0:
+            raise gr.Error(f"Download LoRA fallito (curl codice {r.returncode}).")
         chosen_name = fallback_name
         if os.path.exists(hdr_path):
-            hdr_txt = open(hdr_path, encoding="utf-8", errors="replace").read()
+            with open(hdr_path, encoding="utf-8", errors="replace") as hf:
+                hdr_txt = hf.read()
             m_cd = re.findall(r'filename="?([^"\r\n;]+)"?', hdr_txt, flags=re.IGNORECASE)
             if m_cd:
                 chosen_name = os.path.basename(m_cd[-1].strip())
@@ -1373,24 +1375,28 @@ def _collect_hw_metrics() -> dict:
 class _ComfyWS:
     def __init__(self, host: str, port: int, client_id: str) -> None:
         self.sock = socket.create_connection((host, port), timeout=5)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET /ws?clientId={client_id} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode("ascii"))
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WebSocket handshake closed")
-            buf += chunk
-        _, self.buf = buf.split(b"\r\n\r\n", 1)
-        self.sock.settimeout(0.4)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET /ws?clientId={client_id} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self.sock.sendall(req.encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("WebSocket handshake closed")
+                buf += chunk
+            _, self.buf = buf.split(b"\r\n\r\n", 1)
+            self.sock.settimeout(0.4)
+        except Exception:
+            self.close()
+            raise
 
     def _read_exact(self, n: int) -> bytes:
         while len(self.buf) < n:
@@ -1425,12 +1431,16 @@ class _ComfyWS:
             opcode = hdr[0] & 0x0F
             masked = (hdr[1] & 0x80) != 0
             length = hdr[1] & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
-            mask = self._read_exact(4) if masked else b""
-            payload = self._read_exact(length)
+            self.sock.settimeout(10.0)
+            try:
+                if length == 126:
+                    length = struct.unpack("!H", self._read_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._read_exact(8))[0]
+                mask = self._read_exact(4) if masked else b""
+                payload = self._read_exact(length)
+            finally:
+                self.sock.settimeout(0.4)
             if masked:
                 payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
             if opcode == 0x8:
@@ -1617,7 +1627,8 @@ def _run_diffusers_generation(prompt_used, neg_used, w, h, seed, cfg, steps, fra
             kwargs["num_images_per_prompt"] = batch
         if ref_img and "image" in sig:
             from PIL import Image
-            kwargs["image"] = Image.open(ref_img).convert("RGB").resize((int(w), int(h)))
+            with Image.open(ref_img) as _im:
+                kwargs["image"] = _im.convert("RGB").resize((int(w), int(h)))
         if "generator" in sig:
             gen_dev = "cpu" if _VRAM < 24000 else "cuda"
             kwargs["generator"] = torch.Generator(device=gen_dev).manual_seed(int(seed) % (2**31 - 1))
@@ -2041,14 +2052,19 @@ def _run_generation_core(
             inner["_end"] = _send_picture(inner.pop("_last"))["file"]
         if twice:
             inner["_upsampler"] = extra_name("ltx" + ltx_version(_model_words()))
-        if join and CFG.get("arch") == "ltx2":  # goes on from the last nine frames: the movement continues too
+        if join and CFG.get("arch") == "ltx2" and join["frames"] >= 9:  # goes on from the last nine frames: the movement continues too
             tail = os.path.join(OUT_DIR, f"tail_{uuid.uuid4().hex[:8]}.mp4")
             n = join["frames"]
-            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", join["path"], "-vf", f"select=gte(n\\,{max(0, n - 9)}),setpts=N/{join['fps']:.4f}/TB", "-an", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", tail], check=True, timeout=300)
-            if n >= 9:
+            try:
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", join["path"], "-vf", f"select=gte(n\\,{n - 9}),setpts=N/{join['fps']:.4f}/TB", "-an", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", tail], check=True, timeout=300)
                 inner["_tail"] = _send_file(tail)
                 join["skip"] = 9
-            os.remove(tail)
+            finally:
+                if os.path.exists(tail):
+                    try:
+                        os.remove(tail)
+                    except OSError:
+                        pass
         edit_name = _upload_image(ref_img) if ref_img and not (made or mask or refs) else None
         try:
             ws = _ComfyWS(urllib.parse.urlparse(COMFY_URL).hostname, urllib.parse.urlparse(COMFY_URL).port or 8188, CLIENT_ID)
@@ -2296,8 +2312,22 @@ def _run_generation_core(
                                 "type": im.get("type", "output"),
                             })
                             final = os.path.join(OUT_DIR, f"{int(time.time())}_{bi}_{os.path.basename(im['filename'])}")
-                            urllib.request.urlretrieve(f"{COMFY_URL}/view?{q}", final + ".part")
-                            os.replace(final + ".part", final)
+                            part = final + ".part"
+                            try:
+                                with urllib.request.urlopen(f"{COMFY_URL}/view?{q}", timeout=120) as resp, open(part, "wb") as out_f:
+                                    while True:
+                                        chunk = resp.read(256 * 1024)
+                                        if not chunk:
+                                            break
+                                        out_f.write(chunk)
+                                os.replace(part, final)
+                            except Exception:
+                                if os.path.exists(part):
+                                    try:
+                                        os.remove(part)
+                                    except OSError:
+                                        pass
+                                raise
                             if work:
                                 put_back(final, work)
                             if join:
@@ -2380,12 +2410,9 @@ _FAM = CFG.get("model_family", "custom_media")
 _ARCH = CFG.get("arch") or "sdxl"
 _IS_CUSTOM_MEDIA = _FAM == "custom_media"
 _IS_CUSTOM_VIDEO = _IS_CUSTOM_MEDIA and (CFG.get("kind") == "video" or _ARCH in _VIDEO_ARCHS)
-_IS_CHROMA = _FAM == "checkpoint" or (_IS_CUSTOM_MEDIA and not _IS_CUSTOM_VIDEO)  # image screen
 _FAM_ID = (CFG.get("custom_id") or f"custom_{_ARCH}") if _IS_CUSTOM_MEDIA else (f"checkpoint_{_ARCH}" if _FAM == "checkpoint" else _FAM)
 _VRAM = int(CFG.get("vram_total_mb", 0))
 _IS_T4 = _VRAM < 20000
-_IS_HIGH_VRAM = _VRAM >= 70000
-_IS_MID_VRAM = 38000 <= _VRAM < 70000
 _IS_VIDEO = _IS_CUSTOM_VIDEO
 
 _NAME, _KIND = "Modello", "Immagini"
@@ -2627,6 +2654,7 @@ _HIST_WIRED: set = set()
 
 def _wire(go, stop, fn, inputs, panel, out, gallery):
     evt = go.click(fn, inputs=inputs, outputs=[out, panel, gallery], show_progress="hidden", concurrency_limit=1)
+    stop.click(interrupt_generation, inputs=None, outputs=panel, cancels=[evt], show_progress="hidden")
 
     # A tap on the history shows the item in the main player (the gallery's own full-screen preview opened a
     # second <video> decoder, which froze the WebKit webview of the desktop app) and reloads the prompt,
@@ -2787,10 +2815,15 @@ _app.router.routes.insert(0, _app.router.routes.pop())
 # ----------------------------------------------------------------------------------------------
 from fastapi import Body, Query  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
+try:
+    from fastapi.responses import FileResponse  # noqa: E402
+except ImportError:
+    FileResponse = None  # type: ignore[assignment]
 
 _API_N0 = len(_app.router.routes)
 _SAMPLERS_FALLBACK = ["euler", "euler_ancestral", "heun", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde", "res_multistep", "uni_pc", "deis", "ddim"]
 _SCHEDULERS_FALLBACK = ["beta", "simple", "normal", "sgm_uniform", "karras", "exponential", "ddim_uniform"]
+_COMFY_CHOICES_CACHE: dict[tuple[str, str], list[str]] = {}
 
 
 def _api_auth(key: str) -> None:
@@ -2801,10 +2834,16 @@ def _api_auth(key: str) -> None:
 def _comfy_choices(node: str, field: str, fallback: list[str]) -> list[str]:
     if CFG.get("backend") == "diffusers":
         return list(fallback)
+    key = (node, field)
+    cached = _COMFY_CHOICES_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     try:
         info = _get_json(f"/object_info/{node}")[node]["input"]["required"][field][0]
         if isinstance(info, list) and info:
-            return [str(x) for x in info]
+            choices = [str(x) for x in info]
+            _COMFY_CHOICES_CACHE[key] = choices
+            return list(choices)
     except Exception:
         pass
     return list(fallback)
@@ -3170,9 +3209,11 @@ def _api_file(name: str = Query(...), thumb: int = Query(0), x_api_key: str = He
             return Response(buf.getvalue(), media_type="image/jpeg")
         except Exception:
             pass
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if FileResponse is not None:
+        return FileResponse(path, media_type=mime)
     with open(path, "rb") as f:
-        data = f.read()
-    return Response(data, media_type=mimetypes.guess_type(path)[0] or "application/octet-stream")
+        return Response(f.read(), media_type=mime)
 
 
 @_app.post("/api/v1/upload")
@@ -3210,7 +3251,10 @@ def _api_upload(body: dict = Body(...), x_api_key: str = Header(default="")):
         raise HTTPException(status_code=400, detail="Il file non è un'immagine leggibile")
     if body.get("mask"):  # not a picture of the gallery
         for old in sorted((os.path.join(OUT_DIR, n) for n in os.listdir(OUT_DIR) if n.startswith("mask_")), key=os.path.getmtime)[:-8]:
-            os.remove(old)
+            try:
+                os.remove(old)
+            except OSError:
+                pass
         dst = os.path.join(OUT_DIR, f"mask_{uuid.uuid4().hex[:8]}{ext}")
         os.replace(tmp, dst)
         return {"name": os.path.basename(dst)}

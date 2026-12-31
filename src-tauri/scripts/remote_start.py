@@ -419,9 +419,20 @@ cd /; rm -rf "{src}"
                 os.killpg(proc.pid, 9)
             except OSError:
                 pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
     if proc.returncode != 0:
-        with open(logf, encoding="utf-8", errors="replace") as f:
-            lines = f.read().strip().splitlines()
+        try:
+            with open(logf, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                sz = f.tell()
+                if sz > 131072:
+                    f.seek(sz - 131072)
+                lines = f.read().decode("utf-8", errors="replace").strip().splitlines()
+        except OSError:
+            lines = []
         bad = [ln for ln in lines if re.search(r"error|non trovato|fatal|killed", ln, re.I) and not re.match(r"(g?make|ninja)\b", ln)] or lines
         raise RuntimeError(f"compilazione della llama.cpp per «{arch}» non riuscita: {' | '.join(bad[:3])[:500]}")
     log(f"✓ Compilata in {int(time.time() - t0) // 60} min {int(time.time() - t0) % 60:02d} s.")
@@ -937,22 +948,34 @@ def try_launch_strata(st: str, source: list[str], alias: str, ctx: int, slots: i
     said = ""
     with open("/content/llama.log", "w", encoding="utf-8") as lf:
         proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-    with open("/content/llama.log", encoding="utf-8", errors="replace") as out:
-        while proc.poll() is None and time.time() - t0 < wait_s:
-            now = next((s for s in map(strata_progress, reversed(re.split(r"[\r\n]+", out.read()))) if s), said)
-            # a new phase is said at once, the numbers of the same one every now and then
-            pause = 60 if now == said else 12 if now.split(" ")[:3] == said.split(" ")[:3] else 0
-            if now and time.time() - last_said >= pause:
-                log(f"Strata: {now}...")
-                said, last_said = now, time.time()
-            again = re.search(r"scarico il modello: ([\d,]+) di ([\d,]+) GB", now) if own_gb else None
-            if again and float(again[2].replace(",", ".")) - float(again[1].replace(",", ".")) > own_gb / 2:
-                force_kill_pattern(ST_PATTERN, wait_s=5.0)
-                return False, "strata: not these files"
-            if picky and re.search(ST_NO_ROOM, strata_said(t0)):
-                force_kill_pattern(ST_PATTERN, wait_s=5.0)
-                return False, "strata: no room"
-            time.sleep(2)
+    try:
+        with open("/content/llama.log", encoding="utf-8", errors="replace") as out:
+            while proc.poll() is None and time.time() - t0 < wait_s:
+                chunk = out.read(65536)
+                now = next((s for s in map(strata_progress, reversed(re.split(r"[\r\n]+", chunk))) if s), said) if chunk else said
+                # a new phase is said at once, the numbers of the same one every now and then
+                pause = 60 if now == said else 12 if now.split(" ")[:3] == said.split(" ")[:3] else 0
+                if now and time.time() - last_said >= pause:
+                    log(f"Strata: {now}...")
+                    said, last_said = now, time.time()
+                again = re.search(r"scarico il modello: ([\d,]+) di ([\d,]+) GB", now) if own_gb else None
+                if again and float(again[2].replace(",", ".")) - float(again[1].replace(",", ".")) > own_gb / 2:
+                    force_kill_pattern(ST_PATTERN, wait_s=5.0)
+                    return False, "strata: not these files"
+                if picky and re.search(ST_NO_ROOM, strata_said(t0)):
+                    force_kill_pattern(ST_PATTERN, wait_s=5.0)
+                    return False, "strata: no room"
+                time.sleep(2)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
     err = ""
     if proc.poll() is None:
         err = f"strata: troppo lento, fermato dopo {int(wait_s / 60)} minuti"
@@ -1149,10 +1172,22 @@ def part_with(repo_id: str, others: list, tensor: str) -> tuple[str, int, dict] 
 
 def gguf_has(paths: list[str], tensor: str) -> bool:
     """Is this tensor in one of the files? Their names are at the beginning, before the weights."""
+    needle = tensor.encode()
     for p in paths:
-        with open(p, "rb") as f:
-            if tensor.encode() in f.read(96 * 1024 * 1024):
-                return True
+        try:
+            with open(p, "rb") as f:
+                overlap = b""
+                read_total = 0
+                while read_total < 64 * 1024 * 1024:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    read_total += len(chunk)
+                    if needle in (overlap + chunk):
+                        return True
+                    overlap = chunk[-len(needle):] if len(needle) < len(chunk) else chunk
+        except OSError:
+            continue
     return False
 
 
@@ -1494,7 +1529,18 @@ def _wait_cf_dns_authoritative(tunnel_url: str, max_wait: float = 25.0) -> bool:
     return False
 
 
+_ACTIVE_STOP_METRICS: threading.Event | None = None
+
+
 def main() -> None:
+    try:
+        _main()
+    finally:
+        if _ACTIVE_STOP_METRICS is not None:
+            _ACTIVE_STOP_METRICS.set()
+
+
+def _main() -> None:
     ts_start_bg(log)  # Tailscale (if on) joins while the model loads
     try:
         smi = run_checked(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]).splitlines()[0]
@@ -1515,7 +1561,9 @@ def main() -> None:
     log(f"GPU rilevata: {gpu_name} ({vram_mb} MB VRAM · {host_ram_gb:.1f} GB RAM)")
     global PARALLEL_SLOTS
     PARALLEL_SLOTS = parallel_slots_for(vram_mb)
+    global _ACTIVE_STOP_METRICS
     _stop_metrics = start_metrics_streamer(1.0)
+    _ACTIVE_STOP_METRICS = _stop_metrics
 
     for pat in ("ComfyUI/main.py", "gradio_qwen_ui.py", "llama-server", FT_PATTERN, ST_PATTERN, "cloudflared"):
         force_kill_pattern(pat, wait_s=2.0)

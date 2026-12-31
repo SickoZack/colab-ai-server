@@ -16,22 +16,24 @@ type R<T> = Result<T, ()>;
 
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        if self.p + n > self.b.len() {
+        let end = self.p.checked_add(n).ok_or(())?;
+        if end > self.b.len() {
             return Err(());
         }
-        let s = &self.b[self.p..self.p + n];
-        self.p += n;
+        let s = &self.b[self.p..end];
+        self.p = end;
         Ok(s)
     }
     fn u32(&mut self) -> R<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
     fn u64(&mut self) -> R<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn string(&mut self) -> R<String> {
-        let n = self.u64()? as usize;
+        let n = usize::try_from(self.u64()?).map_err(|_| ())?;
         if n > 1 << 26 { return Err(()); }
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
     /// Reads one value of GGUF type `t`; numbers come back as f64, everything else is skipped (Null).
-    fn value(&mut self, t: u32) -> R<Value> {
+    fn value(&mut self, t: u32, depth: u8) -> R<Value> {
+        if depth > 8 { return Err(()); }
         Ok(match t {
             0 | 1 | 7 => json!(self.take(1)?[0]),
             2 | 3 => { self.take(2)?; Value::Null }
@@ -41,10 +43,11 @@ impl<'a> Rd<'a> {
             8 => { self.string()?; Value::Null }
             9 => {
                 let et = self.u32()?;
-                let n = self.u64()? as usize;
+                let n = usize::try_from(self.u64()?).map_err(|_| ())?;
+                if n > self.b.len().saturating_sub(self.p) { return Err(()); }
                 let mut out = Vec::new();
                 for _ in 0..n {
-                    let v = self.value(et)?;
+                    let v = self.value(et, depth + 1)?;
                     if n <= 4096 { out.push(v); }
                 }
                 if n <= 4096 { Value::Array(out) } else { Value::Null }
@@ -68,20 +71,24 @@ fn parse(b: &[u8]) -> R<Header> {
     let mut r = Rd { b, p: 0 };
     if r.take(4)? != b"GGUF" { return Err(()); }
     let _ver = r.u32()?;
-    let n_t = r.u64()? as usize;
-    let n_kv = r.u64()? as usize;
+    let n_t = usize::try_from(r.u64()?).map_err(|_| ())?;
+    let n_kv = usize::try_from(r.u64()?).map_err(|_| ())?;
+    let max_entries = b.len() / 8;
+    if n_kv > max_entries || n_t > max_entries { return Err(()); }
     let mut meta = HashMap::new();
     for _ in 0..n_kv {
         let k = r.string()?;
         let t = r.u32()?;
         // of the texts, only the ones kv_shape needs (same list as read_gguf_meta in remote_start.py)
-        let v = if t == 8 && (k.ends_with(".layer_pattern") || k.ends_with(".recurrent_kv_cache_mode")) { json!(r.string()?) } else { r.value(t)? };
+        let v = if t == 8 && (k.ends_with(".layer_pattern") || k.ends_with(".recurrent_kv_cache_mode")) { json!(r.string()?) } else { r.value(t, 0)? };
         meta.insert(k, v);
     }
-    let mut tensors = Vec::with_capacity(n_t);
+    let cap = n_t.min(b.len().saturating_sub(r.p) / 16);
+    let mut tensors = Vec::with_capacity(cap);
     for _ in 0..n_t {
         let name = r.string()?;
         let nd = r.u32()? as usize;
+        if nd > 16 { return Err(()); }
         for _ in 0..nd { r.u64()?; }
         r.u32()?;
         let off = r.u64()?;
@@ -98,7 +105,8 @@ fn architecture(b: &[u8]) -> Option<String> {
     r.take(4).ok()?;
     r.u32().ok()?;
     let _n_t = r.u64().ok()?;
-    let n_kv = r.u64().ok()? as usize;
+    let n_kv = usize::try_from(r.u64().ok()?).ok()?;
+    if n_kv > b.len() / 8 { return None; }
     for _ in 0..n_kv {
         let k = r.string().ok()?;
         let t = r.u32().ok()?;
@@ -106,13 +114,14 @@ fn architecture(b: &[u8]) -> Option<String> {
             let s = r.string().ok()?;
             if k == "general.architecture" { return Some(s); }
         } else {
-            r.value(t).ok()?;
+            r.value(t, 0).ok()?;
         }
     }
     None
 }
 
 async fn get_range(c: &reqwest::Client, url: &str, token: &str, from: usize, to: usize) -> Result<(Vec<u8>, u64), String> {
+    use futures_util::StreamExt;
     let mut req = c.get(url).header("Range", format!("bytes={from}-{to}"));
     if !token.is_empty() { req = req.bearer_auth(token); }
     let resp = req.send().await.map_err(|_| "Hugging Face non raggiungibile.".to_string())?;
@@ -120,11 +129,21 @@ async fn get_range(c: &reqwest::Client, url: &str, token: &str, from: usize, to:
     let status_code = resp.status().as_u16();
     let cl = resp.content_length();
     let hdr_total = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse::<u64>().ok());
-    let b = resp.bytes().await.map_err(|_| "Connessione lenta: lettura del modello interrotta, riprova.".to_string())?;
+    let limit = to.saturating_sub(from).saturating_add(1).max(65_536);
+    let mut out = Vec::with_capacity(limit.min(2 << 20));
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "Connessione lenta: lettura del modello interrotta, riprova.".to_string())?;
+        let need = limit.saturating_sub(out.len());
+        if need == 0 { break; }
+        let take = chunk.len().min(need);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= limit { break; }
+    }
     let total = hdr_total
-        .or_else(|| cl.map(|len| from as u64 + len))
-        .unwrap_or_else(|| if from == 0 && status_code == 200 { b.len() as u64 } else { 0 });
-    Ok((b.to_vec(), total))
+        .or_else(|| cl.map(|len| if status_code == 200 { len } else { from as u64 + len }))
+        .unwrap_or(if from == 0 && status_code == 200 { out.len() as u64 } else { 0 });
+    Ok((out, total))
 }
 
 fn gguf_http() -> &'static reqwest::Client {

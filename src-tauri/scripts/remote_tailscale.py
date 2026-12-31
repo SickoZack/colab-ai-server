@@ -8,6 +8,7 @@
 # The auth key is never printed.
 import json as _ts_json
 import os as _ts_os
+import re as _ts_re
 import subprocess as _ts_sp
 import tarfile as _ts_tar
 import threading as _ts_thr
@@ -19,6 +20,8 @@ _TS_SOCK = _TS_DIR + "/tailscaled.sock"
 _TS_CLI = _TS_DIR + "/tailscale"
 _TS_DAEMON = _TS_DIR + "/tailscaled"
 _TS_UP_LOG = _TS_DIR + "/up.log"
+_TS_LOCK = _ts_thr.Lock()
+_TS_LOGIN_RE = _ts_re.compile(r"https://login\.tailscale\.com/a/[A-Za-z0-9]+")
 
 
 def _ts_on():
@@ -71,11 +74,16 @@ def _ts_install(say):
         return True
     _ts_os.makedirs(_TS_DIR, exist_ok=True)
     say("Tailscale: scarico il client sulla GPU...")
+    tgz = f"/tmp/tailscale_{_ts_os.getpid()}.tgz"
     try:
         with _ts_req.urlopen("https://pkgs.tailscale.com/stable/?mode=json", timeout=20) as r:
             tar_name = _ts_json.load(r)["Tarballs"]["amd64"]
-        tgz = "/tmp/tailscale.tgz"
-        _ts_req.urlretrieve("https://pkgs.tailscale.com/stable/" + tar_name, tgz)
+        with _ts_req.urlopen("https://pkgs.tailscale.com/stable/" + tar_name, timeout=60) as r, open(tgz, "wb") as out:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
         safe = {"filter": "data"} if hasattr(_ts_tar, "data_filter") else {}  # newer Python warns without it
         with _ts_tar.open(tgz) as t:
             for m in t.getmembers():
@@ -89,14 +97,19 @@ def _ts_install(say):
     except Exception as e:
         say(f"Tailscale: download non riuscito ({e}).")
         return False
+    finally:
+        if _ts_os.path.exists(tgz):
+            try:
+                _ts_os.remove(tgz)
+            except OSError:
+                pass
 
 
 def _ts_login_url():
     try:
         with open(_TS_UP_LOG, encoding="utf-8", errors="replace") as f:
             txt = f.read()
-        import re as _re
-        m = _re.findall(r"https://login\.tailscale\.com/a/[A-Za-z0-9]+", txt)
+        m = _TS_LOGIN_RE.findall(txt)
         return m[-1] if m else ""
     except Exception:
         return ""
@@ -109,47 +122,48 @@ def ts_start(say=None):
         return
     say = say or (lambda m: print(m, flush=True))
     key = _ts_os.environ.get("TS_AUTHKEY", "").strip()
-    try:
-        if ts_ip() or not _ts_install(say):
-            return
-        if not _ts_alive("tailscaled"):
-            with open(_TS_DIR + "/tailscaled.log", "w", encoding="utf-8") as lf:
-                # userspace networking: no TUN device needed; inbound tailnet connections are
-                # delivered to this VM's localhost ports. mem: state = ephemeral node.
-                _ts_sp.Popen(
-                    [_TS_DAEMON, "--tun=userspace-networking", "--state=mem:", "--socket=" + _TS_SOCK],
-                    stdin=_ts_sp.DEVNULL, stdout=lf, stderr=_ts_sp.STDOUT, start_new_session=True,
-                )
-            for _ in range(30):
-                if _ts_os.path.exists(_TS_SOCK):
-                    break
-                _ts_time.sleep(0.5)
-        if _ts_alive("tailscale --socket " + _TS_SOCK + " up"):
-            url = _ts_login_url()
-            if url:
-                print("TS_LOGIN_URL=" + url, flush=True)
-            return  # a login is already in progress
-        host = (_ts_os.environ.get("TS_HOSTNAME", "") or "colab-gpu").strip()
-        args = [_TS_CLI, "--socket", _TS_SOCK, "up", "--hostname=" + host, "--accept-dns=false"]
-        if key:
-            args.append("--authkey=" + key)
-            say(f"Tailscale: collego la GPU alla tua rete come '{host}'...")
-        else:
-            say(f"Tailscale: per collegare '{host}' approva la GPU nella pagina Tailscale che si apre.")
-        with open(_TS_UP_LOG, "w", encoding="utf-8") as lf:
-            _ts_sp.Popen(args, stdin=_ts_sp.DEVNULL, stdout=lf, stderr=_ts_sp.STDOUT, start_new_session=True)
-        if not key:
-            for _ in range(30):
+    with _TS_LOCK:
+        try:
+            if ts_ip() or not _ts_install(say):
+                return
+            if not _ts_alive("tailscaled"):
+                with open(_TS_DIR + "/tailscaled.log", "w", encoding="utf-8") as lf:
+                    # userspace networking: no TUN device needed; inbound tailnet connections are
+                    # delivered to this VM's localhost ports. mem: state = ephemeral node.
+                    _ts_sp.Popen(
+                        [_TS_DAEMON, "--tun=userspace-networking", "--state=mem:", "--socket=" + _TS_SOCK],
+                        stdin=_ts_sp.DEVNULL, stdout=lf, stderr=_ts_sp.STDOUT, start_new_session=True,
+                    )
+                for _ in range(30):
+                    if _ts_os.path.exists(_TS_SOCK):
+                        break
+                    _ts_time.sleep(0.5)
+            if _ts_alive("tailscale --socket " + _TS_SOCK + " up"):
                 url = _ts_login_url()
                 if url:
                     print("TS_LOGIN_URL=" + url, flush=True)
-                    break
-                _ts_time.sleep(0.5)
-    except Exception as e:
-        msg = str(e)
-        if key:
-            msg = msg.replace(key, "***")
-        say(f"Tailscale: errore ({msg[:200]}). Uso Cloudflare.")
+                return  # a login is already in progress
+            host = (_ts_os.environ.get("TS_HOSTNAME", "") or "colab-gpu").strip()
+            args = [_TS_CLI, "--socket", _TS_SOCK, "up", "--hostname=" + host, "--accept-dns=false"]
+            if key:
+                args.append("--authkey=" + key)
+                say(f"Tailscale: collego la GPU alla tua rete come '{host}'...")
+            else:
+                say(f"Tailscale: per collegare '{host}' approva la GPU nella pagina Tailscale che si apre.")
+            with open(_TS_UP_LOG, "w", encoding="utf-8") as lf:
+                _ts_sp.Popen(args, stdin=_ts_sp.DEVNULL, stdout=lf, stderr=_ts_sp.STDOUT, start_new_session=True)
+            if not key:
+                for _ in range(30):
+                    url = _ts_login_url()
+                    if url:
+                        print("TS_LOGIN_URL=" + url, flush=True)
+                        break
+                    _ts_time.sleep(0.5)
+        except Exception as e:
+            msg = str(e)
+            if key:
+                msg = msg.replace(key, "***")
+            say(f"Tailscale: errore ({msg[:200]}). Uso Cloudflare.")
 
 
 def ts_start_bg(say=None):

@@ -152,7 +152,13 @@ impl Net {
         if unsafe { libc::getsockname(sock.as_raw_fd(), b.as_mut_ptr() as *mut _, &mut n) } != 0 { return Err(io::Error::last_os_error()); }
         let port = address(&b[..n as usize]).map_or(0, |x| x.port());
         ASKING.lock().unwrap_or_else(|e| e.into_inner()).insert(port, self.clone());
-        raw_connect(sock, &here(dns_port()?))
+        let res = raw_connect(sock, &here(dns_port()?));
+        if let Err(ref e) = res {
+            if e.raw_os_error() != Some(libc::EINPROGRESS) {
+                ASKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&port);
+            }
+        }
+        res
     }
 
     fn answer(&self, question: &[u8]) -> Option<Vec<u8>> {
@@ -193,16 +199,21 @@ pub fn watch(listener: OwnedFd, net: Arc<Net>) {
             if r < 0 || p.revents & libc::POLLIN == 0 { break; }
             let mut n: Notif = unsafe { std::mem::zeroed() };
             if unsafe { libc::ioctl(listener.as_raw_fd(), RECV as _, &mut n) } != 0 { continue; } // it did not wait
-            let (l, net) = (listener.clone(), net.clone());
+            let (l, net_w) = (listener.clone(), net.clone());
             // a site can take long to answer: the other connections do not wait for it
-            let many = net.busy.fetch_add(1, Ordering::SeqCst) >= MANY;
+            let many = net_w.busy.fetch_add(1, Ordering::SeqCst) >= MANY;
             let id = n.id;
             let work = move || {
-                let r = if many { -(libc::EAGAIN as i64) } else { net.connect(&n, l.as_raw_fd()) };
+                let r = if many { -(libc::EAGAIN as i64) } else { net_w.connect(&n, l.as_raw_fd()) };
                 reply(&l, n.id, r);
-                net.busy.fetch_sub(1, Ordering::SeqCst);
+                net_w.busy.fetch_sub(1, Ordering::SeqCst);
             };
-            if many { work(); } else if std::thread::Builder::new().stack_size(128 << 10).spawn(work).is_err() { reply(&listener, id, -(libc::EAGAIN as i64)); }
+            if many {
+                work();
+            } else if std::thread::Builder::new().stack_size(128 << 10).spawn(work).is_err() {
+                net.busy.fetch_sub(1, Ordering::SeqCst);
+                reply(&listener, id, -(libc::EAGAIN as i64));
+            }
         }
     });
 }

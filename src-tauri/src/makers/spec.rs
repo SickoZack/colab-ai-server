@@ -190,9 +190,17 @@ fn fields(spec: &Value, s: &Value, before: &str, video: bool, deep: usize, out: 
         }
         if k == 'l' && matches!(role, Some(Role::Prompt)) && !plainly(spec, &v["items"], 0)["properties"].is_object() && kind(&plainly(spec, &v["items"], 0)) != 's' { role = None; }
         let need = must.contains(&name.as_str());
-        let mut f = Field { at, role: role.unwrap_or_default(), kind: k, options, min: v["minimum"].as_f64().or(v["exclusiveMinimum"].as_f64()), max: v["maximum"].as_f64().or(v["exclusiveMaximum"].as_f64()), must: need, form: Value::Null };
+        let mut min = v["minimum"].as_f64().or(v["exclusiveMinimum"].as_f64()).filter(|x| x.is_finite());
+        let mut max = v["maximum"].as_f64().or(v["exclusiveMaximum"].as_f64()).filter(|x| x.is_finite());
+        if min.zip(max).is_some_and(|(a, b)| a > b) { std::mem::swap(&mut min, &mut max); }
+        let mut f = Field { at, role: role.unwrap_or_default(), kind: k, options, min, max, must: need, form: Value::Null };
         match role {
-            Some(Role::Photos) => { f.form = form(spec, &v["items"], 0); f.max = v["maxItems"].as_f64(); f.min = v["minItems"].as_f64(); }
+            Some(Role::Photos) => {
+                f.form = form(spec, &v["items"], 0);
+                f.max = v["maxItems"].as_f64().filter(|x| x.is_finite());
+                f.min = v["minItems"].as_f64().filter(|x| x.is_finite());
+                if f.min.zip(f.max).is_some_and(|(a, b)| a > b) { std::mem::swap(&mut f.min, &mut f.max); }
+            }
             Some(Role::Photo | Role::Last | Role::Mask) => f.form = form(spec, &v, 0),
             Some(Role::Prompt) if k == 'l' => if let Some(p) = plainly(spec, &v["items"], 0)["properties"].as_object() { f.form = Value::Object(p.keys().filter(|k| plain(k).contains("text")).take(1).map(|k| (k.clone(), json!("$text"))).collect()); },
             // no list of its models: the ones it names as an example

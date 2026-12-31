@@ -252,6 +252,7 @@ pub async fn knock_at(http: &reqwest::Client, url: &str, heads: &[(String, Strin
             401 | 403 => { refused = true; signs.hear(&r.text().await.unwrap_or_default()); }
             _ => return Some((true, how)),
         }
+        if key.is_empty() { break; }
     }
     refused.then(|| (false, sign.to_string()))
 }

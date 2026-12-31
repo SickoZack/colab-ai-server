@@ -124,15 +124,16 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("selectionchange", noteSelection);
   $("quoteChip").addEventListener("click", askAboutQuote);
   document.addEventListener("keydown", (e) => {
-    const mod = e.ctrlKey || e.metaKey, open = [...document.querySelectorAll(".dd-menu.open, .confirm-backdrop, .df-layer, .hub-sheet")].some((x) => x.offsetHeight);
+    const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
       e.preventDefault();
       switchToTab("chat"); renderChatDrawer(); openChatDrawer(); find.focus(); find.select();
     } else if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
       e.preventDefault();
       switchToTab("chat"); startNewChat(); box.focus();
-    } else if (e.key === "Escape" && document.activeElement === box && !open && answering() && $("slashMenu")?.hidden !== false) {
-      stopChat();
+    } else if (e.key === "Escape" && document.activeElement === box && answering() && $("slashMenu")?.hidden !== false) {
+      const open = [...document.querySelectorAll(".dd-menu.open, .confirm-back, .modal-backdrop, .df-layer, .hub-sheet, .pk-layer, #setSheet.open")].some((x) => x.offsetHeight);
+      if (!open) stopChat();
     } else if (e.key === "ArrowUp" && document.activeElement === box && !box.value && !mod && !e.shiftKey && !chatBusy()) {
       const edit = [...document.querySelectorAll("#chatMessages .user-tools .ut-btn[data-edit]")].pop();
       if (edit) { e.preventDefault(); edit.click(); }

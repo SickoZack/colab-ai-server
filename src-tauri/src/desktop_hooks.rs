@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 #[cfg(target_os = "linux")]
 static DSH_COOKIE: OnceLock<Arc<RwLock<String>>> = OnceLock::new();
 #[cfg(target_os = "linux")]
-static DSH_PROXY_PORT: OnceLock<u16> = OnceLock::new();
+static DSH_PROXY_PORT: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
 
 /// Finds DeepSeek Harness however it was installed: our button (~/.local/bin), yay/AUR or a distro package
 /// (/usr/bin), `npm -g`, pnpm, bun, volta… The app may be started from the menu with a short PATH, so the
@@ -303,7 +303,8 @@ pub fn rewrite_dsh_proxy_headers(
                 if existing.is_empty() {
                     out.push_str(&format!("Cookie: {cookie}\r\n"));
                 } else {
-                    out.push_str(&format!("Cookie: {existing}; {cookie}\r\n"));
+                    // Fresh auth cookie first: dsh reads the first matching dsh-auth-* pair.
+                    out.push_str(&format!("Cookie: {cookie}; {existing}\r\n"));
                 }
             }
         } else if !is_ws && lower.starts_with("connection:") {
@@ -339,27 +340,27 @@ fn dsh_key() -> &'static str {
 
 #[cfg(target_os = "linux")]
 async fn ensure_dsh_proxy(target_port: u16) -> Result<u16, String> {
-    if let Some(&port) = DSH_PROXY_PORT.get() {
-        return Ok(port);
-    }
-    let listener = match TcpListener::bind("127.0.0.1:3081").await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Impossibile avviare proxy locale DSH: {e}"))?,
-    };
-    let proxy_port = listener
-        .local_addr()
-        .map_err(|e| format!("Errore local_addr proxy DSH: {e}"))?
-        .port();
-    let cookie_store = DSH_COOKIE
-        .get_or_init(|| Arc::new(RwLock::new(String::new())))
-        .clone();
+    DSH_PROXY_PORT
+        .get_or_try_init(|| async move {
+            let listener = match TcpListener::bind("127.0.0.1:3081").await {
+                Ok(l) => l,
+                Err(_) => TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|e| format!("Impossibile avviare proxy locale DSH: {e}"))?,
+            };
+            let proxy_port = listener
+                .local_addr()
+                .map_err(|e| format!("Errore local_addr proxy DSH: {e}"))?
+                .port();
+            let cookie_store = DSH_COOKIE
+                .get_or_init(|| Arc::new(RwLock::new(String::new())))
+                .clone();
 
-    tokio::spawn(dsh_door(listener, proxy_port, target_port, dsh_key().to_string(), cookie_store));
-
-    let _ = DSH_PROXY_PORT.set(proxy_port);
-    Ok(proxy_port)
+            tokio::spawn(dsh_door(listener, proxy_port, target_port, dsh_key().to_string(), cookie_store));
+            Ok(proxy_port)
+        })
+        .await
+        .copied()
 }
 
 /// Passes to DeepSeek Harness, signed in, the requests that may enter.
@@ -378,9 +379,9 @@ async fn dsh_door(listener: TcpListener, port: u16, target_port: u16, key: Strin
                 if buf.len() > 65_536 {
                     return;
                 }
-                match client.read(&mut tmp).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(20), client.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => {
                         buf.extend_from_slice(&tmp[..n]);
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             break pos;
@@ -448,11 +449,15 @@ pub async fn launch_dsh_web() -> Result<String, String> {
             cmd.env_remove(k);
         }
         cmd.env("NO_PROXY", "127.0.0.1,localhost,100.64.0.0/10");
-        cmd.stdin(std::process::Stdio::null())
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(log_err))
             .spawn()
             .map_err(|e| format!("Errore avvio dsh web: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
 
         let mut token_url = None;
         // up to ~20 s: a cold Node start on a busy PC can take longer than a few seconds
@@ -577,11 +582,7 @@ pub fn sync_local_desktop_harness(
         );
         let _ = std::fs::write(dsh_dir.join("colab-default.patch.yml"), default_patch);
 
-        let patch_files = [
-            dsh_dir.join("cordis.patch.yml"),
-            dsh_dir.join("profiles/web/cordis.patch.yml"),
-            dsh_dir.join("profiles/headless/cordis.patch.yml"),
-        ];
+        let patch_files = &layer_files;
 
         // Remember the settings of every Colab model ever listed, so switching models never loses them
         let mem_path = dsh_dir.join("colab-models-memory.json");
@@ -589,7 +590,7 @@ pub fn sync_local_desktop_harness(
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        for pf in &patch_files {
+        for pf in patch_files {
             if let Ok(content) = std::fs::read_to_string(pf) {
                 for (id, body) in colab_model_blocks(&content) {
                     remembered.insert(id, body);
@@ -601,7 +602,7 @@ pub fn sync_local_desktop_harness(
         }
 
         let mut updated = 0usize;
-        for pf in &patch_files {
+        for pf in patch_files {
             if let Ok(content) = std::fs::read_to_string(pf) {
                 let name = model.label.rsplit('·').next().unwrap_or(&model.label).trim().to_string();
                 let vision = model.supports_vision;

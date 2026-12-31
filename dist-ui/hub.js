@@ -947,12 +947,13 @@ const Hub = (() => {
       applyCatalogModels(r.models);
       if (typeof scheduleSync === "function") scheduleSync(800);
       SoundFX.done();
-      if (sheetMediaSpec?.gated || r.model?.gated) Access.checkRepo(r.model.repo || sheetRepo);
+      const addedRepo = r.model?.repo || sheetRepo;
+      if (sheetMediaSpec?.gated || r.model?.gated) Access.checkRepo(addedRepo);
       notify(`${r.model.label.replace(/^.*· /, "")} aggiunto: lo trovi nel menu dei modelli della tab Server.`, "ok", 4500);
       closeSheet();
       await refreshMine();
       if (allItems.length) {
-        const hit = allItems.find((x) => x.repo === r.model?.repo || x.repo === sheetRepo);
+        const hit = allItems.find((x) => x.repo === addedRepo);
         if (hit) hit.added = true;
         renderResults();
       }

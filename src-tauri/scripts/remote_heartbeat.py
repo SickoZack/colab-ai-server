@@ -235,10 +235,7 @@ def main() -> None:
     elif service_mode == "llm" or service_mode == "qwen4" or service_mode.startswith("custom_"):
         is_ui = False
     else:
-        is_ui = (
-            os.path.exists("/content/comfy_runtime.json")
-            and subprocess.run(["pgrep", "-f", LLM_ENGINES], capture_output=True).returncode != 0
-        )
+        is_ui = os.path.exists("/content/comfy_runtime.json") and (not _proc_running(LLM_ENGINES))
     port = "7860" if is_ui else "11435"
 
     if is_ui:
@@ -276,7 +273,8 @@ def main() -> None:
             except Exception:
                 pass
         gradio_ok = _probe_http("http://127.0.0.1:7860/", timeout=3.0)
-        if comfy_ok and not gradio_ok and os.path.exists("/content/gradio_qwen_ui.py"):
+        if comfy_ok and (not gradio_ok) and (not _proc_running("gradio_qwen_ui.py")) and os.path.exists("/content/gradio_qwen_ui.py") and _watchdog_can_restart():
+            _watchdog_mark_restart()
             with open("/content/gradio_ui.log", "w", encoding="utf-8") as ui_log:
                 subprocess.Popen(
                     [sys.executable, "/content/gradio_qwen_ui.py"],
@@ -326,16 +324,21 @@ def main() -> None:
     if not backend_ok:
         print("BACKEND_DOWN", flush=True)
 
+    def _tail_text(path: str, limit: int = 32768) -> str:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                sz = f.tell()
+                if sz > limit:
+                    f.seek(sz - limit)
+                return f.read().decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
     cf_alive = _cf_running()
     cf_log_path = "/content/cf.log"
     cf_age = (time.time() - os.path.getmtime(cf_log_path)) if os.path.exists(cf_log_path) else 9999.0
-    prev_cf_txt = ""
-    if os.path.exists(cf_log_path):
-        try:
-            with open(cf_log_path, encoding="utf-8", errors="replace") as f:
-                prev_cf_txt = f.read()
-        except Exception:
-            pass
+    prev_cf_txt = _tail_text(cf_log_path) if os.path.exists(cf_log_path) else ""
     if cf_alive and prev_cf_txt and (not force_restart or cf_age < 15.0):
         matches = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", prev_cf_txt)
         if matches:
@@ -359,8 +362,7 @@ def main() -> None:
         rate_limited = False
         for _ in range(30):
             time.sleep(1)
-            with open(cf_log_path, encoding="utf-8", errors="replace") as f:
-                txt = f.read()
+            txt = _tail_text(cf_log_path)
             if cf_proc.poll() is not None:
                 if "429" in txt:
                     rate_limited = True
@@ -371,6 +373,15 @@ def main() -> None:
                     found_url = matches[-1]
             if found_url and "Registered tunnel connection" in txt:
                 break
+        if not found_url and cf_proc.poll() is None:
+            try:
+                os.killpg(cf_proc.pid, 9)
+            except OSError:
+                pass
+            try:
+                cf_proc.wait(timeout=5)
+            except Exception:
+                pass
         if found_url:
             _cf_clear_backoff()
             _wait_cf_dns_authoritative(found_url, max_wait=25.0)
