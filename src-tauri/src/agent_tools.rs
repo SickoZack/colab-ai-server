@@ -1339,6 +1339,10 @@ async fn b_downloads(app: &Ui) -> Vec<Download> {
     }
 }
 
+/// The files the browser of the agent has saved since the app is open: it may read what it has just downloaded without a question.
+static CAME: std::sync::LazyLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> = std::sync::LazyLock::new(Default::default);
+pub fn came_from_the_browser(p: &std::path::Path) -> bool { CAME.lock().unwrap_or_else(|e| e.into_inner()).contains(p) }
+
 /// After an action: page loaded, downloads it started (waited for, up to a minute), what is on screen now.
 async fn after_action(app: &Ui, downloads_before: usize, navigates: bool) -> Result<String, String> {
     if navigates {
@@ -1357,6 +1361,7 @@ async fn after_action(app: &Ui, downloads_before: usize, navigates: bool) -> Res
             tokio::time::sleep(Duration::from_millis(500)).await;
             new = b_downloads(app).await.into_iter().skip(downloads_before).collect();
         }
+        CAME.lock().unwrap_or_else(|e| e.into_inner()).extend(new.iter().filter(|d| d.ok && !d.path.is_empty()).map(|d| crate::permissions::real(std::path::Path::new(&d.path))));
         note = new.iter().map(|d| if d.ok { format!("Scaricato: {}", d.path) } else if d.done { format!("Download non riuscito: {}", d.url) } else { format!("Download ancora in corso: {}", d.path) }).collect::<Vec<_>>().join("\n") + "\n\n";
     }
     observe(app, &note).await

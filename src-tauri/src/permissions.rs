@@ -119,14 +119,62 @@ pub fn reply(id: &str, text: &str) {
 
 #[derive(Clone, Debug, Default)]
 pub struct Question {
+    /// What it wants to do, in words for everybody
     pub label: String,
+    /// What it means for the user, in words for everybody
+    pub note: String,
+    /// The thing itself, as it is: the command, the text, the data
     pub detail: String,
     /// What a yes is good for in the rest of the chat: a site, a program of this computer, a folder to read
     pub grants: Vec<String>,
 }
 
 fn ask_for(label: impl Into<String>, detail: impl Into<String>) -> Question {
-    Question { label: label.into(), detail: detail.into(), grants: vec![] }
+    Question { label: label.into(), detail: detail.into(), ..Default::default() }
+}
+
+/// A question with nothing technical to show: only what it means.
+fn ask_plainly(label: impl Into<String>, note: impl Into<String>) -> Question {
+    Question { label: label.into(), note: note.into(), ..Default::default() }
+}
+
+/// The tools with a `why`: a sentence of the agent for who has to say yes. It is taken out of the call, so that the same
+/// command with other words is still the same command.
+pub fn take_why(name: &str, args: &mut Value) -> String {
+    if !matches!(name, "run_shell" | "read_file" | "list_files" | "grep_search" | "glob_files" | "write_file" | "edit_file") { return String::new(); }
+    args.as_object_mut().and_then(|a| a.remove("why")).and_then(|w| w.as_str().map(|w| one_line(w))).unwrap_or_default()
+}
+
+/// Words of the agent in a question: one short line, that cannot look like something else.
+fn one_line(t: &str) -> String {
+    let t: String = t.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !matches!(c, '*' | '`' | '#')).collect();
+    clip(&plain(&t.split_whitespace().collect::<Vec<_>>().join(" ")), 240)
+}
+
+/// Why it asks, from who asks: what it has said for this, or the last thing it has written before doing it.
+pub fn reason(why: &str, args: &Value, written: &str) -> String {
+    let out = outside_reason(args);
+    let parts = [why, &out, written.trim().rsplit("\n\n").next().unwrap_or("")];
+    let found = parts.iter().map(|t| one_line(t)).find(|w| w.chars().count() > 2);
+    found.unwrap_or_default()
+}
+
+/// The three parts of a question as they travel in a step, and the same as a text to read (a notification, the step once it is over).
+pub fn packed(q: &Question, why: &str) -> String {
+    let clean = |t: &str| t.replace('\u{2}', " ");
+    format!("{}\u{2}{}\u{2}{}", clean(why), clean(&q.note), clean(&q.detail))
+}
+pub fn unpacked(detail: &str) -> String {
+    let mut p = detail.splitn(3, '\u{2}');
+    let (Some(why), Some(note), Some(thing)) = (p.next(), p.next(), p.next()) else { return detail.into() };
+    let why = if why.is_empty() { String::new() } else { format!("«{why}»") };
+    [note, &why, thing].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The data of a call, a line for each: easier to read than JSON.
+fn listed(args: &Value) -> String {
+    let Some(o) = args.as_object() else { return plain(&args.to_string()) };
+    plain(&o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join("\n"))
 }
 
 /// The user has said yes.
@@ -282,11 +330,11 @@ fn runs_by_itself(path: &Path) -> Option<&'static str> {
     let has = |d: &str| parts.iter().any(|c| c == d);
     let name = parts.last().map(String::as_str).unwrap_or("");
     if has(".git") {
-        Some("Git lo esegue quando lo usi tu, fuori dal recinto.")
+        Some("Git lo esegue quando lo usi tu, senza protezione.")
     } else if matches!(name, ".envrc" | ".mcp.json" | ".pre-commit-config.yaml") || (has(".vscode") || has(".idea") || has(".cursor") || has(".claude") || has(".pi") || has(".husky")) && !name.ends_with(".md") {
-        Some("Un altro programma lo esegue da solo, fuori dal recinto.")
+        Some("Un altro programma lo esegue da solo, senza protezione.")
     } else if starts_by_itself(path) {
-        Some("Il computer o il terminale lo esegue da solo quando parte, fuori dal recinto.")
+        Some("Il computer o il terminale lo esegue da solo quando parte, senza protezione.")
     } else {
         None
     }
@@ -398,7 +446,7 @@ pub fn shell_risks(cmd: &str, ws: &Path) -> Vec<Risk> {
 /// A program that nothing holds on this computer (no fence): one yes for each program and chat.
 #[cfg(any(target_os = "linux", windows, test))]
 fn unheld(prog: &str) -> Risk {
-    Risk { grant: Some(format!("program:{}", prog.to_lowercase())), ..Risk::new(Goes::Inside, format!("esegue un programma che qui non posso tenere nel recinto (`{}`)", clip(prog, 40))) }
+    Risk { grant: Some(format!("program:{}", prog.to_lowercase())), ..Risk::new(Goes::Inside, format!("avvia un programma che qui non posso tenere nella zona protetta (`{}`)", clip(prog, 40))) }
 }
 
 /// Programs that run what is written in the files of a project.
@@ -464,7 +512,7 @@ fn bash_risks(cmd: &str, ws: &Path) -> Vec<Risk> {
             if let Some(i) = lower.find(&pat) {
                 let end = i + pat.len();
                 if lower[end..].chars().next().map(|c| !c.is_alphanumeric()).unwrap_or(true) {
-                    add(Risk::new(Goes::Inside, "passa il suo output a un interprete"));
+                    add(Risk::new(Goes::Inside, "avvia istruzioni che non si possono leggere prima"));
                 }
             }
         }
@@ -526,16 +574,16 @@ fn segment_risk(prog: &str, args: &[String], ws: &Path) -> Option<Risk> {
     let far = |why: String| Some(Risk::new(Goes::Far, why));
     let inside = |why: &str| Some(Risk::new(Goes::Inside, why));
     match prog {
-        "sudo" | "su" | "doas" | "pkexec" | "run0" => far("chiede i privilegi di amministratore".into()),
+        "sudo" | "su" | "doas" | "pkexec" | "run0" => far("vuole i poteri di amministratore, con cui può cambiare tutto il computer".into()),
         "dd" | "mkfs" | "fdisk" | "parted" | "mount" | "umount" | "shutdown" | "reboot" | "poweroff" | "halt" | "systemctl" | "systemd-run" | "loginctl" | "service" | "at" | "batch"
-        | "iptables" | "nft" | "ufw" | "crontab" | "passwd" | "useradd" | "userdel" | "visudo" | "modprobe" | "insmod" | "gsettings" | "dconf" | "kwriteconfig5" | "kwriteconfig6" => far(format!("tocca il sistema (`{prog}`)")),
+        | "iptables" | "nft" | "ufw" | "crontab" | "passwd" | "useradd" | "userdel" | "visudo" | "modprobe" | "insmod" | "gsettings" | "dconf" | "kwriteconfig5" | "kwriteconfig6" => far(format!("cambia il sistema del computer (`{prog}`)")),
         p if p.starts_with("mkfs.") => far("formatta un disco".into()),
-        "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dpkg" | "rpm" | "dnf" | "zypper" | "snap" | "flatpak" | "brew" => far(format!("installa o rimuove programmi di sistema (`{prog}`)")),
-        "kill" | "pkill" | "killall" => far("chiude dei processi".into()),
-        "ssh" | "scp" | "sftp" | "nc" | "ncat" | "socat" | "telnet" | "docker" | "podman" | "distrobox" | "toolbox" => far(format!("usa la rete o i container (`{prog}`)")),
-        "xdotool" | "ydotool" | "wtype" | "xdg-open" | "gio" | "wl-copy" | "wl-paste" | "xclip" | "xsel" | "grim" | "scrot" | "spectacle" | "secret-tool" | "kwallet-query" | "busctl" | "dbus-send" | "gdbus" | "qdbus" | "qdbus6" => far(format!("usa il desktop o gli altri programmi (`{prog}`)")),
-        "rm" | "rmdir" | "shred" | "unlink" => place("cancella").or_else(|| if short_has('r') || short_has('R') || has_flag(&["--recursive"]) { inside("cancella cartelle in modo ricorsivo") } else { None }),
-        "chmod" | "chown" | "chgrp" => place("cambia permessi").or_else(|| if short_has('R') || has_flag(&["--recursive"]) { inside("cambia permessi in modo ricorsivo") } else { None }),
+        "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dpkg" | "rpm" | "dnf" | "zypper" | "snap" | "flatpak" | "brew" => far(format!("installa o toglie programmi dal computer (`{prog}`)")),
+        "kill" | "pkill" | "killall" => far("chiude dei programmi aperti".into()),
+        "ssh" | "scp" | "sftp" | "nc" | "ncat" | "socat" | "telnet" | "docker" | "podman" | "distrobox" | "toolbox" => far(format!("si collega ad altri computer o apre ambienti separati (`{prog}`)")),
+        "xdotool" | "ydotool" | "wtype" | "xdg-open" | "gio" | "wl-copy" | "wl-paste" | "xclip" | "xsel" | "grim" | "scrot" | "spectacle" | "secret-tool" | "kwallet-query" | "busctl" | "dbus-send" | "gdbus" | "qdbus" | "qdbus6" => far(format!("usa lo schermo, gli appunti o altri programmi aperti (`{prog}`)")),
+        "rm" | "rmdir" | "shred" | "unlink" => place("cancella").or_else(|| if short_has('r') || short_has('R') || has_flag(&["--recursive"]) { inside("cancella cartelle intere, con tutto quello che c'è dentro") } else { None }),
+        "chmod" | "chown" | "chgrp" => place("cambia chi può aprire i file").or_else(|| if short_has('R') || has_flag(&["--recursive"]) { inside("cambia chi può aprire cartelle intere") } else { None }),
         // copying from outside into the folder only reads
         "cp" | "rsync" | "install" | "ln" if targets.len() > 1 => there(&targets[targets.len() - 1..], "scrive"),
         "mv" | "cp" | "ln" | "touch" | "mkdir" | "tee" | "truncate" | "install" | "rsync" => place("scrive"),
@@ -545,8 +593,8 @@ fn segment_risk(prog: &str, args: &[String], ws: &Path) -> Option<Risk> {
         }
         "git" => {
             let sub = targets.first().copied().unwrap_or("");
-            if sub == "push" { far("`git push` può pubblicare lavoro".into()) }
-            else if sub == "clean" || has_flag(&["--force", "-f", "--hard"]) && matches!(sub, "reset" | "checkout") { inside(&format!("`git {sub}` può cancellare lavoro")) }
+            if sub == "push" { far("può pubblicare il tuo lavoro su internet (`git push`)".into()) }
+            else if sub == "clean" || has_flag(&["--force", "-f", "--hard"]) && matches!(sub, "reset" | "checkout") { inside(&format!("può cancellare lavoro non salvato (`git {sub}`)")) }
             else if sub == "config" && has_flag(&["--global", "--system"]) { far("cambia le impostazioni di git per tutto il computer".into()) }
             else { None }
         }
@@ -638,7 +686,7 @@ pub fn powershell_risk(cmd: &str, ws: &str) -> Option<String> {
     const WRITE: &[&str] = &["new-item", "ni", "mkdir", "md", "copy-item", "cp", "copy", "cpi", "move-item", "mv", "move", "mi", "rename-item", "ren", "rni", "remove-item", "rm", "del", "erase",
         "ri", "rd", "rmdir", "set-content", "add-content", "ac", "clear-content", "out-file", "tee-object", "tee", "expand-archive", "compress-archive", "cd", "chdir", "sl", "set-location", "push-location", "pushd", "pop-location", "popd", "ffmpeg"];
     const DEV: &[&str] = &["python", "python3", "py", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "tsc", "pip", "pip3", "uv", "cargo", "rustc", "git", "go", "dotnet", "java", "javac", "gcc", "g++", "clang", "cmake", "make", "pytest", "ruby", "php"];
-    let unclear = "usa una sintassi che non so controllare";
+    let unclear = "è scritto in un modo che non so controllare";
     if ["`", "$(", "@(", "@{", "{", "}", "::", "--%", "&", "^", "\u{201c}", "\u{201d}"].iter().any(|k| cmd.replace("&&", ";").replace("2>&1", "").contains(k)) {
         return Some(unclear.into());
     }
@@ -666,13 +714,13 @@ pub fn powershell_risk(cmd: &str, ws: &str) -> Option<String> {
             let flag = |f: &[&str]| args.iter().any(|a| f.contains(&a.as_str()));
             let (read, write, dev) = (READ.contains(&prog.as_str()), WRITE.contains(&prog.as_str()), DEV.contains(&prog.as_str()));
             if !read && !write && !dev {
-                return Some(format!("usa `{}`", clip(first, 40)));
+                return Some(format!("avvia un programma che non conosco (`{}`)", clip(first, 40)));
             }
             if dev && i > 0 {
-                return Some("passa il suo output a un interprete".into());
+                return Some("avvia istruzioni che non si possono leggere prima".into());
             }
             if matches!(prog.as_str(), "remove-item" | "rm" | "del" | "erase" | "ri" | "rd" | "rmdir") && args.iter().any(|a| a.starts_with("-r") || a.starts_with("/s")) {
-                return Some("cancella cartelle in modo ricorsivo".into());
+                return Some("cancella cartelle intere, con tutto quello che c'è dentro".into());
             }
             if write {
                 for a in args.iter().filter(|a| !a.starts_with('-') || a.contains(':')) {
@@ -691,7 +739,7 @@ pub fn powershell_risk(cmd: &str, ws: &str) -> Option<String> {
                 return Some("installa programmi fuori dal progetto".into());
             }
             if prog == "git" && (flag(&["push", "clean"]) || flag(&["reset", "checkout"]) && flag(&["--force", "-f", "--hard"]) || flag(&["-c", "config"])) {
-                return Some("con `git` può cancellare, pubblicare o cambiare impostazioni".into());
+                return Some("può cancellare o pubblicare il tuo lavoro, o cambiare impostazioni (`git`)".into());
             }
         }
     }
@@ -809,7 +857,7 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let ask = m.mode == Mode::Ask;
     let ws = m.ws;
-    let whole = || plain(&serde_json::to_string_pretty(args).unwrap_or_default());
+    let whole = || listed(args);
     if name != "run_shell" {
         if let Some(why) = crate::guard::leaving(name, args) {
             let host = url::Url::parse(s("url").trim()).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_lowercase()));
@@ -839,7 +887,7 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
         "extract_zip" => {
             let (z, d) = (s("zip_path"), s("dest_dir"));
             if ask || outside_workspace(&d, ws) {
-                return Some(ask_for(format!("Posso estrarre {z}?"), format!("Destinazione: {}", if d.is_empty() { "cartella di lavoro".into() } else { d })));
+                return Some(ask_for(format!("Posso aprire l'archivio {z} e tirare fuori i file?"), format!("Destinazione: {}", if d.is_empty() { "cartella di lavoro".into() } else { d })));
             }
         }
         "run_shell" => {
@@ -850,37 +898,45 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
             l.extend(wanted(m, args, &c));
             l.retain(|r| r.grant.as_ref().is_none_or(|g| !sites::granted(m.chat, g)));
             let grants: Vec<String> = l.iter().filter_map(|r| r.grant.clone()).collect();
+            // beyond the protection there is nobody to stop a mistake: said also to who does not read commands
+            let note = if l.iter().any(|r| r.goes == Goes::Far) || !outside_reason(args).is_empty() && crate::fence::available() { "Può cambiare cose fuori da questo progetto. Consenti solo se è quello che hai chiesto tu: se non sei sicuro, rifiuta e chiedi all'agente di spiegarti." } else { "" }.to_string();
             let why = l.iter().take(4).map(|r| r.why.clone()).collect::<Vec<_>>().join("; ");
             let outside = outside_reason(args);
             if !outside.is_empty() && crate::fence::available() {
                 let more = if why.is_empty() { String::new() } else { format!(" In più {why}.") };
-                return Some(Question { grants, ..ask_for(format!("Questo comando chiede di uscire dal recinto.{more} Posso eseguirlo?"), format!("{shown}\n\nPerché: {}", clip(&plain(&outside), 400))) });
+                return Some(Question { grants, note, ..ask_for(format!("Questo comando vuole lavorare senza protezione, su tutto il computer.{more} Posso eseguirlo?"), shown) });
             }
             if ask {
-                return Some(Question { grants, ..ask_for("Posso eseguire questo comando?", shown) });
+                return Some(Question { grants, note, ..ask_for("Posso eseguire questo comando?", shown) });
             }
             if !l.is_empty() {
-                return Some(Question { grants, ..ask_for(format!("Questo comando {why}. Posso eseguirlo?"), shown) });
+                return Some(Question { grants, note, ..ask_for(format!("Questo comando {why}. Posso eseguirlo?"), shown) });
             }
         }
         "read_file" | "list_files" | "grep_search" | "glob_files" => {
             let p = s("path");
             let real = m.real.map(Path::to_path_buf).unwrap_or_default();
             if secret_place(&p) || secret_place(&real.to_string_lossy()) {
-                return Some(ask_for(format!("Posso leggere {}?", tilde(&real)), "Può contenere chiavi o password."));
+                return Some(ask_plainly(format!("Posso leggere {}?", tilde(&real)), "Può contenere chiavi o password."));
             }
             // on the phone the agent may reach the whole shared storage: outside its folder it asks, reading too
             let phone = cfg!(target_os = "android") && outside_workspace(&p, ws);
             let folder = if real.is_dir() { real.clone() } else { real.parent().map(Path::to_path_buf).unwrap_or_default() };
-            if (phone || personal(&real, ws)) && !spoken_of(&real, m.said) && !folder.ancestors().any(|a| sites::granted(m.chat, &folder_grant(a))) {
-                return Some(Question { grants: vec![folder_grant(&folder)], ..ask_for(format!("Posso leggere {}?", tilde(&real)), "È fuori dalla cartella di lavoro. Il sì vale per tutta la cartella, in questa chat.") });
+            if (phone || personal(&real, ws)) && !spoken_of(&real, m.said) && !crate::agent_tools::came_from_the_browser(&real) && !real.ancestors().chain(folder.ancestors()).any(|a| sites::granted(m.chat, &folder_grant(a))) {
+                let (place, whole) = match whole_of(&real) { Some(w) => (w.to_string(), true), None => (tilde(&real), false) };
+                let what = match name { "read_file" if !real.is_dir() => "leggere", "read_file" | "list_files" => "guardare che cosa c'è in", _ => "cercare in" };
+                let looked_for = if matches!(name, "grep_search" | "glob_files") { format!("Cerca: {}", clip(&s("pattern"), 200)) } else { String::new() };
+                // a yes for the place that holds all the others is good for this time only
+                let why = if whole { "Lì dentro c'è tutto il resto, anche quello che non riguarda questa chat. Il sì vale solo per questa volta: se non sai perché lo chiede, rifiuta." } else { "È fuori dalla cartella di lavoro. Il sì vale per tutta la cartella, in questa chat." };
+                let grants = if whole { vec![] } else if whole_of(&folder).is_some() { vec![folder_grant(&real)] } else { vec![folder_grant(&folder)] };
+                return Some(Question { grants, note: why.into(), ..ask_for(format!("Posso {what} {place}?"), plain(&looked_for)) });
             }
         }
         // a page of this device: its scripts can read the folder it is in
         "preview_app" | "browser_open" | "fetch_url" => {
             let p = if name == "browser_open" { crate::agent_tools::local_file(&s("url")).map(|f| f.to_string_lossy().to_string()) } else { (name == "preview_app" && s("url").trim().is_empty()).then(|| s("path")) };
             if let Some(p) = p.filter(|p| secret_place(p) || outside_workspace(p, ws)) {
-                return Some(ask_for(format!("Posso aprire nel browser {p}?"), if secret_place(&p) { "Può contenere chiavi o password." } else { "È fuori dalla cartella di lavoro: la pagina potrà leggere i file di quella cartella." }));
+                return Some(ask_plainly(format!("Posso aprire nel browser {p}?"), if secret_place(&p) { "Può contenere chiavi o password." } else { "È fuori dalla cartella di lavoro: la pagina potrà leggere i file di quella cartella." }));
             }
             if let Some(r) = programs_here(m.chat, &s("url")) {
                 return Some(Question { grants: r.grant.into_iter().collect(), ..ask_for(format!("Questa pagina {}. Posso aprirla?", r.why), s("url")) });
@@ -924,12 +980,12 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
                 let paid_note = match paid {
                     Some(q) => {
                         grants.extend(q.grants);
-                        format!("\n\n{}\n{}", q.label, q.detail)
+                        format!("{}\n{}\n{}", q.label, q.detail, q.note)
                     }
                     None => String::new(),
                 };
-                let what = format!("{}{}{paid_note}", if ask { format!("{}\n\n", clip(&s("prompt"), 600)) } else { String::new() }, "È fuori dalla cartella di lavoro, e la foto viene mandata al modello che la modifica. Il sì vale per tutta la cartella, in questa chat.");
-                return Some(Question { grants, ..ask_for(format!("Posso usare la foto {}?", tilde(&p)), what) });
+                let what = if paid_note.is_empty() && ask { clip(&s("prompt"), 600) } else { paid_note };
+                return Some(Question { grants, note: "È fuori dalla cartella di lavoro, e la foto viene mandata al modello che la modifica. Il sì vale per tutta la cartella, in questa chat.".into(), ..ask_for(format!("Posso usare la foto {}?", tilde(&p)), what) });
             }
             if let Some(q) = paid { return Some(q); }
         }
@@ -943,7 +999,7 @@ pub fn question(m: &Moment, name: &str, args: &Value) -> Option<Question> {
         }
         // it will steer every future chat: the user reads it first, in Auto too
         "skill_save" => {
-            return Some(ask_for(format!("Posso salvare la skill «{}»?", crate::skills::slug(&s("name"))), format!("Quando si usa:\n{}\n\nIstruzioni:\n{}", plain(&s("description")), plain(&s("instructions")))));
+            return Some(Question { note: "L'agente la seguirà anche nelle prossime chat: leggila prima di dire di sì.".into(), ..ask_for(format!("Posso salvare la skill «{}»?", crate::skills::slug(&s("name"))), format!("Quando si usa:\n{}\n\nIstruzioni:\n{}", plain(&s("description")), plain(&s("instructions")))) });
         }
         // so does a memory: when the words may be the ones of a page, not of the user
         "memory_save" if ask || m.outside_read => {
@@ -973,7 +1029,7 @@ fn making(m: &Moment, film: bool, who: Option<crate::makers::studio::Who>, promp
     if ask { return Some(ask_for(label, format!("{prompt}{price}"))); }
     let g = format!("paid:{film}:{}", w.target);
     (film || m.outside_read).then_some(())?;
-    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], ..ask_for(label, format!("{prompt}{price}\n\nSi paga con la tua chiave API. Il sì vale per tutta questa chat.")) })
+    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], note: "Si paga con la tua chiave API. Il sì vale per tutta questa chat.".into(), ..ask_for(label, format!("{prompt}{price}")) })
 }
 
 /// What a tool would open on another computer (Windows). Having spoken of it is not enough: the name can come from a page.
@@ -986,7 +1042,7 @@ fn away(m: &Moment, name: &str, args: &Value) -> Option<Question> {
     };
     let p = l.into_iter().map(|p| expand(p, m.ws)).find(|p| crate::places::far(p) && !p.starts_with(m.ws))?;
     let g = away_grant(&p.to_string_lossy());
-    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], ..ask_for(format!("Posso leggere {}?", p.display()), "È su un altro computer della rete: per aprirlo Windows si presenta lì con il tuo nome utente e la tua password. Il sì vale per tutta la cartella condivisa, in questa chat.") })
+    (!crate::fence::sites::granted(m.chat, &g)).then(|| Question { grants: vec![g], ..ask_plainly(format!("Posso leggere {}?", p.display()), "È su un altro computer della rete: per aprirlo Windows si presenta lì con il tuo nome utente e la tua password. Il sì vale per tutta la cartella condivisa, in questa chat.") })
 }
 
 fn away_grant(p: &str) -> String {
@@ -1004,6 +1060,15 @@ fn photo_outside(m: &Moment, args: &Value) -> Option<PathBuf> {
 
 fn folder_grant(p: &Path) -> String {
     format!("read:{}", p.display())
+}
+
+/// The places that hold everything else, with words everybody knows: "/" says nothing to who uses a phone.
+fn whole_of(p: &Path) -> Option<&'static str> {
+    let (h, phone) = (home(), cfg!(target_os = "android"));
+    if phone && ["/storage/emulated/0", "/storage/emulated", "/storage", "/sdcard"].iter().any(|d| p == Path::new(d)) { return Some("tutta la memoria del telefono"); }
+    if !phone && h.parent().is_some() && (p == h || p == real(&h)) { return Some("tutta la tua cartella personale"); }
+    if p.parent().is_none() || !phone && h.parent().is_some() && h.starts_with(p) || ["/mnt", "/media", "/run/media"].iter().any(|d| p == Path::new(d)) { return Some(if phone { "tutto il telefono" } else { "tutto il computer" }); }
+    None
 }
 
 /// Is it in the `/tmp` the agent has for this folder?
@@ -1105,7 +1170,7 @@ pub fn wary_question(mode: Mode, name: &str, args: &Value) -> Option<Question> {
     let looks = matches!(name, "read_file" | "list_files" | "grep_search" | "glob_files" | "todo_write" | "ask_user" | "shell_job" | "web_guidance" | "browser_read" | "browser_scroll" | "browser_back" | "browser_downloads" | "skill_read")
         || name == crate::recall::TOOL || name == "use_window" && args["action"].as_str().unwrap_or("look") == "look";
     (matches!(mode, Mode::Auto | Mode::Ask) && !looks).then(|| {
-        ask_for("Un testo letto prima ha provato a dare ordini all'agente. Questa azione è quello che vuoi tu?", format!("{name}\n{}", plain(&serde_json::to_string_pretty(args).unwrap_or_default())))
+        ask_for("Un testo letto prima ha provato a dare ordini all'agente. Questa azione è quello che vuoi tu?", format!("{name}\n{}", listed(args)))
     })
 }
 
@@ -1238,7 +1303,7 @@ mod tests {
         assert!(q.label.contains("~/Report") && q.label.contains("api.x.y") && q.grants == ["api.x.y", "localhost:3080", "192.168.1.9"], "{q:?}");
         // the model asks to go out: a question, then it goes
         let a = json!({ "command": "python3 x.py", "outside": "it opens a window" });
-        assert!(needs_question(Mode::Auto, "run_shell", &a, &ws()).unwrap().detail.contains("it opens a window"));
+        assert!(needs_question(Mode::Auto, "run_shell", &a, &ws()).unwrap().label.contains("senza protezione") && reason("", &a, "") == "it opens a window");
         assert_eq!(reach(Mode::Auto, &a, &ws(), true), Reach::Free);
         assert_eq!(reach(Mode::Auto, &a, &ws(), false), inside, "nobody was there to say yes");
     }
@@ -1248,7 +1313,7 @@ mod tests {
         #[cfg(not(windows))]
         {
             let q = needs_question(Mode::Auto, "run_shell", &json!({ "command": "sudo cp a /etc/b; rm -rf x; kill 3" }), &ws()).unwrap().label;
-            assert!(q.contains("amministratore") && q.contains("ricorsivo") && q.contains("processi"), "{q}");
+            assert!(q.contains("amministratore") && q.contains("cartelle intere") && q.contains("programmi aperti"), "{q}");
             for c in ["env X=1 sudo ls", "nohup pkill a", "at now", "gsettings set a b c", "git config --global alias.x '!sh'", "xclip -o"] { assert!(shell_risk(c, &ws()).is_some(), "{c}"); }
         }
         assert!(needs_question(Mode::Auto, "write_file", &json!({ "path": ".git/hooks/pre-commit", "content": "x" }), &ws()).unwrap().label.contains("Git"));
@@ -1394,6 +1459,46 @@ mod tests {
                 assert!(needs_question(Mode::Auto, "read_file", &json!({ "path": p }), &w).is_some(), "{p}");
             }
             assert!(secret_place(&format!("cat {app}/workspace/../prefs.json")) && secret_place(&format!("cp {app}/workspace/a {app}/chats.json")));
+        }
+    }
+
+    /// The place that holds all the others is called by its name, and a yes does not open it for the whole chat.
+    #[test]
+    fn everything_is_not_a_folder_like_the_others() {
+        let w = ws();
+        let q = |t: &str, p: &str| needs_question(Mode::Auto, t, &json!({ "path": p, "pattern": "*.pdf" }), &w).unwrap();
+        for p in ["~", "~/"] {
+            let a = q("list_files", p);
+            assert!(a.label == "Posso guardare che cosa c'è in tutta la tua cartella personale?" && a.grants.is_empty() && a.note.contains("solo per questa volta"), "{a:?}");
+        }
+        let a = q("glob_files", "~/Immagini");
+        assert!(a.label.starts_with("Posso cercare in ~") && a.detail == "Cerca: *.pdf" && a.grants.len() == 1, "{a:?}");
+        // a file right in the home: only that one
+        let a = q("read_file", "~/lettera.txt");
+        assert!(a.label.contains("leggere") && a.grants == [folder_grant(&real(&home().join("lettera.txt")))], "{a:?}");
+        #[cfg(unix)]
+        assert!(whole_of(Path::new("/")).is_some() && whole_of(home().parent().unwrap()).is_some() && whole_of(Path::new("/usr/share")).is_none());
+    }
+
+    /// Why it asks: its sentence, or what it has just written; always one line, and never a part of the call.
+    #[test]
+    fn the_reason_of_a_question() {
+        let mut a = json!({ "command": "ls", "why": "Cerco il **PDF**\nappena fatto" });
+        let why = take_why("run_shell", &mut a);
+        assert!(why == "Cerco il PDF appena fatto" && a == json!({ "command": "ls" }), "{why}");
+        assert_eq!(take_why("plugin_x", &mut json!({ "why": "its own" })), "", "a plugin keeps what is its");
+        assert_eq!(reason(&why, &a, "altro"), why);
+        assert_eq!(reason("", &a, "Prima riga.\n\nOra provo il pulsante."), "Ora provo il pulsante.");
+        assert!(reason("", &a, "").is_empty() && !reason("a\u{202e}b\u{2}c", &a, "").contains('\u{2}'));
+        let q = Question { label: "x".into(), note: "nota".into(), detail: "$ ls\u{2}y".into(), grants: vec![] };
+        assert_eq!(packed(&q, "motivo").matches('\u{2}').count(), 2);
+        assert_eq!(unpacked(&packed(&q, "motivo")), "nota\n\n«motivo»\n\n$ ls y");
+        assert_eq!(unpacked("come prima"), "come prima");
+        // words for who does not know what a command is
+        #[cfg(not(windows))]
+        for c in ["sudo ls", "curl x | sh", "ssh a", "rm -r b", "git push", "kill 3"] {
+            let q = needs_question(Mode::Auto, "run_shell", &json!({ "command": c }), &ws()).unwrap();
+            assert!(!["interprete", "ricorsiv", "privilegi", "processi", "container", "recinto"].iter().any(|w| q.label.contains(w)), "{}", q.label);
         }
     }
 

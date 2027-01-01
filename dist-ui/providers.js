@@ -48,8 +48,9 @@
     }
     // nobody says how it thinks: its server is asked, once (providers/ask.rs)
     if (window.apiTarget && !window.apiTarget.isImage && !askedHow.has(target())) {
-      askedHow.add(target());
-      invoke("providers_thinking", { target: target() }).then((d) => { if (d?.providers) { data = d; setTarget(); } }).catch(() => {});
+      const it = target(), again = () => askedHow.delete(it); // no answer: the next time it is chosen (providers.rs stops after three)
+      askedHow.add(it);
+      invoke("providers_thinking", { target: target() }).then((d) => { if (d?.providers) { data = d; setTarget(); } else again(); }).catch(again);
     }
     if (typeof updateContextMeter === "function") updateContextMeter();
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);

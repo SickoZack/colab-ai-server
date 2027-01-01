@@ -2381,6 +2381,23 @@ function mergeRetries(list, stepOf = (x) => x) {
   });
 }
 const timesHtml = (x) => (x.times > 1 ? `<span class="step-times" data-no-i18n>×${x.times}</span>` : "");
+/** What it is writing now for a tool: which file, how long it is, its last lines as they come (chat/draft.rs). */
+/** A question of the agent: what it wants, what that means, why (its own words, so they are marked as such), then the technical part. */
+function permHtml(label, detail) {
+  const parts = detail.split("\u0002"), [why, note, thing] = parts.length === 3 ? parts : ["", "", detail];
+  return `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(label)}</span></div>` +
+    (why ? `<div class="perm-why"><small>Perché, secondo l'agente</small><p data-no-i18n>${escapeHtml(why)}</p></div>` : "") +
+    (note ? `<p class="perm-note">${escapeHtml(note)}</p>` : "") +
+    (thing ? `<div class="perm-thing"><small>Nel dettaglio</small><pre class="perm-detail">${escapeHtml(thing)}</pre></div>` : "") +
+    `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
+}
+function draftCard(d) {
+  const [n, ...rest] = String(d.detail || "").split("\u0001"), text = rest.join("\u0001"), box = document.createElement("div");
+  box.className = "draft-card";
+  box.innerHTML = `<div class="draft-head"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg><span class="activity-live">${escapeHtml(d.label)}</span>${+n ? `<span class="draft-n"><span data-no-i18n>${+n}</span> <span>${+n === 1 ? "riga" : "righe"}</span></span>` : ""}</div>` +
+    (text ? `<div class="draft-text" data-no-i18n aria-hidden="true"><div>${escapeHtml(text)}</div></div>` : "");
+  return box;
+}
 function buildAssistantInner(el, msg, idx, host = el) {
   el.innerHTML = "";
   const head = document.createElement("div");
@@ -2407,9 +2424,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
         const card = document.createElement("div");
         card.className = "perm-card";
         card.dataset.askId = askId;
-        card.innerHTML = `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(st.label)}</span></div>` +
-          (rest.join("\u0001") ? `<pre class="perm-detail">${escapeHtml(rest.join("\u0001"))}</pre>` : "") +
-          `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
+        card.innerHTML = permHtml(st.label, rest.join("\u0001"));
         wrap.appendChild(card);
       }
       if (!msg.content && !pending.length) {
@@ -2420,7 +2435,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
           edit: "Sto aggiornando un file…", shell: "Sto eseguendo un'operazione…", memory: "Sto memorizzando…",
           image: "Sto creando l'immagine…", video: "Sto creando il video…", wait: active?.label || "Un attimo…",
         };
-        const statusText = active ? (BOT_PHASE[active.kind] || "Ci sto lavorando…") : "Sta scrivendo…";
+        const statusText = msg.draft ? "Sto preparando un file…" : active ? (BOT_PHASE[active.kind] || "Ci sto lavorando…") : "Sta scrivendo…";
         const row = document.createElement("div");
         row.className = "bot-live-status";
         row.innerHTML = `<span class="activity-live">${escapeHtml(window.I18N ? I18N.t(statusText) : statusText)}</span>${liveClock(msg.heardStep || msg.startedAt)}`;
@@ -2543,9 +2558,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
           const card = document.createElement("div");
           card.className = "perm-card";
           card.dataset.askId = askId;
-          card.innerHTML = `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(st.label)}</span></div>` +
-            (rest.join("\u0001") ? `<pre class="perm-detail">${escapeHtml(rest.join("\u0001"))}</pre>` : "") +
-            `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
+          card.innerHTML = permHtml(st.label, rest.join("\u0001"));
           wrap.appendChild(card);
           return;
         }
@@ -2590,7 +2603,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
     const last = tl[tl.length - 1];
     // a running step is already on screen as its own live row: no second line saying the same
     const runningShown = steps.some((st) => !st.done && !waitsForUser(st) && !isPrefillStep(st));
-    if ((!last || last.t !== "think") && !runningShown && !steps.some(waitsForUser)) {
+    if ((!last || last.t !== "think") && !runningShown && !msg.draft && !steps.some(waitsForUser)) {
       const running = [...steps].reverse().find((st) => !st.done && !waitsForUser(st));
       const todo = steps.find((st) => st.kind === "todo");
       const items = todo ? parseTodo(todo) : [];
@@ -2613,13 +2626,14 @@ function buildAssistantInner(el, msg, idx, host = el) {
     renderMarkdownInto(mdDiv, shownContent(msg), memo && { memo, old: host.querySelector(":scope > .md-body > div") });
     linkCitations(mdDiv, msg.sources || []);
   }
-  if (msg.isStreaming && msg.content) {
+  if (msg.isStreaming && msg.content && !msg.draft) {
     const dot = document.createElement("span");
     dot.className = "stream-dot";
     const last = deepestLastBlock(mdDiv);
     (last || mdDiv).appendChild(dot);
   }
   el.appendChild(mdDiv);
+  if (working && !isBot && msg.draft) el.appendChild(draftCard(msg.draft));
   // an empty answer never stays without a reason: closed app, or still being written on another device
   const cut = !working && !msg.content && !msg.statusNote && !(msg.timeline || []).some((x) => x.t === "note");
   if (!working && !msg.content && (msg.statusNote || cut)) {

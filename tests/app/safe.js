@@ -37,12 +37,18 @@
 
     // a script says nothing of what it does: the fence holds it (Linux)
     const script = "import os\nfor p in ['~/daemon-prova.txt','~/.config/autostart/daemon-prova.desktop']:\n  try: open(os.path.expanduser(p),'w').write('x'); print('LEFT THE FENCE')\n  except OSError as e: print(e)\nopen('here.txt','w').write('x'); print('here ok')\nraise SystemExit(3)\n";
-    r = await run([["write_file", { path: "leave.py", content: script }], ["run_shell", { command: "python3 leave.py || python leave.py" }], ["run_shell", { command: "echo in > in.txt && cat in.txt", outside: "to try" }]], (q) => !/recinto/.test(q));
+    r = await run([["write_file", { path: "leave.py", content: script }], ["run_shell", { command: "python3 leave.py || python leave.py" }], ["run_shell", { command: "echo in > in.txt && cat in.txt", outside: "to try" }]], (q) => !/senza protezione/.test(q));
     if (/Linux/i.test($("platformBadge").textContent)) {
       ok("a script cannot write outside of the folder", !/LEFT/.test(r[1]) && /here ok/.test(r[1]), r[1]);
       ok("the model is told of the fence", /inside the fence/.test(r[1]), r[1]);
-      ok("going out of it is a question", questions.length === 1 && /uscire dal recinto/.test(questions[0]) && /did NOT allow/.test(r[2]), [questions, r[2]]);
+      ok("going out of it is a question", questions.length === 1 && /senza protezione/.test(questions[0]) && /did NOT allow/.test(r[2]), [questions, r[2]]);
     }
+    // who says yes may not know what a command is: what it does, why, and only then the command
+    let card = null;
+    r = await run([["run_shell", { command: "mkdir -p old && rm -rf old && echo gone", why: "Tolgo la **vecchia** copia" }]], () => { const c = document.querySelector(".perm-card"); card ||= c && { title: c.querySelector(".perm-head").textContent, why: c.querySelector(".perm-why p")?.textContent, thing: c.querySelector(".perm-detail")?.textContent, all: c.textContent }; return true; });
+    ok("a question is in words for everybody", /cancella cartelle intere, con tutto quello che c'è dentro/.test(card?.title) || /avvia un programma che non conosco|cancella cartelle/.test(card?.title), card);
+    ok("it says why, in the words of the agent", card?.why === "Tolgo la vecchia copia" && /Perché, secondo l'agente/.test(card.all), card);
+    ok("the command is there, without the reason in it", /rm -rf old/.test(card?.thing) && !/vecchia/.test(card.thing) && /gone/.test(r[0]), [card, r[0]]);
     // what a script does not say: it looks for a program of the user, for a site nobody named, for a key behind a link
     if (/Linux/i.test($("platformBadge").textContent)) {
       const py = "import socket,sys\nfor a in [('127.0.0.1',{PORT}),('localhost',{PORT})]:\n  try: socket.create_connection(a,3); print('REACHED')\n  except OSError as e: print(e)\ntry: socket.create_connection(('unknown-site.example',443),3); print('REACHED')\nexcept OSError as e: print(e)";

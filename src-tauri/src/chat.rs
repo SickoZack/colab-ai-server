@@ -13,6 +13,7 @@ mod memory;
 mod pace;
 pub(crate) mod prompt;
 pub mod copies;
+pub(crate) mod draft;
 pub mod team;
 mod research;
 mod room;
@@ -2078,6 +2079,9 @@ pub struct ChatStreamState {
     pub cache_use: Option<CacheUse>,
     pub done: bool,
     pub error: Option<String>,
+    /// What it is writing now for a tool, until the tool runs (draft.rs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<ToolStep>,
     /// Thoughts, notes and steps in the order they came, for who follows it from another device (live.rs)
     #[serde(skip)]
     pub line: crate::bot::talk::Line,
@@ -2094,7 +2098,9 @@ impl ChatStreamState {
             return;
         }
         self.line.apply(ev);
-        if let Some(st) = &ev.tool_step {
+        if ev.tool_step.as_ref().is_some_and(|s| s.kind == draft::KIND) { self.draft = ev.tool_step.clone(); }
+        else if ev.tool_step.is_some() || ev.done || !ev.content_delta.is_empty() || !ev.reasoning_delta.is_empty() { self.draft = None; }
+        if let Some(st) = ev.tool_step.as_ref().filter(|s| s.kind != draft::KIND) {
             if let Some(ex) = self.tool_steps.iter_mut().find(|x| x.id == st.id) {
                 ex.label = st.label.clone();
                 ex.done = st.done;
@@ -3818,6 +3824,8 @@ impl LlmChatClient {
         let mut prefill_last_emit: Option<std::time::Instant> = None;
         let mut stall_waits = 0u32;
         let mut saw_tool_xml = false;
+        // what it writes for a tool is shown while it writes it: a long file is minutes of silence otherwise
+        let (drafts, mut draft_told) = (!self.in_sub.load(std::sync::atomic::Ordering::SeqCst), std::time::Instant::now());
         let health_url = format!("{}/health", endpoint.trim_end_matches("/v1/chat/completions").trim_end_matches('/'));
         const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -4108,6 +4116,11 @@ impl LlmChatClient {
                                         on_event(ChatDeltaEvent { tokens_per_sec: meter.live(now), total_tokens: meter.tokens(), ..prefill_step(String::new(), false) }.without_step());
                                     }
                                 }
+                                if drafts && (saw_tool_xml || !raw_tool_calls.is_empty()) && draft_told.elapsed() >= Duration::from_millis(200) {
+                                    draft_told = std::time::Instant::now();
+                                    let now = match raw_tool_calls.last() { Some(c) => draft::of(&c.name, &c.args), None => turn_content.rfind("<tool_").and_then(|i| draft::of("", &turn_content[i..])) };
+                                    if let Some(s) = now { on_event(ChatDeltaEvent { tool_step: Some(s), ..prefill_step(String::new(), false) }); }
+                                }
                             }
                         }
                     }
@@ -4244,7 +4257,7 @@ impl LlmChatClient {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("AGENTS.md");
             let label = if trust::changed(&path) { format!("Le istruzioni per l'agente di questa cartella ({name}) sono cambiate. Le seguo?") } else { format!("Questa cartella ha delle istruzioni per l'agente ({name}). Le seguo?") };
             let (detail, sid) = (format!("{}\n\n{}", path.display(), permissions::plain(&text)), format!("trust_{k}"));
-            let show = |id: &str| on_event(step_event(message_id, &sid, "approval", label.clone(), Some(format!("{id}\u{1}{detail}")), false, None));
+            let show = |id: &str| on_event(step_event(message_id, &sid, "approval", label.clone(), Some(format!("{id}\u{1}\u{2}Sono regole scritte da chi ha fatto la cartella: l'agente le seguirà in tutto il lavoro. Se non sai chi le ha scritte, rifiuta.\u{2}{detail}")), false, None));
             let step = format!("{message_id}:{sid}");
             let yes = tokio::select! {
                 yes = permissions::ask(&step, show) => yes,
@@ -4308,7 +4321,7 @@ impl LlmChatClient {
         let mut known_steps = std::collections::HashSet::new();
         let mut on_event = move |ev: ChatDeltaEvent| {
             if let Ok(mut t) = shown2.lock() {
-                if ev.tool_step.as_ref().map(|s| s.kind != "user" && known_steps.insert(s.id.clone())).unwrap_or(false) { t.clear(); } // it became a progress note
+                if ev.tool_step.as_ref().map(|s| s.kind != "user" && s.kind != draft::KIND && known_steps.insert(s.id.clone())).unwrap_or(false) { t.clear(); } // it became a progress note
                 if let Some(r) = &ev.replace_content { *t = r.clone(); }
                 t.push_str(if ev.replace_content.is_some() { "" } else { &ev.content_delta });
             }
@@ -4744,6 +4757,7 @@ impl LlmChatClient {
             for call in pending_calls {
                 let mut call = call.inside();
                 crate::harness::name_as_there(&call.name, &mut call.arguments, &workspace_dir);
+                let its_why = crate::permissions::take_why(&call.name, &mut call.arguments);
                 step_counter += 1;
                 let step_id = format!("step_{step_counter}");
                 // the same call with the same arguments a third time: it will not give anything new
@@ -4812,15 +4826,16 @@ impl LlmChatClient {
                             question = h.risk(&call.name, &call.arguments).await.map(|(why, good_for)| crate::permissions::Question { label: format!("{}{}. Posso farlo?", why.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), why.chars().skip(1).collect::<String>()), grants: good_for.into_iter().collect(), ..Default::default() });
                         }
                     }
+                    let why = if question.is_some() { crate::permissions::reason(&its_why, &call.arguments, &strip_tool_xml_for_display(&res.turn_content)) } else { String::new() };
                     match question {
                         Some(q) if nobody && reach.is_none() => {
-                            on_event(step_event(&message_id, &format!("{step_id}_ask"), "approval", format!("Non fatto, serviva un tuo sì: {}", q.label.trim_end_matches('?')), Some(q.detail.clone()), true, None));
+                            on_event(step_event(&message_id, &format!("{step_id}_ask"), "approval", format!("Non fatto, serviva un tuo sì: {}", q.label.trim_end_matches('?')), Some(crate::permissions::unpacked(&crate::permissions::packed(&q, &why))), true, None));
                             Some(format!("Error: not done. It needs a yes of the user (\"{}\") and nobody is there to give it. Do not get around it with other tools: do the rest, and say in the answer what you could not do. The user can allow it by asking you for it in your chat, in the app.", q.label))
                         }
                         Some(q) => {
                             let sid = format!("{step_id}_ask");
                             let step = format!("{message_id}:{step_id}");
-                            let show = |id: &str| on_event(step_event(&message_id, &sid, "approval", q.label.clone(), Some(format!("{id}\u{1}{}", q.detail)), false, None));
+                            let show = |id: &str| on_event(step_event(&message_id, &sid, "approval", q.label.clone(), Some(format!("{id}\u{1}{}", crate::permissions::packed(&q, &why))), false, None));
                             // None = nobody has answered in time
                             let answer = tokio::select! {
                                 a = crate::permissions::ask_text(&step, show, reach) => a,
@@ -4830,7 +4845,7 @@ impl LlmChatClient {
                             (asked, said_yes) = (asked || allowed, allowed);
                             let what = q.label.trim_end_matches('?');
                             let verdict = if allowed { format!("Consentito: {what}") } else if nobody && answer.is_none() { format!("Non fatto, nessuna risposta: {what}") } else { format!("Rifiutato: {what}") };
-                            on_event(step_event(&message_id, &sid, "approval", verdict, Some(q.detail.clone()), true, None));
+                            on_event(step_event(&message_id, &sid, "approval", verdict, Some(crate::permissions::unpacked(&crate::permissions::packed(&q, &why))), true, None));
                             if allowed { crate::permissions::allowed(&opts.chat, &q); None } else if nobody && answer.is_none() { Some(format!("Error: not done. It needs a yes of the user (\"{what}\"): they were asked with a notification and have not answered. Do not get around it with other tools: do the rest, and say in the answer what you could not do.")) } else { Some("Error: the user did NOT allow this. Do not repeat it and do not get around it with other tools: say what you wanted to do and ask how to go on.".to_string()) }
                         }
                         None => None,

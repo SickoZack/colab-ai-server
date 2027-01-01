@@ -389,6 +389,14 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
   -webkit-mask-image: linear-gradient(to bottom, transparent, #000 2.2em); mask-image: linear-gradient(to bottom, transparent, #000 2.2em);
   transition: height var(--medium) var(--move), margin var(--medium) var(--move), opacity var(--short) var(--move);
 }
+.draft-card { margin: 12px 0 4px; padding: 12px; border-radius: 16px; background: var(--surface); }
+.draft-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; color: var(--muted); }
+.draft-head .ic { flex: none; }
+.draft-head .activity-live { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-n { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+/* its last seven lines: always as tall, so nothing under it moves */
+.draft-text { box-sizing: border-box; height: 126px; margin-top: 8px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; font: 12px/18px ui-monospace, monospace; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 36px); mask-image: linear-gradient(to bottom, transparent, #000 36px); }
 .think-peek.gone, .think-block[open] .think-peek { height: 0; margin-top: 0; opacity: 0; }
 .work-timeline .thinking-body {
   margin: 2px 0 8px !important; padding: 10px 12px !important; border-radius: 12px; background: var(--bg) !important;
@@ -1430,7 +1438,14 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .field-hint { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
 /* ---------- skills and plugins ---------- */
-.perm-detail { max-height: min(44vh, 380px); }
+.perm-detail { max-height: min(30vh, 260px); }
+.perm-card { gap: 12px; }
+.perm-card .btn-chip:not(.accent), .perm-card .perm-detail { background: color-mix(in srgb, var(--text) 11%, transparent); }
+.perm-card .perm-head { align-items: flex-start; font-size: 16px; line-height: 1.4; }
+.perm-card .perm-head .ic { width: 19px; height: 19px; margin-top: 2px; }
+.perm-card .perm-head span { min-width: 0; overflow-wrap: anywhere; }
+.perm-card small { display: block; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+.perm-card p { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 .ad-card { width: min(620px, 100%) !important; display: flex; flex-direction: column; gap: 14px; }
 .ad-card .hub-sheet-head { margin: 0; align-items: center; }
 .ad-tabs { display: grid !important; grid-template-columns: 1fr 1fr; }

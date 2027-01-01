@@ -907,6 +907,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     }
     // files the page downloads go to the public Download folder; the agent asks for them with downloads()
     w.setDownloadListener { url, ua, cd, mime, _ ->
+      if (url.startsWith("blob:") || url.startsWith("data:")) { keep(w, url, cd, mime); return@setDownloadListener }
       try {
         val name = URLUtil.guessFileName(url, cd, mime.takeUnless { it.isNullOrEmpty() || it.endsWith("/octet-stream") }) // "unknown" would turn a.txt into a.bin
         val req = DownloadManager.Request(android.net.Uri.parse(url))
@@ -924,6 +925,64 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
       }
     }
     return w
+  }
+
+  /** A file the page has made by itself: the system only downloads from the network, so it is asked to the page and saved here. */
+  private fun keep(w: WebView, url: String, cd: String?, mime: String?) {
+    val d = JSONObject().put("id", -2L).put("url", if (url.startsWith("data:")) "data:" else url).put("path", "")
+    dls.add(d)
+    val slot = "__ab" + System.nanoTime()
+    w.evaluateJavascript(
+      "(function(){var u=" + JSONObject.quote(url) + ",s=window['$slot']={},m=window.__daemon;(async function(){try{" +
+        "var b=(m&&m.made&&m.made(u))||await(await fetch(u)).blob();if(b.size>64e6)throw 'troppo grande';" +
+        "var a=[].slice.call(document.querySelectorAll('a[download]')).filter(function(x){return x.href===u})[0];" +
+        "s.name=(m&&m.nameOf&&m.nameOf(u))||(a&&a.download)||'';s.type=b.type||'';" +
+        "var f=new FileReader();f.onload=function(){s.data=String(f.result).split(',')[1]||''};f.onerror=function(){s.err='non letto'};f.readAsDataURL(b)" +
+        "}catch(e){s.err=String(e)}})()})()", null)
+    var left = 200
+    fun look() {
+      w.evaluateJavascript("(function(){var s=window['$slot'];if(!s)return '{\"err\":\"pagina chiusa\"}';if(s.err===undefined&&s.data===undefined)return '';delete window['$slot'];return JSON.stringify(s)})()") { raw ->
+        val said = try { org.json.JSONTokener(raw ?: "").nextValue() as? String ?: "" } catch (_: Exception) { "" }
+        if (said.isEmpty()) { if (--left > 0) ui.postDelayed({ look() }, 150) else d.put("error", "nessuna risposta"); return@evaluateJavascript }
+        Thread {
+          try {
+            val s = JSONObject(said)
+            if (s.has("err")) throw Exception(s.optString("err"))
+            val type = s.optString("type").substringBefore(';').ifEmpty { mime?.takeUnless { it.isEmpty() } ?: "application/octet-stream" }
+            var name = s.optString("name").ifEmpty { URLUtil.guessFileName("http://x/file", cd, type) }
+            name = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trimStart('.').take(120).ifEmpty { "file" }
+            if (!name.contains('.')) android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(type)?.let { name = "$name.$it" }
+            val path = intoDownloads(name, type, Base64.decode(s.getString("data"), Base64.DEFAULT))
+            d.put("path", path).put("ok", true)
+            ui.post { android.widget.Toast.makeText(ctx, "↓ Download/" + File(path).name, android.widget.Toast.LENGTH_LONG).show() }
+          } catch (e: Exception) { d.put("error", e.message ?: "errore") }
+        }.start()
+      }
+    }
+    look()
+  }
+
+  /** → where it is. With a file of that name there already, the system gives it another one. */
+  private fun intoDownloads(name: String, type: String, bytes: ByteArray): String {
+    val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: folder // no permission is needed there
+      dir.mkdirs()
+      var f = File(dir, name)
+      var n = 1
+      while (f.exists()) f = File(dir, name.substringBeforeLast('.') + " (${n++})" + name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" })
+      f.writeBytes(bytes)
+      return f.absolutePath
+    }
+    val r = ctx.contentResolver
+    val uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+      put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+      put(MediaStore.MediaColumns.MIME_TYPE, type)
+      put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+    }) ?: throw Exception("non salvato")
+    try { (r.openOutputStream(uri) ?: throw Exception("non salvato")).use { it.write(bytes) } } catch (e: Exception) { try { r.delete(uri, null, null) } catch (_: Exception) {}; throw e }
+    val real = r.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+    return File(folder, real ?: name).absolutePath
   }
 
   private fun at(url: String?) { if (url != null) appView?.evaluateJavascript("window.__abAt && window.__abAt(" + JSONObject.quote(url) + ")", null) }
@@ -1281,8 +1340,8 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     val arr = JSONArray()
     for (d in dls) {
-      var done = d.has("error")
-      var ok = false
+      var ok = d.optBoolean("ok")
+      var done = ok || d.has("error")
       var path = d.optString("path")
       val id = d.optLong("id", -1L)
       if (id >= 0) {

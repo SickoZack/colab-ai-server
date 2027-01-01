@@ -224,6 +224,7 @@ impl Line {
             if let Some(Value::String(s)) = self.0.last_mut().and_then(|x| x.get_mut("text")) { s.push_str(&ev.reasoning_delta); }
         }
         match &ev.tool_step {
+            Some(s) if s.kind == crate::chat::draft::KIND => {}
             Some(s) if s.kind == "user" => self.0.push(json!({ "t": "user", "text": s.label })),
             Some(s) if !self.0.iter().any(|x| x["t"] == "step" && x["id"] == s.id.as_str()) => {
                 let note = std::mem::take(&mut self.1);

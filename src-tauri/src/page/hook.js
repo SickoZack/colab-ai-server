@@ -16,6 +16,16 @@
     if (x && typeof x === "object") { try { return JSON.stringify(x); } catch (_) {} }
     return String(x);
   }).join(" ");
+  // a file the page makes by itself ("Download PDF") has an address that lives a moment, and the browser of a phone cannot save it:
+  // the last ones are kept for the app, with the name the page gives them (`keep` in MainActivity.kt)
+  const made = new Map(), names = new Map(), make = URL.createObjectURL, press = HTMLAnchorElement.prototype.click;
+  const note = (a) => { if (a && a.download && /^(blob|data):/.test(a.href)) { names.set(a.href, a.download); if (names.size > 12) names.delete(names.keys().next().value); } };
+  URL.createObjectURL = function (o) { const u = make.apply(this, arguments); if (o instanceof Blob && o.size < 64e6) { made.set(u, o); if (made.size > 6) made.delete(made.keys().next().value); } return u; };
+  HTMLAnchorElement.prototype.click = function () { note(this); return press.apply(this, arguments); };
+  // the libraries that save files often press a link that is not in the page
+  HTMLAnchorElement.prototype.dispatchEvent = function (e) { if (e && e.type === "click") note(this); return EventTarget.prototype.dispatchEvent.call(this, e); };
+  addEventListener("click", (e) => note(e.target && e.target.closest && e.target.closest("a[download]")), true);
+  me.made = (u) => made.get(u); me.nameOf = (u) => names.get(u) || "";
   const short = (u) => { try { const x = new URL(u, location.href); return x.origin === location.origin ? x.pathname + x.search : x.href; } catch (_) { return String(u); } };
   for (const k of ["error", "warn", "info", "log", "debug"]) {
     const old = console[k];

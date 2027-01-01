@@ -32,7 +32,10 @@ impl Who<'_> {
             for (k, v) in more.as_object().into_iter().flatten() { body[k] = v.clone(); }
             let mut q = door::signed(self.http.post(format!("{}/chat/completions", self.root.trim_end_matches('/'))), self.sign, self.key);
             if let Some(h) = &self.session { q = q.header(h, "ses_levels"); }
-            let r = q.json(&body).timeout(Duration::from_secs(12)).send().await.ok()?;
+            let q = q.json(&body).timeout(Duration::from_secs(12));
+            // a line kept from before can be closed just then by the other side: a new one is tried, once
+            let again = q.try_clone();
+            let r = match (q.send().await, again) { (Ok(r), _) => r, (Err(e), Some(q)) if !e.is_timeout() => q.send().await.ok()?, _ => return None };
             if r.status().is_success() { return Some(Said::Yes); }
             if !matches!(r.status().as_u16(), 400 | 422) { return None; }
             let why = r.text().await.ok()?;
@@ -140,6 +143,26 @@ mod tests {
         // levels told by a refusal stay, whatever else there is
         let (w, _) = ask(|q| if q.path == "/props" { json!({ "chat_template": "enable_thinking" }).into() } else { no("Supported values are: 'medium' and 'high'.") }).await;
         assert_eq!(w, ways(Some("medium high"), ""));
+    }
+
+    /// A line that falls just then is not an answer: it is asked again.
+    #[tokio::test]
+    async fn a_line_that_falls_is_tried_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            for n in 0.. {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                if n == 0 { continue; } // closed without a word
+                let t = r#"{"error":"expected one of `low`, `high`, `none`"}"#;
+                let _ = s.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len()).as_bytes()).await;
+            }
+        });
+        let http = crate::http_client_builder().build().unwrap();
+        assert_eq!(Who { http: &http, root: &root, sign: "", key: "k", session: None, model: "nova-1" }.ways().await, ways(Some("low high none"), "effort"));
     }
 
     /// The key, the credit, a model that is not there, a question refused for another reason: nothing is learned from those.

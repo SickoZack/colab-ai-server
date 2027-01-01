@@ -372,6 +372,13 @@ class Server(BaseHTTPRequestHandler):
         elif words[0] == "file" and step < 2:  # file <name>: writes it, reads it again
             time.sleep(0.3)
             self.call(*[("write_file",), ("read_file",)][step], path=words[1], **({"content": words[1]} if step == 0 else {}))
+        elif words[0] == "build" and step < 1:  # build <lines>: a long file, written a piece at a time
+            self.say(content="Now I build the page.")
+            args = json.dumps({"path": "site/long.html", "content": "".join(f"<p>line number {i}</p>\n" for i in range(1, int(words[1]) + 1))})
+            self.say(tool_calls=[{"index": 0, "id": "kb", "function": {"name": "write_file", "arguments": ""}}])
+            for i in range(0, len(args), 60):
+                self.say(tool_calls=[{"index": 0, "function": {"arguments": args[i:i + 60]}}])
+                time.sleep(0.05)
         elif words[0] == "command" and step < 1:
             self.call("run_shell", command="echo started; sleep 47")
         elif words[0] == "ask" and step < 1:  # ask <anything>: a question for the user, then the answer it got

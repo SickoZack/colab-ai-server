@@ -841,7 +841,7 @@ async fn think(dir: &Path, hands: &dyn Hands, b: Brain, spare: Option<Brain>, e:
             match s.detail.as_deref().and_then(|d| d.split_once('\u{1}')) {
                 Some((id, detail)) if !s.done => {
                     lock(&open).insert(s.id.clone(), id.into());
-                    hands.asks(&Ask { id: id.into(), chat: e.chat.into(), label: s.label.clone(), detail: detail.into(), device: String::new() });
+                    hands.asks(&Ask { id: id.into(), chat: e.chat.into(), label: s.label.clone(), detail: crate::permissions::unpacked(detail), device: String::new() });
                 }
                 _ => if let Some(id) = lock(&open).remove(&s.id) { hands.asked(&id); },
             }
@@ -1002,7 +1002,7 @@ fn questions(live: &Value, home: &str, hands: &dyn Hands, shown: &mut Vec<String
         let chat = c["chat"]["id"].as_str().unwrap_or("").to_string();
         c["state"]["toolSteps"].as_array().into_iter().flatten().filter(|s| s["kind"] == "approval" && s["done"] == false).filter_map(move |s| {
             let (id, detail) = s["detail"].as_str()?.split_once('\u{1}')?;
-            Some(Ask { id: id.into(), chat: chat.clone(), label: s["label"].as_str().unwrap_or("").into(), detail: detail.into(), device: home.into() })
+            Some(Ask { id: id.into(), chat: chat.clone(), label: s["label"].as_str().unwrap_or("").into(), detail: crate::permissions::unpacked(detail), device: home.into() })
         }).collect::<Vec<_>>()
     }).collect();
     shown.retain(|id| { let still = open.iter().any(|q| q.id == *id); if !still { hands.asked(id); } still });

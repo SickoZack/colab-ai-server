@@ -361,10 +361,10 @@ pub fn switch_for(url: &str, model: &str) -> String {
     asked.or_else(|| switch_of_house(url).map(String::from)).unwrap_or_else(|| "effort".into())
 }
 
-/// Nobody has told how this model thinks, or how its thoughts are turned off: its server is asked, once. True = something is known now
+/// Nobody has told how this model thinks, or how its thoughts are turned off: its server is asked, until it answers. True = something is known now
 /// that was not.
 pub async fn ask_how_it_thinks(url: &str, model: &str) -> bool {
-    static NOW: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    static NOW: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashMap<String, u8>>> = std::sync::LazyLock::new(Default::default);
     let Some(p) = provider_for(url) else { return false };
     let base = normalize_base(p["base"].as_str().unwrap_or(""));
     // these two say everything in their lists, and have words of their own
@@ -373,7 +373,9 @@ pub async fn ask_how_it_thinks(url: &str, model: &str) -> bool {
     let told = p["think"][model].as_str().or_else(|| p["learned"][model].as_str());
     if known(&p) || told == Some("-") || told.is_some() && (!thinking_for(url, model).off || switch_of_house(&base).is_some()) { return false; }
     let mut done = NOW.lock().await; // one at a time: the page and an answer can ask together
-    if provider_for(url).is_none_or(|p| known(&p)) || !done.insert(format!("{base}|{model}")) { return false; }
+    let tries = done.entry(format!("{base}|{model}")).or_default(); // no answer (the network, the credit): another time, not for ever
+    if provider_for(url).is_none_or(|p| known(&p)) || *tries >= 3 { return false; }
+    *tries += 1;
     let Ok(http) = http() else { return false };
     let root = api_url(&base, "").trim_end_matches('/').to_string();
     let who = ask::Who { http: &http, root: &root, sign: p["say"].as_str().unwrap_or(""), key: p["key"].as_str().unwrap_or(""), session: session_for(url), model };

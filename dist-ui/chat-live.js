@@ -116,6 +116,9 @@ function chatDelta(d) {
     if (last && last.t === "think") last.text += d.reasoningDelta;
     else tl.push({ t: "think", text: d.reasoningDelta, at: Date.now() });
   }
+  // what it is writing for a tool is looked at while it is written, and is not a step: the step comes when the tool runs
+  if (d.toolStep?.kind === "draft") { msg.draft = d.toolStep; if (open) scheduleStreamingRender(d.messageId); return; }
+  if (d.toolStep || d.done || d.contentDelta || d.reasoningDelta) msg.draft = null;
   if (d.toolStep && d.toolStep.kind === "user") {
     // a message the user added while the agent worked, now read by the model
     tl.push({ t: "user", text: d.toolStep.label });
@@ -309,12 +312,14 @@ function catchUp(cs) {
   const changed = msg.content !== fresh
     || wasStreaming !== !cs.done
     || (msg.reasoning || "") !== (cs.reasoning || "")
-    || JSON.stringify(msg.toolSteps || []) !== JSON.stringify(cs.toolSteps || []);
+    || JSON.stringify(msg.toolSteps || []) !== JSON.stringify(cs.toolSteps || [])
+    || JSON.stringify(msg.draft || null) !== JSON.stringify(cs.draft || null);
   // an answer already closed here may have been changed since (another version, an edit)
   if (!changed || (cs.done && !wasStreaming && msg.content)) return;
   msg.content = fresh;
   msg.reasoning = cs.reasoning || "";
   msg.toolSteps = cs.toolSteps || [];
+  msg.draft = cs.draft || null;
   if (cs.sources?.length) msg.sources = cs.sources;
   if (cs.createdFiles?.length) msg.createdFiles = cs.createdFiles;
   if (cs.tokensPerSec != null) msg.tps = cs.tokensPerSec;

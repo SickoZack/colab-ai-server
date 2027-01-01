@@ -10,6 +10,8 @@ pub(crate) fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> V
     json!({ "type": "function", "function": { "name": name, "description": desc,
         "parameters": { "type": "object", "properties": props, "required": required } } })
 }
+/// What the user reads if they are asked: most of them do not know what a command is
+const OUT: &str = "If outside the work folder: the reason, for the user, in plain words";
 fn text(desc: &str) -> Value {
     json!({ "type": "string", "description": desc })
 }
@@ -155,7 +157,8 @@ pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool, team: &
     v.push(tool("read_file", "Read a file: text and code, pictures, Word, Excel, PowerPoint, PDF, ZIP. A long file comes in pieces.", json!({
         "path": path(),
         "start_line": { "type": "integer", "description": "First line to read, from 1" },
-        "end_line": { "type": "integer" }
+        "end_line": { "type": "integer" },
+        "why": text(OUT)
     }), &["path"]));
     v.push(tool("edit_file", "Replace a text in a file (also .docx).", json!({
         "path": path(),
@@ -170,10 +173,11 @@ pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool, team: &
         "pattern": text("Text or regular expression, any case"),
         "path": text("Folder or file, default the work folder"),
         "include": text("Only these files, e.g. `*.{ts,js}`"),
-        "context": { "type": "integer", "description": "Lines to show around each match, default 0" }
+        "context": { "type": "integer", "description": "Lines to show around each match, default 0" },
+        "why": text(OUT)
     }), &["pattern"]));
-    v.push(tool("glob_files", "Find files by name, e.g. `**/*.py`. The newest first.", json!({ "pattern": text("Glob"), "path": text("Folder, default the work folder") }), &["pattern"]));
-    v.push(tool("list_files", "List a folder.", json!({ "path": text("Default the work folder") }), &[]));
+    v.push(tool("glob_files", "Find files by name, e.g. `**/*.py`. The newest first.", json!({ "pattern": text("Glob"), "path": text("Folder, default the work folder"), "why": text(OUT) }), &["pattern"]));
+    v.push(tool("list_files", "List a folder.", json!({ "path": text("Default the work folder"), "why": text(OUT) }), &[]));
     if cfg!(any(target_os = "linux", windows)) {
         v.push(tool("run_shell", if cfg!(windows) {
             "Run a PowerShell 5.1 command in the work folder (`;` and not `&&`). Nobody can answer questions: use the options that do not ask. Of a long output you get the beginning and the end."
@@ -181,6 +185,7 @@ pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool, team: &
             "Run a bash command in the work folder. Nobody can answer questions or type a password: use the options that do not ask. Of a long output you get the beginning and the end."
         }, json!({
             "command": { "type": "string" },
+            "why": text("What it does and what for, for the user: one sentence in their language, no technical words"),
             "timeout": { "type": "integer", "description": "Seconds to wait, default 120, at most 600. After that it goes on in the background" },
             "background": { "type": "boolean", "description": "true for programs that stay open, like a server" }
         }), &["command"]));
@@ -246,9 +251,9 @@ mod tests {
         let ws = std::env::temp_dir().join("daemon-prompt-none");
         let words = prompt(&ws).system().len();
         let defs = json!(tools(false, true, true, false, &[])).to_string().len();
-        // about 4 characters per token: 700 tokens of instructions, 1500 of tools
+        // about 4 characters per token: 700 tokens of instructions, 1700 of tools (150 are for the reasons the user reads when asked)
         assert!(words < 3400, "{words}");
-        assert!(defs < if cfg!(target_os = "linux") { 6400 } else { 5800 }, "{defs}"); // Linux has the screen of the agent
+        assert!(defs < if cfg!(target_os = "linux") { 7000 } else { 6400 }, "{defs}"); // Linux has the screen of the agent
         let plain = Prompt { agent: false, ..prompt(&ws) }.system();
         assert!(plain.len() < 1100 && !plain.contains("tools, until"), "{} {plain}", plain.len());
     }
