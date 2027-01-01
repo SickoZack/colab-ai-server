@@ -17,7 +17,7 @@
   const plainName = (d) => (d.os === "android" ? "Telefono" : d.server ? "Server" : "PC");
   /** [its name as the user knows it: the model of the phone, the name of the computer; "questo telefono" / "questo PC"]. */
   function deviceName(d) {
-    const twins = devices.filter((x) => x.name === d.name).sort((a, b) => a.id.localeCompare(b.id)), n = d.name && twins.length > 1 ? ` (${twins.indexOf(d) + 1})` : ""; // two phones of the same model
+    const twins = devices.filter((x) => x.name === d.name && (x === d || !ghost(x))).sort((a, b) => a.id.localeCompare(b.id)), n = d.name && twins.length > 1 ? ` (${twins.indexOf(d) + 1})` : ""; // two phones of the same model
     return [d.name ? d.name + n : plainName(d), d.id === me ? (d.os === "android" ? "questo telefono" : "questo PC") : ""];
   }
   const nameOf = (id) => { const d = devices.find((x) => x.id === id); return d?.name ? deviceName(d)[0] : ""; };
@@ -38,8 +38,10 @@
   }
   /** What is known of a device, in words. */
   function deviceById(id) { const d = devices.find((x) => x.id === id); if (!d) return null; const [name, note] = deviceName(d); return { ...d, me: d.id === me, kind: name, label: note }; }
+  /** The app was installed again: the same device has a new identity, and the old one (not seen for days, each device says it is there every three) answers no more. */
+  const ghost = (d) => d.id !== me && devices.some((x) => x !== d && x.name && x.name === d.name && x.os === d.os && (x.id === me ? Date.now() : x.seen || 0) - (d.seen || 0) > 4 * 864e5);
   /** The ones a chat can work on: with a window of the app, and used in the last month. */
-  const workers = () => devices.filter((d) => d.id === me || !d.server && Date.now() - (d.seen || 0) < 30 * 864e5).sort((a, b) => (b.id === me) - (a.id === me) || (b.seen || 0) - (a.seen || 0)).map((d) => deviceById(d.id));
+  const workers = () => devices.filter((d) => d.id === me || !d.server && !ghost(d) && Date.now() - (d.seen || 0) < 30 * 864e5).sort((a, b) => (b.id === me) - (a.id === me) || (b.seen || 0) - (a.seen || 0)).map((d) => deviceById(d.id));
   /** The tab behind the message box: where the chat works, when it is not here. */
   function homeBar() {
     const id = currentChatId, far = id && !window.Bot?.here() ? remote.get(id) : null, h = !far && id ? handed.get(id) : null;

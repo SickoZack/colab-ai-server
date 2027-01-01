@@ -36,6 +36,24 @@ impl Part {
     fn secs(&self) -> f64 { self.from.zip(self.to).map_or(0.0, |(a, b)| b.duration_since(a).as_secs_f64()) }
 }
 
+/// The pieces of an answer with the moment each has come. They are taken from the network by somebody who does nothing else: with the
+/// app busy they wait here, and the speed is still the one of the model (read all together they would look like a thousand tokens a second).
+pub struct Arrivals<T> { rx: tokio::sync::mpsc::UnboundedReceiver<(Instant, T)>, reader: tokio::task::JoinHandle<()> }
+impl<T: Send + 'static> Arrivals<T> {
+    pub fn of(s: impl futures_util::Stream<Item = T> + Send + 'static) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut s = std::pin::pin!(s);
+            while let Some(x) = s.next().await { if tx.send((Instant::now(), x)).is_err() { return; } }
+        });
+        Self { rx, reader }
+    }
+    pub async fn next(&mut self) -> Option<(Instant, T)> { self.rx.recv().await }
+}
+/// A stop closes the line at once.
+impl<T> Drop for Arrivals<T> { fn drop(&mut self) { self.reader.abort(); } }
+
 pub struct Meter {
     model: String,
     known: Known,
@@ -132,6 +150,21 @@ mod tests {
     const WORDS: &str = "la casa sul mare ha una porta rossa e due finestre ";
     fn ms(t: Instant, n: u64) -> Instant { t + Duration::from_millis(n) }
     fn near(v: Option<f64>, want: f64, by: f64) { let v = v.expect("a speed"); assert!((v - want).abs() <= want * by, "{v} instead of {want}"); }
+
+    /// The app is held up for a second and a half, then reads all that has come meanwhile: the speed stays the one of the model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_app_held_up_does_not_make_the_model_fast() {
+        let s = futures_util::stream::unfold(0, |i| async move { if i == 120 { return None; } tokio::time::sleep(Duration::from_millis(25)).await; Some(("casa ", i + 1)) });
+        let (mut a, mut m, mut most) = (Arrivals::of(s), Meter::new("held", "a"), 0.0f64);
+        let mut i = 0;
+        while let Some((at, x)) = a.next().await {
+            i += 1;
+            if i == 40 { std::thread::sleep(Duration::from_millis(1500)); }
+            m.said(at, x);
+            if let Some(v) = m.live(at) { most = most.max(v); }
+        }
+        assert!(i == 120 && most > 20.0 && most < 60.0, "{most}");
+    }
 
     #[test]
     fn a_server_that_counts_is_believed_and_a_slowdown_is_followed() {

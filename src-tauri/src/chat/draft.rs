@@ -54,9 +54,54 @@ pub fn of(name: &str, args: &str) -> Option<ToolStep> {
     (args.len() > 500).then(|| step("Preparo il prossimo passo…".into(), None)).flatten()
 }
 
+/// What stands in the call in place of a file that was being written again as it is (see `again`).
+pub const STOPPED: &str = "[stopped by the app: these lines are already in the file]";
+
+/// A file that is there is being written from the top with the lines it has already: who asked for a change would wait for all of it, and
+/// pay for it. → its path as written, its lines. Known after thirty lines, from the beginning only: a file made again in another way is
+/// another thing, and goes on.
+pub fn again(name: &str, args: &str, ws: &std::path::Path) -> Option<(String, std::path::PathBuf, usize)> {
+    const ENOUGH: usize = 30;
+    if name != "write_file" || args.len() > 20_000 { return None; }
+    let (path, new) = (part(args, "path", false)?, part(args, "content", false)?);
+    let whole = new.rfind('\n')?;
+    let clean = |t: &str| t.lines().map(|l| l.trim().to_string()).filter(|l| l.len() > 2).collect::<Vec<_>>();
+    let new = clean(&new[..whole]);
+    if new.len() < ENOUGH { return None; }
+    let file = crate::harness::resolve_path(ws, &path);
+    if std::fs::metadata(&file).ok()?.len() > 2_000_000 { return None; }
+    let text = std::fs::read_to_string(&file).ok()?;
+    let old = clean(&text);
+    // short ones are written again before one can say it
+    if old.len() < ENOUGH * 2 { return None; }
+    let mut at = 0;
+    let same = new.iter().filter(|l| old.iter().skip(at).take(ENOUGH).position(|o| o == *l).map(|k| at += k + 1).is_some()).count();
+    (same * 10 >= new.len() * 9).then(|| (path, file, text.lines().count()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same file from the top is stopped; one made in another way, a new one, a short one are not.
+    #[test]
+    fn a_file_written_again_as_it_is() {
+        let ws = std::env::temp_dir().join(format!("daemon-again-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let page = |from: usize, to: usize, word: &str| (from..to).map(|i| format!("  <p class=\"{word}\">line {i}</p>\n")).collect::<String>();
+        std::fs::write(ws.join("a.html"), page(0, 200, "x")).unwrap();
+        std::fs::write(ws.join("short.html"), page(0, 20, "x")).unwrap();
+        let call = |path: &str, text: &str| { let a = serde_json::json!({ "path": path, "content": text }).to_string(); a[..a.len() - 2].to_string() }; // still open
+        let (p, _, n) = again("write_file", &call("a.html", &page(0, 40, "x")), &ws).unwrap();
+        assert_eq!((p.as_str(), n), ("a.html", 200));
+        // one line changed among the first ones: the same, all the same
+        assert!(again("write_file", &call("a.html", &page(0, 40, "x").replace("line 7<", "line seven<")), &ws).is_some());
+        for (path, text) in [("a.html", page(0, 12, "x")), ("a.html", page(0, 60, "y")), ("new.html", page(0, 60, "x")), ("short.html", page(0, 60, "x")), ("a.html", page(0, 15, "x") + &page(0, 40, "z"))] {
+            assert!(again("write_file", &call(path, &text), &ws).is_none(), "{path}");
+        }
+        assert!(again("edit_file", &call("a.html", &page(0, 40, "x")), &ws).is_none());
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 
     fn look(name: &str, args: &str) -> Option<(String, String)> { of(name, args).map(|s| (s.label, s.detail.unwrap_or_default())) }
 

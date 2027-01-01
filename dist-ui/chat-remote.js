@@ -125,6 +125,7 @@ function elsewhere() {
 }
 function chooseWork(id) {
   workOn.set(currentChatId || "", id);
+  updateSendButton();
   ChatFolders.homeBar();
   ChatStatus.sync();
 }
@@ -168,6 +169,7 @@ handedLook.n = 0;
 async function workHere() {
   const id = currentChatId, h = handed.get(id);
   workOn.set(id || "", ChatFolders.me());
+  updateSendButton();
   if (!h) { ChatFolders.homeBar(); ChatStatus.sync(); return; }
   if (h.file) {
     const back = await invoke("live_take_back", { file: h.file }).catch(() => null);

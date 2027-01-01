@@ -117,7 +117,7 @@ function chatDelta(d) {
     else tl.push({ t: "think", text: d.reasoningDelta, at: Date.now() });
   }
   // what it is writing for a tool is looked at while it is written, and is not a step: the step comes when the tool runs
-  if (d.toolStep?.kind === "draft") { msg.draft = d.toolStep; if (open) scheduleStreamingRender(d.messageId); return; }
+  if (d.toolStep?.kind === "draft") { msg.draft = d.toolStep; if (open && !patchDraft(msg)) scheduleStreamingRender(d.messageId); return; }
   if (d.toolStep || d.done || d.contentDelta || d.reasoningDelta) msg.draft = null;
   if (d.toolStep && d.toolStep.kind === "user") {
     // a message the user added while the agent worked, now read by the model

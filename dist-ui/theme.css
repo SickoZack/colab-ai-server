@@ -403,7 +403,9 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .draft-text { height: 140px; margin-top: 8px; padding: 8px 0; overflow: hidden; border-radius: 12px; background: var(--code-bg);}
 .draft-text ol { display: flex; flex-direction: column; justify-content: flex-end; height: 100%; margin: 0; padding: 0; list-style: none; font: 12px/20px ui-monospace, "Noto Sans Mono", monospace; color: var(--code-text); }
 .draft-text li:nth-last-child(7) { opacity: .25; } .draft-text li:nth-last-child(6) { opacity: .6; }
-.draft-text li { -webkit-mask-image: linear-gradient(to left, #0000, #000 40px); mask-image: linear-gradient(to left, #0000, #000 40px); flex: none; height: 20px; padding: 0 12px 0 52px; overflow: hidden; text-overflow: clip; white-space: pre; position: relative; }
+.draft-text { position: relative; }
+.draft-text::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 40px; background: linear-gradient(to left, var(--code-bg), transparent); }
+.draft-text li { flex: none; height: 20px; padding: 0 12px 0 52px; overflow: hidden; text-overflow: clip; white-space: pre; position: relative; }
 .draft-text li::before { content: attr(data-n); position: absolute; left: 0; width: 40px; text-align: right; color: var(--muted); opacity: .8; }
 .draft-text li:last-child::after { content: ""; display: inline-block; width: 7px; height: 14px; margin-left: 2px; vertical-align: -2px; border-radius: 1.5px; background: var(--orange); }
 @media (prefers-reduced-motion: no-preference) { .draft-text li:last-child::after { animation: plBlink 1.1s steps(1) infinite; } }

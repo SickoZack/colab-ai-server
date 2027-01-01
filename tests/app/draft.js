@@ -18,6 +18,9 @@
     ok("then it is a step like the others", await till(() => !last().isStreaming) && !card() && last().toolSteps.some((s) => s.kind === "write" && s.done && /long\.html/.test(s.label)) && !last().toolSteps.some((s) => s.kind === "draft") && !last().draft, last());
     ok("and the file is there", /line number 120/.test(JSON.stringify(last().toolSteps)) || last().createdFiles?.length === 1, last().createdFiles);
     const notes = last().timeline.filter((x) => x.t === "note" && /Now I build/.test(x.text)); ok("what it said is there once", notes.length === 1, last().timeline);
+    // asked for more, the model writes the same file again from the top: stopped at once, the file stays, and it is told how to go on
+    startNewChat(); $("chatInput").value = "build 120"; await sendChat(); await till(() => !last().isStreaming && last().toolSteps?.length);
+    ok("a file that is there is not written again", last().toolSteps.some((s) => /C'era già/.test(s.label)) && !last().toolSteps.some((s) => s.kind === "write"), last().toolSteps.map((s) => s.label));
   } catch (e) { out.push(`NO error: ${e} ${e?.stack || ""}`); }
   window.__report = out.join("\n");
 })();

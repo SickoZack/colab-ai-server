@@ -1,5 +1,4 @@
 use crate::catalog::api_key;
-use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2532,6 +2531,8 @@ pub struct LlmChatClient {
     opts: std::sync::RwLock<ChatOptions>,
     stopped: std::sync::atomic::AtomicBool,
     in_sub: std::sync::atomic::AtomicBool,
+    /// The work folder of this answer, and the files it was told not to write again: once each, the second time it means it
+    again: std::sync::Mutex<(std::path::PathBuf, std::collections::HashSet<std::path::PathBuf>)>,
     live: std::sync::Mutex<Option<LiveTurn>>,
     answer_notify: tokio::sync::Notify,
     cancel_notify: tokio::sync::Notify,
@@ -2574,6 +2575,7 @@ impl LlmChatClient {
             opts: std::sync::RwLock::new(opts),
             stopped: std::sync::atomic::AtomicBool::new(false),
             in_sub: std::sync::atomic::AtomicBool::new(sub),
+            again: Default::default(),
             live: std::sync::Mutex::new(None),
             answer_notify: tokio::sync::Notify::new(),
             cancel_notify: tokio::sync::Notify::new(),
@@ -3797,7 +3799,8 @@ impl LlmChatClient {
             return TurnResult::failed(last_tps, friendly);
         }
 
-        let mut stream = resp.bytes_stream();
+        let mut stream = pace::Arrivals::of(resp.bytes_stream());
+        let mut came = std::time::Instant::now(); // when the piece being read has come, not when there was time to read it
         let mut buf: Vec<u8> = Vec::new(); // bytes: a letter can be split between two packets
         let mut turn_content = String::new();
         let mut reasoning = String::new();
@@ -3840,7 +3843,7 @@ impl LlmChatClient {
                     if answer_now { break 'stream_loop; }
                     continue 'stream_loop;
                 }
-                c = tokio::time::timeout(Duration::from_secs(90), stream.next()) => c
+                c = tokio::time::timeout(Duration::from_secs(90), stream.next()) => c.map(|c| c.map(|(at, c)| { came = at; c }))
             };
 
             match next_chunk {
@@ -4040,7 +4043,7 @@ impl LlmChatClient {
                                     break 'stream_loop;
                                 }
                                 if !content_delta.is_empty() || !reasoning_delta.is_empty() {
-                                    let now = std::time::Instant::now();
+                                    let now = came;
                                     meter.thought(now, &reasoning_delta);
                                     meter.said(now, &content_delta);
                                     if final_total_tokens != told_before { final_total_tokens.into_iter().for_each(|n| meter.told(n)); }
@@ -4110,14 +4113,22 @@ impl LlmChatClient {
                                     }
                                 } else if delta["tool_calls"].is_array() {
                                     if final_total_tokens != told_before { final_total_tokens.into_iter().for_each(|n| meter.told(n)); }
-                                    let now = std::time::Instant::now();
-                                    if now.duration_since(meter_told) >= Duration::from_millis(400) {
+                                    let now = came;
+                                    if now.saturating_duration_since(meter_told) >= Duration::from_millis(400) {
                                         meter_told = now;
                                         on_event(ChatDeltaEvent { tokens_per_sec: meter.live(now), total_tokens: meter.tokens(), ..prefill_step(String::new(), false) }.without_step());
                                     }
                                 }
                                 if drafts && (saw_tool_xml || !raw_tool_calls.is_empty()) && draft_told.elapsed() >= Duration::from_millis(200) {
                                     draft_told = std::time::Instant::now();
+                                    if let Some(c) = raw_tool_calls.last_mut() {
+                                        let mut told = self.again.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some((path, file, _)) = draft::again(&c.name, &c.args, &told.0).filter(|x| !told.1.contains(&x.1)) {
+                                            told.1.insert(file);
+                                            c.args = json!({ "path": path, "content": draft::STOPPED }).to_string();
+                                            break 'stream_loop;
+                                        }
+                                    }
                                     let now = match raw_tool_calls.last() { Some(c) => draft::of(&c.name, &c.args), None => turn_content.rfind("<tool_").and_then(|i| draft::of("", &turn_content[i..])) };
                                     if let Some(s) = now { on_event(ChatDeltaEvent { tool_step: Some(s), ..prefill_step(String::new(), false) }); }
                                 }
@@ -4345,6 +4356,7 @@ impl LlmChatClient {
 
         // Like pi / Codex: the model keeps working until it is done; the cap is only a safety net.
         let allow_steer = (agent_mode || effective_web) && !is_sub;
+        *self.again.lock().unwrap_or_else(|e| e.into_inner()) = (workspace_dir.clone(), Default::default());
         let max_tool_rounds = match (agent_mode, opts.deep_research, effective_web) {
             (true, ..) if is_sub => CHECK_IN,
             (true, ..) => MAX_STEPS,
@@ -4788,6 +4800,10 @@ impl LlmChatClient {
                 } else if let Some(why) = crate::permissions::never(&call.name, &call.arguments, &workspace_dir) {
                     on_event(step_event(&message_id, &format!("{step_id}_no"), "approval", format!("Bloccato: {why}"), None, true, None));
                     Some(format!("Error: blocked for safety ({why}), with any permission. Do not try in other ways. If it is really needed, tell the user how to do it."))
+                } else if call.name == "write_file" && call.arguments["content"] == draft::STOPPED {
+                    let p = call.arguments["path"].as_str().unwrap_or("");
+                    on_event(step_event(&message_id, &format!("{step_id}_again"), "verify", format!("C'era già: cambio solo quello che serve ({p})"), None, true, None));
+                    Some(format!("Error: stopped on purpose, nothing was written. `{p}` is already there and you were writing the same lines again. Read the parts to change if you do not have them in front of you, then use `edit_file`: a call for each change, more of them together if they do not touch the same lines. Only if most of the file really has to change, write it again: the next time it is not stopped."))
                 } else if repeated {
                     Some(format!("Error: not executed. You called `{}` with these same arguments {} times already, and the result does not change. Try another way (other arguments, another tool); if you have what you need, write the answer.", call.name, times - 1))
                 } else if let Some(why) = (call.name == "run_shell" && !self.in_sub.load(std::sync::atomic::Ordering::SeqCst))

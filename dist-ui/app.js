@@ -1459,7 +1459,7 @@ function updateSendButton(llmReadyArg) {
     sendBtn.title = wantStop ? "Ferma" : wantTalk ? "Parla con l'agente" : "Invia";
   }
   sendBtn.classList.toggle("stop", wantStop);
-  sendBtn.disabled = !llmReady && !atWork;
+  sendBtn.disabled = !llmReady && !atWork && !workPlace(); // the other device has a model of its own
   $("chatMessages").classList.toggle("busy", chatBusy()); // no "Modifica" and "Riavvolgi" under an answer being written
 
   renderMediaTab();
@@ -2399,9 +2399,26 @@ function draftCard(d) {
   const path = /^(.*?): (.+)$/.exec(d.label || ""), file = path ? path[2].split(/[\\/]/).pop() : "", folder = path ? path[2].slice(0, -file.length).replace(/[\\/]$/, "") : "";
   const box = document.createElement("div");
   box.className = "draft-card";
+  box.dataset.of = d.label;
   box.innerHTML = `<div class="draft-head"><span class="draft-tile"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg></span><span class="draft-name"><small>${escapeHtml(path ? path[1] : d.label)}</small>${file ? `<b data-no-i18n>${escapeHtml(file)}${folder ? `<i>${escapeHtml(folder)}</i>` : ""}</b>` : ""}</span>${n ? `<span class="draft-n"><b data-no-i18n>${n.toLocaleString(I18N.locale)}</b><small>${n === 1 ? "riga" : "righe"}</small></span>` : ""}</div>` +
     (text ? `<div class="draft-text" data-no-i18n aria-hidden="true"><ol data-n="${n}">${lines.map((l, k) => `<li data-n="${from + k}">${escapeHtml(l)}</li>`).join("")}</ol></div>` : "");
   return box;
+}
+/** The file goes on: only its card is touched, not the whole answer (long, with many steps, it would be built again five times a second). */
+let draftFrame = 0;
+function patchDraft(msg) {
+  const card = document.querySelector(`#chatMessages [data-msg-id="${msg.id}"] .draft-card`);
+  if (!card || card.dataset.of !== msg.draft.label) return false;
+  if (drawLater()) return false; // out of sight it waits; the answer is drawn whole when one comes back
+  if (draftFrame) return true;
+  draftFrame = requestAnimationFrame(() => {
+    draftFrame = 0;
+    if (!msg.draft || !card.isConnected || drawLater()) return;
+    const before = +card.querySelector(".draft-text ol")?.dataset.n || 0;
+    morphChildren(card, draftCard(msg.draft));
+    draftMoves(card, before);
+  });
+  return true;
 }
 /** The lines that have just come push the others up: a movement, not a jump. */
 function draftMoves(el, before) {

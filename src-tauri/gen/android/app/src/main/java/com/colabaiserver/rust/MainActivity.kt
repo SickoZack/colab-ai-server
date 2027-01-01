@@ -732,6 +732,21 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     override fun onCheckIsTextEditor(): Boolean = userShown && super.onCheckIsTextEditor()
     override fun onCreateInputConnection(attrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? =
       if (userShown) super.onCreateInputConnection(attrs) else null
+    // whoever asks something of the page finds it awake
+    override fun evaluateJavascript(script: String, back: android.webkit.ValueCallback<String>?) { wake(); super.evaluateJavascript(script, back) }
+    override fun loadUrl(url: String) { wake(); super.loadUrl(url) }
+    override fun reload() { wake(); super.reload() }
+    override fun dispatchTouchEvent(e: android.view.MotionEvent?): Boolean { wake(); return super.dispatchTouchEvent(e) }
+  }
+
+  // All the pages of an app are drawn by the same process: a game left behind the chat, that nobody looks at, would slow down
+  // everything. With the agent done and the user elsewhere the page is put to rest (no frames, hardly any timers).
+  private var resting = false
+  private val rest = Runnable { if (!userShown && !busy && !resting) { resting = true; web?.onPause() } }
+  private fun wake() {
+    if (resting) { resting = false; web?.onResume() }
+    ui.removeCallbacks(rest)
+    if (!userShown) ui.postDelayed(rest, 4000)
   }
 
   // ads and trackers (StevenBlack/hosts, MIT): requests to these hosts get an empty answer
@@ -841,6 +856,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     p.z = if (userShown) 10f else -10f
     p.importantForAccessibility = if (userShown) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     p.isClickable = userShown
+    wake()
     val js = "window.__abShown && window.__abShown(" + userShown + ")"
     appView?.evaluateJavascript(js, null)
     ui.removeCallbacks(countErrors)
@@ -901,6 +917,7 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
           (panel?.parent as? ViewGroup)?.removeView(panel)
           panel = null
           web = null
+          resting = false
         }
         view.destroy()
         return true
@@ -1415,7 +1432,10 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   @JavascriptInterface
   fun setBusy(isBusy: Boolean) {
     busy = isBusy
-    ui.post { applyTheme() }
+    ui.post {
+      applyTheme()
+      if (isBusy) wake() else { ui.removeCallbacks(rest); ui.postDelayed(rest, 1200) }
+    }
   }
 
   /** Light or dark theme of the app. */

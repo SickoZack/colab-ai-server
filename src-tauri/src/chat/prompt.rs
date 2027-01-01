@@ -169,7 +169,7 @@ pub(super) fn tools(web: bool, agent: bool, asks: bool, subagents: bool, team: &
         "replace_all": { "type": "boolean", "description": "Replace every occurrence" }
     }), &["path", "old_string", "new_string"]));
     if team.is_empty() { // who leads a team gives them to the others (team.rs)
-        v.push(tool("write_file", "Create a file, or replace all its content. A .docx is made from Markdown.", json!({ "path": path(), "content": text("The whole content") }), &["path", "content"]));
+        v.push(tool("write_file", "Create a file. An existing one is changed with `edit_file`, not rewritten. A .docx is made from Markdown.", json!({ "path": path(), "content": text("The whole content") }), &["path", "content"]));
     }
     v.push(tool("grep_search", "Search a text or regular expression inside the files of a folder. Returns `file:line: text`.", json!({
         "pattern": text("Text or regular expression, any case"),
