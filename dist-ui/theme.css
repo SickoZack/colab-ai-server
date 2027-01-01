@@ -1385,8 +1385,10 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 .code-block .piece.asleep { content-visibility: auto; contain-intrinsic-height: calc(var(--n) * 1.55em); }
 .md-body .table-wrap { margin: 10px 0; overflow-x: auto; overscroll-behavior-x: contain; border-radius: 12px; background: var(--surface); }
 .md-body .table-wrap table { width: 100%; margin: 0; border-collapse: collapse; font-size: 14px; }
-.md-body .table-wrap th, .md-body .table-wrap td { padding: 8px 12px; border: none; background: none; color: var(--text); vertical-align: top; }
-.md-body .table-wrap th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+.md-body .table-wrap th, .md-body .table-wrap td { padding: 8px 12px; border: none; background: none; color: var(--text); vertical-align: top; min-width: 56px; word-break: normal; overflow-wrap: break-word; } /* no column narrower than its longest word: a table too wide scrolls */
+.md-body .table-wrap .long { min-width: 148px; } /* a sentence is not read one word a line */
+.md-body .table-wrap :is(td, th):has(a, code) { min-width: 96px; } .md-body .table-wrap :is(td, th) :is(a, code) { overflow-wrap: anywhere; }
+.md-body .table-wrap th { background: var(--surface-2); font-weight: 600; text-wrap: balance; }
 .md-body .table-wrap tr + tr td { border-top: 1px solid var(--border); }
 .md-body math { font-size: 1.12em; }
 .math-block { margin: 12px 0; padding: 4px 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }

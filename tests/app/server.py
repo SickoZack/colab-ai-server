@@ -248,7 +248,7 @@ class Server(BaseHTTPRequestHandler):
             # one that lists its levels, one that does not reason, one that says nothing
             can = ["reasoning", "tools"]
             self.reply({"data": [{"id": "qwen4"}, {"id": "thinker", "supported_parameters": can, "reasoning": {"mandatory": True, "supported_efforts": ["max", "high", "low"]}},
-                                 {"id": "parrot", "supported_parameters": ["tools"], "reasoning": None}, {"id": "picky"}]})
+                                 {"id": "parrot", "supported_parameters": ["tools"], "reasoning": None}, {"id": "picky"}, {"id": "switchy"}]})
         elif self.path.startswith("/page/"):
             n = self.path[6:]
             self.reply(f"<!doctype html><title>Page {n}</title><h1>PAGE-{n}</h1><button onclick=\"this.textContent='CLICK-{n}'\">Press {n}</button>"
@@ -289,6 +289,8 @@ class Server(BaseHTTPRequestHandler):
             return self.refuse(429, "Rate limit exceeded: free-models-per-day.")
         if self.model == "picky" and body.get("reasoning_effort") not in ("medium", "high"):
             return self.refuse(400, "Unsupported value. Supported values are: 'medium' and 'high'.", param="reasoning_effort")
+        if self.model == "switchy" and "thinking" in body and (body["thinking"] or {}).get("type") not in ("enabled", "disabled"):
+            return self.refuse(400, "thinking.type: unknown variant, expected `enabled` or `disabled`", param="thinking")
         self.body = body
         if str(body["messages"][0].get("content")).startswith("You prepare a deep research"):
             self.close_connection = False  # the answer says how long it is: the same line serves for what comes next
@@ -352,7 +354,8 @@ class Server(BaseHTTPRequestHandler):
                 time.sleep(0.12)
         elif words[0] == "effort":  # what the request says about thinking
             self.say(content=json.dumps({"effort": self.body.get("reasoning_effort"), "budget": self.body.get("reasoning_budget_tokens"),
-                                         "thinking": (self.body.get("chat_template_kwargs") or {}).get("enable_thinking")}))
+                                         "thinking": (self.body.get("chat_template_kwargs") or {}).get("enable_thinking"),
+                                         "switch": (self.body.get("thinking") or {}).get("type")}))
         elif words[0] == "slow":  # slow <pieces> <name>
             for i in range(int(words[1])):
                 self.say(content=f"{words[2]}{i} ")

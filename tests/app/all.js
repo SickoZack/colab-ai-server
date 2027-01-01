@@ -110,6 +110,11 @@
         const file = m.defaultFile || m.variants?.[0]?.file, add = await invoke("hub_add_media", { spec: { ...m, file } }), at = add.id || add.model?.id || JSON.stringify(add).match(/custom_[a-z0-9_]+/)?.[0];
         ok("and added", !!at && JSON.stringify(await invoke("hub_list")).includes(at), add); await invoke("hub_remove", { id: at, bin: false }); ok("and removed", !JSON.stringify(await invoke("hub_list")).includes(at));
       }
+      // a table: no column narrower than its words, and what does not fit scrolls
+      const tb = document.createElement("div"); tb.className = "md-body"; tb.style.width = "330px"; renderMarkdownInto(tb, "| | Morning (from 8:00 to 12:30) | Afternoon |\n|---|---|---|\n| **1 – Museum** | Old harbour / ferry to the island | Gardens 14:00-16:30 |\n\n| City | Jan | Feb | Mar | Apr | May | Total |\n|---|--:|--:|--:|--:|--:|--:|\n| San Marino | 1,210 | 1,198 | 1,260 | 1,244 | 1,301 | 11,213 |");
+      const host = document.querySelector("#chatMessages").appendChild(Object.assign(document.createElement("div"), { className: "msg assistant" })); host.append(tb); switchToTab("chat"); await wait(100);
+      const [w1, w2] = tb.querySelectorAll(".table-wrap"), tall = (w) => Math.max(...[...w.querySelectorAll("td")].map((x) => x.offsetHeight));
+      ok("a table on a narrow screen", tall(w1) < 110 && w1.scrollWidth <= w1.clientWidth + 1 && tall(w2) < 80 && w2.scrollWidth > w2.clientWidth, [tall(w1), w1.scrollWidth, w1.clientWidth, tall(w2), w2.scrollWidth]); host.remove();
       const find = (adds, kind = "image", source = "hf") => invoke("hub_search", { query: "", sort: "downloads", kind, cursor: null, source, uncensored: false, adds });
       const [models, adds, videos] = await Promise.all([find(false), find(true), find(true, "video")]);
       ok("the search keeps models and additions apart", models.items.length > 20 && models.items.every((m) => !m.addOn) && models.leftOut > 0 && adds.items.length > 20 && adds.items.every((m) => m.addOn) && videos.items.length > 10, [models.items.filter((m) => m.addOn).map((m) => m.repo), adds.items.filter((m) => !m.addOn).map((m) => m.repo), videos.items.length]);

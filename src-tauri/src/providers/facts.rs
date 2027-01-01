@@ -89,7 +89,13 @@ pub fn sees_of(m: &Value) -> Option<bool> {
     None
 }
 
-/// How it reasons, in the short form saved with the provider (see `Thinking`). None = it does not say.
+/// "It reasons", and nothing of how: not a level is told, so who knows more is asked (the public catalogue, the guides, and at last
+/// the model itself, when it refuses). Never saved.
+pub const REASONS: &str = "?";
+/// It reasons, and the list of what can be chosen is there and empty.
+pub const FIXED: &str = "!";
+
+/// How it reasons, in the short form saved with the provider (see `Thinking`), or one of the two words above. None = it does not say.
 pub fn think_of(m: &Value) -> Option<String> {
     let all = inside(m);
     let about = |way: &[String]| way.iter().any(|w| ["reason", "effort", "think"].iter().any(|x| w.contains(x))) && !way.iter().any(|w| ["pric", "cost", "token", "default", "budget"].iter().any(|x| w.contains(x)));
@@ -108,16 +114,17 @@ pub fn think_of(m: &Value) -> Option<String> {
         }
     }
     if switch { return Some("none".into()); } // only on and off
+    let empty = all.iter().any(|(way, v)| v.as_array().is_some_and(|l| l.is_empty()) && about(way) && way.last().is_some_and(|k| ["option", "effort", "level"].iter().any(|x| k.contains(x))));
     // yes or no
     let told = all.iter().filter(|(way, v)| way.len() <= 3 && v.is_boolean() && about(way)).find(|(way, _)| {
         way.last().is_some_and(|k| ["reasoning", "thinking", "reason", "think", "enabled", "supported", "supportsreasoning", "supportsthinking", "isreasoning", "hasreasoning"].contains(&k.as_str()) || k.ends_with("reasoning") || k.ends_with("thinking"))
     });
-    if let Some((_, v)) = told { return Some(if v.as_bool() == Some(true) { "low medium high none".into() } else { "-".into() }); }
+    if let Some((_, v)) = told { return Some(if v.as_bool() != Some(true) { "-" } else if empty { FIXED } else { REASONS }.into()); }
     // a list of what it can do, or of the settings it takes
     let lists = all.iter().filter(|(way, v)| way.len() <= 3 && v.is_array() && way.last().is_some_and(|k| ["capabilit", "feature", "parameter", "param", "tag"].iter().any(|x| k.contains(x))));
     for (way, v) in lists {
         let said = words(v);
-        if said.iter().any(|w| w.contains("reason") || w.contains("think")) { return Some("low medium high none".into()); }
+        if said.iter().any(|w| w.contains("reason") || w.contains("think")) { return Some(REASONS.into()); }
         if way.last().is_some_and(|k| k.contains("param")) && said.iter().any(|w| w == "temperature" || w == "max_tokens" || w == "tools") { return Some("-".into()); }
     }
     None
@@ -319,9 +326,10 @@ mod tests {
             (json!({ "capabilities": { "reasoning": { "effort": ["low", "medium"] } } }), "low medium"),
             (json!({ "reasoning_options": [{ "type": "effort", "values": ["none", "low", "high"] }] }), "low high none"),
             (json!({ "reasoning_options": [{ "type": "toggle" }] }), "none"),
-            (json!({ "supports_thinking": true }), "low medium high none"),
+            (json!({ "supports_thinking": true }), REASONS),
+            (json!({ "reasoning": true, "reasoning_options": [] }), FIXED), (json!({ "reasoning": true, "reasoning_options": [{ "type": "budget_tokens" }] }), REASONS),
             (json!({ "reasoning": false }), "-"),
-            (json!({ "capabilities": ["chat", "reasoning"] }), "low medium high none"),
+            (json!({ "capabilities": ["chat", "reasoning"] }), REASONS),
             (json!({ "supported_parameters": ["max_tokens", "temperature"] }), "-"),
         ] { assert_eq!(think_of(&m).as_deref(), Some(t), "{m}"); }
         assert_eq!(think_of(&json!({ "id": "a", "pricing": { "internal_reasoning": "0" } })), None);

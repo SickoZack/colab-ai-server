@@ -3974,6 +3974,7 @@ pub fn run() {
             image_api::api_image_generate,
             providers::providers_models,
             providers::providers_size,
+            providers::providers_thinking,
             providers::providers_set_size,
             providers::providers_catalogue,
             adblock::adblock_state,

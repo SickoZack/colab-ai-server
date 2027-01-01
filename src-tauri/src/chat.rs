@@ -259,6 +259,11 @@ fn cached_from_usage(usage: &Value) -> Option<u64> {
 /// Reasoning levels the model's chat template accepts, as llama-server reports them in `/props`
 /// (`chat_template_caps.reasoning_effort_levels`). Empty = unknown (any level is sent as is).
 pub fn parse_reasoning_levels(props: &Value) -> Vec<String> {
+    let said: Vec<String> = props["chat_template_caps"]["reasoning_effort_levels"].as_array().into_iter().flatten().filter_map(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    if !said.is_empty() { return said; }
+    let (levels, _) = template_levels(props["chat_template"].as_str().unwrap_or(""));
+    if !levels.is_empty() { return levels; }
     if props["build_info"].as_str().is_some_and(|b| b.starts_with("Strata")) {
         // it does not list them: the template tells which model it is
         let t = props["chat_template"].as_str().unwrap_or("");
@@ -269,16 +274,36 @@ pub fn parse_reasoning_levels(props: &Value) -> Vec<String> {
         ];
         return known.iter().find(|(mark, _)| t.contains(mark)).map(|(_, l)| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
     }
-    props["chat_template_caps"]["reasoning_effort_levels"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    vec![]
+}
+
+/// How the model of somebody's own server thinks, from the template it shows (`/props`), in the short form of the providers.
+pub(crate) fn thinking_in_props(props: &Value) -> Option<String> {
+    let t = props["chat_template"].as_str()?;
+    let off = t.contains("enable_thinking") || t.contains("no_think");
+    Some(match parse_reasoning(props) {
+        Reasoning::Unknown => return None,
+        Reasoning::Never => "-".into(),
+        Reasoning::Levels(l) => l.iter().filter(|x| effort_rank(x).is_some()).map(String::as_str).chain(off.then_some("none")).collect::<Vec<_>>().join(" "),
+        Reasoning::OnOff => "none".into(),
+        Reasoning::Fixed => String::new(),
+    })
+}
+
+/// The levels a chat template names itself, where it deals with the effort: `{"low": 50, "high": 75}`, `in ['low', 'high'] else 'max'`,
+/// "should be one of…". The second value: it writes down whatever level it is given, without saying which ones the model knows.
+fn template_levels(template: &str) -> (Vec<String>, bool) {
+    use std::sync::LazyLock;
+    static CODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)\{%.*?%\}|\{\{.*?\}\}").unwrap());
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"["'](minimal|low|medium|high|xhigh|max)\\?["']"#).unwrap());
+    static USED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)^\{\{.*\b(?:reasoning_|thinking_)?effort\b").unwrap());
+    let code: Vec<&str> = CODE.find_iter(template).map(|m| m.as_str()).filter(|c| c.contains("effort")).collect();
+    let mut l: Vec<String> = code.iter().flat_map(|c| WORD.captures_iter(c).map(|w| w[1].to_string())).collect();
+    l.sort_by_key(|w| effort_rank(w));
+    l.dedup();
+    // one alone is the value it takes when nothing is asked
+    let free = l.len() < 2 && code.iter().any(|c| USED.is_match(c) && !c.contains("raise_exception"));
+    (if l.len() > 1 { l } else { vec![] }, free)
 }
 
 static REASONING_LEVELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
@@ -665,7 +690,9 @@ pub fn body_for(url: &str, body: &Value) -> Value {
 
 /// The level goes out as one the model has (`Thinking::fit`), written the way each provider reads it:
 /// - OpenRouter: `reasoning: {effort}`, or `{enabled}` for a model that only goes on and off;
-/// - DeepSeek: `thinking: {type}` is the switch, `reasoning_effort` the level;
+/// - the switch is the one the server has told, or the guide of the house (`providers::switch_for`);
+/// - who makes DeepSeek, MiMo, GLM and Kimi: `thinking: {type}` is the switch, `reasoning_effort` the level, where there are
+///   levels; a model that cannot be switched off does not want the switch (their guides, 1 Jan 2027). Alibaba: `enable_thinking`;
 /// - Google AI Studio and the others (OpenAI-compatible): `reasoning_effort`, with "none" for off.
 fn body_for_api(url: &str, mut b: Value, thinks: &crate::providers::Thinking) -> Value {
     for m in b.get_mut("messages").and_then(|m| m.as_array_mut()).into_iter().flatten().filter(|m| m["role"] == "assistant") {
@@ -683,11 +710,15 @@ fn body_for_api(url: &str, mut b: Value, thinks: &crate::providers::Thinking) ->
             let how = google_thinking(o["model"].as_str().unwrap_or(""), &level);
             o.insert("extra_body".into(), json!({ "google": { "thinking_config": how } }));
         } else {
-            let deepseek = url.contains("api.deepseek.com");
-            if deepseek {
-                o.insert("thinking".into(), json!({ "type": if level == "none" { "disabled" } else { "enabled" } }));
+            let (on, how) = (level != "none", crate::providers::switch_for(url, o["model"].as_str().unwrap_or("")));
+            let switch = thinks.off && how != "effort";
+            match how.as_str() {
+                _ if !switch => {}
+                "enable_thinking" => { o.insert("enable_thinking".into(), json!(on)); }
+                "template" => { o.insert("chat_template_kwargs".into(), json!({ "enable_thinking": on, "thinking": on })); } // the two names templates use
+                _ => { o.insert("thinking".into(), json!({ "type": if on { "enabled" } else { "disabled" } })); }
             }
-            if !deepseek || level != "none" {
+            if !(switch && matches!(level.as_str(), "none" | "on")) {
                 o.insert("reasoning_effort".into(), json!(if level == "on" { "high" } else { &level }));
             }
         }
@@ -790,11 +821,20 @@ pub async fn fetch_reasoning_levels(http: &Client, base_url: &str, model_alias: 
         let props = resp.json::<Value>().await.unwrap_or(Value::Null);
         CTX_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_ctx_size(&props));
         VISION.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), props.pointer("/modalities/vision").and_then(|v| v.as_bool()).unwrap_or(false));
-        REASONING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), parse_reasoning(&props));
+        let mut said = parse_reasoning(&props);
+        if !matches!(said, Reasoning::Levels(_)) && template_levels(props["chat_template"].as_str().unwrap_or("")).1 {
+            // it takes any word: which ones the model knows is told by the catalogue, by the name of its file
+            let file = props["model_path"].as_str().or_else(|| props["model_alias"].as_str()).unwrap_or(model_alias).to_string();
+            let known = crate::providers::known::book(http, 24).await.and_then(|b| b.levels_of_file(&file));
+            let l: Vec<String> = known.as_deref().unwrap_or("low medium high").split(' ').filter(|w| effort_rank(w).is_some()).map(String::from).collect();
+            said = Reasoning::Levels(l);
+        }
+        let levels = if let Reasoning::Levels(l) = &said { l.clone() } else { vec![] };
+        REASONING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), said);
         if let Some(s) = parse_slots(&props) {
             SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s);
         }
-        parse_reasoning_levels(&props)
+        levels
     } else if resp.status() != reqwest::StatusCode::NOT_FOUND {
         return Vec::new(); // the engine is still loading, or the tunnel stumbled: not cached either
     } else {
@@ -4145,6 +4185,8 @@ impl LlmChatClient {
     /// The instructions, the tools and the conversation so far: what the next request starts with.
     #[allow(clippy::too_many_arguments)]
     async fn prepare(&self, base_url: &str, model_alias: &str, history: &[WireMessage], reasoning_effort: &str, web_search: bool, agent_mode: bool, workspace_dir: &std::path::Path, custom_system_prompt: Option<String>, temperature: Option<f64>) -> memory::Setup {
+        // the bot and the helpers too: a model nobody knows is asked how it thinks, before it is asked anything else
+        let _ = tokio::time::timeout(Duration::from_secs(15), crate::providers::ask_how_it_thinks(base_url, model_alias)).await;
         let levels = fetch_reasoning_levels(&self.http, base_url, model_alias).await;
         let opts = self.options();
         let is_sub = self.in_sub.load(std::sync::atomic::Ordering::SeqCst);
@@ -6057,6 +6099,55 @@ mod reliability_tests {
         // Google, as it was on 25 December 2026; the thoughts can come back after some words
         assert_eq!(run(&[("<thought>**Uno**\n\n", true), ("**Due**\n\n", true), ("</thought>(3, 4", false), (", 5)", false)]), is("(3, 4, 5)", "**Uno**\n\n**Due**\n\n"));
         assert_eq!(run(&[("Ecco: ", false), ("<thought>ancora", true), ("</thought>fatto", false)]), is("Ecco: fatto", "ancora"));
+    }
+
+    /// The switch and the levels, as each house wants them.
+    #[test]
+    fn who_wants_a_switch_of_its_own() {
+        let ask = |url: &str, said: &str, want: &str| {
+            let b = body_for_api(url, json!({ "model": "m", "messages": [], "reasoning_effort": want }), &crate::providers::thinking_from(Some(said)));
+            (b["thinking"]["type"].as_str().unwrap_or("").to_string(), b["reasoning_effort"].as_str().unwrap_or("").to_string(), b["enable_thinking"].as_bool())
+        };
+        let is = |a: &str, b: &str, c: Option<bool>| (a.to_string(), b.to_string(), c);
+        for u in ["https://api.xiaomimimo.com/v1/chat/completions", "https://api.moonshot.ai/v1/chat/completions", "https://api.z.ai/api/paas/v4/chat/completions", "https://api.deepseek.com/v1/chat/completions"] {
+            assert_eq!((ask(u, "none", "off"), ask(u, "none", "max")), (is("disabled", "", None), is("enabled", "", None)), "{u}");
+            assert_eq!((ask(u, "low high max none", "off"), ask(u, "low high max none", "max")), (is("disabled", "", None), is("enabled", "max", None)), "{u}");
+            assert_eq!((ask(u, "low high max", "off"), ask(u, "low high max", "medium")), (is("", "low", None), is("", "high", None)), "it cannot be switched off: no switch ({u})");
+        }
+        let (ali, other, trap) = ("https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions", "https://api.other.dev/v1/chat/completions", "https://api.z.ai.evil.dev/v1/chat/completions");
+        assert_eq!((ask(ali, "none", "off"), ask(ali, "low high none", "high")), (is("", "", Some(false)), is("", "high", Some(true))));
+        for u in [other, trap] { assert_eq!((ask(u, "none", "off"), ask(u, "none", "high")), (is("", "none", None), is("", "high", None))); }
+    }
+
+    /// The levels read from the templates themselves, written as the makers write them.
+    #[test]
+    fn levels_in_a_template() {
+        let of = |t: &str| { let (l, free) = template_levels(t); (l.join(" "), free) };
+        for (t, levels, free) in [
+            (r#"{%- set effort_map = {"low": 50, "medium": 62, "high": 75, "max": 100} -%}{{- raise_exception("one of \"low\", \"max\", not " ~ reasoning_effort) -}}"#, "low medium high max", false),
+            ("{%- set e = reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' -%}<|system|>Effort: {{ e }}", "low high max", false),
+            ("{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}{{ raise_exception('no') }}{% endif %}", "low medium xhigh", false),
+            ("{%- elif reasoning_effort not in ['high', 'low', 'no_think'] %}", "low high", false),
+            // it writes what it is given
+            (r#"{%- if reasoning_effort is not defined %}{%- set reasoning_effort = "medium" %}{%- endif %}{{- "Reasoning: " + reasoning_effort + "\n\n" }}"#, "", true),
+            ("{%- if enable_thinking %}<think>{% endif %} {{ m.content }}", "", false), ("the effort is 'low' or 'high'", "", false), ("{{ 'high' }}{{ 'low' }}", "", false), ("", "", false),
+        ] { assert_eq!(of(t), (levels.to_string(), free), "{t}"); }
+        // the server that says them counts more than what is read here
+        let t = "{%- if reasoning_effort in ['low', 'high'] %}";
+        assert_eq!(parse_reasoning_levels(&json!({ "chat_template": t, "chat_template_caps": { "reasoning_effort_levels": ["low", "xhigh"] } })), ["low", "xhigh"]);
+        assert_eq!(parse_reasoning_levels(&json!({ "chat_template": t, "chat_template_caps": {} })), ["low", "high"]);
+        assert_eq!(parse_reasoning_levels(&json!({ "chat_template": t, "build_info": "Strata 1" })), ["low", "high"]);
+    }
+
+    /// The templates of real models: `TEMPLATES=<json: name → template> cargo test --lib real_templates -- --ignored --nocapture`
+    #[ignore]
+    #[test]
+    fn real_templates() {
+        let all: Value = serde_json::from_slice(&std::fs::read(std::env::var("TEMPLATES").unwrap()).unwrap()).unwrap();
+        for (name, t) in all.as_object().unwrap().iter().filter(|x| x.1 != "") {
+            let props = json!({ "chat_template": t });
+            println!("{name:48} {:?} · {:?}", template_levels(t.as_str().unwrap()), gpu_choices(&parse_reasoning(&props), false).map(|(t, l)| (t.text(), l)));
+        }
     }
 
     /// What the menu offers for the models on the GPU.

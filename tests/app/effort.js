@@ -36,12 +36,16 @@
     await Providers.choose("e|parrot"); await till(() => !menu());
     ok("API: a model that does not reason has no levels", !menu() && $("effortTxt").textContent === "Non ragiona" && (await received("high")).effort == null, [menu(), $("effortTxt").textContent]);
 
-    // one that says nothing: it refuses, and what it takes is learned
-    await Providers.choose("e|picky"); await till(() => menu() === "off low medium high");
+    // one that says nothing: its server is asked, and the menu is right before a word is written
+    await Providers.choose("e|picky"); await till(() => menu() === "medium high");
+    ok("API: nobody tells, the server is asked", menu() === "medium high", menu());
     const first = await received("low");
-    ok("a refused level becomes one that goes, without an error", first.effort === "medium", first);
-    await Providers.load(); await till(() => menu() === "medium high");
-    ok("and the menu learns", menu() === "medium high", menu());
+    ok("and a level it does not have becomes the nearest", first.effort === "medium", first);
+    // one that wants a switch of its own
+    await Providers.choose("e|switchy"); await till(() => menu() === "off on");
+    ok("API: only on and off, found by itself", menu() === "off on", menu());
+    const [dark, lit] = [await received("off"), await received("max")];
+    ok("API: it is switched its own way", dark.switch === "disabled" && dark.effort == null && lit.switch === "enabled" && lit.effort == null, [dark, lit]);
 
     // the choice stays: also for the app, when it has forgotten it
     chooseEffort("high"); await wait(200); await invoke("set_reasoning_effort", { effort: "medium" }); await till(() => snap.reasoningEffort === "high", 4000);

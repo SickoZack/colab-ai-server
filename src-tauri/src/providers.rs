@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub mod ask;
 pub mod door;
 pub mod facts;
 pub mod known;
@@ -240,7 +241,10 @@ pub struct Thinking {
     pub off: bool,
 }
 
-const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+/// The kind of what is saved of a provider: the page reads again the ones of an older kind (`freshen` in providers.js).
+pub(crate) const FOUND: u64 = 2;
+
+pub(crate) const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 impl Thinking {
     /// What to ask for the level chosen in the chat: one of the model's own, "none" (off), "on" (it has no levels).
@@ -271,14 +275,14 @@ impl Thinking {
 fn thinking_of_model(m: &Value, id: &str) -> Option<String> {
     let join = |l: Vec<&str>, off: bool| Some(l.into_iter().chain(off.then_some("none")).collect::<Vec<_>>().join(" "));
     if m["supportedGenerationMethods"].is_array() {
-        return if m["thinking"] == true { join(vec!["low", "medium", "high"], true) } else { Some("-".into()) };
+        return if m["thinking"] == true { Some(facts::REASONS.into()) } else { Some("-".into()) };
     }
     let Some(params) = m["supported_parameters"].as_array().filter(|_| m["reasoning"].is_null() || m["reasoning"].get("supported_efforts").is_some() || m["reasoning"].get("mandatory").is_some()) else { return facts::think_of(m) };
     let (r, off) = (&m["reasoning"], m["reasoning"]["mandatory"] != true);
     if r.is_null() {
         // the routers ("openrouter/free") pick another model each time: the level is made fit for that one there
         let any = id.starts_with("openrouter/") || params.iter().any(|p| p == "reasoning");
-        return if any { facts::think_of(m).filter(|t| t != "-").or_else(|| join(vec!["low", "medium", "high"], true)) } else { facts::think_of(m).or(Some("-".into())) };
+        return if any { facts::think_of(m).filter(|t| t != "-").or_else(|| Some(facts::REASONS.into())) } else { facts::think_of(m).or(Some("-".into())) };
     }
     match &r["supported_efforts"] {
         Value::Array(said) => join(LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect(), off),
@@ -289,8 +293,8 @@ fn thinking_of_model(m: &Value, id: &str) -> Option<String> {
     }
 }
 
-/// The levels as the providers' own guides give them (read on 25 Dec 2026), for those whose list of models does not.
-/// Who is not here gets the three usual ones, and what a model refuses is learned from its answer (`learn`).
+/// The levels as the providers' own guides gave them on 25 Dec 2026: only for when neither their list nor the catalogue tells (no
+/// network, a name too new), because a guide copied here grows old. Who is not here gets the three usual ones, and what a model refuses is learned from its answer (`learn`).
 fn documented(url: &str, model: &str) -> Option<&'static str> {
     let m = model.rsplit('/').next().unwrap_or(model).to_lowercase();
     let is = |l: &[&str]| l.iter().any(|p| m.starts_with(p));
@@ -334,11 +338,55 @@ pub(crate) fn thinking_from(said: Option<&str>) -> Thinking {
     Thinking { no: said == "-", off: said.split(' ').any(|l| l == "none"), levels: said.split(' ').filter(|l| LEVELS.contains(l)).map(String::from).collect() }
 }
 
-/// What is known of a model: a refusal says more than a guide, and a guide more than a list that only says "it thinks".
+/// What is known of a model: a refusal says more than all, then its list or the catalogue when they name the levels, then what its
+/// server has answered when it was asked (ask.rs), then the guides.
 fn thinking_said(p: &Value, url: &str, model: &str) -> Option<String> {
     let of = |k: &str| p[k][model].as_str().map(String::from);
     let listed = of("think");
-    of("learned").or_else(|| listed.clone().filter(|t| t == "-")).or_else(|| documented(url, model).map(String::from)).or(listed)
+    of("learned").or_else(|| listed.clone().filter(|t| t == "-" || t.split(' ').any(|l| LEVELS.contains(&l))))
+        .or_else(|| p["asked"][model]["think"].as_str().filter(|_| listed.is_none()).map(String::from)).or_else(|| documented(url, model).map(String::from)).or(listed)
+}
+
+/// The houses whose guides want a switch of its own for the thoughts (read on 1 Jan 2027). Of the others it is asked to the server.
+fn switch_of_house(url: &str) -> Option<&'static str> {
+    let host = door::host(url)?;
+    let of = |l: &[&str]| l.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")));
+    if of(&["aliyuncs.com"]) { return Some("enable_thinking"); }
+    of(&["deepseek.com", "xiaomimimo.com", "z.ai", "bigmodel.cn", "moonshot.ai", "moonshot.cn", "kimi.ai"]).then_some("thinking")
+}
+
+/// What turns the thoughts of a model on and off: "thinking", "enable_thinking", "template"; "effort" = the level "none".
+pub fn switch_for(url: &str, model: &str) -> String {
+    let asked = provider_for(url).and_then(|p| p["asked"][model]["switch"].as_str().filter(|s| !s.is_empty()).map(String::from));
+    asked.or_else(|| switch_of_house(url).map(String::from)).unwrap_or_else(|| "effort".into())
+}
+
+/// Nobody has told how this model thinks, or how its thoughts are turned off: its server is asked, once. True = something is known now
+/// that was not.
+pub async fn ask_how_it_thinks(url: &str, model: &str) -> bool {
+    static NOW: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    let Some(p) = provider_for(url) else { return false };
+    let base = normalize_base(p["base"].as_str().unwrap_or(""));
+    // these two say everything in their lists, and have words of their own
+    if model.is_empty() || ["openrouter.ai", "googleapis.com"].iter().any(|h| door::host(&base).is_some_and(|x| x.ends_with(h))) || cfg!(test) && p["asks"] != true { return false; }
+    let known = |p: &Value| p["asked"][model].is_object();
+    let told = p["think"][model].as_str().or_else(|| p["learned"][model].as_str());
+    if known(&p) || told == Some("-") || told.is_some() && (!thinking_for(url, model).off || switch_of_house(&base).is_some()) { return false; }
+    let mut done = NOW.lock().await; // one at a time: the page and an answer can ask together
+    if provider_for(url).is_none_or(|p| known(&p)) || !done.insert(format!("{base}|{model}")) { return false; }
+    let Ok(http) = http() else { return false };
+    let root = api_url(&base, "").trim_end_matches('/').to_string();
+    let who = ask::Who { http: &http, root: &root, sign: p["say"].as_str().unwrap_or(""), key: p["key"].as_str().unwrap_or(""), session: session_for(url), model };
+    let Some(w) = who.ways().await else { return false };
+    write_in(&p["id"], |p| p["asked"][model] = json!({ "think": w.think, "switch": w.switch })).is_ok()
+}
+
+/// The same for the model chosen in the page, that shows its levels.
+#[tauri::command]
+pub async fn providers_thinking(target: String) -> Result<Value, String> {
+    let (id, model) = target.split_once('|').ok_or("Modello sconosciuto.")?;
+    let (base, _) = place_of(id).ok_or("Provider non trovato")?;
+    Ok(if ask_how_it_thinks(&base, model).await { public_view(&entry()) } else { Value::Null })
 }
 
 /// How the API model behind an endpoint reasons.
@@ -452,7 +500,7 @@ pub fn remember(id: &str, chat: Option<&look::Look>, made: Option<&crate::makers
         for q in e["providers"].as_array_mut().into_iter().flatten().filter(|q| q["id"] == id) {
             if let Some(l) = chat { l.save(q); }
             (q["img"], q["vid"]) = (names(false), names(true));
-            if asked { for k in ["learned", "ctxSeen", "seesSeen"] { q[k] = json!({}); } } // asked by hand: what the refusals taught is learned again
+            if asked { for k in ["learned", "asked", "ctxSeen", "seesSeen"] { q[k] = json!({}); } } // asked by hand: what the refusals taught is learned again
         }
     })
 }
@@ -467,6 +515,7 @@ fn public_view(e: &Value) -> Value {
         if let Some(o) = p.as_object_mut() {
             o.remove("key");
             o.remove("learned");
+            o.remove("asked");
             if o.contains_key("think") || !think.is_empty() {
                 o.insert("think".into(), json!(think));
             }
@@ -623,12 +672,12 @@ mod tests {
         assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": false, "supported_efforts": ["high", "none"]}})).unwrap(), "high none");
         assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": true}})).unwrap(), "");
         assert_eq!(t(json!({"id": "a", "supported_parameters": ["max_tokens"], "reasoning": null})).unwrap(), "-");
-        assert_eq!(t(json!({"id": "openrouter/free", "supported_parameters": all})).unwrap(), "low medium high none");
+        assert_eq!(t(json!({"id": "openrouter/free", "supported_parameters": all})).unwrap(), facts::REASONS);
         // only on and off, a budget of tokens in place of the levels, every level
         assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": false}})).unwrap(), "none");
         assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"mandatory": false, "supports_max_tokens": true}})).unwrap(), "low medium high none");
         assert_eq!(t(json!({"id": "a", "supported_parameters": all, "reasoning": {"supported_efforts": null, "mandatory": true}})).unwrap(), "minimal low medium high xhigh max");
-        assert_eq!(t(json!({"id": "g", "supportedGenerationMethods": ["generateContent"], "thinking": true})).unwrap(), "low medium high none");
+        assert_eq!(t(json!({"id": "g", "supportedGenerationMethods": ["generateContent"], "thinking": true})).unwrap(), facts::REASONS);
         assert_eq!(t(json!({"id": "g", "supportedGenerationMethods": ["generateContent"]})).unwrap(), "-");
         assert_eq!(t(json!({"id": "groq-model"})), None);
         assert_eq!(thinking_from(Some("low high max")), Thinking { no: false, off: false, levels: vec!["low".into(), "high".into(), "max".into()] });
@@ -648,6 +697,9 @@ mod tests {
         assert_eq!(["gpt-5-mini", "gpt-5.1", "gpt-5.6", "gpt-6.3-astra", "o3", "gpt-4.1"].map(|m| of("https://api.openai.com", m)), ["minimal low medium high", "low medium high none", "low medium high xhigh none", "low medium high xhigh", "low medium high", "-"]);
         // Google's list says that this one does not think; a refusal says more than all
         assert_eq!(thinking_said(&json!({ "think": { "gemini-3-flash": "-" } }), g, "gemini-3-flash").unwrap(), "-");
+        // levels that are told today win over the guide copied here; "it goes on and off" does not say them
+        assert_eq!(thinking_said(&json!({ "think": { "gpt-5.6": "low medium high xhigh max none", "gemini-2.5-flash": "none" } }), "https://api.openai.com", "gpt-5.6").unwrap(), "low medium high xhigh max none");
+        assert_eq!(thinking_said(&json!({ "think": { "gemini-2.5-flash": "none" } }), g, "gemini-2.5-flash").unwrap(), "low medium high none");
         assert_eq!(thinking_said(&json!({ "think": { "gemini-3-flash": "low" }, "learned": { "gemini-3-flash": "high" } }), g, "gemini-3-flash").unwrap(), "high");
     }
     /// The words of real services.

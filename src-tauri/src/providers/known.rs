@@ -14,6 +14,8 @@ const CATALOGUE: &str = "https://models.dev/api.json";
 /// Two public lists that say what each model of pictures and films can do.
 const TWINS: [(&str, bool); 2] = [("https://openrouter.ai/api/v1/images/models", false), ("https://openrouter.ai/api/v1/videos/models", true)];
 const FILE: &str = "known_models.json";
+/// How it is written: one of an older kind is downloaded again.
+const FORM: u8 = 2;
 
 /// What is known of a model: context, how it reasons, what it makes ("t", "i", "v"), its price, whether it looks at pictures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct Shop { pub id: String, pub name: String, pub api: String, /** Where i
 #[derive(Serialize, Deserialize, Default)]
 pub struct Book {
     at: i64,
+    #[serde(default)]
+    form: u8,
     pub shops: Vec<Shop>,
     /// What the models of pictures (`p:`) and films (`f:`) can do, as a public list describes them
     #[serde(default)]
@@ -52,6 +56,9 @@ fn loose(id: &str) -> String {
     words[..words.len() - usize::from(dated && words.len() > 2)].concat()
 }
 
+/// Does it say how a model reasons, and not only that it does?
+pub fn tells(t: &str) -> bool { !matches!(t, "" | facts::REASONS | facts::FIXED) }
+
 /// The one said most often; between two, the smaller.
 fn most<T: Ord + Clone + std::hash::Hash>(l: impl Iterator<Item = T>) -> Option<T> {
     let mut n: HashMap<T, usize> = HashMap::new();
@@ -71,7 +78,7 @@ impl Book {
                 (id.clone(), Known(facts::ctx_of(m).unwrap_or(0), facts::think_of(m).unwrap_or_default(), outs, facts::cost_of(m).unwrap_or_default(), facts::sees_of(m)))
             }).collect(),
         }).collect();
-        Book { at: chrono::Utc::now().timestamp(), shops, ..Default::default() }.ready()
+        Book { at: chrono::Utc::now().timestamp(), form: FORM, shops, ..Default::default() }.ready()
     }
     fn ready(mut self) -> Book {
         self.index.clear();
@@ -102,14 +109,30 @@ impl Book {
         let here = self.shops_at(base);
         let (name, bare) = (short(id), loose(id));
         for s in &here {
-            if let Some(k) = s.models.get(id).or_else(|| s.models.iter().find(|(m, _)| short(m) == name).map(|x| x.1)) { return Some(k.clone()); }
+            if let Some(k) = s.models.get(id).or_else(|| s.models.iter().find(|(m, _)| short(m) == name).map(|x| x.1)) {
+                let how = Some(k.1.clone()).filter(|t| tells(t)).or_else(|| self.reasons(id)).unwrap_or_else(|| k.1.clone());
+                return Some(Known(k.0, how, k.2.clone(), k.3.clone(), k.4));
+            }
         }
         let everywhere = |all: Vec<&Known>| (!all.is_empty()).then(|| Known(
             most(all.iter().map(|k| k.0).filter(|n| *n > 0)).unwrap_or(0),
-            most(all.iter().map(|k| k.1.clone()).filter(|t| !t.is_empty())).unwrap_or_default(),
+            self.reasons(id).or_else(|| most(all.iter().map(|k| k.1.clone()).filter(|t| !t.is_empty()))).unwrap_or_default(),
             most(all.iter().map(|k| k.2.clone()).filter(|t| !t.is_empty())).unwrap_or_default(), String::new(), most(all.iter().filter_map(|k| k.4))));
         let same: Vec<&Known> = self.index.get(&name).into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).collect();
         everywhere(same).or_else(|| everywhere(self.loose_index.get(&bare).into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).collect()))
+    }
+
+    /// How a model reasons, by what is said of it everywhere: the answer given most often, among who gives one.
+    fn reasons(&self, id: &str) -> Option<String> {
+        let of = |l: Option<&Vec<(usize, String)>>| most(l.into_iter().flatten().filter_map(|(i, m)| self.shops[*i].models.get(m)).map(|k| k.1.clone()).filter(|t| !t.is_empty() && t != facts::REASONS));
+        of(self.index.get(&short(id))).or_else(|| of(self.loose_index.get(&loose(id))))
+    }
+
+    /// The levels of a model known only by the name of its file ("Acme-4.1-Flash-Q4_K_M.gguf"): the longest name it begins with.
+    pub fn levels_of_file(&self, file: &str) -> Option<String> {
+        let name = facts::plain(file.rsplit(['/', '\\']).next().unwrap_or(file));
+        let (_, l) = self.index.iter().filter(|(k, _)| k.len() >= 6 && name.starts_with(k.as_str())).max_by_key(|(k, _)| k.len())?;
+        self.reasons(&l.first()?.1).filter(|t| t.split(' ').filter(|w| super::LEVELS.contains(w)).count() > 1)
     }
 
     /// The same model at another provider: its shapes, how long, how many photos.
@@ -133,7 +156,7 @@ pub async fn book(http: &reqwest::Client, hours: i64) -> Option<Arc<Book>> {
     let file = super::data_dir().map(|d| d.join(FILE));
     if had.is_none() {
         let f = file.clone();
-        had = tokio::task::spawn_blocking(move || serde_json::from_slice::<Book>(&std::fs::read(f?).ok()?).ok().map(|b| Arc::new(b.ready()))).await.ok().flatten();
+        had = tokio::task::spawn_blocking(move || serde_json::from_slice::<Book>(&std::fs::read(f?).ok()?).ok().filter(|b| b.form == FORM).map(|b| Arc::new(b.ready()))).await.ok().flatten();
     }
     let new = if had.as_ref().is_some_and(|b| fresh(b)) { None } else { download(http).await };
     if let Some(b) = &new {
@@ -236,6 +259,26 @@ pub fn size_in(err: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "It reasons" is not how: the levels come from who tells them, here or elsewhere.
+    #[test]
+    fn levels_told_by_others() {
+        let m = |o: Value| json!({ "reasoning": true, "reasoning_options": o });
+        let e = |l: &[&str]| json!([{ "type": "effort", "values": l }]);
+        let b = Book::read(&json!({
+            "gate": { "api": "https://api.gate.dev/v1", "models": { "acme/star-4.1": m(e(&["none", "low", "high", "max"])), "acme/mute-2": m(json!([])), "acme/moon-3": { "reasoning": true } } },
+            "acme": { "api": "https://api.acme.dev", "models": { "star-4.1": m(e(&["low", "high", "max"])), "mute-2": m(json!([])), "moon-3": m(json!([{ "type": "toggle" }])), "star-4.1-mini": m(e(&["low", "medium"])) } },
+            "shop": { "api": "https://shop.dev/v1", "models": { "moon-3": m(json!([{ "type": "toggle" }])), "star-4.1": m(e(&["low", "high", "max"])) } } }));
+        let of = |base: &str, id: &str| b.find(base, id).unwrap().1;
+        assert_eq!(of("https://api.gate.dev/v1", "acme/star-4.1"), "low high max none", "its own word first");
+        assert_eq!((of("https://api.gate.dev/v1", "acme/moon-3"), of("https://api.gate.dev/v1", "acme/mute-2")), ("none".into(), facts::FIXED.into()));
+        assert_eq!(of("http://192.168.1.9:4000", "acme/star-4.1"), "low high max", "a provider nobody knows");
+        // the file of a server of one's own
+        assert_eq!(b.levels_of_file("/content/models/Star-4.1-Q4_K_M.gguf").as_deref(), Some("low high max"));
+        assert_eq!(b.levels_of_file("star-4.1-mini-UD-IQ2_XS.gguf").as_deref(), Some("low medium"));
+        assert_eq!((b.levels_of_file("moon-3-Q8_0.gguf"), b.levels_of_file("another.gguf")), (None, None));
+    }
+
 
     fn some() -> Book {
         Book::read(&json!({

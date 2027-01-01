@@ -34,7 +34,7 @@
 
   /** The model of the chat on the screen: the one of the bot in its own, else the one chosen for all the others. */
   const target = () => (window.Bot?.here() ? Bot.target() : null) ?? (data.target || "");
-  const asked = new Set(); // models whose size was looked for
+  const asked = new Set(), askedHow = new Set(); // models whose size, or whose way of thinking, was looked for
   function setTarget() {
     const [pid, ...rest] = target().split("|");
     const model = rest.join("|");
@@ -45,6 +45,11 @@
     if (window.apiTarget && !ctx && p.ctxKnown && !window.apiTarget.isImage && !asked.has(target())) {
       asked.add(target());
       invoke("providers_size", { target: target() }).then((d) => { if (d?.providers) { data = d; setTarget(); } }).catch(() => {});
+    }
+    // nobody says how it thinks: its server is asked, once (providers/ask.rs)
+    if (window.apiTarget && !window.apiTarget.isImage && !askedHow.has(target())) {
+      askedHow.add(target());
+      invoke("providers_thinking", { target: target() }).then((d) => { if (d?.providers) { data = d; setTarget(); } }).catch(() => {});
     }
     if (typeof updateContextMeter === "function") updateContextMeter();
     if (typeof snap !== "undefined" && snap && typeof renderSnapshot === "function") renderSnapshot(snap);
@@ -62,7 +67,7 @@
   async function freshen() {
     if (freshened) return;
     const mine = window.apiTarget?.pid, last = (id) => +localStorage.getItem(`modelsRead:${id}`) || 0;
-    const old = data.providers.filter((p) => (!p.ctxKnown && Date.now() - last(`${p.id}:old`) > 36e5) || (p.id === mine && Date.now() - last(p.id) > 864e5));
+    const old = data.providers.filter((p) => ((!p.ctxKnown || !(p.found >= 2)) && Date.now() - last(`${p.id}:old`) > 36e5) || (p.id === mine && Date.now() - last(p.id) > 864e5));
     if (!old.length) return;
     freshened = true;
     for (const p of old.sort((a, b) => (b.id === mine) - (a.id === mine))) {

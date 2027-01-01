@@ -24,7 +24,7 @@ async fn the_door_is_found_from_the_site() {
     l.names.sort();
     assert_eq!((l.root.as_str(), l.sign.as_str(), l.key), (format!("{}/api/v1", s.url).as_str(), "api-key", Some(true)));
     assert_eq!((l.names.clone(), l.img.clone(), l.vid.clone()), (vec!["alfa-9".to_string(), "alfa-disegna".into()], vec!["alfa-disegna".to_string()], vec!["alfa-film".to_string()]));
-    assert_eq!((l.ctx["alfa-9"].as_u64(), l.think["alfa-9"].as_str()), (Some(200_000), Some("low medium high none")));
+    assert_eq!((l.ctx["alfa-9"].as_u64(), l.think.get("alfa-9")), (Some(200_000), None));
     let bad = look::look(&web(), &s.url, "sbagliata").await.err().unwrap();
     assert!(bad.contains("non ha accettato la chiave"), "{bad}");
 }
@@ -154,7 +154,7 @@ fn levels_in_boxes_and_trades_that_do_not_talk() {
     assert_eq!(t(json!([{ "type": "toggle" }, { "type": "effort", "values": ["low", "high", "max"] }])).as_deref(), Some("low high max none"));
     assert_eq!(t(json!([{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }])).as_deref(), Some("low medium high xhigh"));
     assert_eq!(t(json!([{ "type": "toggle" }])).as_deref(), Some("none"));
-    assert_eq!(t(json!(null)).as_deref(), Some("low medium high none"));
+    assert_eq!(t(json!(null)).as_deref(), Some(facts::REASONS));
     for kind in ["transcription", "evaluation", "decision", "realtime", "extraction", "embedding"] {
         assert!(facts::makes_of(&json!({ "type": kind, "modalities": { "output": ["text"] } })).settle("x", "t").mute(), "{kind}");
     }

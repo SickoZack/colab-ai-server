@@ -36,7 +36,7 @@ pub struct Look {
 impl Look {
     /// Saved with the provider, so that the other devices have it too.
     pub fn save(&self, p: &mut Value) {
-        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("session", json!(self.session)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("cost", json!(self.cost)), ("sees", json!(self.sees)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
+        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("session", json!(self.session)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("found", json!(super::FOUND)), ("cost", json!(self.cost)), ("sees", json!(self.sees)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
     }
 }
 
@@ -102,7 +102,15 @@ pub async fn look(http: &reqwest::Client, base: &str, key: &str) -> Result<Look,
         if !(makes.text || makes.image) { continue; }
         out.names.push(id.clone());
         match l.iter().find_map(facts::ctx_of) { Some(n) => { out.ctx.insert(id.clone(), json!(n)); } None if k.0 > 0 => { out.ctx_known.insert(id.clone(), json!(k.0)); } None => {} }
-        if let Some(t) = l.iter().find_map(|m| super::thinking_of_model(m, id)).or(Some(k.1).filter(|t| !t.is_empty())) { out.think.insert(id.clone(), json!(t)); }
+        // its list, when it tells how and not only that it reasons; then the catalogue. What nobody tells is not written: who reads
+        // it takes the guides, or the usual levels, and learns from a refusal
+        let said = l.iter().filter_map(|m| super::thinking_of_model(m, id)).fold(None, |a: Option<String>, t| if a.as_deref().is_some_and(known::tells) { a } else { Some(t) });
+        let how = match said.as_deref() {
+            Some(t) if known::tells(t) || t.is_empty() => said,
+            Some(t) => Some(k.1).filter(|c| known::tells(c) && c != "-" || c == facts::FIXED).or((t == facts::FIXED).then(|| t.to_string())),
+            None => Some(k.1).filter(|c| known::tells(c) || c == facts::FIXED),
+        };
+        if let Some(t) = how { out.think.insert(id.clone(), json!(if t == facts::FIXED { "" } else { &t })); }
         if let Some(s) = l.iter().find_map(facts::sees_of).or(k.4) { out.sees.insert(id.clone(), json!(s)); }
         if let Some(c) = l.iter().find_map(facts::cost_of).or(Some(k.3).filter(|c| !c.is_empty())) { out.cost.insert(id.clone(), json!(c)); }
     }

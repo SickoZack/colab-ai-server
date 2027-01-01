@@ -419,7 +419,7 @@ function mdBlocks(parent, lines, level = 0, starts = null) {
       for (; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) rows.push(lines[i]);
       i--;
       const cols = rows[1] && MD_COLS.test(rows[1]) ? tableCells(rows[1]).map((c) => (/^:-*:$/.test(c) ? "center" : /-:$/.test(c) ? "right" : "")) : null;
-      const cell = (tag) => (c, k) => `<${tag}${cols?.[k] ? ` style="text-align:${cols[k]}"` : ""}>${formatInlineMarkdown(c)}</${tag}>`;
+      const cell = (tag) => (c, k) => `<${tag}${c.length > 40 ? ' class="long"' : ""}${cols?.[k] ? ` style="text-align:${cols[k]}"` : ""}>${formatInlineMarkdown(c)}</${tag}>`;
       const width = tableCells(rows[0]).length;
       add("div", `<table><thead><tr>${tableCells(rows[0]).map(cell("th")).join("")}</tr></thead><tbody>${rows.slice(cols ? 2 : 1).map((r) => { const c = tableCells(r); while (c.length < width) c.push(""); return `<tr>${c.map(cell("td")).join("")}</tr>`; }).join("")}</tbody></table>`, "table-wrap");
       continue;
