@@ -2393,32 +2393,21 @@ function permHtml(label, detail) {
     (thing ? `<div class="perm-thing"><small>Nel dettaglio</small><pre class="perm-detail">${escapeHtml(thing)}</pre></div>` : "") +
     `<div class="perm-actions"><button class="btn-chip" data-allow="0">Rifiuta</button><button class="btn-chip accent" data-allow="1">Consenti</button></div>`;
 }
-/** What is being written: its name, how long it is, its last lines. The same element from a frame to the next, so nothing starts again. */
-const DRAFT = { box: null, of: "", n: 0 };
+/** What is being written: its name, how long it is, its last lines. Made anew each time: the page keeps what has not changed (morphChildren). */
 function draftCard(d) {
-  const [count, ...rest] = String(d.detail || "").split("\u0001"), n = +count || 0, lines = rest.join("\u0001").split("\n").slice(-7);
+  const [count, ...rest] = String(d.detail || "").split("\u0001"), n = +count || 0, text = rest.join("\u0001"), lines = text.split("\n").slice(-7), from = Math.max(1, n - lines.length + 1);
   const path = /^(.*?): (.+)$/.exec(d.label || ""), file = path ? path[2].split(/[\\/]/).pop() : "", folder = path ? path[2].slice(0, -file.length).replace(/[\\/]$/, "") : "";
-  if (!DRAFT.box || DRAFT.of !== d.label || n < DRAFT.n) {
-    DRAFT.box = document.createElement("div");
-    DRAFT.box.className = "draft-card";
-    DRAFT.box.innerHTML = `<div class="draft-head"><span class="draft-tile"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg></span><span class="draft-name"><small>${escapeHtml(path ? path[1] : d.label)}</small>${file ? `<b data-no-i18n>${escapeHtml(file)}${folder ? `<i>${escapeHtml(folder)}</i>` : ""}</b>` : ""}</span><span class="draft-n" hidden><b data-no-i18n></b><small></small></span></div><div class="draft-text" data-no-i18n aria-hidden="true" hidden><ol></ol></div>`;
-    DRAFT.of = d.label;
-    DRAFT.n = 0;
-  }
-  const box = DRAFT.box, text = box.querySelector(".draft-text"), ol = text.firstElementChild, total = box.querySelector(".draft-n");
-  total.hidden = !n;
-  total.firstElementChild.textContent = n.toLocaleString(I18N.locale);
-  total.lastElementChild.textContent = n === 1 ? "riga" : "righe";
-  const some = rest.join("").length > 0, from = Math.max(1, n - lines.length + 1), moved = DRAFT.n ? Math.min(3, n - DRAFT.n) : 0;
-  text.hidden = !some;
-  if (some) {
-    while (ol.children.length < lines.length) ol.append(document.createElement("li"));
-    while (ol.children.length > lines.length) ol.firstElementChild.remove();
-    lines.forEach((l, i) => { const li = ol.children[i], no = String(from + i); if (li.dataset.n !== no) li.dataset.n = no; if (li.textContent !== l) li.textContent = l; });
-    if (moved > 0 && !document.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) ol.animate([{ transform: `translateY(${moved * 20}px)` }, { transform: "none" }], { duration: 190, easing: "cubic-bezier(.2, 0, 0, 1)" });
-  }
-  DRAFT.n = n;
+  const box = document.createElement("div");
+  box.className = "draft-card";
+  box.innerHTML = `<div class="draft-head"><span class="draft-tile"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg></span><span class="draft-name"><small>${escapeHtml(path ? path[1] : d.label)}</small>${file ? `<b data-no-i18n>${escapeHtml(file)}${folder ? `<i>${escapeHtml(folder)}</i>` : ""}</b>` : ""}</span>${n ? `<span class="draft-n"><b data-no-i18n>${n.toLocaleString(I18N.locale)}</b><small>${n === 1 ? "riga" : "righe"}</small></span>` : ""}</div>` +
+    (text ? `<div class="draft-text" data-no-i18n aria-hidden="true"><ol data-n="${n}">${lines.map((l, k) => `<li data-n="${from + k}">${escapeHtml(l)}</li>`).join("")}</ol></div>` : "");
   return box;
+}
+/** The lines that have just come push the others up: a movement, not a jump. */
+function draftMoves(el, before) {
+  const ol = el.querySelector(".draft-text ol"), n = +ol?.dataset.n || 0;
+  if (!before || n <= before || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  ol.animate([{ transform: `translateY(${Math.min(3, n - before) * 20}px)` }, { transform: "none" }], { duration: 190, easing: "cubic-bezier(.2, 0, 0, 1)" });
 }
 function buildAssistantInner(el, msg, idx, host = el) {
   el.innerHTML = "";
@@ -2975,7 +2964,9 @@ function patchStreamingMessage(msgId) {
   // a picture has come: its place is made first, so that everything else keeps its own
   const pics = fresh.querySelector(":scope > .cm");
   if (pics && !el.querySelector(":scope > .cm")) el.insertBefore(document.createElement("div"), el.children[[...fresh.children].indexOf(pics)] || null);
+  const drafted = +el.querySelector(".draft-text ol")?.dataset.n || 0;
   morphChildren(el, fresh);
+  draftMoves(el, drafted);
   wireThinkFollow();
   followThinking(el);
   chatStickToBottom(scroller);
