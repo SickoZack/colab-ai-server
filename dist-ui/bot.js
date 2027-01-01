@@ -479,6 +479,8 @@ window.Bot = (() => {
     if (!text && !pendingAttachments.length) return;
     if (attachmentsBusy()) return notify("Attendi che gli allegati siano pronti (cerchio completato), poi invia.", "info", 4000);
     if (!(await anyBrain())) { notify("Prima scegli con quale modello deve ragionare.", "warn", 4000); return chooseBrain(box); }
+    if (text && onlyYes(text)) return;
+    const asked = openPermission();
     const usable = pendingAttachments.filter((a) => a.status !== "error");
     const images = activeModelHasVision() ? usable.flatMap((a) => (a.kind === "image" && a.dataUrl ? [a.dataUrl] : (a.images || []).map((im) => im.dataUrl))) : [];
     const files = usable.filter((a) => a.kind !== "image" && (a.textContent || "").trim()).map((a) => ({ name: a.name, textContent: a.textContent, localPath: a.localPath || "" }));
@@ -490,7 +492,7 @@ window.Bot = (() => {
     chatAutoStick = true;
     SoundFX.send();
     if (!data?.settings?.on) window.AndroidPowerBridge?.askNotices?.();
-    try { await invoke("bot_say", { text, images, files }); await refresh(); } catch (e) { box.value = text; notify(errText(e), "warn"); }
+    try { await invoke("bot_say", { text, images, files }); if (asked) wordsInstead(asked); await refresh(); } catch (e) { box.value = text; notify(errText(e), "warn"); }
     if (!data?.here && typeof lookSoon === "function") lookSoon(2500);
   }
   async function say(text) {
@@ -635,7 +637,7 @@ window.Bot = (() => {
   function homeIs(on) { if (data && on != null && !data.here && data.homeOn !== on) load(); }
   return {
     homeIs, start, load, render, refresh, mode, openChat, openHome, here, target, say, send, stop, answerStep, edit, welcome, above, below, tools, bin, go,
-    remote: remote_, view: () => view, waiting: () => !!data?.doing && !!data.doingOs, isChat: (id) => /^bot-/.test(id || ""), home: () => data?.folder || "",
+    remote: remote_, view: () => view, waiting: () => !!data?.doing && !!data.doingOs, isChat: (id) => /^bot-/.test(id || ""), home: () => data?.folder || "", place: () => (data && !data.here && data.homeOn ? kindOf(homePlace()) : ""),
     choose: async (v) => { await save({ brain: v || "gpu" }); Providers.refresh(); }, state: () => data, messages: () => saved.messages, mark,
   };
 })();

@@ -1446,7 +1446,7 @@ function updateSendButton(llmReadyArg) {
   if (typeof markCommand === "function") markCommand();
   const wantStop = atWork && !typed;
   // with nothing written there is nothing to send: one can talk
-  const wantTalk = !wantStop && !typed && llmReady && !pendingAttachments.length && !remoteOpen() && !!window.Talk, mode = wantStop ? "stop" : wantTalk ? "talk" : "send";
+  const wantTalk = !wantStop && !typed && llmReady && !pendingAttachments.length && !remoteOpen() && !workPlace() && !!window.Talk, mode = wantStop ? "stop" : wantTalk ? "talk" : "send";
   sendBtn.classList.toggle("live", wantTalk && Talk.on());
   if (sendBtn.dataset.mode !== mode) {
     const old = sendBtn.dataset.mode ? sendBtn.firstElementChild : null;
@@ -2385,17 +2385,39 @@ const timesHtml = (x) => (x.times > 1 ? `<span class="step-times" data-no-i18n>�
 /** A question of the agent: what it wants, what that means, why (its own words, so they are marked as such), then the technical part. */
 function permHtml(label, detail) {
   const parts = detail.split("\u0002"), [why, note, thing] = parts.length === 3 ? parts : ["", "", detail];
-  return `<div class="perm-head"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg><span>${escapeHtml(label)}</span></div>` +
+  // which device asks, when there is more than one
+  const many = !window.Bot?.here() && (window.ChatFolders?.workers?.().length || 0) > 1, d = many ? ChatFolders.deviceById(remoteOpen()?.device || ChatFolders.me()) : null;
+  return `<div class="perm-head"><span class="perm-tile"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.approval}</svg></span><span class="perm-title">${d ? `<small class="perm-on">${Places.glyph(Places.kindOf(d), 14)}<span data-no-i18n>${escapeHtml(d.kind)}</span></small>` : ""}<b>${escapeHtml(label)}</b></span></div>` +
     (why ? `<div class="perm-why"><small>Perché, secondo l'agente</small><p data-no-i18n>${escapeHtml(why)}</p></div>` : "") +
     (note ? `<p class="perm-note">${escapeHtml(note)}</p>` : "") +
     (thing ? `<div class="perm-thing"><small>Nel dettaglio</small><pre class="perm-detail">${escapeHtml(thing)}</pre></div>` : "") +
-    `<div class="perm-actions"><button class="btn-chip accent" data-allow="1">Consenti</button><button class="btn-chip" data-allow="0">Rifiuta</button></div>`;
+    `<div class="perm-actions"><button class="btn-chip" data-allow="0">Rifiuta</button><button class="btn-chip accent" data-allow="1">Consenti</button></div>`;
 }
+/** What is being written: its name, how long it is, its last lines. The same element from a frame to the next, so nothing starts again. */
+const DRAFT = { box: null, of: "", n: 0 };
 function draftCard(d) {
-  const [n, ...rest] = String(d.detail || "").split("\u0001"), text = rest.join("\u0001"), box = document.createElement("div");
-  box.className = "draft-card";
-  box.innerHTML = `<div class="draft-head"><svg class="ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg><span class="activity-live">${escapeHtml(d.label)}</span>${+n ? `<span class="draft-n"><span data-no-i18n>${+n}</span> <span>${+n === 1 ? "riga" : "righe"}</span></span>` : ""}</div>` +
-    (text ? `<div class="draft-text" data-no-i18n aria-hidden="true"><div>${escapeHtml(text)}</div></div>` : "");
+  const [count, ...rest] = String(d.detail || "").split("\u0001"), n = +count || 0, lines = rest.join("\u0001").split("\n").slice(-7);
+  const path = /^(.*?): (.+)$/.exec(d.label || ""), file = path ? path[2].split(/[\\/]/).pop() : "", folder = path ? path[2].slice(0, -file.length).replace(/[\\/]$/, "") : "";
+  if (!DRAFT.box || DRAFT.of !== d.label || n < DRAFT.n) {
+    DRAFT.box = document.createElement("div");
+    DRAFT.box.className = "draft-card";
+    DRAFT.box.innerHTML = `<div class="draft-head"><span class="draft-tile"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOOL_ICONS.write}</svg></span><span class="draft-name"><small>${escapeHtml(path ? path[1] : d.label)}</small>${file ? `<b data-no-i18n>${escapeHtml(file)}${folder ? `<i>${escapeHtml(folder)}</i>` : ""}</b>` : ""}</span><span class="draft-n" hidden><b data-no-i18n></b><small></small></span></div><div class="draft-text" data-no-i18n aria-hidden="true" hidden><ol></ol></div>`;
+    DRAFT.of = d.label;
+    DRAFT.n = 0;
+  }
+  const box = DRAFT.box, text = box.querySelector(".draft-text"), ol = text.firstElementChild, total = box.querySelector(".draft-n");
+  total.hidden = !n;
+  total.firstElementChild.textContent = n.toLocaleString(I18N.locale);
+  total.lastElementChild.textContent = n === 1 ? "riga" : "righe";
+  const some = rest.join("").length > 0, from = Math.max(1, n - lines.length + 1), moved = DRAFT.n ? Math.min(3, n - DRAFT.n) : 0;
+  text.hidden = !some;
+  if (some) {
+    while (ol.children.length < lines.length) ol.append(document.createElement("li"));
+    while (ol.children.length > lines.length) ol.firstElementChild.remove();
+    lines.forEach((l, i) => { const li = ol.children[i], no = String(from + i); if (li.dataset.n !== no) li.dataset.n = no; if (li.textContent !== l) li.textContent = l; });
+    if (moved > 0 && !document.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) ol.animate([{ transform: `translateY(${moved * 20}px)` }, { transform: "none" }], { duration: 190, easing: "cubic-bezier(.2, 0, 0, 1)" });
+  }
+  DRAFT.n = n;
   return box;
 }
 function buildAssistantInner(el, msg, idx, host = el) {
@@ -3282,7 +3304,7 @@ function snapshotAssistantVersion(m) {
 
 let pendingPrevVersions = null;
 async function regenerateLast() {
-  if (chatBusy()) return;
+  if (chatBusy() || elsewhere()) return;
   while (chatHistory[chatHistory.length - 1]?.role === "compacted") chatHistory.pop(); // its memory tells the answer being redone
   const at = chatHistory.length - 1;
   if (!chatHistory.some((m) => m.role === "user") || (chatHistory[at].role === "assistant" && !(await filesBefore(at)))) return;
@@ -3427,17 +3449,18 @@ function closeChatDrawer() {
 function renderChatDrawer() { window.ChatFolders?.render(); }
 
 function startNewChat() {
+  if (typeof workOn !== "undefined") workOn.delete("");
   showChat(null);
 }
 
 /** Asks for the answer to the last message: of the open chat, or of one that went on aside. */
-async function triggerAssistantTurn(id = currentChatId) {
+async function triggerAssistantTurn(id = currentChatId, how = null) {
   const messages = messagesOf(id);
   if (!messages.length) return; // the chat was deleted in the meantime
   for (const m of messages) m.awaits = false;
   // an API picture model is the chat model: the message is the prompt, the answer is the picture
   if (window.apiTarget?.isImage) return imageTurn(id);
-  const request = chatRequest(messages, id);
+  const request = { ...chatRequest(messages, id), ...how };
   const assistantId = `a-${Date.now()}`;
   const inheritedVersions = pendingPrevVersions ? [...pendingPrevVersions] : null;
   pendingPrevVersions = null;
@@ -3465,10 +3488,12 @@ async function triggerAssistantTurn(id = currentChatId) {
   persistChats(id);
   if (open) {
     id = currentChatId; // a new chat has its id now
+    setTimeout(() => window.ChatFolders?.homeBar());
     renderChat();
     updateSendButton();
   }
   try {
+    window.ChatFolders?.settle(id);
     await invoke("send_chat_message", { request, chatId: id, messageId: assistantId });
   } catch (err) {
     const home = homeOf(assistantId);
@@ -3489,6 +3514,8 @@ async function sendChat() {
       return;
     }
     // writing while it works adds to the queue instead of stopping it; a question on screen is answered
+    if (onlyYes(t)) return;
+    const asked = openPermission();
     $("chatInput").value = "";
     const q = openQuestion();
     if (q) {
@@ -3497,11 +3524,12 @@ async function sendChat() {
       return;
     }
     SoundFX.send();
-    if (remoteOpen()) { remoteAsk("say", { text: t }); notify(`Inviato al ${remoteName(remoteOpen().os)}: l'agente lo legge al prossimo passo.`, "ok", 3000); updateSendButton(); return; }
+    if (remoteOpen()) { const sent = remoteAsk("say", { text: t }); if (asked) { await sent; wordsInstead(asked); } else notify(`Inviato a ${remoteName(remoteOpen())}: l'agente lo legge al prossimo passo.`, "ok", 3000); updateSendButton(); return; }
     steerQueue.push({ text: t });
     renderSteerQueue();
     const read = await invoke("queue_chat_message", { chatId: currentChatId, text: t }).catch(() => false);
     if (read === false && !answering() && steerQueue.length) sendUnread(currentChatId); // the answer ended just before
+    if (asked && currentChatId) wordsInstead(asked);
     updateSendButton();
     return;
   }
@@ -3513,6 +3541,7 @@ async function sendChat() {
     notify("Attendi che gli allegati siano pronti (cerchio completato), poi invia.", "info", 4000);
     return;
   }
+  if (workPlace()) return sendAway(workPlace(), text);
   const activeLlm = snap ? modelById(snap.activeModelId) : null;
   if (!(snap?.isRunning && activeLlm?.category === "llm" && snap?.activeUrl) && !window.apiTarget) {
     updateContextMeter("⚠ Nessun LLM attivo: avvialo nella tab Server GPU o scegli un modello API (il messaggio resta nella casella).");

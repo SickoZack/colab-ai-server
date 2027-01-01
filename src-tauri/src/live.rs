@@ -26,6 +26,11 @@ const LOST_MS: i64 = 80_000;
 /// A request older than this is not done any more.
 const LATE_MS: i64 = 120_000;
 
+/// A chat given to this device to work on (`start`): the app there may be opened some minutes later.
+const LATE_START_MS: i64 = 600_000;
+/// A computer with nothing at work: how often it looks for a chat given to it.
+const EAR: Duration = Duration::from_secs(8);
+
 /// The same, while somebody is reading the chat on another device.
 const PACE_SEEN: Duration = Duration::from_millis(1000);
 /// Who reads says so every now and then ("watch"): for this long it is believed.
@@ -189,7 +194,7 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
     SHARED.store(shared(&ctrl.data_dir), Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         let mut known: HashMap<String, Value> = HashMap::new();
-        let (mut file, mut said, mut at, mut quiet) = (None::<String>, String::new(), Instant::now(), None::<Instant>);
+        let (mut file, mut said, mut at, mut quiet, mut ear) = (None::<String>, String::new(), Instant::now(), None::<Instant>, None::<Instant>);
         loop {
             let at_work = ctrl.runs.list();
             let shared = SHARED.load(Ordering::SeqCst);
@@ -197,6 +202,11 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
             let home = shared && !cfg!(target_os = "android") && crate::bot::settings(&ctrl.data_dir).on && crate::bot::is_home(&ctrl.data_dir);
             if !busy && !home && file.is_none() {
                 known.clear();
+                // a phone listens only while its page is on the screen (`sync_look`): the battery is not ours
+                if shared && app.is_some() && !cfg!(target_os = "android") && ear.is_none_or(|t| t.elapsed() > EAR) {
+                    ear = Some(Instant::now());
+                    if let Some(a) = sync::ready_access(&ctrl).await { hear(&ctrl, app.as_ref(), &a).await; }
+                }
                 tokio::time::sleep(Duration::from_millis(900)).await;
                 continue;
             }
@@ -222,9 +232,7 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
             }
             for f in asked.unwrap_or_default().iter().rev() {
                 if f.name == crate::bot::link::NAME { if crate::bot::link::is_news(&ctrl.data_dir, &f.changed) { crate::bot::hands::look_there(); } continue; }
-                let asked = if f.age_ms < LATE_MS { sync::download(&token, Some(&qp), &f.id).await.ok() } else { None };
-                sync::remove(&token, Some(&qp), &f.id).await;
-                if let Some(v) = asked { obey(&ctrl, app.as_ref(), &v).await; }
+                if let Some(v) = take(&token, &qp, f).await { obey(&ctrl, app.as_ref(), &v).await; }
             }
             // over: the end of the answers stays to be read for a moment, then the chats go the usual way
             if busy { quiet = None; } else if quiet.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(14) {
@@ -239,6 +247,20 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
             tokio::time::sleep(pace.saturating_sub(turn.elapsed()).max(Duration::from_millis(500))).await;
         }
     });
+}
+
+/// What was asked, taken away from Drive: who takes it away is the one that does it, and nobody does it twice.
+async fn take(token: &str, qp: &str, f: &sync::Found) -> Option<Value> {
+    let v = if f.age_ms < LATE_START_MS { Some(sync::download(token, Some(qp), &f.id).await.ok()?) } else { None };
+    let taken = sync::remove(token, Some(qp), &f.id).await;
+    v.filter(|v| taken && (f.age_ms < LATE_MS || v["kind"] == "start"))
+}
+
+/// The requests for this device, when it is not already reading them for its own work.
+async fn hear(ctrl: &Arc<AppController>, app: Option<&AppHandle>, (token, qp): &(String, String)) {
+    for f in sync::find(token, Some(qp), &format!("name='{ASK}{}'", me(ctrl))).await.unwrap_or_default().iter().rev() {
+        if let Some(v) = take(token, qp, f).await { obey(ctrl, app, &v).await; }
+    }
 }
 
 /// The file of this device. The first time it looks if there is one left from before.
@@ -270,6 +292,8 @@ async fn obey(ctrl: &Arc<AppController>, app: Option<&AppHandle>, v: &Value) {
             let open = run.is_some_and(|r| lock(&r.state).tool_steps.iter().any(|t| !t.done && t.detail.as_deref().is_some_and(|d| d.split('\u{1}').next() == Some(id.as_str()))));
             if open && s("kind") == "allow" { crate::permissions::answer(&id, v["yes"] == true); } else if open { crate::permissions::reply(&id, text.trim()); }
         }
+        // a chat to work on: the page has it, or gets it with the synchronisation (chat-remote.js)
+        "start" if !text.trim().is_empty() && run.is_none() && !crate::bot::is_chat(&chat) => if let Some(a) = app { let _ = a.emit("live-start", v); },
         // the page shows it in line, and sends it as a new message if the answer has just ended
         "say" if !text.trim().is_empty() => {
             if let Some(r) = &run { r.client.push_steer(text.trim().to_string()); }
@@ -296,10 +320,15 @@ pub fn shared(dir: &std::path::Path) -> bool {
 /// One small question to Drive: has the shared file changed, and who is at work elsewhere? What they are doing is read only
 /// when it has changed.
 #[tauri::command]
-pub async fn sync_look(ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
+pub async fn sync_look(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
     static READ: Mutex<Vec<(String, String, Value)>> = Mutex::new(Vec::new());
     let Some((token, qp)) = sync::ready_access(&ctrl).await else { return Ok(json!({ "stamp": "", "live": [] })) };
-    let l = sync::find(&token, Some(&qp), &format!("name='{}' or name='{}' or name contains '{NOW}'", sync::FILE_NAME, crate::bot::link::NAME)).await?;
+    let l = sync::find(&token, Some(&qp), &format!("name='{}' or name='{}' or name contains '{NOW}' or name='{ASK}{}'", sync::FILE_NAME, crate::bot::link::NAME, me(&ctrl))).await?;
+    if cfg!(target_os = "android") && SHARED.load(Ordering::SeqCst) && ctrl.runs.list().is_empty() {
+        for f in l.iter().rev().filter(|f| f.name.starts_with(ASK)) {
+            if let Some(v) = take(&token, &qp, f).await { obey(&ctrl, Some(&app), &v).await; }
+        }
+    }
     let stamp = l.iter().find(|f| f.name == sync::FILE_NAME).map(|f| f.changed.clone()).unwrap_or_default();
     // the bot: something new in its chat, and is its home on?
     if l.iter().any(|f| f.name == crate::bot::link::NAME && crate::bot::link::is_news(&ctrl.data_dir, &f.changed)) { crate::bot::hands::look_there(); }
@@ -329,16 +358,29 @@ pub async fn sync_look(ctrl: State<'_, Arc<AppController>>) -> Result<Value, Str
     Ok(json!({ "stamp": stamp, "live": live, "botOn": home == *me(&ctrl) || crate::bot::link::home_on() }))
 }
 
+/// Gives a chat to another device: { chat, kind: "start", id, text, prev, agent, web }. What comes back is the request, to take it back.
+#[tauri::command]
+pub async fn live_start(device: String, order: Value, ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
+    send(&ctrl, &device, &order).await
+}
+/// It has not been taken yet: it goes, and the work can be done here. False = the other device has it.
+#[tauri::command]
+pub async fn live_take_back(file: String, ctrl: State<'_, Arc<AppController>>) -> Result<bool, String> {
+    let (token, qp) = sync::ready_access(&ctrl).await.ok_or("Accedi con Google per comandare l'altro dispositivo.")?;
+    Ok(file.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) && sync::remove(&token, Some(&qp), &file).await)
+}
+
 /// Asks something to the device where a chat is at work: { chat, kind: stop | now | allow | reply | say | watch, id, yes, text }.
 #[tauri::command]
 pub async fn live_ask(device: String, order: Value, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     ask(&ctrl, &device, &order).await
 }
 
-pub async fn ask(ctrl: &AppController, device: &str, order: &Value) -> Result<(), String> {
+pub async fn ask(ctrl: &AppController, device: &str, order: &Value) -> Result<(), String> { send(ctrl, device, order).await.map(|_| ()) }
+async fn send(ctrl: &AppController, device: &str, order: &Value) -> Result<String, String> {
     if !device.chars().all(|c| c.is_ascii_alphanumeric()) || device.is_empty() { return Err("Dispositivo sconosciuto.".into()); }
     let (token, qp) = sync::ready_access(ctrl).await.ok_or("Accedi con Google per comandare l'altro dispositivo.")?;
-    sync::upload(&token, Some(&qp), None, &format!("{ASK}{device}"), order).await.map(|_| ())
+    sync::upload(&token, Some(&qp), None, &format!("{ASK}{device}"), order).await
 }
 
 #[cfg(test)]

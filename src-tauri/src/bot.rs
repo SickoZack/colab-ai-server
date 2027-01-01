@@ -258,6 +258,15 @@ pub fn places(dir: &Path) -> Vec<Place> {
     l
 }
 
+/// For the list of the chats, divided by device: who this one is, and the chats whose work was done here.
+#[tauri::command]
+pub fn chat_devices(ctrl: tauri::State<'_, std::sync::Arc<crate::AppController>>) -> Value {
+    let logs = std::fs::read_dir(ctrl.data_dir.join("agent_steps")).into_iter().flatten().flatten();
+    let here: Vec<String> = logs.filter_map(|f| f.file_name().to_str()?.strip_suffix(".json").map(String::from)).collect();
+    let all: Vec<Value> = places(&ctrl.data_dir).into_iter().map(|p| json!({ "id": p.id.trim_start_matches(PLACE), "os": p.os, "name": p.name, "server": p.server, "seen": p.updated_at })).collect();
+    json!({ "me": device(&ctrl.data_dir), "os": std::env::consts::OS, "here": here, "all": all })
+}
+
 /// The device where the bot lives.
 pub fn home_of(dir: &Path) -> String {
     Some(settings(dir).home).filter(|h| !h.is_empty()).unwrap_or_else(|| device(dir))

@@ -75,6 +75,7 @@ class MainActivity : TauriActivity() {
     val clear = SystemBarStyle.auto(Color.TRANSPARENT, Color.parseColor("#801b1b1b")) { !Looks.light(this) }
     enableEdgeToEdge(SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { !Looks.light(this) }, clear)
     super.onCreate(savedInstanceState)
+    if (savedInstanceState == null) Falls.begin(applicationContext)
     if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
 
     val root: View = findViewById(android.R.id.content)
@@ -892,6 +893,18 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
     w.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     w.webViewClient = object : WebViewClient() {
       override fun onPageStarted(view: WebView?, url: String?, icon: Bitmap?) { loading = true; applyTheme() }
+      // the process that draws it has fallen (a page too heavy): the page goes, the app stays, the next one is made anew
+      override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+        if (view === web) {
+          userShown = false
+          loading = false
+          (panel?.parent as? ViewGroup)?.removeView(panel)
+          panel = null
+          web = null
+        }
+        view.destroy()
+        return true
+      }
       // also the pages that change address without being loaded again: the message to the agent says which one is in view
       override fun doUpdateVisitedHistory(view: WebView?, url: String?, again: Boolean) { applyTheme(); at(url) }
       override fun onPageFinished(view: WebView?, url: String?) { loading = false; titleView?.text = view?.title?.takeIf { it.isNotBlank() } ?: url ?: ""; applyTheme() }

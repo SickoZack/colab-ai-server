@@ -81,4 +81,22 @@ dependencies {
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
 }
 
+// What the page does when the process that draws it falls (Falls.kt). The client of the page is written by wry at every build,
+// and the way wry has to add something to it is kept empty by Tauri: the line is put in before Kotlin reads the file.
+val liftPage = tasks.register("liftPage") {
+    val client = file("src/main/java/com/colabaiserver/rust/generated/RustWebViewClient.kt")
+    outputs.upToDateWhen { false }
+    doLast {
+        val text = client.readText()
+        if ("Falls.page" !in text) {
+            val at = "\n}\n\nprivate object CustomProtocolHostGuard"
+            check(text.split(at).size == 2) { "RustWebViewClient.kt is not as it was: see liftPage in app/build.gradle.kts" }
+            client.writeText(text.replace(at, "\n    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean = Falls.page(view, detail)$at"))
+        }
+    }
+}
+tasks.matching { it.name.startsWith("rustBuild") }.configureEach { finalizedBy(liftPage) }
+tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach { dependsOn(liftPage) }
+liftPage.configure { mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") }) }
+
 apply(from = file("tauri.build.gradle.kts"))

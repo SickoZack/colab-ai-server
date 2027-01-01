@@ -4,6 +4,20 @@ const askOf = (st) => { const [id, ...rest] = String(st.detail || "").split("\u0
 /** The agent of this chat waits for the user: a permission, or an answer. */
 const waitsForUser = (st) => (st.kind === "approval" || st.kind === "question") && !st.done;
 const openQuestion = (id = currentChatId) => messagesOf(id).filter((m) => m.isStreaming).flatMap((m) => m.toolSteps || []).findLast((s) => s.kind === "question" && !s.done);
+/** The permission the chat on the screen waits for. */
+const openPermission = (l = chatHistory) => l.filter((m) => m.isStreaming).flatMap((m) => m.toolSteps || []).findLast((s) => s.kind === "approval" && !s.done && String(s.detail || "").includes("\u0001"));
+/** "Ok" written instead of pressing the button: a yes is only the button, and the words stay in the box. */
+function onlyYes(text) {
+  if (!openPermission() || !/^(s[iì]|ok(ay)?|va bene|certo|vai|consenti|procedi|yes|sure|allow|go|vale|claro|adelante|да|ок|хорошо|好的?|可以|是|はい|いいよ)[\s.!。！]*$/iu.test(text)) return false;
+  notify("Per dire di sì premi «Consenti» nella richiesta", "info", 4000);
+  return true;
+}
+/** Something else was written instead of a yes: it is a no, and the agent goes on from those words. Without this it would wait for ever. */
+function wordsInstead(step) {
+  if (!step) return;
+  notify("Richiesta rifiutata: l'agente legge il tuo messaggio", "info", 3500);
+  return answerStep(String(step.detail).split("\u0001")[0], { allow: false });
+}
 
 function answerQuestion(id, text) {
   SoundFX.send();

@@ -6,8 +6,8 @@
 const remote = new Map();
 let staleView = null; // a chat still shown as it was followed: the whole one is on its way
 
-/** "PC", "telefono": where the chat is at work. */
-const remoteName = (os) => (os === "android" ? "telefono" : "PC");
+/** The name of the device where a chat is at work: the model of the phone, the name of the computer. */
+const remoteName = (r) => window.ChatFolders?.nameOf?.(r.device) || (r.os === "android" ? "telefono" : "PC");
 /** The chat on the screen is at work on another device. */
 const remoteOpen = () => remote.get(currentChatId) || null;
 
@@ -30,17 +30,17 @@ function answerStep(id, { allow, text }) {
 function remoteState(id) {
   const r = remote.get(id);
   if (!r) return null;
-  const on = remoteName(r.os), open = (r.state.toolSteps || []).filter(waitsForUser);
-  if (open.length) return ["ask", open.some((s) => s.kind === "question") ? `ha una domanda, sul ${on}` : `chiede permesso, sul ${on}`];
-  return r.waiting ? ["wait", `in coda sul ${on}`] : ["work", `al lavoro sul ${on}`];
+  const on = remoteName(r), open = (r.state.toolSteps || []).filter(waitsForUser);
+  if (open.length) return ["ask", open.some((s) => s.kind === "question") ? `ha una domanda, su ${on}` : `chiede permesso, su ${on}`];
+  return r.waiting ? ["wait", `in coda su ${on}`] : ["work", `al lavoro su ${on}`];
 }
 
 /** The answer of the other device in the chat on the screen. */
 function followHere() {
-  const r = remoteOpen(), bar = $("remoteBar");
-  if (bar) bar.hidden = !r;
-  if (!r) return;
-  if (bar) bar.querySelector("b").textContent = `Dal vivo dal ${remoteName(r.os)}`;
+  window.ChatFolders?.homeBar();
+  const r = remoteOpen();
+  if (!r) return window.ChatStatus?.sync();
+  window.ChatStatus?.sync();
   const missing = r.chat.messages.filter((m) => !chatHistory.some((h) => h.id === m.id));
   let msg = chatHistory.find((m) => m.id === r.state.messageId);
   if (missing.length || !msg) {
@@ -73,7 +73,8 @@ function remoteOver(id) {
     renderChat(true);
     updateSendButton();
   }
-  if ($("remoteBar")) $("remoteBar").hidden = !remoteOpen();
+  window.ChatStatus?.sync();
+  window.ChatFolders?.homeBar();
   scheduleSync(300);
 }
 
@@ -87,6 +88,7 @@ function remoteNews(list) {
       if (window.Bot?.isChat(id)) continue; // its chat is shown by bot.js
       if (!id || !c.state || remote.get(id)?.device !== d.device && (unfinished(id) || snap?.chatRuns?.some((r) => r.chat === id))) continue; // it is at work here
       const was = remote.get(id), over = c.state.done;
+      if (handed.delete(id) && over) scheduleSync(300); // it has taken it, and it may have finished already
       if (over && !was) continue; // ended before anybody looked: it comes with the others
       now.add(id);
       const next = { told: was?.told, device: d.device, os: d.os, chat: c.chat, state: c.state, waiting: c.waiting };
@@ -100,6 +102,97 @@ function remoteNews(list) {
   }
   for (const id of [...remote.keys()]) if (!now.has(id)) { remoteOver(id); moved = true; }
   if (moved) { renderLiveStrip(); renderChatDrawer(); }
+}
+
+// ---------------------------------------------------------------- a chat that works on another device
+/** chat id ("" = the new one) → the device chosen for it. Nothing = where the chat is from; a new one is of this device. */
+const workOn = new Map();
+/** chat id → { device, file (the request, until it is taken), at, agent, web }: given to another device, no sign from there yet. */
+const handed = new Map();
+const SILENT = 25000; // the other device has not answered: it is said
+/** The device where the chat on the screen works, when it is not this one. */
+function workPlace() {
+  if (window.Bot?.here() || !window.ChatFolders?.deviceById || !syncEnabled || !snap?.isSignedIn) return null;
+  const said = workOn.get(currentChatId || ""), id = said || (currentChatId && ChatFolders.homeIdOf(currentChatId));
+  // one that is not used any more, or has no window, cannot go on with its chats: they go on here
+  return ChatFolders.workers().find((d) => d.id === id && !d.me) || null;
+}
+/** What is done again or changed is done where the chat works, and from here it cannot: it has to be brought here first. */
+function elsewhere() {
+  if (!workPlace() && !handed.has(currentChatId)) return false;
+  notify("Questa chat lavora su un altro dispositivo: per rifarla o cambiarla premi prima «Lavora qui»", "info", 4500);
+  return true;
+}
+function chooseWork(id) {
+  workOn.set(currentChatId || "", id);
+  ChatFolders.homeBar();
+  ChatStatus.sync();
+}
+/** The message of the user goes there, with its chat: that device answers with its own files. */
+async function sendAway(d, text) {
+  if (!text) return;
+  if (pendingAttachments.length) return notify("Gli allegati sono su questo dispositivo: toglili, o fai lavorare la chat qui", "warn", 5000);
+  if (!syncEnabled || !snap?.isSignedIn) return notify("Per lavorare su un altro dispositivo servono l'accesso con Google e la sincronizzazione delle chat", "warn", 6000);
+  handedLook(); // its answer may have just come
+  if (handed.has(currentChatId)) return notify("Aspetto ancora una risposta dall'altro dispositivo", "info", 3500);
+  const prev = chatHistory.at(-1)?.id || "", id = `u-${Date.now()}`, fresh = !currentChatId;
+  $("chatInput").value = "";
+  SoundFX.send();
+  chatHistory.push(adoptRewound({ id, role: "user", content: text, images: [], files: [], reasoning: "", isStreaming: false }));
+  await persistChats();
+  const chat = currentChatId, how = { agent: agentModeEnabled, web: webSearchEnabled || deepResearchEnabled };
+  workOn.set(chat, d.id);
+  if (fresh) workOn.delete("");
+  handed.set(chat, { device: d.id, file: "", at: Date.now(), how });
+  renderChat();
+  updateSendButton();
+  handedLook();
+  scheduleSync(50); // the other one needs what was said before
+  try {
+    const file = await invoke("live_start", { device: d.id, order: { chat, kind: "start", id, text, prev, ...how } });
+    if (handed.has(chat)) handed.get(chat).file = file;
+  } catch (e) { notify(errText(e), "warn"); if (handed.has(chat)) handed.get(chat).at = 0; }
+  handedLook();
+}
+/** Is there a sign? Seen at work there, or its answer has come. */
+function handedLook() {
+  for (const [id] of handed) {
+    if (remote.has(id) || (id === currentChatId ? chatHistory : savedChats.find((c) => c.id === id)?.messages || []).at(-1)?.role === "assistant" || !savedChats.some((c) => c.id === id)) handed.delete(id);
+  }
+  window.ChatFolders?.homeBar();
+  clearTimeout(handedLook.t);
+  if (handed.size) { handedLook.t = setTimeout(handedLook, 1000); if (!lookTimer || handedLook.n++ % 2 === 0) lookSoon(600); }
+}
+handedLook.n = 0;
+/** The other device does not answer: the same message is done here, if nobody has taken it meanwhile. */
+async function workHere() {
+  const id = currentChatId, h = handed.get(id);
+  workOn.set(id || "", ChatFolders.me());
+  if (!h) { ChatFolders.homeBar(); ChatStatus.sync(); return; }
+  if (h.file) {
+    const back = await invoke("live_take_back", { file: h.file }).catch(() => null);
+    if (back == null) return notify("Google Drive non risponde: riprova tra poco", "warn", 4000);
+    if (!back) { h.file = ""; h.at = Date.now(); workOn.set(id, h.device); notify("L'altro dispositivo ha appena preso il lavoro: aspetto la sua risposta", "info", 5000); return ChatFolders.homeBar(); }
+  }
+  handed.delete(id);
+  ChatFolders.homeBar();
+  ChatStatus.sync();
+  if (chatHistory.at(-1)?.role === "user") triggerAssistantTurn(id);
+}
+/** Another device of the user has given a chat to this one. */
+async function startHere(o) {
+  const ready = () => { const c = savedChats.find((x) => x.id === o.chat), l = c?.messages || []; return l.some((m) => m.id === o.id) || (o.prev ? l.at(-1)?.id === o.prev : !l.length); };
+  for (let i = 0; i < 8 && !ready(); i++) { await syncChatsNow(); if (!ready()) await new Promise((r) => setTimeout(r, 1500)); }
+  if (!ready() || unfinished(o.chat) || snap?.chatRuns?.some((r) => r.chat === o.chat)) return notify("Un altro dispositivo mi ha mandato una chat, ma non mi è arrivata tutta", "warn", 6000);
+  const c = savedChats.find((x) => x.id === o.chat), msg = { id: o.id, role: "user", content: o.text, images: [], files: [], reasoning: "", isStreaming: false };
+  workOn.delete(o.chat);
+  if (o.chat === currentChatId) { if (!chatHistory.some((m) => m.id === o.id)) chatHistory.push(msg); renderChat(); }
+  else {
+    const before = (c?.messages || []).map((m) => ({ ...m, isStreaming: false }));
+    aside.set(o.chat, { messages: before.some((m) => m.id === o.id) ? before : [...before, msg], rewound: c?.rewound || null, steer: [] });
+  }
+  notify("Un altro dispositivo mi ha mandato un lavoro: comincio", "ok", 5000, () => goToChat(o.chat));
+  triggerAssistantTurn(o.chat, { agentMode: !!o.agent, webSearch: !!o.web, deepResearch: false });
 }
 
 // ---------------------------------------------------------------- looking around
@@ -121,7 +214,7 @@ async function lookAround() {
     remote.set(currentChatId, { ...r, told: Date.now() });
     invoke("live_ask", { device: r.device, order: { chat: currentChatId, kind: "watch" } }).catch(() => {});
   }
-  lookSoon(r ? 900 : remote.size || window.Bot?.waiting() ? 2200 : 8000);
+  lookSoon(r ? 900 : handed.size ? 1500 : remote.size || window.Bot?.waiting() ? 2200 : 8000);
 }
 /** From a notification: the chat opens as soon as it is known here. */
 async function openAfar(id) {
@@ -132,7 +225,7 @@ async function openAfar(id) {
 
 function wireRemote() {
   invoke("live_share", { on: syncEnabled }).catch(() => {});
-  $("steerQueue")?.insertAdjacentHTML("beforebegin", `<div class="steer-queue remote-bar" id="remoteBar" role="status" hidden><i class="lc-mark" aria-hidden="true"></i><b></b><small>puoi rispondere o fermarla da qui</small></div>`);
+  listen("live-start", ({ payload }) => startHere(payload));
   // written on another device for a chat at work here
   listen("live-say", ({ payload: { chat, text, late } }) => {
     if (chat !== currentChatId && !aside.has(chat)) {

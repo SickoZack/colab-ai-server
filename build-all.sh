@@ -22,6 +22,7 @@ systemProp.javax.net.ssl.trustStorePassword=changeit
 EOT
 fi
 JAVA_HOME=/usr/lib/jvm/java-17-openjdk ANDROID_HOME=$HOME/Android/Sdk ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.2.12479018 NDK_HOME=$HOME/Android/Sdk/ndk/27.2.12479018 npx tauri android build --apk --target aarch64 2>&1 | tail -4
+grep -q "Falls.page" src-tauri/gen/android/app/src/main/java/com/colabaiserver/rust/generated/RustWebViewClient.kt || { echo "STOP: the page of the app has nobody to lift it when it falls"; exit 1; }
 cleanup_gradle
 UNS=$(find src-tauri/gen/android -name "*unsigned.apk" -path "*release*" | head -1)
 echo "unsigned: $UNS"

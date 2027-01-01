@@ -89,6 +89,7 @@ function showBranch(idx, k) {
 
 // Edit an earlier message: the conversation starts again from there, the old one stays as a branch
 async function resendFrom(idx, text) {
+  if (elsewhere()) return;
   const old = chatHistory[idx];
   const parked = parkTail(chatHistory.slice(idx));
   chatHistory = [...chatHistory.slice(0, idx), withNewBranch(parked, { ...old, content: text, id: `u-${Date.now()}`, awaits: true })];
@@ -172,7 +173,7 @@ async function filesBefore(idx) {
 }
 
 async function rewindTo(idx) {
-  if (chatBusy()) return;
+  if (chatBusy() || elsewhere()) return;
   const msg = chatHistory[idx], done = await doneSince(idx);
   const opts = [];
   if (done.good) opts.push({ id: "both", label: "Chat e file", note: backNote(done.good) });
@@ -273,7 +274,7 @@ function userTools(msg, idx, el) {
     row.append(nav);
   }
   // its answer is not there (deleted, or never come): it can be asked for
-  if (idx === chatHistory.length - 1 && !msg.awaits) row.append(toolButton("again", "Rispondi", () => regenerateLast(), "Rispondi"));
+  if (idx === chatHistory.length - 1 && !msg.awaits && !handed.has(currentChatId)) row.append(toolButton("again", "Rispondi", () => regenerateLast(), "Rispondi"));
   const edit = toolButton("edit", "Modifica e riparti da qui", () => { row.remove(); startEditMessage(idx, el); });
   edit.dataset.edit = "";
   row.append(edit, toolButton("rewind", "Riavvolgi a qui", () => rewindTo(idx)), toolButton("trash", "Elimina da qui in giù", () => deleteFrom(idx)));

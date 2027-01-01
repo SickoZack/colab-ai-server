@@ -8,8 +8,8 @@
     I18N.setLang("it"); switchToTab("chat"); setPerm("auto"); startNewChat(); await till(() => snap?.activeUrl);
     $("chatInput").value = "build 120"; await sendChat();
     ok("it is seen while it is written", await till(() => card()), last());
-    await till(() => card()?.querySelector(".draft-text")); const text = () => card()?.textContent || "", n = () => +(card()?.querySelector(".draft-n [data-no-i18n]")?.textContent || 0);
-    ok("which file", /Scrivo file: site\/long\.html/.test(text()) && /righe/.test(text()), text());
+    await till(() => card()?.querySelector(".draft-text")); const text = () => card()?.textContent || "", n = () => +(card()?.querySelector(".draft-n b")?.textContent || 0);
+    ok("which file", /Scrivo file/.test(text()) && /long\.html/.test(text()) && /site/.test(text()) && /righe/.test(text()), text());
     const a = n(), high = new Set(), seen = []; for (let i = 0; i < 25 && card(); i++) { seen.push(n()); high.add(card().offsetHeight); await wait(80); }
     ok("it grows, and never goes back", seen.at(-1) > a && seen.every((x, i) => !i || x >= seen[i - 1]), seen);
     ok("always as tall, so nothing jumps", high.size === 1, [...high]);

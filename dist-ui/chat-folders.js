@@ -9,12 +9,88 @@
   let folders = [];          // [{ id, name, order }]
   const places = new Map();  // chat id → { folder, pinned, title }
 
+  // ---- the devices: each chat is of the one that gave its last answer ("chatHome:<chat id>"); the devices come from bot.rs
+  const homes = new Map();   // chat id → device id
+  let devices = [], me = "", mine = null; // mine: the chats with work done here
+  const sign = (d, n = 14) => Places.glyph(Places.kindOf(d), n);
+  const homeOfChat = (id) => devices.find((d) => d.id === (remote.get(id)?.device || homes.get(id))) || null;
+  const plainName = (d) => (d.os === "android" ? "Telefono" : d.server ? "Server" : "PC");
+  /** [its name as the user knows it: the model of the phone, the name of the computer; "questo telefono" / "questo PC"]. */
+  function deviceName(d) {
+    const twins = devices.filter((x) => x.name === d.name).sort((a, b) => a.id.localeCompare(b.id)), n = d.name && twins.length > 1 ? ` (${twins.indexOf(d) + 1})` : ""; // two phones of the same model
+    return [d.name ? d.name + n : plainName(d), d.id === me ? (d.os === "android" ? "questo telefono" : "questo PC") : ""];
+  }
+  const nameOf = (id) => { const d = devices.find((x) => x.id === id); return d?.name ? deviceName(d)[0] : ""; };
+  /** This device answers now: from here on the chat is one of its own. */
+  function settle(id) {
+    if (!id || !me || homes.get(id) === me) return;
+    homes.set(id, me);
+    put({ id: `chatHome:${id}`, device: me });
+    render();
+    homeBar();
+  }
+  /** The chats from before this was written down: the ones this device has worked on are its own. */
+  async function claim() {
+    if (!mine) return;
+    const left = savedChats.filter((c) => mine.has(c.id) && !homes.has(c.id)).map((c) => c.id);
+    mine = null;
+    for (const id of left) { homes.set(id, me); await invoke("prefs_put", { entry: { id: `chatHome:${id}`, device: me } }).catch(() => {}); }
+  }
+  /** What is known of a device, in words. */
+  function deviceById(id) { const d = devices.find((x) => x.id === id); if (!d) return null; const [name, note] = deviceName(d); return { ...d, me: d.id === me, kind: name, label: note }; }
+  /** The ones a chat can work on: with a window of the app, and used in the last month. */
+  const workers = () => devices.filter((d) => d.id === me || !d.server && Date.now() - (d.seen || 0) < 30 * 864e5).sort((a, b) => (b.id === me) - (a.id === me) || (b.seen || 0) - (a.seen || 0)).map((d) => deviceById(d.id));
+  /** The tab behind the message box: where the chat works, when it is not here. */
+  function homeBar() {
+    const id = currentChatId, far = id && !window.Bot?.here() ? remote.get(id) : null, h = !far && id ? handed.get(id) : null;
+    const d = window.Bot?.here() ? null : far ? deviceById(far.device) || { id: far.device, os: far.os, kind: far.os === "android" ? "Telefono" : "PC" } : h ? deviceById(h.device) : chatHistory.some((m) => m.isStreaming) ? null : workPlace();
+    const asks = far && (far.state.toolSteps || []).filter(waitsForUser);
+    const state = !d || d.me ? "" : far ? (asks.length ? (asks.some((s) => s.kind === "question") ? "question" : "ask") : far.waiting ? "wait" : "work") : h ? (Date.now() - h.at > SILENT ? "silent" : "pass") : "there";
+    Places.bar(state, d && { ...d, name: d.kind });
+  }
+  /** "" = all of them. */
+  let shownOf = null;
+  function shelf() {
+    if (shownOf == null) shownOf = localStorage.getItem("chatShelf") ?? me;
+    return devices.some((d) => d.id === shownOf) ? shownOf : "";
+  }
+  const withChats = () => { const has = new Set(savedChats.map((c) => homeOfChat(c.id)?.id)); return devices.filter((d) => d.id === me || has.has(d.id)); };
+  /** One control for two devices or for twenty; with this one alone there is nothing to divide. */
+  function shelves() {
+    const l = withChats(), on = l.length < 2 ? "" : shelf(), runs = snap?.chatRuns?.length;
+    const list = l.map((d) => {
+      const mine_ = savedChats.filter((c) => homeOfChat(c.id)?.id === d.id), [name, note] = deviceName(d);
+      return { id: d.id, os: d.os, name, note, chats: mine_.length, last: Math.max(0, ...mine_.map((c) => c.updatedAt || 0)), live: d.id === me ? !!runs : [...remote.values()].some((r) => r.device === d.id) };
+    }).sort((a, b) => (b.id === me) - (a.id === me) || b.last - a.last);
+    Places.shelves(list, on, choose);
+    return on;
+  }
+  function choose(id) {
+    if (id === shelf()) return;
+    const order = ["", ...devices.map((d) => d.id)], way = order.indexOf(id) > order.indexOf(shelf()) ? 1 : -1;
+    shownOf = id;
+    localStorage.setItem("chatShelf", id);
+    render(true);
+    $("chatDrawerList").scrollTop = 0;
+    Motion.turn($("chatDrawerList"), way);
+  }
+
   async function load() {
     let prefs = [];
     try { prefs = await invoke("prefs_get"); } catch (_) { return; }
     if (!Array.isArray(prefs)) return;
     folders = prefs.filter((p) => p.id?.startsWith("chatFolder:") && !p.deleted).map((p) => ({ id: p.id.slice(11), name: p.name || "", order: p.order || 0 }));
     folders.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    const known = await invoke("chat_devices").catch(() => null);
+    if (known) {
+      if (!me) mine = new Set(known.here);
+      me = known.me;
+      devices = known.all.some((d) => d.id === me) ? known.all : [{ id: me, os: known.os, name: "" }, ...known.all];
+    }
+    homes.clear();
+    for (const p of prefs) if (p.id?.startsWith("chatHome:") && p.device) homes.set(p.id.slice(9), p.device);
+    await claim();
+    window.ChatStatus?.sync();
     places.clear();
     for (const p of prefs) if (p.id?.startsWith("chatPlace:")) places.set(p.id.slice(10), { folder: p.folder || "", pinned: !!p.pinned, title: p.title || "" });
   }
@@ -52,7 +128,7 @@
   function metaHtml(c, dt) {
     const now = liveState(c.id);
     return now ? `<span class="drawer-item-meta lc-now" data-state="${now[0]}"><i class="lc-mark" aria-hidden="true"></i><span>${now[1]}</span></span>`
-      : `<span class="drawer-item-meta">${c.messages?.length || 0} msg · ${dt}</span>`;
+      : `<span class="drawer-item-meta">${homeOfChat(c.id) && !shelf() && withChats().length > 1 ? sign(homeOfChat(c.id)) + `<span data-no-i18n>${escapeHtml(deviceName(homeOfChat(c.id))[0])} · </span>` : ""}${c.messages?.length || 0} msg · ${dt}</span>`;
   }
   /** How many are at work, and how many the model in use can follow. */
   function workLine() {
@@ -76,7 +152,9 @@
     const query = $("chatFind")?.value.trim();
     if (query) { const h = findHtml(query); if (drawn !== h) { list.innerHTML = drawn = h; list.scrollTop = 0; } return; }
     if (!savedChats.length && !folders.length) { list.innerHTML = drawn = `<div class="dg-empty">Nessuna chat salvata.</div>`; return; }
-    const chats = [...savedChats].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const on = shelves();
+    // where a chat was made is not always known: then it is on every shelf
+    const chats = savedChats.filter((c) => !on || (homeOfChat(c.id)?.id || on) === on).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const pinned = chats.filter((c) => placeOf(c.id).pinned);
     const shut = closed();
     let h = workLine();
@@ -88,7 +166,7 @@
         (isShut ? "" : `<div class="df-body">${inside.map(itemHtml).join("") || `<div class="df-none">Vuota: trascina qui una chat</div>`}</div>`) + `</div>`;
     }
     const rest = chats.filter((c) => { const p = placeOf(c.id); return !p.pinned && !p.folder; });
-    h += `<div class="df-group" data-drop="out">${pinned.length || folders.length ? `<div class="df-title"><span>Altre chat</span></div>` : ""}${rest.map(itemHtml).join("")}</div>`;
+    h += `<div class="df-group" data-drop="out">${pinned.length || folders.length ? `<div class="df-title"><span>Altre chat</span></div>` : ""}${rest.map(itemHtml).join("") || (on && !chats.length ? `<div class="dg-empty">Nessuna chat su questo dispositivo.</div>` : "")}</div>`;
     if (drawn === h) return;
     const top = list.scrollTop;
     list.innerHTML = drawn = h;
@@ -240,6 +318,8 @@
     line.append(nu);
     line.insertAdjacentHTML("beforeend", `<button class="icon-btn" id="btnNewFolder" aria-label="Nuova cartella" title="Nuova cartella"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10.500v5M9.500 13h5"/></svg></button>`);
     $("btnNewFolder").addEventListener("click", newFolder);
+    document.querySelector("label.df-find").insertAdjacentHTML("afterend", `<div class="df-shelves" id="chatShelves" hidden></div>`);
+    $("chatShelves").addEventListener("click", (e) => { if (e.target.closest("#plSwitch")) { SoundFX.click(); Places.openShelf(); } });
     list.addEventListener("click", (e) => {
       if (Date.now() - justDragged < 350) return;
       const chat = savedChats.find((c) => c.id === e.target.closest("[data-chat]")?.dataset.chat);
@@ -276,7 +356,7 @@
     document.addEventListener("pointercancel", () => endDrag(false));
     load().then(render);
   }
-  window.ChatFolders = { rename: (id, title) => setPlace(id, { title }), load, render, trim, titleOf, drop, restore, save: () => saveAll("Le chat non sono state salvate su disco") };
+  window.ChatFolders = { settle, homeBar, deviceById, workers, nameOf, me: () => me, homeIdOf: (id) => homes.get(id) || "", rename: (id, title) => setPlace(id, { title }), load, render, trim, titleOf, drop, restore, save: () => saveAll("Le chat non sono state salvate su disco") };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

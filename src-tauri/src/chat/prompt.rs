@@ -76,6 +76,8 @@ impl Prompt<'_> {
                 if cfg!(windows) { "Windows, PowerShell" } else if cfg!(target_os = "linux") { "Linux, bash" } else { "Android, no commands" },
                 if self.team.is_empty() { "; `write_file` is for new files and complete rewrites" } else { "" },
                 if cfg!(any(target_os = "linux", windows)) { " The same change in many files is one command, not an edit for each." } else { "" }));
+            // a chat goes from a device to the other: what it has done there is in it
+            add(&format!("- You work on the user's {}, only there. Files and folders of this conversation that are not here are on another device of theirs, out of your reach: say so, do not search for them.", if cfg!(target_os = "android") { "phone" } else { "computer" }));
             if self.plan {
                 add("- PLAN MODE, read only: explore, read and search, but change nothing and run no command that writes. End with a clear and concrete plan the user can approve.");
             }

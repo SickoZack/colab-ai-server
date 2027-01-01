@@ -10,18 +10,18 @@
     I18N.setLang("it"); switchToTab("chat"); setPerm("ask"); await wait(1500);
     const t0 = Date.now(), a = await find("slow 260");
     ok("a chat at work elsewhere is seen", !!a, [...remote.keys()]);
-    ok("the strip says where", /al lavoro sul PC/.test($("liveStrip").textContent), $("liveStrip").textContent);
+    ok("the strip says where", /al lavoro su /.test($("liveStrip").textContent), $("liveStrip").textContent);
     goToChat(a); await wait(300);
     const first = live().content || "";
     ok("opened, its answer is there", /river0/.test(first) && live().isStreaming && chatHistory[0].content.startsWith("slow 260"), chatHistory);
-    ok("it says that it is live", !$("remoteBar").hidden && /Dal vivo dal PC/.test($("remoteBar").textContent), $("remoteBar").textContent);
+    ok("it says that it is live", !$("placeBar").hidden && $("placeBar").dataset.state === "work" && $("csFolder").classList.contains("away") && $("csPlace").textContent.trim().length > 1, [$("placeBar").outerHTML, $("csFolder").outerHTML]);
     ok("it goes on while one looks", await till(() => (live().content || "").length > first.length + 60, 9000), [first.length, live().content?.length]);
     ok("nothing of it is saved here", !savedChats.find((c) => c.id === a)?.messages.length, savedChats.find((c) => c.id === a));
     ok("at the end the whole chat comes", await till(() => savedChats.find((c) => c.id === a)?.messages.at(-1)?.content.includes("river259 end") && /river259 end/.test(live().content) && !live().isStreaming && !live().remote, 25000), [live(), savedChats.find((c) => c.id === a)]);
-    ok("and it is not live any more", $("remoteBar").hidden && !remote.has(a), [...remote.keys()]);
+    ok("and it is not live any more", await till(() => $("placeBar").dataset.state !== "work", 3000) && !remote.has(a), [...remote.keys(), $("placeBar").outerHTML]);
 
     const b = await find("ask a colour"); await till(() => remoteState(b)?.[0] === "ask", 9000);
-    ok("a question there is seen here", /ha una domanda, sul PC/.test($("liveStrip").textContent), $("liveStrip").textContent);
+    ok("a question there is seen here", /ha una domanda, su /.test($("liveStrip").textContent), $("liveStrip").textContent);
     goToChat(b); await till(() => document.querySelector(".ask-option"), 5000);
     document.querySelector(".ask-option")?.click();
     ok("the answer goes back", await till(() => /answered: Red/.test(live().content), 25000), live());
