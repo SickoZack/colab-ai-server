@@ -212,6 +212,17 @@ async fn main() {
             }
             println!("TOTALE ok={ok} fail={bad} senza_file={none}");
         }
+        // whatis <image|video> [words]: what the search takes for a model and what for an addition
+        "whatis" => {
+            let u = format!("https://huggingface.co/api/models?pipeline_tag={}&sort=trendingScore&limit=100&expand[]=tags&expand[]=siblings&search={}", args.get(1).map(String::as_str).unwrap_or("text-to-image"), args.get(2).map(String::as_str).unwrap_or(""));
+            let l: Vec<serde_json::Value> = colab_ai_server_lib::hub::http().get(u).send().await.expect("net").json().await.expect("json");
+            for m in l {
+                let s = |k: &str, f: &dyn Fn(&serde_json::Value) -> Option<String>| m[k].as_array().into_iter().flatten().filter_map(f).collect::<Vec<_>>();
+                let (t, f) = (s("tags", &|x| x.as_str().map(String::from)), s("siblings", &|x| x["rfilename"].as_str().map(String::from)));
+                let id = m["id"].as_str().unwrap_or("");
+                println!("{:<11}{id}  {:?}", colab_ai_server_lib::hub::add_on(id, &t.iter().map(String::as_str).collect::<Vec<_>>(), &f.iter().map(String::as_str).collect::<Vec<_>>()), f.iter().filter(|x| x.ends_with(".safetensors") || x.ends_with(".gguf")).take(3).collect::<Vec<_>>());
+            }
+        }
         // loraaudit <file with a link and the family it should be, one a line>: what the app understands of a LoRA. Nothing is downloaded.
         "loraaudit" => {
             let hf = auth.get_hf_token().await;
@@ -406,6 +417,8 @@ async fn main() {
             let mut spec = colab_ai_server_lib::hub::inspect_hf_media(args.get(1).expect("repo"), None, hf.trim()).await.expect("inspect");
             if let Some(f) = args.get(2) {
                 spec["file"] = serde_json::json!(f);
+            } else {
+                spec["file"] = spec["defaultFile"].clone(); // as the page does
             }
             match colab_ai_server_lib::hub::add_media(spec, hf.trim()).await {
                 Ok(m) => println!("ADDED {} {} {} {}\n{}", m.id, m.kind, m.arch, m.file, serde_json::to_string(&m.media_spec).unwrap_or_default().chars().take(1500).collect::<String>()),

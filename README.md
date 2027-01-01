@@ -229,6 +229,7 @@ length, the frame rates, and only the settings that change something.
 
 - **Create** a picture, **edit** a photo with words (*"put the scarf of photo 2 on the fox of photo 1"*, up to four photos with the models made for it), **retouch** the part you paint over (the rest of the photo stays the original, pixel by pixel), or make a **variation**.
 - **Videos** from a text or a picture, with sound where the model has it, ending on a picture of your choice, or **going on from a video** you already have. LTX-2 makes Full HD, 2K and 4K in two passes, as its authors do.
+- **Models and add-ons apart**: the search of pictures and videos shows the models that work by themselves on one side, LoRAs and pieces of models on the other. Each LoRA says which model it is for, and whether you already have it.
 - **LoRAs from a link**: paste the page of a LoRA on Hugging Face or CivitAI. If it has more than one you choose which; the app tells which models it is for, adds the words its author asks for, takes both halves of a Wan 2.2 pair, and with a fast one (4, 6 or 8 steps) sets the steps by itself and puts them back when you take it away.
 - **Enlarge** any picture or video up to 4K and make a video **smoother**, right after making it or later from the gallery.
 - **The fast versions of a model** (Turbo, Lightning, Hyper, DMD, LCM) are recognised, and each one has its own steps, guidance and sampler.

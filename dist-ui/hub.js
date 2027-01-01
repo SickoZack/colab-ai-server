@@ -6,6 +6,9 @@ const Hub = (() => {
   let sort = "trending";
   let kind = "llm";
   let source = "hf";
+  let what = "models"; // "models" = what makes pictures by itself | "adds" = LoRAs and pieces of models
+  let leftOut = 0; // of the other sort, among the ones found
+  let myLoras = [];
   let loaded = false;
   let seq = 0;
   let sheetRepo = "";
@@ -400,6 +403,7 @@ const Hub = (() => {
     return [...selectedFitGpus];
   }
   const passes = (m) => {
+    if (m.addOn) return !el("hubUncensored")?.checked || !!m.uncensored; // a GPU does not count: it goes with its model
     const gpus = activeFilterGpus();
     const comfortOnly = !!el("hubFitComfort")?.checked;
     if (gpus.length && Array.isArray(m.fit) && m.fit.length) {
@@ -433,6 +437,45 @@ const Hub = (() => {
   const KIND_LABEL = { llm: "Chat", vision: "Vedono le immagini", image: "Immagini", video: "Video" };
   const SORT_LABEL = { trending: "Di tendenza", downloads: "Più scaricati", likes: "Più apprezzati", recent: "Più recenti" };
   const isMediaKind = () => kind === "image" || kind === "video";
+  const addsOn = () => isMediaKind() && what === "adds";
+  const TYPES = { lora: "LoRA", controlnet: "ControlNet", adapter: "Adattatore", vae: "VAE", encoder: "Encoder di testo", upscaler: "Ingranditore" };
+  function setWhat(w) {
+    if (what === w) return;
+    what = w;
+    SoundFX.click();
+    search();
+  }
+  function syncWhat() {
+    el("hubWhat").hidden = !isMediaKind();
+    el("hubWhat").querySelectorAll("button").forEach((b) => { const on = b.dataset.what === what; b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on)); b.tabIndex = on ? 0 : -1; });
+  }
+  const pageOf = (m) => (m.source === "civitai" ? `https://civitai.com/models/${String(m.repo).replace("civitai:", "")}` : m.repo);
+  const haveLora = (m) => myLoras.some((e) => e.url === pageOf(m) || String(e.url).startsWith(`${m.repo}::`) || String(e.url).startsWith(`https://huggingface.co/${m.repo}/`));
+  /** One of your models that takes this LoRA. */
+  const goesWith = (base) => (base ? (catalog?.models || []).find((x) => loraFits(base, x.loraBase)) : null);
+  /** Among your LoRAs, without going to the page of the pictures. → true when it is there */
+  async function addLora(link, known) {
+    let c = known || (await invoke("lora_inspect", { url: link }));
+    let url = c.url || link;
+    if (c.files?.length > 1) {
+      const k = await askChoice("Quale LoRA vuoi?", "Questa pagina ne ha più di uno.", c.files.slice(0, 200).map((f) => ({ label: f.file.replace(/\.safetensors$/i, ""), note: `${Math.max(1, Math.round(f.size / 1e6))} MB` })));
+      if (k < 0) return false;
+      url = c.files[k].url;
+      c = { ...(await invoke("lora_inspect", { url })), url };
+    }
+    if (c.isLora === false) { notify("Questo non è una LoRA: è un modello completo, o un altro tipo di file.", "warn", 6000); return false; }
+    const file = (url.includes("::") ? url.split("/").pop().split("::").pop() : `${c.name || "lora"}.safetensors`).replace(/[^\w.-]+/g, "_");
+    await invoke("lora_library_put", { entry: { id: `none:${c.base}|${url}`, url, file, family: `none:${c.base}`, base: c.base || undefined, name: c.name, words: c.words || undefined } });
+    if (typeof scheduleSync === "function") scheduleSync(800);
+    try { Studio?.reloadLoras?.(); } catch (_) {}
+    SoundFX.done();
+    const mine = goesWith(c.base);
+    if (mine) notify(`LoRA aggiunta: la scegli in Immagini quando usi ${splitModelLabel(mine.label).name}.`, "ok", 6000);
+    else if (c.label) notify(`LoRA aggiunta. Per usarla ti serve un modello ${c.label}.`, "ok", 6000);
+    else notify("LoRA aggiunta: la trovi in I miei, sotto LoRA.", "ok", 5000);
+    refreshMine();
+    return true;
+  }
   // Active filters as removable tags under the search bar, and their count on the Filtri button
   function renderActive() {
     const box = el("hubActive");
@@ -560,42 +603,48 @@ const Hub = (() => {
     const items = allItems.filter(passes);
     box.innerHTML = "";
     msg.hidden = items.length > 0 || !!nextCursor;
-    msg.textContent = isMedia ? "Nessun modello trovato: prova un altro nome o incolla il link diretto." : "Nessun modello GGUF trovato: prova un altro nome o cambia filtro.";
+    msg.textContent = addsOn() ? "Nessuna LoRA trovata: prova un altro nome o incolla il link." : isMedia ? "Nessun modello trovato: prova un altro nome o incolla il link diretto." : "Nessun modello GGUF trovato: prova un altro nome o cambia filtro.";
     el("hubCount").textContent = allItems.length ? `${items.length} mostrati su ${allItems.length} caricati${nextCursor ? " · ce ne sono altri" : ""}` : "";
-    if (el("hubFilterDone")) el("hubFilterDone").textContent = allItems.length ? `Mostra ${items.length} modelli` : "Mostra i modelli";
+    if (el("hubFilterDone")) el("hubFilterDone").textContent = addsOn() ? "Mostra i risultati" : allItems.length ? `Mostra ${items.length} modelli` : "Mostra i modelli";
     if (el("hubVisionWrap")) el("hubVisionWrap").hidden = isMedia;
     syncHubGpuChips();
+    syncWhat();
     renderActive();
-    if (isMedia && items.length) {
+    if (addsOn() && items.length) {
       const note = document.createElement("div");
       note.className = "hub-note";
-      note.textContent = kind === "image"
-        ? "Supporta SD 1.5, SDXL / Pony / Illustrious (anche v-pred), Flux, Chroma, SD 3.5, Qwen-Image, Lumina 2, GGUF e repository Diffusers. L'app legge l'header del file, abbina encoder/VAE e calcola la VRAM su ogni GPU — e puoi sempre rifinire a mano."
-        : "Supporta Wan 2.1 / 2.2 (T2V e I2V), LTX-Video, HunyuanVideo (safetensors/GGUF) e repository Diffusers (CogVideoX, Mochi…). Premi Info o Aggiungi per vedere la stima VRAM su tutte le GPU.";
+      note.textContent = "Una LoRA dà uno stile o un effetto a un modello che hai già: da sola non genera nulla.";
       box.appendChild(note);
     }
     for (const m of items) {
       const b = document.createElement("div");
       b.className = "hub-item has-side";
-      const badges = [];
+      const badges = [], lora = m.addOn === "lora", have = lora && haveLora(m);
+      if (have) badges.push('<span class="hub-badge ok">Già tra le tue LoRA</span>');
       if (m.added) badges.push('<span class="hub-badge ok">Già nei tuoi modelli</span>');
       if (m.uncensored) badges.push('<span class="hub-badge unc">Uncensored</span>');
-      if (m.archLabel) badges.push(`<span class="hub-badge">${esc(m.archLabel)}</span>`);
+      if (m.addOn) { /* said under the name, in words */ }
+      else if (m.archLabel) badges.push(`<span class="hub-badge">${esc(m.archLabel)}</span>`);
       else if (m.baseModel) badges.push(`<span class="hub-badge muted">${esc(m.baseModel)}</span>`);
       if (m.vision) badges.push('<span class="hub-badge">Vede le immagini</span>');
       if (m.gated) badges.push('<span class="hub-badge muted">Richiede accesso</span>');
       const chips = (m.fit || []).map((f) => `<span class="fit-chip ${f.fit}" title="${f.fit === "ok" ? "entra comodo" : f.fit === "tight" ? "entra solo in versione molto compressa" : "non entra"}">${esc(f.gpu)}</span>`).join("");
       const size = m.params ? `${m.params >= 1e9 ? (m.params / 1e9).toFixed(m.params >= 1e10 ? 0 : 1).replace(".", ",") + " B" : Math.round(m.params / 1e6) + " M"} parametri` : "";
       const fitsNone = (m.fit || []).length > 0 && (m.fit || []).every((f) => f.fit === "no");
-      const addLabel = m.added ? "Aggiunto" : fitsNone ? "Non entra" : "Aggiungi";
-      b.innerHTML = `<div class="hub-item-main"><div class="hub-item-name"></div><div class="hub-item-meta"></div>
+      const mine = lora ? goesWith(m.loraBase) : null;
+      const forLine = !m.addOn ? "" : `<div class="hub-for"><span class="hub-type">${TYPES[m.addOn] || "Aggiunta"}</span>${lora
+        ? m.forModel ? `<span><span>per</span> <b data-no-i18n>${esc(m.forModel)}</b></span><span>${mine ? "ce l'hai già" : "ti serve questo modello"}</span>` : "<span>non dice per quale modello</span>"
+        : "<span>pezzo di un altro modello: da solo non genera nulla</span>"}</div>`;
+      const addLabel = have ? "Aggiunta" : m.added ? "Aggiunto" : fitsNone ? "Non entra" : "Aggiungi";
+      b.innerHTML = `<div class="hub-item-main"><div class="hub-item-name"></div><div class="hub-item-meta"></div>${forLine}
         ${chips || badges.length ? `<div class="fit-row">${chips}${badges.join("")}</div>` : ""}</div>
-        <div class="hub-item-side"><button class="btn-chip accent" data-act="add"${m.added || fitsNone ? " disabled" : ""}>${addLabel}</button><button class="btn-chip" data-act="info">Info</button></div>`;
+        <div class="hub-item-side">${m.addOn && !lora ? "" : `<button class="btn-chip accent" data-act="add"${m.added || fitsNone || have ? " disabled" : ""}>${addLabel}</button>`}<button class="btn-chip" data-act="info">Info</button></div>`;
       b.querySelector(".hub-item-name").textContent = m.name;
       b.querySelector(".hub-item-meta").innerHTML = `<span>${esc(m.author)}</span>${stats(m)}${size ? `<span>${size}</span>` : ""}`;
       const info = () => {
         SoundFX.click();
-        if (isMedia) openMediaSheet(m.repo, m.source || source, m.kind || kind);
+        if (m.addOn) openLocalOrWeb(m);
+        else if (isMedia) openMediaSheet(m.repo, m.source || source, m.kind || kind);
         else openSheet(m.repo);
       };
       b.addEventListener("click", async (e) => {
@@ -604,6 +653,12 @@ const Hub = (() => {
           const btn = e.target.closest("button");
           btn.disabled = true;
           btn.textContent = "Analizzo…";
+          if (lora) {
+            try { if (await addLora(pageOf(m))) { myLoras = (await invoke("lora_library_get")).filter((x) => !x.deleted); return renderResults(); } } catch (err) { notify(errText(err)); }
+            btn.disabled = false;
+            btn.textContent = "Aggiungi";
+            return;
+          }
           try {
             const r = isMedia ? await quickAddMedia(m) : await invoke("hub_add", { repo: m.repo });
             if (!r) { btn.disabled = false; btn.textContent = "Aggiungi"; return; }
@@ -626,17 +681,28 @@ const Hub = (() => {
       });
       box.appendChild(b);
     }
+    // who looks for one by name must know that it is on the other side
+    if (isMedia && leftOut && el("hubQuery").value.trim() && !addsOn()) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "hub-left-out";
+      b.textContent = leftOut === 1 ? "C'è anche un'aggiunta che non è un modello: guardala" : `Ci sono anche ${leftOut} aggiunte che non sono modelli: guardale`;
+      b.addEventListener("click", () => setWhat("adds"));
+      box.appendChild(b);
+      msg.hidden = true;
+    }
     el("hubMore").hidden = !nextCursor;
     el("hubMore").disabled = loadingMore;
-    el("hubMore").textContent = loadingMore ? "Carico…" : "Carica altri modelli";
+    el("hubMore").textContent = loadingMore ? "Carico…" : addsOn() ? "Carica altri" : "Carica altri modelli";
   }
 
   async function fetchPage(reset) {
     const q = el("hubQuery").value.trim();
     const my = reset ? ++seq : seq;
     const src = (kind === "image" || kind === "video") ? source : "hf";
-    const r = await invoke("hub_search", { query: q, sort, kind, cursor: reset ? null : nextCursor, source: src, uncensored: !!el("hubUncensored")?.checked });
+    const r = await invoke("hub_search", { query: q, sort, kind, cursor: reset ? null : nextCursor, source: src, uncensored: !!el("hubUncensored")?.checked, adds: addsOn() });
     if (my !== seq) return false;
+    leftOut = (reset ? 0 : leftOut) + (r.leftOut || 0);
+    if (addsOn()) try { myLoras = ((await invoke("lora_library_get")) || []).filter((e) => !e.deleted); } catch (_) {}
     const seen = new Set(reset ? [] : allItems.map((m) => m.repo));
     const fresh = (r.items || []).filter((m) => !seen.has(m.repo));
     allItems = reset ? fresh : allItems.concat(fresh);
@@ -659,16 +725,37 @@ const Hub = (() => {
     renderResults();
   }
 
+  /** The page of something that is not a model: there is nothing of it to set here. */
+  function openLocalOrWeb(m) {
+    const u = m.source === "civitai" ? pageOf(m) : `https://huggingface.co/${m.repo}`;
+    openExternal(u);
+  }
+  /** A link that leads only to LoRAs goes among them; everything else is a model. */
+  async function pasted(q, model) {
+    const msg = el("hubResultsMsg");
+    el("hubResults").innerHTML = "";
+    msg.hidden = false; msg.textContent = "Guardo che cos'è…";
+    let c = null;
+    try { c = await invoke("lora_inspect", { url: q }); } catch (_) {}
+    msg.hidden = true;
+    if (el("hubQuery").value.trim() !== q) return;
+    if (!c?.only) return model();
+    if (await askConfirm(c.label ? `${c.name} è una LoRA per ${c.label}: dà uno stile o un effetto a quel modello. La aggiungo alle tue LoRA?` : `${c.name} è una LoRA: dà uno stile o un effetto a un altro modello. La aggiungo alle tue LoRA?`, "Aggiungi", false)) {
+      try { await addLora(q, c); } catch (e) { notify(errText(e)); }
+    }
+  }
+
   async function search() {
     const q = el("hubQuery").value.trim();
+    syncWhat();
     if (/civitai\.com\/models\/|^civitai:\d+$/i.test(q)) {
-      openMediaSheet(q, "civitai", kind === "video" ? "video" : "image");
+      pasted(q, () => openMediaSheet(q, "civitai", kind === "video" ? "video" : "image"));
       return;
     }
     if (/huggingface\.co\/|^[\w.-]+\/[\w.-]+$/.test(q)) {
       const repo = q.replace(/^https?:\/\/huggingface\.co\//, "").split(/[?#]/)[0].replace(/^\/+|\/+$/g, "").split("/").slice(0, 2).join("/");
       if (kind === "image" || kind === "video") {
-        openMediaSheet(repo, "hf", kind);
+        pasted(q, () => openMediaSheet(repo, "hf", kind));
         return;
       }
       openSheet(q);
@@ -1008,6 +1095,8 @@ const Hub = (() => {
     for (const [id, v] of [["hubMineBtn", "mine"], ["hubExploreBtn", "explore"], ["hubBinBtn", "bin"]]) el(id).addEventListener("click", () => { SoundFX.click(); setView(v); });
     el("selectGpu")?.addEventListener("change", () => { if (selectedFitGpus.has("SELECTED")) refilter(); });
     el("hubQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); search(); } });
+    el("hubWhat").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setWhat(b.dataset.what); });
+    el("hubWhat").addEventListener("keydown", (e) => { if (/^Arrow(Left|Right)$/.test(e.key)) { e.preventDefault(); setWhat(what === "adds" ? "models" : "adds"); el("hubWhat").querySelector(".on").focus(); } });
     el("hubKind")?.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
       kind = b.dataset.kind;
       el("hubKind").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));

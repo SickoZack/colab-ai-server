@@ -771,6 +771,60 @@ fn estimate_media_fit(arch_hint: &str, name_or_repo: &str, kind: &str) -> Vec<Va
 }
 
 /// Search Hugging Face or CivitAI. `cursor` is the next-page URL (HF) or page number (CivitAI).
+/// What a page is, when it is not a model that makes pictures by itself: "lora", or a piece of a model ("controlnet", "adapter", "vae",
+/// "encoder", "upscaler"). "both" = whole models and LoRAs together, "" = a model, "maybe" = a LoRA only by its tags. Told from the files it has, then from its name and from
+/// what Hugging Face knows of it: nothing is opened.
+pub fn add_on(id: &str, tags: &[&str], files: &[&str]) -> &'static str {
+    fn named(text: &str) -> &'static str {
+        let t = text.to_ascii_lowercase();
+        let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let any = |f: &dyn Fn(&str) -> bool| words.iter().any(|w| f(w));
+        if any(&|w| w.ends_with("lora") || w.ends_with("loras") || w.starts_with("lora") || matches!(w, "locon" | "lokr" | "lycoris" | "dora")) || t.contains("adapter_model") { "lora" }
+        else if t.contains("controlnet") || t.contains("control_net") || t.contains("control-net") { "controlnet" }
+        else if words.contains(&"adapter") || t.contains("ipadapter") || t.contains("animatediff") { "adapter" }
+        else if t.contains("upscal") || t.contains("esrgan") { "upscaler" }
+        else if any(&|w| w.ends_with("vae") && !w.contains("novae") && !w.contains("bakedvae")) && !any(&|w| matches!(w, "no" | "baked" | "with")) || words.contains(&"taesd") { "vae" }
+        else { "" }
+    }
+    let of_file = |p: &str| -> &'static str {
+        let n = named(p);
+        if !n.is_empty() { return n; }
+        let (dir, base) = p.rsplit_once('/').unwrap_or(("", p));
+        let starts = ["t5", "umt5", "clip", "llava", "gemma", "qwen3vl", "qwen_3", "qwen2.5_vl", "qwen_2.5_vl", "mistral_3", "text_enc"];
+        if dir.contains("text_encoder") || starts.iter().any(|s| base.to_ascii_lowercase().starts_with(s)) { "encoder" } else { "" }
+    };
+    let name = id.rsplit('/').next().unwrap_or(id);
+    let weights: Vec<&str> = files.iter().copied().filter(|f| [".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin"].iter().any(|e| f.to_ascii_lowercase().ends_with(e))).collect();
+    let kinds: Vec<&'static str> = weights.iter().map(|f| of_file(f)).collect();
+    let (by_name, loras) = (named(name), kinds.contains(&"lora"));
+    if !weights.is_empty() && !kinds.contains(&"") { return if loras { "lora" } else if by_name.is_empty() { kinds[0] } else { by_name }; }
+    if !matches!(by_name, "" | "lora") { return by_name; }
+    // a file that can only be a whole model
+    let whole = files.contains(&"model_index.json") || weights.iter().zip(&kinds).any(|(f, k)| k.is_empty() && (f.ends_with(".gguf") || f.contains("-of-0") || f.split('/').any(|d| matches!(d, "transformer" | "unet" | "diffusion_models"))));
+    if whole { return if loras || by_name == "lora" { "both" } else { "" }; }
+    let of_another = tags.iter().any(|t| t.starts_with("base_model:adapter:"));
+    if by_name == "lora" || loras && of_another { return "lora"; }
+    if loras { return "both"; }
+    if of_another || tags.contains(&"lora") && tags.iter().any(|t| t.starts_with("base_model:")) { "maybe" } else { "" }
+}
+
+/// Whole models are put among the LoRAs by who uploads them, now and then: the size of the file tells.
+async fn is_big(id: &str, files: &[String], token: &str) -> bool {
+    let Some(f) = files.iter().find(|f| f.to_ascii_lowercase().ends_with(".safetensors") && !f.to_ascii_lowercase().contains("vae")) else { return false };
+    let mut q = http().head(format!("https://huggingface.co/{id}/resolve/main/{}", f.replace('%', "%25").replace('#', "%23").replace('?', "%3F"))).timeout(std::time::Duration::from_secs(6));
+    if !token.is_empty() { q = q.bearer_auth(token); }
+    let Ok(r) = q.send().await else { return false };
+    r.status().is_success() && r.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0) > 4_500_000_000
+}
+
+/// The models a LoRA is for, by what its page says: (family, name to show).
+fn lora_for(id: &str, tags: &[&str]) -> (String, String) {
+    let of: Vec<&str> = tags.iter().filter_map(|t| t.strip_prefix("base_model:")).map(|t| t.split_once(':').map_or(t, |x| x.1)).collect();
+    let b = media_meta::lora_base(None, id, &of.join(" "), "");
+    let label = if b.is_empty() { of.first().map(|r| display_name(r)).unwrap_or_default() } else { media_meta::lora_base_label(b).to_string() };
+    (b.to_string(), label)
+}
+
 #[tauri::command]
 pub async fn hub_search(
     query: String,
@@ -779,13 +833,17 @@ pub async fn hub_search(
     cursor: Option<String>,
     source: Option<String>,
     uncensored: Option<bool>,
+    // LoRAs and pieces of models instead of the models
+    adds: Option<bool>,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<Value, String> {
     let kind = kind.unwrap_or_else(|| "llm".into());
+    let media = kind == "image" || kind == "video";
+    let adds = adds.unwrap_or(false) && media;
     let src = source.unwrap_or_else(|| "hf".into());
     let only_unc = uncensored.unwrap_or(false);
     if src == "civitai" && (kind == "image" || kind == "video") {
-        return civitai_search(&query, &sort, &kind, cursor, &ctrl).await;
+        return civitai_search(&query, &sort, &kind, cursor, adds, &ctrl).await;
     }
     let token = ctrl.auth.get_hf_token().await;
     let sort_key = match sort.as_str() {
@@ -795,11 +853,12 @@ pub async fn hub_search(
         _ => "downloads",
     };
     let q: String = query.trim().chars().take(80).collect();
-    let build_url = |search: &str| {
+    let page_url = |search: &str, only: &str, pipeline: &str| {
         let mut url = reqwest::Url::parse("https://huggingface.co/api/models").unwrap();
         {
             let mut qp = url.query_pairs_mut();
             match kind.as_str() {
+                _ if !pipeline.is_empty() => { qp.append_pair("pipeline_tag", pipeline); }
                 "image" => { qp.append_pair("pipeline_tag", "text-to-image"); }
                 "video" => {
                     let tag = if q.to_ascii_lowercase().contains("i2v") { "image-to-video" } else { "text-to-video" };
@@ -808,6 +867,8 @@ pub async fn hub_search(
                 "vision" => { qp.append_pair("filter", "gguf"); qp.append_pair("pipeline_tag", "image-text-to-text"); }
                 _ => { qp.append_pair("filter", "gguf"); }
             }
+            if !only.is_empty() { qp.append_pair("filter", only); }
+            if media { qp.append_pair("expand[]", "siblings"); }
             qp.append_pair("sort", sort_key);
             qp.append_pair("direction", "-1");
             qp.append_pair("limit", "60");
@@ -820,12 +881,30 @@ pub async fn hub_search(
         }
         url.to_string()
     };
+    let build_url = |search: &str| page_url(search, "", "");
+    let key = |m: &Value| -> f64 {
+        match sort_key {
+            "lastModified" => m.get("lastModified").and_then(|x| x.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp() as f64).unwrap_or(0.0),
+            k => m.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0),
+        }
+    };
     let (raw, next) = match cursor.filter(|c| !c.is_empty()) {
         Some(c) => {
             if !c.starts_with("https://huggingface.co/api/models?") {
                 return Err("Pagina non valida.".into());
             }
             hf_models_page(&c, &token).await?
+        }
+        // the LoRAs, and among all the rest the pieces that are not LoRAs
+        None if adds => {
+            let urls = if kind == "video" { vec![page_url(&q, "lora", "text-to-video"), page_url(&q, "lora", "image-to-video"), build_url(&q)] } else { vec![page_url(&q, "lora", ""), build_url(&q)] };
+            let mut pages = futures_util::future::join_all(urls.iter().map(|u| hf_models_page(u, &token))).await.into_iter();
+            let (mut all, next) = pages.next().unwrap_or_else(|| Ok((vec![], None)))?;
+            all.extend(pages.flatten().flat_map(|p| p.0));
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|m| seen.insert(m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string()));
+            all.sort_by(|a, b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal));
+            (all, next)
         }
         // "Only uncensored" with no search words: ask Hugging Face for each usual name and merge
         None if only_unc && q.is_empty() => {
@@ -852,22 +931,31 @@ pub async fn hub_search(
                     return Err(e);
                 }
             }
-            let key = |m: &Value| -> f64 {
-                match sort_key {
-                    "lastModified" => m.get("lastModified").and_then(|x| x.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp() as f64).unwrap_or(0.0),
-                    k => m.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0),
-                }
-            };
             all.sort_by(|a, b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal));
             (all, None)
         }
         None => hf_models_page(&build_url(&q), &token).await?,
     };
     let added: Vec<String> = STORE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.repo.clone()).collect();
+    let role_of = |m: &Value| -> (String, Vec<String>, &'static str) {
+        let list = |k: &str| m.get(k).and_then(|t| t.as_array()).cloned().unwrap_or_default();
+        let id = m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let files: Vec<String> = list("siblings").iter().filter_map(|f| f.get("rfilename")?.as_str().map(String::from)).collect();
+        let r = add_on(&id, &list("tags").iter().filter_map(|t| t.as_str()).collect::<Vec<_>>(), &files.iter().map(String::as_str).collect::<Vec<_>>());
+        (id, files, r)
+    };
+    let roles: std::collections::HashMap<String, &'static str> = if !media { Default::default() } else {
+        let t = token.as_str();
+        futures_util::future::join_all(raw.iter().map(|m| { let (id, files, r) = role_of(m); async move { let r = if r == "maybe" { if is_big(&id, &files, t).await { "" } else { "lora" } } else { r }; (id, r) } })).await.into_iter().collect()
+    };
+    let role = |m: &Value| -> &'static str { m.get("id").and_then(|x| x.as_str()).and_then(|id| roles.get(id)).copied().unwrap_or("") };
+    let before = raw.len();
+    let raw: Vec<Value> = raw.into_iter().filter(|m| { let r = role(m); r == "both" || adds != r.is_empty() }).collect();
+    let left_out = before - raw.len();
     let items: Vec<Value> = raw
         .into_iter()
         .filter(|m| {
-            if kind == "image" || kind == "video" {
+            if media {
                 return true;
             }
             // chat/text models only: no embeddings, rerankers, TTS, diffusion
@@ -879,9 +967,14 @@ pub async fn hub_search(
             let params = m.pointer("/gguf/total").and_then(|t| t.as_f64()).unwrap_or(0.0);
             let is_llm = kind == "llm" || kind == "vision";
             let tags: Vec<&str> = m.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            let what = match role(&m) { "both" if adds => "lora", "both" => "", r => r };
+            let (base, base_label) = if what == "lora" { lora_for(&id, &tags) } else { Default::default() };
             json!({
                 "repo": id,
                 "source": "hf",
+                "addOn": what,
+                "loraBase": base,
+                "forModel": base_label,
                 "name": display_name(&id),
                 "author": id.split('/').next().unwrap_or(""),
                 "downloads": m.get("downloads"),
@@ -896,7 +989,7 @@ pub async fn hub_search(
                 "ctx": m.pointer("/gguf/context_length"),
                 "fit": if is_llm && params > 1e6 {
                     json!(estimate_fit(params))
-                } else if !is_llm {
+                } else if !is_llm && !adds {
                     json!(estimate_media_fit("", &id, &kind))
                 } else {
                     Value::Null
@@ -904,7 +997,7 @@ pub async fn hub_search(
             })
         })
         .collect();
-    Ok(json!({"items": items, "next": next}))
+    Ok(json!({"items": items, "next": next, "leftOut": left_out}))
 }
 
 /// Usual names of models with the refusals removed ("Solo uncensored" filter).
@@ -967,6 +1060,7 @@ async fn civitai_search(
     sort: &str,
     kind: &str,
     cursor: Option<String>,
+    adds: bool,
     ctrl: &AppController,
 ) -> Result<Value, String> {
     let token = ctrl.auth.get_civitai_token().await;
@@ -983,7 +1077,7 @@ async fn civitai_search(
             let mut u = reqwest::Url::parse("https://civitai.com/api/v1/models").unwrap();
             {
                 let mut qp = u.query_pairs_mut();
-                qp.append_pair("types", "Checkpoint");
+                for t in if adds { &["LORA", "LoCon", "DoRA"][..] } else { &["Checkpoint"][..] } { qp.append_pair("types", t); }
                 qp.append_pair("limit", "30");
                 qp.append_pair("sort", civ_sort);
                 qp.append_pair("nsfw", "true");
@@ -1018,6 +1112,7 @@ async fn civitai_search(
                 return None;
             }
             let repo_id = format!("civitai:{id}");
+            let lora_base = if adds { media_meta::lora_base_from_text(&base) } else { "" };
             let dl = m.pointer("/stats/downloadCount").and_then(|x| x.as_u64()).unwrap_or(0);
             let likes = m
                 .pointer("/stats/thumbsUpCount")
@@ -1039,6 +1134,9 @@ async fn civitai_search(
                 "likes": likes,
                 "updated": updated,
                 "baseModel": base,
+                "addOn": if adds { "lora" } else { "" },
+                "loraBase": lora_base,
+                "forModel": if !adds { String::new() } else if lora_base.is_empty() { base.clone() } else { media_meta::lora_base_label(lora_base).to_string() },
                 "arch": arch,
                 "archLabel": media_meta::arch_label(&arch),
                 "added": added.contains(&repo_id),
@@ -1046,7 +1144,7 @@ async fn civitai_search(
                 "gated": false,
                 "nsfw": m.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false),
                 "uncensored": m.get("nsfw").and_then(|x| x.as_bool()).unwrap_or(false),
-                "fit": estimate_media_fit(&arch, &name, &det_kind),
+                "fit": if adds { Value::Null } else { json!(estimate_media_fit(&arch, &name, &det_kind)) },
             }))
         })
         .collect();
@@ -2605,6 +2703,8 @@ pub struct LoraLook {
     pub files: Vec<(String, u64)>,
     /// The words its author says to write
     pub words: String,
+    /// There are only LoRAs there, no whole model
+    pub only: bool,
 }
 
 /// "owner/name", "owner/name::file", a page, a folder or a file of Hugging Face: (repository, file, folder). None = another site.
@@ -2684,7 +2784,7 @@ pub async fn lora_look(url: &str, civ: &str, hf: &str) -> Option<LoraLook> {
         // what the site says is the truth; the name only when it says nothing known
         let mut b = media_meta::lora_base_from_text(&base);
         if b.is_empty() { b = media_meta::lora_base_from_text(&format!("{base} {name}")); }
-        return Some(LoraLook { base: b.into(), is_lora, name, url: u.into(), files: vec![], words });
+        return Some(LoraLook { base: b.into(), is_lora, name, url: u.into(), files: vec![], words, only: is_lora == Some(true) });
     }
     let (repo, mut file, folder) = hf_place(u)?;
     let mut files = vec![];
@@ -2699,9 +2799,13 @@ pub async fn lora_look(url: &str, civ: &str, hf: &str) -> Option<LoraLook> {
     let of_page = info.pointer("/cardData/base_model").map(|v| v.to_string()).unwrap_or_default();
     let tags = info.get("tags").map(|t| t.to_string()).unwrap_or_default();
     let base = media_meta::lora_base(hdr.as_ref(), &file, &of_page, &format!("{repo} {tags}"));
+    let list = |k: &str| info.get(k).and_then(|t| t.as_array()).cloned().unwrap_or_default();
+    let (all_tags, all_files) = (list("tags"), list("siblings"));
+    let what = add_on(&repo, &all_tags.iter().filter_map(|t| t.as_str()).collect::<Vec<_>>(), &all_files.iter().filter_map(|f| f.get("rfilename")?.as_str()).collect::<Vec<_>>());
+    let only = is_lora == Some(true) && (matches!(what, "lora" | "maybe") || u.contains(".safetensors"));
     // the link that was given stays, when it is of another version of the repository
     let other = ["/blob/", "/resolve/"].iter().any(|k| u.split_once(k).is_some_and(|(_, r)| !r.starts_with("main/")));
-    Some(LoraLook { base: base.into(), is_lora, name: repo.rsplit('/').next().unwrap_or(&repo).to_string(), url: if other { u.into() } else { format!("{repo}::{file}") }, files, words: lora_words(info.pointer("/cardData/instance_prompt")) })
+    Some(LoraLook { base: base.into(), is_lora, name: repo.rsplit('/').next().unwrap_or(&repo).to_string(), url: if other { u.into() } else { format!("{repo}::{file}") }, files, words: lora_words(info.pointer("/cardData/instance_prompt")), only })
 }
 
 async fn lora_probe(url: &str, ctrl: &AppController) -> Option<LoraLook> {
@@ -2714,7 +2818,7 @@ pub async fn lora_inspect(url: String, ctrl: State<'_, Arc<AppController>>) -> R
     let l = lora_probe(&url, &ctrl).await.unwrap_or_default();
     let files: Vec<Value> = if l.files.len() > 1 { l.files.iter().map(|(f, n)| json!({ "file": f, "size": n, "base": media_meta::lora_base_from_text(f), "url": format!("{}::{f}", l.url.split("::").next().unwrap_or("")) })).collect() } else { vec![] };
     let label = if l.base.is_empty() { "" } else { media_meta::lora_base_label(&l.base) };
-    Ok(json!({"base": l.base, "label": label, "isLora": l.is_lora, "name": l.name, "url": if l.url.is_empty() { url } else { l.url }, "files": files, "words": l.words}))
+    Ok(json!({"base": l.base, "label": label, "isLora": l.is_lora, "name": l.name, "url": if l.url.is_empty() { url } else { l.url }, "files": files, "words": l.words, "only": l.only}))
 }
 
 /// Gives every saved LoRA its base family (older entries only knew the model they were added with).
@@ -2884,6 +2988,23 @@ mod tests {
         assert_eq!(p("a/b::x/y.safetensors"), "a/b|x/y.safetensors|");
         assert_eq!(p("https://huggingface.co/a/b/tree/main/style"), "a/b||style");
         for u in ["https://example.com/a/b", "example.com/a", "civitai.com/models/12", "12", "https://huggingface.co/a", "two words/x"] { assert_eq!(p(u), "", "{u}"); }
+    }
+
+    #[test]
+    fn what_is_not_a_model_is_told_apart() {
+        let none: &[&str] = &[];
+        for (id, tags, files, is) in [
+            ("a/Moon-XL", none, &["moon.safetensors", "README.md"][..], ""), ("a/Moon-GGUF", none, &["moon-Q4.gguf"], ""), ("a/Moon_noVAE", none, &["Moon_noVAE.safetensors"], ""),
+            ("a/Moon", none, &["model_index.json", "vae/diffusion_pytorch_model.safetensors", "transformer/diffusion_pytorch_model.safetensors", "text_encoder/model.safetensors"], ""),
+            ("a/Moon", none, &["split_files/diffusion_models/moon.safetensors", "split_files/vae/moon_vae.safetensors", "split_files/loras/moon_lora.safetensors"], "both"),
+            ("a/night-style", &["base_model:x/Moon", "base_model:adapter:x/Moon"], &["night.safetensors"], "maybe"), ("a/Night-LoRA", none, &["night.safetensors"], "lora"), ("a/night", none, &["pytorch_lora_weights.safetensors"], "lora"),
+            ("a/night", &["lora", "base_model:x/Moon"], &["night.safetensors"], "maybe"), ("a/night", &["base_model:adapter:x/Moon"], &["night.safetensors", "night_lora.safetensors"], "lora"), ("a/Moon-merge", &["lora"], &["moon.safetensors"], ""), ("a/Explorations", none, &["x.safetensors"], ""),
+            ("a/turbo", &["base_model:adapter:x/Moon"], &["turbo-int8.gguf", "turbo-lora-r64.safetensors"], "both"),
+            ("a/controlnet-pose", none, &["diffusion_pytorch_model.safetensors"], "controlnet"), ("a/IP-Adapter-Face", none, &["ip-adapter-face_sd15.bin"], "adapter"), ("a/Moon-CrispVAE", none, &["moon_crispvae_bf16.safetensors"], "vae"),
+            ("a/Moon_Upscaler4x", none, &["up.safetensors"], "upscaler"), ("a/Gemma4-for-Moon", none, &["gemma4_12b_bf16.safetensors"], "encoder"),
+        ] { assert_eq!(add_on(id, tags, files), is, "{id} {files:?}"); }
+        assert_eq!(lora_for("a/x", &["lora", "base_model:black-forest-labs/FLUX.2-klein-9B", "base_model:adapter:black-forest-labs/FLUX.2-klein-9B"]).0, "flux2_klein9b");
+        assert_eq!(lora_for("a/x", &["base_model:adapter:someone/Moon-XQ"]), ("".into(), display_name("someone/Moon-XQ")));
     }
 
     #[test]

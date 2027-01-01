@@ -110,6 +110,10 @@
         const file = m.defaultFile || m.variants?.[0]?.file, add = await invoke("hub_add_media", { spec: { ...m, file } }), at = add.id || add.model?.id || JSON.stringify(add).match(/custom_[a-z0-9_]+/)?.[0];
         ok("and added", !!at && JSON.stringify(await invoke("hub_list")).includes(at), add); await invoke("hub_remove", { id: at, bin: false }); ok("and removed", !JSON.stringify(await invoke("hub_list")).includes(at));
       }
+      const find = (adds, kind = "image", source = "hf") => invoke("hub_search", { query: "", sort: "downloads", kind, cursor: null, source, uncensored: false, adds });
+      const [models, adds, videos] = await Promise.all([find(false), find(true), find(true, "video")]);
+      ok("the search keeps models and additions apart", models.items.length > 20 && models.items.every((m) => !m.addOn) && models.leftOut > 0 && adds.items.length > 20 && adds.items.every((m) => m.addOn) && videos.items.length > 10, [models.items.filter((m) => m.addOn).map((m) => m.repo), adds.items.filter((m) => !m.addOn).map((m) => m.repo), videos.items.length]);
+      ok("most LoRAs say which model they are for", adds.items.concat(videos.items).filter((m) => m.addOn === "lora" && m.forModel).length > adds.items.concat(videos.items).filter((m) => m.addOn === "lora").length * 0.7, adds.items.filter((m) => !m.forModel).map((m) => m.repo));
       ok("a LoRA is known by its file", (await invoke("lora_inspect", { url: "https://huggingface.co/latent-consistency/lcm-lora-sdxl" })).isLora === true);
       ok("may this repo be read", typeof (await invoke("hf_access", { repo })) === "boolean");
     });

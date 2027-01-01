@@ -270,7 +270,7 @@ mod tests {
         d
     }
     fn read(p: PathBuf) -> String { std::fs::read_to_string(p).unwrap_or_default() }
-    fn names(b: &Back) -> Vec<String> { b.files.iter().map(|f| f.display().to_string()).collect() }
+    fn names(b: &Back) -> Vec<String> { b.files.iter().map(|f| f.display().to_string().replace('\\', "/")).collect() }
 
     #[test]
     fn each_one_has_its_own_and_all_comes_back() {
