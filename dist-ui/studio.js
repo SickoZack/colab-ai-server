@@ -595,7 +595,7 @@ const Studio = (() => {
     S.before = { steps: S.steps, cfg: S.cfg, sampler: S.sampler, scheduler: S.scheduler };
     S.steps = k;
     if (c.cfg) S.cfg = Math.max(c.cfg[0], 1);
-    if (/^sd/.test(curModel?.loraBase || "")) { S.sampler = /lcm|dmd/i.test(file) ? "lcm" : "euler"; S.scheduler = "sgm_uniform"; }
+    if (/^sd(15|20|xl)/.test(info.arch || curModel?.loraBase || "")) { S.sampler = /lcm|dmd/i.test(file) ? "lcm" : "euler"; S.scheduler = "sgm_uniform"; }
     notify(`LoRA veloce: ${k} passi. Se la togli tornano i valori di prima.`, "ok", 4500);
   }
   async function rememberLora(u, file, base, words) {
