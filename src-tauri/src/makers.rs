@@ -216,6 +216,8 @@ pub async fn stock(http: &reqwest::Client, base: &str, key: &str, chat: Option<&
         }
     }
     if s.makers.iter().any(|m| !m.video && m.ways.is_empty() && m.about.is_empty()) && !s.ways.iter().any(|w| !w.video) { s.ways.push(chat_way(&l.root, &l.sign)); }
+    // in the list, but nobody says how to ask for them, and they are in none of the usual places: they are not offered
+    for video in [false, true] { if lost(&s, video) { s.makers.retain(|m| m.video != video || !m.ways.is_empty() || !m.about.is_empty()); } }
     Ok(s)
 }
 

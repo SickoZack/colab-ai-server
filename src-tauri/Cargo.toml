@@ -1,6 +1,6 @@
 [package]
 name = "colab-ai-server"
-version = "1.1.31"
+version = "1.1.34"
 description = "Prometio — Bring the fire of cloud GPUs and frontier AI to Linux, Windows & Android"
 authors = ["SickoZack"]
 license = "GPL-3.0-only"
@@ -36,10 +36,15 @@ flate2 = "1"
 tinyasr = { git = "https://github.com/dkaraush/tinyasr.git", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 dom_smoothie = "0.20"
 regex = "1"
+unicode-normalization = "0.1" # names of files written in another way: the one the addresses already use
 serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] } # descriptions of APIs written in YAML
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] } # a clock the tests can move
+
+# hearing is all sums: without this the program of the tests understands a word every four seconds
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [profile.release]
 # an internal error ends the operation it happened in, not the app (see guarded in lib.rs)

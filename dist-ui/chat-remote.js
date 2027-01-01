@@ -53,10 +53,11 @@ function followHere() {
   }
   msg.remote = true;
   msg.isStreaming = true;
-  // its steps in the order they came; the text before them is not known here
-  msg.timeline = (r.state.toolSteps || []).map((s) => ({ t: "step", id: s.id }));
+  // thoughts, notes and steps in the order they came; an older version of the app over there only tells the steps
+  msg.timeline = r.state.timeline || (r.state.toolSteps || []).map((s) => ({ t: "step", id: s.id }));
   const had = (msg.content || "").length;
   catchUp({ ...r.state, done: false });
+  window.Team?.strip();
   // what has come since the last look flows like an answer written here
   if (had && msg.content.length > had && msg._shown == null) { msg._shown = had; smoothText(msg); }
   updateSendButton();
@@ -88,7 +89,7 @@ function remoteNews(list) {
       const was = remote.get(id), over = c.state.done;
       if (over && !was) continue; // ended before anybody looked: it comes with the others
       now.add(id);
-      const next = { device: d.device, os: d.os, chat: c.chat, state: c.state, waiting: c.waiting };
+      const next = { told: was?.told, device: d.device, os: d.os, chat: c.chat, state: c.state, waiting: c.waiting };
       moved ||= !was || JSON.stringify(remoteState(id)) !== JSON.stringify((remote.set(id, next), remoteState(id)));
       remote.set(id, next);
       // a chat born there: it can be opened from here at once
@@ -114,7 +115,19 @@ async function lookAround() {
       remoteNews(live || []);
     } catch (_) {}
   }
-  lookSoon(remote.size || window.Bot?.waiting() ? 2200 : 8000);
+  // reading it, one wants it now: the other device is told, and writes more often
+  const r = document.hidden ? null : remoteOpen();
+  if (r && Date.now() - (r.told || 0) > 15000) {
+    remote.set(currentChatId, { ...r, told: Date.now() });
+    invoke("live_ask", { device: r.device, order: { chat: currentChatId, kind: "watch" } }).catch(() => {});
+  }
+  lookSoon(r ? 900 : remote.size || window.Bot?.waiting() ? 2200 : 8000);
+}
+/** From a notification: the chat opens as soon as it is known here. */
+async function openAfar(id) {
+  lookSoon(0);
+  for (let i = 0; i < 60 && !savedChats.some((c) => c.id === id); i++) await new Promise((r) => setTimeout(r, 500));
+  goToChat(id);
 }
 
 function wireRemote() {
@@ -131,6 +144,6 @@ function wireRemote() {
     if (chat === currentChatId) renderSteerQueue();
     if (late && !unfinished(chat)) sendUnread(chat);
   });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) lookSoon(500); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) lookSoon(300); else if (remote.size) window.AndroidPowerBridge?.followChats?.(); });
   lookSoon(4000);
 }

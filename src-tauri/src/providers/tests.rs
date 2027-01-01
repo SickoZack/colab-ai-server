@@ -123,3 +123,104 @@ async fn a_key_never_follows_to_another_house() {
     // without a key one can go anywhere
     assert!(web().get(format!("{}/fuori/models", s.url)).send().await.unwrap().status().is_success() && thief.seen.lock().unwrap().len() == 1);
 }
+
+/// A service that looks at the conversation before the key: a wrong key is still found out, and the header is remembered.
+#[tokio::test]
+async fn a_service_that_wants_to_know_the_conversation() {
+    let s = service(|q, _| match q.line().as_str() {
+        "GET /v1/models" => json!({ "data": [{ "id": "delta-1" }] }).into(),
+        "POST /v1/chat/completions" if q.head("x-acme-session").is_empty() => (400, json!({ "error": { "type": "MissingSessionID", "message": "Request is missing x-acme-session and cannot be routed." } })).into(),
+        "POST /v1/chat/completions" if q.head("authorization") != "Bearer giusta" => no_key(),
+        "POST /v1/chat/completions" => (400, json!({ "error": { "message": "bad" } })).into(),
+        _ => nothing(),
+    }).await;
+    let l = look::look(&web(), &s.url, "giusta").await.unwrap();
+    assert_eq!((l.key, l.session.as_str(), l.sign.as_str()), (Some(true), "x-acme-session", ""));
+    assert_ne!(look::look(&web(), &s.url, "sbagliata").await.ok().and_then(|l| l.key), Some(true));
+    let mut p = json!({ "id": "sessione", "base": s.url, "key": "giusta" });
+    l.save(&mut p);
+    PRETEND.lock().unwrap().push(p);
+    assert_eq!(session_for(&api_url(&s.url, "chat/completions")).as_deref(), Some("x-acme-session"));
+    assert!(!learn_session(&s.url, "Request is missing x-acme-session"), "already known: it is not tried again");
+    assert_eq!(door::session_told("Your session has expired, x-request-id 12"), None);
+    assert_eq!(door::session_known("https://opencode.ai/inference/openai/v1"), Some("x-opencode-session"));
+    assert_eq!(door::session_known("https://opencode.ai.evil.dev/v1"), None);
+}
+
+/// The switch and the levels in two boxes, and models with words coming out that nobody can talk with.
+#[test]
+fn levels_in_boxes_and_trades_that_do_not_talk() {
+    let t = |options: Value| thinking_of_model(&json!({ "id": "x", "supported_parameters": ["tools", "reasoning"], "reasoning_options": options }), "x");
+    assert_eq!(t(json!([{ "type": "toggle" }, { "type": "effort", "values": ["low", "high", "max"] }])).as_deref(), Some("low high max none"));
+    assert_eq!(t(json!([{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }])).as_deref(), Some("low medium high xhigh"));
+    assert_eq!(t(json!([{ "type": "toggle" }])).as_deref(), Some("none"));
+    assert_eq!(t(json!(null)).as_deref(), Some("low medium high none"));
+    for kind in ["transcription", "evaluation", "decision", "realtime", "extraction", "embedding"] {
+        assert!(facts::makes_of(&json!({ "type": kind, "modalities": { "output": ["text"] } })).settle("x", "t").mute(), "{kind}");
+    }
+    assert!(facts::makes_of(&json!({ "type": "chat", "modalities": { "output": ["text"] } })).text);
+    let boxed = |i: f64, o: f64| json!({ "cost": { "text": { "input": { "price": i, "cache": { "read": 0.01 }, "overrides": [{ "when": { "context": { "gt": 100000 } }, "price": 9 }] }, "output": { "price": o } }, "multipliers": [{ "factor": { "text": 0.5 } }] } });
+    assert_eq!((facts::cost_of(&boxed(0.1, 0.5)).as_deref(), facts::prices_of(&boxed(0.0, 0.0))), (Some("0.1/0.5"), Some((0.0, 0.0))));
+    assert_eq!((facts::prices_of(&json!({ "cost": { "input": 0, "output": 0 } })), facts::cost_of(&json!({ "cost": { "input": 0, "output": 0 } }))), (Some((0.0, 0.0)), None));
+}
+
+/// A service that looks at the question before the key: a wrong key is not taken for a good one.
+#[tokio::test]
+async fn a_wrong_key_behind_a_wrong_question() {
+    let s = service(|q, _| match q.line().as_str() {
+        "GET /v1/models" => json!({ "data": [{ "id": "eco-1" }] }).into(),
+        "POST /v1/chat/completions" if !q.json()["messages"].is_array() => (400, json!({ "error": { "message": "messages must be an array" } })).into(),
+        "POST /v1/chat/completions" if q.head("authorization") == "Bearer giusta" => (404, json!({ "error": { "message": "model - not found" } })).into(),
+        "POST /v1/chat/completions" if q.head("authorization") == "Bearer chiusa" => (403, json!({ "error": { "message": "This model is not available in your region" } })).into(),
+        "POST /v1/chat/completions" => no_key(),
+        _ => nothing(),
+    }).await;
+    for (key, good) in [("giusta", true), ("chiusa", true), ("sbagliata", false)] {
+        assert_eq!(look::look(&web(), &s.url, key).await.ok().and_then(|l| l.key) == Some(true), good, "{key}");
+    }
+}
+
+/// It also answers to who has no key: a wrong one, shown in a way it does not read, is not taken for a good one.
+#[tokio::test]
+async fn a_wrong_key_where_anybody_can_come_in() {
+    let s = service(|q, _| match q.line().as_str() {
+        "GET /v1/models" => json!({ "data": [{ "id": "hotel-1" }] }).into(),
+        "POST /v1/chat/completions" if !matches!(q.head("authorization"), "" | "Bearer giusta") => no_key(),
+        "POST /v1/chat/completions" => (400, json!({ "error": { "message": "bad" } })).into(),
+        _ => nothing(),
+    }).await;
+    for (key, good) in [("giusta", true), ("sbagliata", false)] {
+        assert_eq!(look::look(&web(), &s.url, key).await.ok().and_then(|l| l.key) == Some(true), good, "{key}");
+    }
+}
+
+/// Pictures made at an address of their own are not offered here, and films nobody says how to ask for are not either.
+#[tokio::test]
+async fn only_what_can_be_asked_for() {
+    let s = service(|q, me| match q.line().as_str() {
+        "GET /v1/models" => json!({ "data": [
+            { "id": "foxtrot-chat", "type": "chat", "api": { "messages": { "base_url": format!("{me}/other/v1") } } },
+            { "id": "foxtrot-paint", "type": "image", "api": { "images": { "base_url": format!("{me}/v1") } } },
+            { "id": "golf-paint", "type": "image", "api": { "images": { "base_url": format!("{me}/golf/v1beta") } } },
+            { "id": "foxtrot-film", "type": "video" }] }).into(),
+        "POST /v1/images/generations" | "POST /v1/chat/completions" => (400, json!({ "error": { "message": "bad" } })).into(),
+        _ => nothing(),
+    }).await;
+    let l = look::look(&web(), &s.url, "k").await.unwrap();
+    assert!(l.names.contains(&"foxtrot-chat".into()) && l.img == ["foxtrot-paint"], "{:?} {:?}", l.names, l.img);
+    let shelf = crate::makers::stock(&web(), &s.url, "k", Some(&l), true).await.unwrap();
+    assert_eq!(shelf.makers.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["foxtrot-paint"]);
+}
+
+/// The real services, without a key: `CASE=https://ai-gateway.vercel.sh/v1 cargo test --lib live_look -- --ignored --nocapture`
+#[ignore]
+#[tokio::test]
+async fn live_look() {
+    let l = look::look(&web(), &normalize_base(&std::env::var("CASE").unwrap()), &std::env::var("CHIAVE").unwrap_or_default()).await.unwrap();
+    println!("{} · chiave {:?} · sessione {:?} · chat {} · contesto {}+{} · effort {} · prezzi {} · vede {} · immagini {} · video {}", l.root, l.key, l.session, l.names.len(), l.ctx.len(), l.ctx_known.len(), l.think.len(), l.cost.len(), l.sees.len(), l.img.len(), l.vid.len());
+    println!("senza contesto {:?}", l.names.iter().filter(|n| !l.ctx.contains_key(*n) && !l.ctx_known.contains_key(*n)).collect::<Vec<_>>());
+    let mut ways = std::collections::BTreeMap::<String, Vec<&String>>::new();
+    for (m, t) in &l.think { ways.entry(t.to_string()).or_default().push(m); }
+    for (t, m) in ways { println!("  {t} · {} · {:?}", m.len(), &m[..m.len().min(4)]); }
+    println!("tutti {:?}", l.names);
+}

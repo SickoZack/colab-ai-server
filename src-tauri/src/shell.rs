@@ -525,6 +525,12 @@ mod desktop {
         futures_util::future::join_all(l.iter().map(|j| j.stop())).await;
     }
 
+    /// What was started in a folder that is about to go away.
+    pub async fn stop_in(dir: &Path) {
+        let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.folder.starts_with(dir) && j.alive()).cloned().collect();
+        futures_util::future::join_all(l.iter().map(|j| j.stop())).await;
+    }
+
     /// The app is closing: nothing it started stays behind.
     pub fn kill_all_now() {
         let l: Vec<Arc<Job>> = JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|j| j.alive()).cloned().collect();

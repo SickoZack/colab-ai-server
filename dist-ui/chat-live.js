@@ -50,7 +50,8 @@ function keepDrawn() {
 }
 /** Before another chat takes the screen: this one, if it is at work, goes on aside. */
 function leaveChat() {
-  window.Voice?.abort?.();
+  window.Talk?.close(); // the talk was of this chat
+  window.Voice?.abort();
   cancelPendingStreamFrame();
   keepDraft();
   if (currentChatId && !remoteOpen() && !window.Bot?.here() && (chatBusy() || unfinished())) {
@@ -70,6 +71,7 @@ function showChat(chat) {
   aside.delete(chat?.id);
   const bots = window.Bot?.here();
   currentChatId = chat?.id || null;
+  setTimeout(() => window.Team?.strip());
   AgentScreen.draw(); // each chat has its own
   $("tab-chat").classList.toggle("of-bot", !!window.Bot?.here());
   if (window.Bot && bots !== Bot.here()) Providers.refresh(); // the chat of the bot has its own model
@@ -141,6 +143,11 @@ function chatDelta(d) {
       msg.toolSteps.push(d.toolStep);
       if (open) SoundFX.search();
     }
+    if (/^goal_/.test(d.toolStep.id) && d.toolStep.detail === "reached") {
+      localStorage.removeItem(`goal:${home.id}`);
+      if (open) renderGoalBar();
+      notify("Obiettivo raggiunto", "ok", 4000);
+    }
     if (["approval", "question"].includes(d.toolStep.kind)) permissionWaiting(d.toolStep, home);
   }
   if (d.sources && d.sources.length > 0) msg.sources = d.sources;
@@ -155,7 +162,7 @@ function chatDelta(d) {
     msg.content += d.contentDelta;
     if (open) {
       smoothText(msg);
-      if (msg.id === chatHistory[chatHistory.length - 1]?.id) Haptic.tick(); // the answer being watched
+      if (chatInView() && msg.id === chatHistory[chatHistory.length - 1]?.id) Haptic.tick(); // the answer being watched
     }
   }
   // time spent working before the answer started (shown as "Ha lavorato per X s")
@@ -176,6 +183,7 @@ function chatDelta(d) {
     }
   }
   if (d.error) msg.content += (msg.content ? "\n\n" : "") + `⚠ ${d.error}`;
+  if (open && (d.toolStep || d.done)) setTimeout(() => window.Team?.strip());
   if (d.done) answerOver(home, d.error);
   else if (open) scheduleStreamingRender(d.messageId);
 }

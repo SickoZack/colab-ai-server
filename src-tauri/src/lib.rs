@@ -1,4 +1,5 @@
 pub mod asr;
+pub mod tts;
 pub mod auth;
 pub mod bot;
 pub mod catalog;
@@ -2869,6 +2870,7 @@ impl ChatRequest {
             team: if self.agent() { team_of(ctrl).await.0 } else { vec![] },
             hurry: false,
             goal: self.goal.clone().unwrap_or_default(),
+            focus: String::new(),
             deep_research: self.deep_research.unwrap_or(false),
             search_focus: self.search_focus.clone().unwrap_or_else(|| "all".into()),
             data_dir: Some(ctrl.data_dir.clone()),
@@ -2943,7 +2945,8 @@ struct DeltaCoalescer {
 }
 
 impl DeltaCoalescer {
-    const WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+    /// On a phone every message wakes the thread that draws, and the letters flow by themselves all the same (`smoothText`)
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(if cfg!(target_os = "android") { 32 } else { 8 });
 
     fn new(app: AppHandle, run: Arc<chat_runs::Run>) -> Self {
         let past = std::time::Instant::now()
@@ -3146,7 +3149,7 @@ async fn get_chat_states(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<crat
 }
 
 #[tauri::command]
-async fn compact_chat_context(mut request: ChatRequest, chat_id: String, used: Option<usize>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
+async fn compact_chat_context(mut request: ChatRequest, chat_id: String, used: Option<usize>, focus: Option<String>, app: AppHandle, ctrl_state: State<'_, Arc<AppController>>) -> Result<crate::chat::Compacted, String> {
     let ctrl = Arc::clone(&ctrl_state);
     let effort = ctrl.inner.lock().await.snapshot.reasoning_effort.clone();
     let model = chat_model(&ctrl).await?;
@@ -3162,6 +3165,8 @@ async fn compact_chat_context(mut request: ChatRequest, chat_id: String, used: O
         run.set_url(&url);
         let ws_dir = request.ready(&app, &ctrl, &run, &url, &alias).await;
         let (web, agent, temperature) = (request.web(), request.agent(), request.temperature);
+        // "/compatta <che cosa tenere>"
+        if let Some(f) = focus.as_deref().map(str::trim).filter(|f| !f.is_empty()) { let mut o = run.client.options(); o.focus = f.chars().take(1000).collect(); run.client.set_options(o); }
         run.client.compact_chat(&url, &alias, request.history, &effort, web, agent, ws_dir, request.system_prompt, temperature, used.unwrap_or(0), &mut on).await
     };
     let r = guarded(work).await.unwrap_or_else(|| Err(INTERNAL_ERROR.into()));
@@ -3921,6 +3926,11 @@ pub fn run() {
             asr::asr_push,
             asr::asr_finish,
             asr::asr_cancel,
+            tts::tts_status,
+            tts::tts_prepare,
+            tts::tts_speak,
+            tts::voice_langs,
+            tts::voice_lang_remove,
             undo_last_agent_edit,
             get_undo_count,
             answer_now,

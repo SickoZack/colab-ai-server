@@ -212,6 +212,17 @@ async fn main() {
             }
             println!("TOTALE ok={ok} fail={bad} senza_file={none}");
         }
+        // loraaudit <file with a link and the family it should be, one a line>: what the app understands of a LoRA. Nothing is downloaded.
+        "loraaudit" => {
+            let hf = auth.get_hf_token().await;
+            for l in std::fs::read_to_string(args.get(1).expect("list")).expect("read").lines().filter(|l| !l.trim().is_empty()) {
+                let (u, want) = l.split_once(' ').unwrap_or((l, ""));
+                match colab_ai_server_lib::hub::lora_look(u, "", &hf).await {
+                    Some(k) => println!("{} {u} -> {} (wanted {want}) lora={:?} n={} {} words={:?}", if want.is_empty() || k.base == want { "ok" } else { "NO" }, k.base, k.is_lora, k.files.len(), k.url, k.words),
+                    None => println!("?? {u}: nothing understood"),
+                }
+            }
+        }
         "status" => {
             match api.get_usage().await {
                 Ok(u) => println!("USAGE: {} eligible={:?}", u.summary_text(), u.eligible_gpus),

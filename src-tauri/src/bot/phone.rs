@@ -109,7 +109,9 @@ pub async fn order(dir: &Path, o: &Value) -> Value {
     if !is_look { said.extend(meet(dir, hands, false).await.0); }
     if let Some(l) = r["said"].as_array_mut() { for s in said { l.push(json!(s)); } }
     let (next, look) = next_look(dir, hands, quick, cached_access).await;
-    (r["next"], r["look"]) = (json!(next), json!(look));
+    // the chats at work on the computer: their questions are shown here too, also without the bot
+    let (next, look, follow) = follow(dir, hands, quick, next, look).await;
+    (r["next"], r["look"], r["follow"]) = (json!(next), json!(look), json!(follow));
     // the program may sleep, or end, from here on
     if let Some(a) = &alone { machine::off(dir, &a.ctrl.api).await; }
     r
@@ -162,14 +164,36 @@ pub(super) fn sooner(next: i64, now: i64, busy: bool, slowly: bool) -> (i64, boo
 }
 /// The questions of another device shown here
 static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// …and the ones of its chats
+static OF_CHATS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the agent asks in a chat of another device becomes a notification with its answers. (when to wake up, only to look,
+/// is there somebody to follow at all).
+async fn follow(dir: &Path, hands: &dyn Hands, quick: bool, next: i64, look: bool) -> (i64, bool, bool) {
+    let Some(ctrl) = hands.engine() else { return (next, look, false) };
+    if !cfg!(target_os = "android") && !cfg!(test) || !crate::live::shared(dir) || !ctrl.auth.is_signed_in().await { return (next, look, false); }
+    let found = tokio::time::timeout(Duration::from_secs(if quick { 3 } else { 14 }), async { crate::live::elsewhere(ctrl, &drive(hands).await?).await }).await.ok().flatten();
+    let busy = found.as_ref().is_some_and(|f| f.0);
+    if let Some((_, asks)) = found {
+        let id = |q: &Value| q["id"].as_str().unwrap_or("").to_string();
+        let mut shown = lock(&OF_CHATS);
+        shown.retain(|s| { let still = asks.iter().any(|q| id(q) == *s); if !still { show("asked", &json!({ "id": s })); } still });
+        for q in &asks { if !shown.contains(&id(q)) { show("asks", q); shown.push(id(q)); } }
+    }
+    let (at, only) = sooner(next, chrono::Utc::now().timestamp_millis(), busy, true);
+    (at, if at == next { look } else { only }, true)
+}
 
 /// Yes or no, from a notification: to who has asked, here or where the bot lives.
 async fn yes(dir: &Path, o: &Value) -> Value {
     let (id, device) = (o["id"].as_str().unwrap_or(""), o["device"].as_str().unwrap_or(""));
-    if device.is_empty() || device == super::device(dir) { crate::permissions::answer(id, o["yes"] == true); return json!({}); }
+    // a question has an answer in words, a permission a yes or a no
+    let words = o["text"].as_str();
+    if device.is_empty() || device == super::device(dir) { match words { Some(t) => crate::permissions::reply(id, t), None => crate::permissions::answer(id, o["yes"] == true) } return json!({}); }
     let ctrl = match APP.get().filter(|_| o["page"] != false) { Some((_, c)) => Arc::clone(c), None => Arc::clone(&Alone::new(dir, false).ctrl) };
-    let sent = crate::live::ask(&ctrl, device, &json!({ "chat": o["chat"], "kind": "allow", "id": id, "yes": o["yes"] == true })).await;
-    lock(&SHOWN).retain(|x| x != id);
+    let sent = crate::live::ask(&ctrl, device, &json!({ "chat": o["chat"], "kind": if words.is_some() { "reply" } else { "allow" }, "id": id, "yes": o["yes"] == true, "text": words.unwrap_or("") })).await;
+    for l in [&SHOWN, &OF_CHATS] { lock(l).retain(|x| x != id); }
+    // it did not leave: the question comes back at the next look
     json!({ "sent": sent.is_ok() })
 }
 

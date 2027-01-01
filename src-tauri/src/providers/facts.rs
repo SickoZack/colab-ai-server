@@ -97,16 +97,17 @@ pub fn think_of(m: &Value) -> Option<String> {
     let off = |l: &[String]| l.iter().any(|w| matches!(w.as_str(), "none" | "off" | "disabled" | "toggle"));
     let text = |levels: Vec<&str>, off: bool| levels.into_iter().chain(off.then_some("none")).collect::<Vec<_>>().join(" ");
     // the levels, by name
-    for (way, v) in all.iter().filter(|(way, v)| v.is_array() && about(way)) {
-        let _ = way;
-        let said = words(v);
+    let lists: Vec<Vec<String>> = all.iter().filter(|(way, v)| v.is_array() && about(way)).map(|(_, v)| words(v)).collect();
+    // the switch and the levels can be in two boxes: [{"type": "toggle"}, {"type": "effort", "values": […]}]
+    let switch = lists.iter().any(|l| off(l));
+    for said in &lists {
         let levels: Vec<&str> = LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect();
         if !levels.is_empty() {
             let mandatory = all.iter().find(|(w, _)| about(w) && w.last().is_some_and(|k| k.contains("mandatory") || k.contains("required"))).and_then(|(_, v)| v.as_bool());
-            return Some(text(levels, off(&said) || mandatory == Some(false) || yes(&["toggle", "disable", "optional"])));
+            return Some(text(levels, switch || mandatory == Some(false) || yes(&["toggle", "disable", "optional"])));
         }
-        if !said.is_empty() && off(&said) { return Some("none".into()); } // only on and off
     }
+    if switch { return Some("none".into()); } // only on and off
     // yes or no
     let told = all.iter().filter(|(way, v)| way.len() <= 3 && v.is_boolean() && about(way)).find(|(way, _)| {
         way.last().is_some_and(|k| ["reasoning", "thinking", "reason", "think", "enabled", "supported", "supportsreasoning", "supportsthinking", "isreasoning", "hasreasoning"].contains(&k.as_str()) || k.ends_with("reasoning") || k.ends_with("thinking"))
@@ -161,7 +162,7 @@ fn what(word: &str) -> Option<char> {
     let k = plain(out);
     let has = |l: &[&str]| l.iter().any(|x| k.contains(x));
     if k.is_empty() { return None; }
-    if has(&["embed", "rerank", "moderat", "speech", "audio", "transcri", "tts", "stt", "asr", "music", "classif", "detect", "decision", "rank", "voice", "segment", "guard"]) { return Some('-'); }
+    if has(&["embed", "rerank", "moderat", "speech", "audio", "transcri", "tts", "stt", "asr", "music", "classif", "detect", "decision", "rank", "voice", "segment", "guard", "evaluat", "extract", "realtime"]) { return Some('-'); }
     if matches!(k.as_str(), "i2v" | "t2v" | "v2v" | "r2v") || has(&["video"]) && !has(&["understand", "input"]) || k.contains("predictlongrunning") { return Some('v'); }
     if matches!(k.as_str(), "i2i" | "t2i" | "img") || has(&["image", "picture", "imagine"]) && !has(&["understand", "input", "caption"]) { return Some('i'); }
     if has(&["chat", "text", "llm", "completion", "language", "generatecontent", "messages", "responses", "code", "vlm", "vision", "multimodal", "instruct"]) { return Some('t'); }
@@ -171,6 +172,8 @@ fn what(word: &str) -> Option<char> {
 /// Only what the description says; a name is not enough (see `makes_by_name`).
 pub fn makes_of(m: &Value) -> Makes {
     let (all, mut out) = (inside(m), Makes::default());
+    // who writes down a voice or gives marks has words coming out too, but nobody can talk with it: its trade counts more
+    if ["type", "model_type", "task", "category", "kind", "pipeline_tag"].iter().filter_map(|k| m[*k].as_str()).any(|w| what(w) == Some('-')) { return Makes { said: true, sure: true, ..Default::default() }; }
     let each = |v: &Value, f: &mut dyn FnMut(&str)| match v { Value::String(s) => f(s), Value::Array(_) => words(v).iter().for_each(|w| f(w)), _ => {} };
     // what comes out, said as such: "output_modalities", "modalities": {"output": …}, "modality": "text->image"
     for (way, v) in all.iter().filter(|(way, _)| way.len() <= 3) {
@@ -214,21 +217,36 @@ pub fn makes_by_name(id: &str) -> Makes {
 
 /// Dollars for a million tokens, read and written ("0.3/2.5"). A figure for one token is told from one for a million by its size.
 pub fn cost_of(m: &Value) -> Option<String> {
+    let (read, written) = prices_of(m)?;
+    // two figures are enough to choose
+    let short = |n: f64| { let digits = if n >= 10.0 { 0 } else { 1 - n.max(1e-4).log10().floor() as i32 }.max(0) as usize; let t = format!("{n:.digits$}"); if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
+    (read + written > 0.0).then(|| format!("{}/{}", short(read), short(written)))
+}
+
+/// The same as numbers; (0, 0) = it says that it is free.
+pub fn prices_of(m: &Value) -> Option<(f64, f64)> {
     let all = inside(m);
-    let priced = |way: &[String]| way.len() <= 3 && way.iter().any(|w| w.contains("pric") || w.contains("cost"));
+    let priced = |way: &[String]| way.len() <= 4 && way.iter().any(|w| w.contains("pric") || w.contains("cost"));
     if all.iter().any(|(way, v)| priced(way) && way.last().is_some_and(|k| k == "currency") && v.as_str().is_some_and(|c| !c.eq_ignore_ascii_case("usd"))) { return None; }
     let unit = all.iter().find(|(way, v)| priced(way) && v.is_string() && way.last().is_some_and(|k| k.contains("unit") || k.contains("basis"))).and_then(|(_, v)| v.as_str()).map(plain).unwrap_or_default();
     let of = |names: &[&str]| all.iter().filter(|(way, _)| priced(way)).find_map(|(way, v)| {
-        let k = way.last()?;
-        if !names.iter().any(|n| k.contains(n)) || ["cach", "image", "audio", "video", "reason", "above", "priority", "flex", "batch", "over", "min", "request", "search", "fast", "discount", "original"].iter().any(|x| way.iter().any(|w| w.contains(x))) { return None; }
+        // {"input": {"price": 2}}: the name is one step before
+        let k = way.last().filter(|k| !matches!(k.as_str(), "price" | "amount" | "cost" | "usd")).or(way.len().checked_sub(2).map(|i| &way[i]))?;
+        if way.len() > 3 && way.last() == Some(k) { return None; }
+        if !names.iter().any(|n| k.contains(n)) || ["cach", "image", "audio", "video", "reason", "above", "priority", "flex", "batch", "over", "min", "request", "search", "fast", "discount", "original", "tier", "regional", "multipl"].iter().any(|x| way.iter().any(|w| w.contains(x))) { return None; }
         let n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().trim_start_matches('$').parse().ok())).filter(|n| *n >= 0.0)?;
         let words = format!("{unit} {k}");
         Some(n * if words.contains("million") || words.contains("1m") || words.contains("mtok") { 1.0 } else if words.contains("1k") || words.contains("thousand") { 1e3 } else if n < 1e-3 { 1e6 } else { 1.0 })
     });
     let (read, written) = (of(&["prompt", "input"])?, of(&["completion", "output"])?);
-    // two figures are enough to choose
-    let short = |n: f64| { let digits = if n >= 10.0 { 0 } else { 1 - n.max(1e-4).log10().floor() as i32 }.max(0) as usize; let t = format!("{n:.digits$}"); if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
-    (read + written > 0.0).then(|| format!("{}/{}", short(read), short(written)))
+    Some((read, written))
+}
+
+/// Its description gives the address where it answers ("api": {"images": {"base_url": …}}), and it is not this one: there it has
+/// the language of who made it.
+pub fn answers_elsewhere(m: &Value, root: &str) -> bool {
+    let said: Vec<&str> = inside(m).into_iter().filter(|(way, _)| way.len() <= 4 && way.last().is_some_and(|k| k == "baseurl")).filter_map(|(_, v)| v.as_str()).filter(|u| u.starts_with("http")).collect();
+    !said.is_empty() && !said.iter().any(|u| u.trim_end_matches('/') == root.trim_end_matches('/'))
 }
 
 /// The name a request has to use.

@@ -144,6 +144,7 @@
     if (!editing("tempRange")) el("tempRange").value = String(chatTemperature || 0);
     showTemperature();
     on("setCompact", autoCompactOn);
+    say("setVoiceVal", window.VoiceLangs?.name() || "");
     for (const [id, video] of [["setImgModel", false], ["setVidModel", true]]) {
       const name = window.Providers?.makerName?.(video) || "";
       say(id, name ? name.split(" · ")[0] : t("GPU Colab"));
@@ -275,6 +276,7 @@
       case "search": return press("btnSearchKey");
       case "addons": return window.Addons?.open();
       case "team": return Team.open();
+      case "voices": return VoiceLangs.open();
       case "refresh": return press("btnRefresh");
       case "drive": return invoke("drive_folder_link").then(openExternal).catch((e) => notify(errText(e)));
       case "update": return window.Update?.check(true);

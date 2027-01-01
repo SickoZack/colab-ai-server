@@ -46,8 +46,11 @@ object PermissionNotice {
     )
     // on the lock screen the phone must be unlocked first (Android 12+)
     fun action(title: String, allow: Boolean) = NotificationCompat.Action.Builder(0, title, answer(allow)).setAuthenticationRequired(true).build()
+    // a chat of the computer opens at itself, everything else of the bot in its page
+    val at = bot?.optString("open")?.ifEmpty { "bot" }
     val open = PendingIntent.getActivity(
-      ctx, if (bot == null) 3 else 5, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).apply { if (bot != null) putExtra("open", "bot") },
+      ctx, when (at) { null -> 3; "bot" -> 5; else -> 100 + (at.hashCode() and 0xffffff) },
+      Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).apply { if (at != null) putExtra("open", at) },
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val b = NotificationCompat.Builder(ctx, CHANNEL)
@@ -69,7 +72,8 @@ object PermissionNotice {
       } else {
         // the text written there is put in the intent by the system: it must be one that can change
         val reply = PendingIntent.getBroadcast(
-          ctx, 4, Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId),
+          ctx, 4, Intent(ctx, PermissionReceiver::class.java).setData(Uri.fromParts("daemon", askId, null)).putExtra("id", askId)
+            .putExtra("device", bot?.optString("device")).putExtra("chat", bot?.optString("chat")),
           PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
         )
         val input = RemoteInput.Builder("text").setLabel("Rispondi").setChoices(choices.toTypedArray()).build()
@@ -88,17 +92,18 @@ class PermissionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val id = intent.getStringExtra("id") ?: return
     PermissionNotice.clear(context, id)
-    RemoteInput.getResultsFromIntent(intent)?.getCharSequence("text")?.let {
-      Page.run("window.onQuestionAnswer&&window.onQuestionAnswer(${JSONObject.quote(id)},${JSONObject.quote(it.toString().take(4000))})")
+    val words = RemoteInput.getResultsFromIntent(intent)?.getCharSequence("text")?.toString()?.take(4000)
+    if (words != null && intent.getStringExtra("chat") == null) {
+      Page.run("window.onQuestionAnswer&&window.onQuestionAnswer(${JSONObject.quote(id)},${JSONObject.quote(words)})")
       return
     }
     val allow = intent.getBooleanExtra("allow", false)
     val chat = intent.getStringExtra("chat") ?: return Page.run("window.onPermissionAnswer&&window.onPermissionAnswer(${JSONObject.quote(id)},$allow)")
-    // of the bot: also with no page, and to the device where it lives
+    // of the bot, or of a chat of the computer: also with no page, and to the device where it waits
     val ctx = context.applicationContext
     val wait = goAsync()
     Thread {
-      try { Bot.ask(ctx, JSONObject().put("do", "yes").put("id", id).put("yes", allow).put("chat", chat).put("device", intent.getStringExtra("device") ?: "")) } finally { wait.finish() }
+      try { Bot.ask(ctx, JSONObject().put("do", "yes").put("id", id).put("yes", allow).put("chat", chat).put("device", intent.getStringExtra("device") ?: "").apply { if (words != null) put("text", words) }) } finally { wait.finish() }
     }.start()
   }
 }

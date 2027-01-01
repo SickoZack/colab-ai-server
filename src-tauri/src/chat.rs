@@ -12,6 +12,7 @@ mod calls;
 mod memory;
 mod pace;
 pub(crate) mod prompt;
+pub mod copies;
 pub mod team;
 mod research;
 mod room;
@@ -69,7 +70,7 @@ pub struct CreatedFile {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatDeltaEvent {
     pub message_id: String,
@@ -701,6 +702,52 @@ pub fn signed(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilde
         Some((key, how)) => crate::providers::door::signed(req, &how, &key),
         None => req.header("Authorization", format!("Bearer {}", api_key())),
     }
+}
+
+/// `signed`, for a request that belongs to a conversation: a service that keeps each one on the machine that already read it is
+/// told which one it is, so what was read is not read (and paid) again.
+fn signed_talk(req: reqwest::RequestBuilder, url: &str, body: &Value) -> reqwest::RequestBuilder {
+    let req = signed(req, url);
+    match crate::providers::session_for(url) { Some(h) => req.header(h, talk_id(body)), None => req }
+}
+
+/// The same for the whole conversation, and only for it: it comes from how it begins, which every request carries.
+fn talk_id(body: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let first = body["messages"].as_array().into_iter().flatten().find(|m| m["role"] != "system").map(|m| m["content"].to_string()).unwrap_or_default();
+    let mut h = std::hash::DefaultHasher::new();
+    first.hash(&mut h);
+    format!("ses_{:016x}", h.finish())
+}
+
+/// Does a request say how things have to be, more than what to do? Then it is worth looking for the case that breaks a rule.
+/// Told from its shape, in any language: some length, and a list, or several sentences or clauses.
+fn has_rules(request: &str) -> bool {
+    let n = request.chars().count();
+    let points = request.lines().filter(|l| { let l = l.trim_start(); l.starts_with(['-', '*', '•']) || l.split_once(['.', ')']).is_some_and(|(k, _)| !k.is_empty() && k.len() < 3 && k.chars().all(|c| c.is_ascii_digit())) }).count();
+    let clauses = request.matches([';', '。', '；']).count() + request.split_inclusive(". ").filter(|s| s.chars().count() > 25).count();
+    n >= 220 && (points >= 3 || clauses >= 4)
+}
+
+/// How many times an answer is sent back to work for the goal of the session.
+const GOAL_ROUNDS: usize = 12;
+
+/// The last line of an answer about the goal: (reached, else why not). None = it does not say.
+fn goal_end(text: &str) -> Option<(bool, String)> {
+    let l = text.trim_end().lines().last()?.trim_matches(|c: char| c.is_whitespace() || "*`_#>".contains(c));
+    let (head, rest) = l.split_once(':')?;
+    if !head.trim().eq_ignore_ascii_case("goal") { return None; }
+    let r = rest.trim_matches(|c: char| c.is_whitespace() || "*`_".contains(c));
+    let low = r.to_ascii_lowercase();
+    if low.trim_end_matches('.') == "reached" { return Some((true, String::new())); }
+    low.starts_with("blocked").then(|| (false, r["blocked".len()..].trim_start_matches(|c: char| !c.is_alphanumeric()).to_string()))
+}
+
+/// The same answer for the user, without that line.
+fn without_goal_line(text: &str) -> String {
+    let t = text.trim_end();
+    if goal_end(t).is_none() { return t.to_string(); }
+    t.rfind('\n').map_or(String::new(), |i| t[..i].trim_end().to_string())
 }
 
 /// Which model really wrote an answer, by message: a router ("openrouter/free") says it only in the stream.
@@ -1991,6 +2038,9 @@ pub struct ChatStreamState {
     pub cache_use: Option<CacheUse>,
     pub done: bool,
     pub error: Option<String>,
+    /// Thoughts, notes and steps in the order they came, for who follows it from another device (live.rs)
+    #[serde(skip)]
+    pub line: crate::bot::talk::Line,
 }
 
 impl ChatStreamState {
@@ -2003,6 +2053,7 @@ impl ChatStreamState {
         if ev.message_id != self.message_id {
             return;
         }
+        self.line.apply(ev);
         if let Some(st) = &ev.tool_step {
             if let Some(ex) = self.tool_steps.iter_mut().find(|x| x.id == st.id) {
                 ex.label = st.label.clone();
@@ -2395,6 +2446,8 @@ pub struct ChatOptions {
     pub hurry: bool,
     /// Session goal set with /goal: the agent keeps working until it is reached
     pub goal: String,
+    /// What the user wants a compaction to keep above all
+    pub focus: String,
     /// Iterative multi-hop Deep Research mode (inspired by local-deep-research, MIT)
     pub deep_research: bool,
     /// Default search focus mode: all | academic | coding | social | news (Perplexica-style, MIT)
@@ -2570,7 +2623,7 @@ impl LlmChatClient {
         }
     }
 
-    fn options(&self) -> ChatOptions {
+    pub fn options(&self) -> ChatOptions {
         self.opts.read().map(|g| g.clone()).unwrap_or_default()
     }
 
@@ -2622,6 +2675,13 @@ impl LlmChatClient {
         let mut round: Vec<(usize, Option<usize>)> = jobs.iter().enumerate().map(|(k, j)| (k, j.by)).collect();
         let mut stop_sent = false;
         let mut since: Vec<Option<std::time::Instant>> = vec![None; n];
+        // more than one that can write: each in its own copy of the folder
+        let copies = if agent && n > 1 && !matches!(crate::permissions::mode(), crate::permissions::Mode::Plan) {
+            let ws = workspace_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || copies::Copies::make(&ws, n)).await.ok().flatten().map(Arc::new)
+        } else { None };
+        // without a team they share the model of the answer: a few at a time, the others wait for their turn
+        let few = Arc::new(tokio::sync::Semaphore::new(3));
         // the second time only what found nobody at home
         for again in [false, true] {
             if round.is_empty() || stop_sent { break; }
@@ -2641,10 +2701,10 @@ impl LlmChatClient {
             let futs = round.iter().zip(&children).map(|(&(k, by), child)| {
                 let etx = etx.clone();
                 let (url, alias) = by.and_then(|i| crew.get(i)).map(|h| (h.url.clone(), h.alias.clone())).unwrap_or_else(|| (base_url.to_string(), model_alias.to_string()));
-                let door = by.and_then(|i| doors.get(i)).cloned();
+                let door = by.and_then(|i| doors.get(i)).cloned().or_else(|| Some(few.clone()));
                 let prompt = format!("You are the helper «{}»{} Do ONLY your job, with the tools, then write a short and complete report: what you found or did, paths, data, sources with links.",
-                    roles[k], if n > 1 { format!(", one of {n} at work at the same time in the same folder: do not touch what is not in your job.") } else { ".".into() });
-                let (child, task, msg, ws) = (child.clone(), jobs[k].task.clone(), message_id.to_string(), workspace_dir.to_path_buf());
+                    roles[k], if n > 1 { if copies.is_some() { format!(", one of {n} at work at the same time. This folder is a copy for you alone: what you change is put in the real one when you have finished. Change only what is in your job. `.git`, `node_modules` and the like are not in it: if a check needs them say so in the report.") } else { format!(", one of {n} at work at the same time in the same folder: do not touch what is not in your job.") } } else { ".".into() });
+                let (child, task, msg, ws) = (child.clone(), match &copies { Some(c) => jobs[k].task.replace(&*workspace_dir.to_string_lossy(), &c.of(k).to_string_lossy()), None => jobs[k].task.clone() }, message_id.to_string(), copies.as_ref().map(|c| c.of(k)).unwrap_or_else(|| workspace_dir.to_path_buf()));
                 async move {
                     // as many together as its model serves
                     let _place = match door { Some(d) => d.acquire_owned().await.ok(), None => None };
@@ -2676,6 +2736,7 @@ impl LlmChatClient {
                     if st.kind != "user" && st.kind != "todo" {
                         if st.done { o.steps += 1; }
                         st.id = format!("{step_id}-a{k}-{}{}", if again { "r" } else { "" }, st.id);
+                        if let Some(c) = &copies { (st.label, st.detail) = (c.told(k, &st.label), st.detail.map(|d| c.told(k, &d))); }
                         st.label = format!("↳ [{}] {}", roles[k], st.label);
                         on_event(step_event(&ev.message_id, &st.id, &st.kind, st.label, st.detail, st.done, ev.sources.clone()));
                     }
@@ -2715,6 +2776,24 @@ impl LlmChatClient {
                     done[k].by = who(next);
                     round.push((k, next));
                 }
+            }
+        }
+        if let Some(c) = &copies {
+            // what they left running would write in a folder that goes away
+            #[cfg(any(target_os = "linux", windows))]
+            for k in 0..n { crate::shell::stop_in(&c.of(k)).await; }
+            for k in 0..n {
+                let o = &mut done[k];
+                o.report = c.told(k, &o.report);
+                o.files.clear();
+                // stopped in the middle, or failed: half a work is not brought in
+                if o.error.is_some() || stop_sent && !o.over { continue; }
+                let (c, role) = (c.clone(), roles[k].clone());
+                let id = crate::journal::answer();
+                let back = tokio::task::spawn_blocking(move || crate::journal::as_answer(&id, || c.bring(k, &role))).await.unwrap_or_default();
+                let name = |f: &std::path::Path| workspace_dir.join(f).to_string_lossy().into_owned();
+                o.files = back.files.iter().map(|f| name(f)).collect();
+                o.left = back.left.iter().map(|(f, why)| (f.to_string_lossy().into_owned(), why.clone())).collect();
             }
         }
         for o in done.iter_mut() { o.over = true; }
@@ -3125,7 +3204,7 @@ impl LlmChatClient {
             "stream": false, "temperature": 0.3, "max_tokens": max_tokens,
         });
         apply_reasoning_params(&mut body, "off");
-        let resp = tokio::time::timeout(Duration::from_secs(120), signed(self.http.post(&endpoint), &endpoint)
+        let resp = tokio::time::timeout(Duration::from_secs(120), signed_talk(self.http.post(&endpoint), &endpoint, &body)
             .header("Content-Type", "application/json")
             .json(&body_for(&endpoint, &body)).send())
             .await.map_err(|_| "tempo scaduto".to_string())?.map_err(|e| e.to_string())?;
@@ -3533,7 +3612,7 @@ impl LlmChatClient {
             body["return_progress"] = Value::Bool(true);
             body["timings_per_token"] = Value::Bool(true); // ours only (LLAMA_FIELDS): how many it has written, with every piece
         }
-        let send_fut = signed(self.http.post(endpoint), endpoint)
+        let send_fut = signed_talk(self.http.post(endpoint), endpoint, &body)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .json(&body_for(endpoint, &body))
@@ -3591,7 +3670,9 @@ impl LlmChatClient {
             let low_err = err_txt.to_lowercase();
             let of_thoughts = ["messages", THOUGHTS[0], THOUGHTS[2], THOUGHTS[3]].iter().any(|k| low_err.contains(k));
             let of_level = low_err.contains("effort") || !crate::providers::levels_in(&err_txt).is_empty() || !of_thoughts && (low_err.contains("reasoning") || low_err.contains("thinking"));
-            if of_level && refused < 2 && body["reasoning_effort"].is_string() && crate::providers::is_external(endpoint) {
+            if crate::providers::learn_session(endpoint, &err_txt) {
+                retried = true; // it wants to know which conversation it is
+            } else if of_level && refused < 2 && body["reasoning_effort"].is_string() && crate::providers::is_external(endpoint) {
                 // this API model refuses the level: what it takes is learned, for this request and for the next ones
                 let (model, wanted) = (body["model"].as_str().unwrap_or(""), body["reasoning_effort"].as_str().unwrap_or(""));
                 if !crate::providers::learn(endpoint, model, wanted, &err_txt, refused > 0) {
@@ -3635,7 +3716,7 @@ impl LlmChatClient {
             }
             match tokio::time::timeout(
                 Duration::from_secs(90),
-                signed(self.http.post(endpoint), endpoint)
+                signed_talk(self.http.post(endpoint), endpoint, &body)
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream")
                     .json(&body_for(endpoint, &body))
@@ -4254,6 +4335,9 @@ impl LlmChatClient {
         let mut last_todo_seq = 0usize;
         let mut own_list = false; // the list of a research, made by the app: it closes by itself, the model is not asked about it
         let mut todo_nudged = false;
+        let mut rules_nudged = false;
+        let goal = if agent_mode && !is_sub { opts.goal.trim().to_string() } else { String::new() };
+        let (mut goal_asked, mut goal_seq) = (0usize, 0usize); // how many times it was asked about it, and the calls made until then
 
         // Deep Research in visible steps (chat/research.rs): a plan made from the whole conversation, that the user sees as a list;
         // one researcher for each part when they are more than one, at work together; then the agent checks, fills the gaps and
@@ -4506,6 +4590,35 @@ impl LlmChatClient {
                 }
                 continue;
             }
+            // the goal of the user: it stops when it is reached, and it has to show it
+            if pending_calls.is_empty() && !goal.is_empty() && turn + 2 < max_tool_rounds {
+                let end = goal_end(&visible);
+                // it says the same again without having done anything more: it would go on like this for ever
+                let still = goal_asked > 0 && call_seq == goal_seq;
+                match end {
+                    Some((reached, why)) if goal_asked > 0 || !reached => {
+                        step_counter += 1;
+                        let (label, detail) = if reached { ("Obiettivo raggiunto".to_string(), "reached") } else { (format!("Obiettivo fermo: {}", if why.is_empty() { "serve una tua scelta" } else { &why }), "blocked") };
+                        on_event(step_event(&message_id, &format!("goal_{step_counter}"), "verify", label, Some(detail.into()), true, None));
+                        final_visible_text = without_goal_line(&format!("{written}{visible}"));
+                        need_clean_synthesis = final_visible_text.is_empty();
+                        if written.is_empty() { thought = res.thoughts(su.thoughts); }
+                        break;
+                    }
+                    _ if goal_asked < GOAL_ROUNDS && !(still && goal_asked > 1) => {
+                        (goal_asked, goal_seq) = (goal_asked + 1, call_seq);
+                        written.clear();
+                        messages.push(res.with_thoughts(su.thoughts, json!({ "role": "assistant", "content": res.turn_content })));
+                        messages.push(json!({ "role": "user", "content": format!("[App] The goal set by the user is: «{goal}». You may stop only when it is reached. Look for what would prove that it is NOT: take each part of it, try the cases that could break it, and look at what really happens now (a command, a test, the page, the file). If something is missing go on working at once. When you have seen with your own checks that everything is reached, write the final answer for the user and, alone on its last line, `GOAL: REACHED`. If only the user can unblock it, say what you need and end with `GOAL: BLOCKED - why`.") }));
+                        step_counter += 1;
+                        on_event(step_event(&message_id, &format!("verify_{step_counter}"), "verify", if goal_asked == 1 { "Controllo se l'obiettivo è raggiunto".into() } else { format!("Obiettivo non ancora raggiunto: continuo ({goal_asked})") }, None, true, None));
+                        on_event(ChatDeltaEvent { replace_content: Some(String::new()), ..step_event(&message_id, "", "", String::new(), None, true, None) }.without_step());
+                        turn += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // before saying that it is done: sent back to work, once for each reason
             if pending_calls.is_empty() && agent_mode && turn + 2 < max_tool_rounds {
                 let open = todo_state.iter().filter(|i| i["status"] != "completed").count();
@@ -4519,11 +4632,17 @@ impl LlmChatClient {
                 };
                 let back = if !missing.is_empty() {
                     let l = missing.join("`, `");
-                    Some((format!("The request names `{l}`, but there is no file with that name. If it should be there, make it now with exactly that name (rename the one you made if it is the same thing). Then write the final answer."), format!("Manca un file nominato nella richiesta: {}", missing.join(", "))))
+                    Some((format!("The request names `{l}`, but there is no file with that name. If it should be there, make it now with exactly that name (rename the one you made if it is the same thing). One that a program makes by itself when it runs is not made by hand. Then write the final answer."), format!("Manca un file nominato nella richiesta: {}", missing.join(", "))))
                 } else if !verify_nudged && last_modify_seq > last_check_seq {
                     // files were changed and nothing was checked after
                     verify_nudged = true;
-                    Some((format!("Before you finish: nothing was checked after your last change. Take the request again{} and check each thing it asks for with evidence: run it or its tests, read the changed files. If something is wrong repair it. Then write the final answer.", asked(&history)), "Verifico il risultato prima di concludere".into()))
+                    Some((format!("Before you finish: nothing was checked after your last change. Take the request again{} and check each thing it asks for with evidence: run it or its tests, read the changed files. For every rule it states try the case that would break it (the edges, two rules that meet, a wrong or empty value), and look if the figures make sense. If something is wrong repair it. Then write the final answer.", asked(&history)), "Verifico il risultato prima di concludere".into()))
+                } else if !rules_nudged && matches!(reasoning_effort, "high" | "xhigh" | "max") && last_modify_seq > 0 && goal.is_empty() && !is_sub && has_rules(&asked(&history)) {
+                    // it has tried what it made, but the cases it thought of are the ones it had in mind while writing: once, it looks
+                    // for the ones it did not
+                    // (measured on the jobs of tests/exam: 16 right out of 19 against 14 out of 20, for twice the time: only for who asks for care)
+                    rules_nudged = true;
+                    Some((format!("Before you finish, try to prove yourself wrong. Here is the request again:\n{}\n\nGo through its rules one by one. For each, think of the case most likely to break what you made and that you have NOT tried yet: the edges (none, one, the first, the last), two rules that meet, something done, undone and done again, a wrong or empty value, data written differently from the example. Run those cases now, all together in one command outside of the work folder, and compare what comes out with what the rule says; look if totals and figures make sense. Repair what is wrong. Then write the final answer.", asked(&history)), "Cerco gli errori che non ho provato".into()))
                 } else if !todo_nudged && unfinished > 0 {
                     // the plan still has steps to do: finish them, or say in the list that they are done / not needed
                     todo_nudged = true;
@@ -4581,7 +4700,8 @@ impl LlmChatClient {
             let mut round_shot: Option<Value> = None; // goes after all the tool results of this round
             let mut round_pics: Vec<Value> = Vec::new();
             for call in pending_calls {
-                let call = call.inside();
+                let mut call = call.inside();
+                crate::harness::name_as_there(&call.name, &mut call.arguments, &workspace_dir);
                 step_counter += 1;
                 let step_id = format!("step_{step_counter}");
                 // the same call with the same arguments a third time: it will not give anything new
@@ -4935,8 +5055,8 @@ impl LlmChatClient {
                                 if new { crate::harness::tool_write_file(&workspace_dir, &p, &content).map(|f| (f, 0, String::new())) } else { crate::harness::tool_edit_file_multi(&workspace_dir, &p, &edits, all) }
                             })
                         };
-                        // instructions the user has just read and allowed
-                        if let (Ok((f, ..)), true) = (&done, asked) {
+                        // instructions the user has just read and allowed: a yes to this very change, not only somebody who could give it
+                        if let (Ok((f, ..)), true) = (&done, said_yes) {
                             if crate::permissions::guides(f) { crate::trust::remember(f, String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default()).trim(), true); }
                         }
                         let (lbl, out, shown) = match done {
@@ -5982,6 +6102,33 @@ mod cache_tests {
         }
         assert_eq!(u, Some(CacheUse { cached: 19_000, prompt: 30_000 }));
         assert_eq!(CacheUse::add(None, None, Some(10)), None); // a service that does not say it
+    }
+
+    #[test]
+    fn a_request_with_rules_is_known_by_its_shape() {
+        use super::has_rules;
+        assert!(!has_rules("Correggi l'errore in a.py") && !has_rules(&"parola ".repeat(60)));
+        assert!(has_rules(&format!("Scrivi un programma:\n{}", "- una regola lunga abbastanza da contare qualcosa, con il suo caso\n".repeat(4))));
+        assert!(has_rules(&"Le righe ripetute valgono una volta; quelle senza prezzo si scartano; ".repeat(4)));
+    }
+
+    #[test]
+    fn the_goal_has_its_own_last_line() {
+        use super::{goal_end, without_goal_line};
+        assert_eq!(goal_end("Fatto.\n\n**GOAL: REACHED**\n"), Some((true, String::new())));
+        assert_eq!(goal_end("x\n`Goal: blocked - serve la chiave`"), Some((false, "serve la chiave".into())));
+        for t in ["GOAL: REACHED\nma non del tutto", "the goal: reached soon", "Goal: not reached", "", "Fatto: reached"] { assert_eq!(goal_end(t), None, "{t}"); }
+        assert_eq!((without_goal_line("A\n\nGOAL: REACHED"), without_goal_line("A\nB")), ("A".to_string(), "A\nB".to_string()));
+    }
+
+    #[test]
+    fn a_conversation_keeps_its_name() {
+        let talk = |l: serde_json::Value| super::talk_id(&json!({ "messages": l }));
+        let first = json!({ "role": "user", "content": "one" });
+        let a = talk(json!([{ "role": "system", "content": "s" }, first]));
+        assert_eq!(a, talk(json!([{ "role": "system", "content": "other" }, first, { "role": "assistant", "content": "two" }, { "role": "user", "content": "three" }])));
+        assert_ne!(a, talk(json!([{ "role": "user", "content": "four" }])));
+        assert!(a.starts_with("ses_") && a.len() == 20);
     }
 
     #[test]

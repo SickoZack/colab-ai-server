@@ -81,10 +81,11 @@ async function maybeAutoCompact() {
 }
 
 /** True when the conversation was compacted. */
-function compactChat(auto = false) {
+/** `focus`: what the user wants kept above all. */
+function compactChat(auto = false, focus = "") {
   if (compactionOf()) return compactionOf().done;
   if (answering() || !chatHistory.some((m) => m.role === "assistant")) return Promise.resolve(false);
-  const run = { chat: currentChatId, auto, label: "Preparo la conversazione…" };
+  const run = { chat: currentChatId, auto, focus, label: "Preparo la conversazione…" };
   compactions.set(run.chat, run);
   const changed = () => { showCompacting(); updateSendButton(); updateContextMeter(); updateKeepAlive(snap || {}); }; // on the phone it goes on with the screen off
   run.done = runCompaction(run, auto).finally(() => { compactions.delete(run.chat); changed(); });
@@ -94,7 +95,7 @@ function compactChat(auto = false) {
 
 async function runCompaction(run, auto) {
   try {
-    const r = await invoke("compact_chat_context", { request: chatRequest(), chatId: run.chat, used: lastRealContextTokens || null });
+    const r = await invoke("compact_chat_context", { request: chatRequest(), chatId: run.chat, used: lastRealContextTokens || null, focus: run.focus || null });
     const mark = { id: `cmp-${Date.now()}`, role: "compacted", content: r.memory, short: r.short?.length ? r.short : undefined, beforeTokens: r.before, afterTokens: r.after, auto, isStreaming: false };
     const open = run.chat === currentChatId;
     const list = withMarker(messagesOf(run.chat), mark, r.keep);

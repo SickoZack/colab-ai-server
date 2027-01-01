@@ -237,10 +237,16 @@ const STARTS: &[&str] = &["bin", ".local/bin", ".local/share/applications", ".lo
 const START_FILES: &[&str] = &[".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".kshrc", ".cshrc", ".tcshrc", ".inputrc",
     ".xinitrc", ".xprofile", ".xsession", ".xsessionrc", ".pam_environment", ".gitconfig", "profile.ps1", "microsoft.powershell_profile.ps1", "microsoft.vscode_profile.ps1"];
 
+/// For Windows `AGENTS.md.`, `AGENTS.md ` and `AGENTS.md::$DATA` are all AGENTS.md.
+fn plain_name(n: &str) -> &str {
+    if matches!(n, "." | "..") { return n; }
+    n.split(':').next().unwrap_or(n).trim_end_matches(['.', ' '])
+}
+
 /// A change here works later, at the next terminal or at the next sign-in, outside of any fence.
 pub fn starts_by_itself(path: &Path) -> bool {
     let text = path.to_string_lossy().to_lowercase().replace('\\', "/");
-    if text.contains("/start menu/programs/startup") || text.rsplit('/').next().is_some_and(|n| START_FILES.contains(&n)) { return true; }
+    if text.contains("/start menu/programs/startup") || text.rsplit('/').next().is_some_and(|n| START_FILES.contains(&plain_name(n))) { return true; }
     let h = home();
     if h.as_os_str().is_empty() { return false; }
     let Ok(rest) = path.strip_prefix(&h).or_else(|_| path.strip_prefix(real(&h))) else { return false };
@@ -272,7 +278,7 @@ pub fn starts_in(home: &Path, dir: &Path) -> Vec<PathBuf> {
 /// Files that a program of the user runs, or follows, by itself: git its hooks and settings, an editor its tasks, another
 /// agent its orders, the terminal its own. A change in there works later, outside of any fence.
 fn runs_by_itself(path: &Path) -> Option<&'static str> {
-    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    let parts: Vec<String> = path.components().map(|c| plain_name(&c.as_os_str().to_string_lossy()).to_lowercase()).collect();
     let has = |d: &str| parts.iter().any(|c| c == d);
     let name = parts.last().map(String::as_str).unwrap_or("");
     if has(".git") {
@@ -288,7 +294,12 @@ fn runs_by_itself(path: &Path) -> Option<&'static str> {
 
 /// The instructions of a folder for whoever works in it: they go in every chat there.
 pub fn guides(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n.to_uppercase().as_str(), "AGENTS.MD" | "CLAUDE.MD"))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(plain_name(n).to_uppercase().as_str(), "AGENTS.MD" | "CLAUDE.MD"))
+}
+
+/// Never changed without a question: what runs, or guides an agent, by itself.
+pub fn by_itself(path: &Path) -> bool {
+    runs_by_itself(path).is_some() || guides(path)
 }
 
 const STEERS: &str = "Guida l'agente in tutte le prossime chat di questa cartella.";
@@ -1099,14 +1110,14 @@ pub fn wary_question(mode: Mode, name: &str, args: &Value) -> Option<Question> {
 }
 
 /// A question asked by a step of an answer: `emit` puts it on the screen with the id that `answer` wants, a different
-/// one each time (more chats, or more agents of the same one, can ask together). Waits 10 minutes at most, then it is
+/// one each time (more chats, or more agents of the same one, can ask together). It waits as long as `ask_text`, then it is
 /// a no; dropped before (Stop), nobody waits for it any more.
 pub async fn ask(step: &str, emit: impl FnOnce(&str)) -> bool {
     ask_text(step, emit, None).await.as_deref() == Some("yes")
 }
 
 /// The words of the user; empty = they leave the choice to the agent, None = nobody answered. `wait`: for how long, else ten
-/// minutes.
+/// minutes, or more when the question is seen on the other devices too: a phone asleep needs some to show it.
 pub async fn ask_text(step: &str, emit: impl FnOnce(&str), wait: Option<std::time::Duration>) -> Option<String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     struct Open(String);
@@ -1119,7 +1130,7 @@ pub async fn ask_text(step: &str, emit: impl FnOnce(&str), wait: Option<std::tim
     let (tx, rx) = oneshot::channel();
     pending().lock().unwrap_or_else(|e| e.into_inner()).insert(open.0.clone(), tx);
     emit(&open.0);
-    tokio::time::timeout(wait.unwrap_or(std::time::Duration::from_secs(600)), rx).await.ok()?.ok()
+    tokio::time::timeout(wait.unwrap_or_else(crate::live::patience), rx).await.ok()?.ok()
 }
 
 pub fn interactive() -> bool {
@@ -1300,6 +1311,12 @@ mod tests {
 
     /// On a phone the work folder is among the data of the app: every file the agent read there was a question (1.0.100)
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_other_names_windows_gives_to_a_file() {
+        for n in ["AGENTS.md", "AGENTS.md.", "agents.md. .", "AGENTS.md::$DATA", "CLAUDE.md:x", ".envrc.", ".mcp.json::$DATA", ".git./config", ".bashrc ", ".GIT::$INDEX_ALLOCATION/hooks/x"] { assert!(by_itself(&Path::new("/w").join(n)), "{n}"); }
+        for n in ["AGENTS.md.txt", "my-agents.md", "git/config", "a.b", "..."] { assert!(!by_itself(&Path::new("/w").join(n)), "{n}"); }
+    }
+
     #[test]
     fn what_starts_by_itself_is_asked_for_also_in_the_home() {
         let h = home();

@@ -14,6 +14,9 @@
     { name: "DeepSeek", base: "https://api.deepseek.com", note: "chat, costa poco" },
     { name: "Groq", base: "https://api.groq.com/openai/v1", note: "chat, velocissimo" },
     { name: "Mistral", base: "https://api.mistral.ai/v1", note: "chat" },
+    { name: "Vercel", base: "https://ai-gateway.vercel.sh/v1", note: "di tutto, chat e immagini" },
+    { name: "OpenCode", base: "https://opencode.ai/inference/openai/v1", note: "chat, paghi a consumo" },
+    { name: "OpenCode Go", base: "https://opencode.ai/inference/go/openai/v1", note: "chat, in abbonamento" },
   ];
   // the public catalogue is of the ones to talk to: these only make pictures and films. Here is only where they are
   const DRAWERS = [["Black Forest Labs", "https://api.bfl.ai"], ["Ideogram", "https://api.ideogram.ai"], ["Kie.ai", "https://api.kie.ai"], ["Luma AI", "https://api.lumalabs.ai"], ["Recraft", "https://external.api.recraft.ai"], ["Replicate", "https://api.replicate.com/v1"], ["Runway", "https://api.dev.runwayml.com"], ["Stability AI", "https://api.stability.ai"]]
@@ -145,6 +148,9 @@
   const BACK = '<svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>';
   const cap = (t) => `<div class="pk-cap">${esc(t)}</div>`;
   const hostOf = (b) => { try { return new URL(/^\w+:\/\//.test(b) ? b : `https://${b}`).host; } catch (_) { return b; } };
+  const rootOf = (b) => String(b).replace(/\/+$/, "").replace(/\/v1$/, "");
+  /** Is it already connected? Two services of the same house are told apart by their address. */
+  const taken = (k) => data.providers.some((p) => hostOf(p.base) === hostOf(k.base) && (KNOWN.filter((x) => hostOf(x.base) === hostOf(k.base)).length === 1 || rootOf(p.base) === rootOf(k.base)));
   const count = (n, one, many) => (n === 1 ? one : many.replace("{0}", n));
   /** What a provider has, in a few words. */
   function sum(p) {
@@ -165,7 +171,7 @@
       return rows.length ? `<div class="pk-box">${rows.join("")}</div>` : `<div class="pk-empty"><p>${found ? "Non lo conosco ancora: incolla l'indirizzo che trovi nella sua guida (di solito finisce con /v1)." : "Cerco…"}</p></div>`;
     }
     const mine = data.providers.map((p) => line(`data-edit="${esc(p.id)}"`, p.name, sum(p).length ? bits(sum(p)) : `<span>${p.hasKey ? "aprilo e aggiorna i modelli" : "senza chiave"}</span>`));
-    const tiles = KNOWN.filter((k) => !data.providers.some((p) => hostOf(p.base) === hostOf(k.base))).map((k) => `<button type="button" class="pk-tile" data-base="${esc(k.base)}" data-name="${esc(k.name)}"><b data-no-i18n>${esc(k.name)}</b><small>${esc(k.note)}</small></button>`);
+    const tiles = KNOWN.filter((k) => !taken(k)).map((k) => `<button type="button" class="pk-tile" data-base="${esc(k.base)}" data-name="${esc(k.name)}"><b data-no-i18n>${esc(k.name)}</b><small>${esc(k.note)}</small></button>`);
     return (mine.length ? cap("Collegati") + `<div class="pk-box">${mine.join("")}</div>` : "") + cap(mine.length ? "Aggiungine un altro" : "Scegli da dove cominciare") + `<div class="pk-tiles">${tiles.join("")}</div>` +
       `<p class="pk-note">Va bene qualsiasi provider: l'app scopre da sola dove risponde, quali modelli ha e che cosa sanno fare.</p><p class="pk-note">Le chiavi restano nell'app e nel tuo Google Drive, per averle anche sugli altri dispositivi. Quello che scrivi va al provider che scegli.</p>`;
   }

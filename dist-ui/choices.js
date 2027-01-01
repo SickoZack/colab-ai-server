@@ -13,6 +13,7 @@ const CHOICES = {
   recentFilms: () => {},
   recentPictures: () => {},
   studioKind: () => {},
+  voiceLang: () => { window.Settings?.sync(); window.VoiceLangs?.look(); },
   modelView: () => window.ModelSettings?.look(),
 };
 /** Changed here by the user: saved, and sent to the other devices. */

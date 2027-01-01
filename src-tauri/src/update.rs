@@ -27,7 +27,7 @@ const EVERY: i64 = 6 * 3_600_000;
 const BIGGEST: u64 = 400 << 20;
 
 /// Only in the self-test: a pretend page of downloads, and the key of who made it.
-fn pretend(name: &str) -> Option<String> {
+pub(crate) fn pretend(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|_| std::env::var_os("COLAB_AB_SELFTEST").is_some())
 }
 

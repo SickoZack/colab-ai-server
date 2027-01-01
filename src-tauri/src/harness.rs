@@ -767,6 +767,35 @@ pub fn similar_paths(workspace: &Path, missing: &Path) -> Vec<String> {
     out
 }
 
+/// A file that is there under a name that only looks the same: accents in two pieces, curly quotes, the special spaces a Mac
+/// puts in the names of its screenshots, an "@" before it. Only a real file of the same folder, and only if there is one.
+fn as_there(p: PathBuf) -> PathBuf {
+    use unicode_normalization::UnicodeNormalization;
+    // another computer is not looked at: this comes before the question
+    if crate::places::far(&p) { return p; }
+    #[cfg(windows)]
+    if crate::places::linked_away(&p).is_some() { return p; }
+    if p.symlink_metadata().is_ok() { return p; }
+    let fold = |n: &str| n.nfkc().map(alike).collect::<String>();
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { return p };
+    let want = [fold(name), fold(name.trim_start_matches('@'))];
+    let same: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| want.contains(&fold(n)))).map(|e| e.path()).take(2).collect();
+    if let [one] = &same[..] { one.clone() } else { p }
+}
+
+/// Writes in the call the name the file really has (`as_there`). Once, before any question: what is asked, what is allowed and
+/// what is opened must be the same file, so the tools themselves open only the very name they are given.
+pub fn name_as_there(tool: &str, args: &mut serde_json::Value, workspace: &Path) {
+    if !matches!(tool, "read_file" | "edit_file") { return; }
+    let Some(raw) = args["path"].as_str().map(|s| s.trim().to_string()) else { return };
+    let p = resolve_path(workspace, &raw);
+    let there = as_there(p.clone());
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(String::from);
+    if let (true, Some(old), Some(new)) = (there != p, name(&p), name(&there)) {
+        if let Some(dir) = raw.strip_suffix(&old) { args["path"] = format!("{dir}{new}").into(); }
+    }
+}
+
 fn not_found(kind: &str, workspace: &Path, p: &Path) -> String {
     let sim = similar_paths(workspace, p);
     if sim.is_empty() {
@@ -1078,23 +1107,56 @@ fn glob_to_regex(glob: &str) -> Result<regex::Regex, String> {
         .map_err(|e| format!("Pattern glob non valido `{glob}`: {e}"))
 }
 
+/// What a project says is not its own (`.gitignore`): made by tools, or private. The rules of a folder, and where it is.
+struct Ignore { at: PathBuf, rules: Vec<(regex::Regex, bool, bool)> }
+impl Ignore {
+    fn of(dir: &Path) -> Option<Ignore> {
+        let text = std::fs::read_to_string(dir.join(".gitignore")).ok()?;
+        let rules: Vec<_> = text.lines().take(2000).filter_map(|l| {
+            let l = l.trim_end();
+            let (back, l) = match l.strip_prefix('!') { Some(r) => (true, r), None => (false, l) };
+            let (only_dirs, l) = match l.strip_suffix('/') { Some(r) => (true, r), None => (false, l) };
+            if l.is_empty() || l.starts_with('#') { return None; }
+            // with a "/" inside it starts from here, without it is a name at any depth
+            let g = if let Some(r) = l.strip_prefix('/') { r.to_string() } else if l.contains('/') { l.to_string() } else { format!("**/{l}") };
+            Some((glob_to_regex(&g).ok()?, back, only_dirs))
+        }).collect();
+        (!rules.is_empty()).then(|| Ignore { at: dir.to_path_buf(), rules })
+    }
+    /// The last rule that speaks of it wins. None = nobody does.
+    fn says(&self, p: &Path, dir: bool) -> Option<bool> {
+        let rel = p.strip_prefix(&self.at).ok()?.to_string_lossy().replace('\\', "/");
+        self.rules.iter().rev().find(|(re, _, only)| (dir || !only) && re.is_match(&rel)).map(|r| !r.1)
+    }
+}
+
+/// Hidden folders that are only noise; the others (".github", ".config" of a project) are part of it.
+const HIDDEN_NOISE: &[&str] = &[".cache", ".npm", ".cargo", ".rustup", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".terraform", ".hg", ".svn", ".daemon"];
+
 /// The files of a folder, the nearest first. False = there were too many, some were not seen.
-fn walk_workspace_files(root: &Path) -> (Vec<PathBuf>, bool) {
+fn walk_workspace_files(root: &Path) -> (Vec<PathBuf>, bool) { walk_files(root, true) }
+/// `own`: without what `.gitignore` leaves out.
+fn walk_files(root: &Path, own: bool) -> (Vec<PathBuf>, bool) {
+    // in the home what is hidden belongs to the programs of the user, and it is private
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).is_some_and(|h| h == root || h.starts_with(root));
+    let mut ignores: Vec<std::sync::Arc<Ignore>> = vec![];
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut out = Vec::new();
     let mut next = std::collections::VecDeque::from([root.to_path_buf()]);
     while let Some(dir) = next.pop_front() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        if own && !home { if let Some(i) = Ignore::of(&dir) { ignores.push(std::sync::Arc::new(i)); } }
+        let out_of_it = |p: &Path, d: bool| ignores.iter().rev().find_map(|i| i.says(p, d)).unwrap_or(false);
         let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         children.sort();
         for p in children {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if p.is_dir() {
                 // a link to a folder may come back to where it started
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name) && !p.is_symlink() {
+                if !(home && name.starts_with('.')) && !HIDDEN_NOISE.contains(&name) && !SKIP_DIRS.contains(&name) && !p.is_symlink() && !out_of_it(&p, true) {
                     next.push_back(p);
                 }
-            } else if p.is_file() {
+            } else if p.is_file() && !out_of_it(&p, false) {
                 out.push(p);
             }
         }
@@ -1133,7 +1195,7 @@ fn there(workspace: &Path, name: &str) -> bool {
 pub fn nowhere(workspace: &Path, mut names: Vec<String>) -> Vec<String> {
     names.retain(|n| !there(workspace, n));
     if names.is_empty() { return names; }
-    let (files, all) = walk_workspace_files(workspace);
+    let (files, all) = walk_files(workspace, false);
     if !all { return vec![]; }
     let there: std::collections::HashSet<String> = files.iter().filter_map(|f| f.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)).collect();
     names.retain(|n| !there.contains(&n.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase()));
@@ -1337,6 +1399,7 @@ fn alike(c: char) -> char {
         '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
         '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
         '\u{A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c), // the wide letters of Chinese and Japanese
         c => c,
     }
 }
@@ -1797,4 +1860,83 @@ mod attachment_tests {
         assert_eq!(seen, 5000, "every line is read exactly once");
         let _ = std::fs::remove_dir_all(&ws);
     }
+}
+
+#[cfg(test)]
+mod like_pi {
+    //! The hard cases of pi's tools (MIT), tried on ours.
+    use super::*;
+    fn room() -> PathBuf { let d = std::env::temp_dir().join(format!("daemon-pi-{}", uuid::Uuid::new_v4().simple())); std::fs::create_dir_all(&d).unwrap(); d }
+    fn edit(text: &str, find: &str, to: &str) -> Result<String, String> {
+        let d = room(); std::fs::write(d.join("f.txt"), text).unwrap();
+        let r = tool_edit_file_multi(&d, "f.txt", &[(find.into(), to.into())], false).map(|_| std::fs::read_to_string(d.join("f.txt")).unwrap());
+        std::fs::remove_dir_all(d).unwrap(); r
+    }
+    #[test]
+    fn hard_cases() {
+        let mut bad: Vec<String> = vec![];
+        let mut is = |name: &str, got: Result<String, String>, want: &str| if got.as_deref() != Ok(want) { bad.push(format!("{name}: {got:?}")); };
+        is("crlf kept", edit("a\r\nb\r\nc\r\n", "b\nc", "B\nC\nD"), "a\r\nB\r\nC\r\nD\r\n");
+        is("mixed endings", edit("a\nb\r\nc\n", "b", "B"), "a\nB\r\nc\n");
+        is("curly quotes", edit("say “hello” — it’s ok\n", "say \"hello\" - it's ok", "bye"), "bye\n");
+        is("nbsp", edit("a\u{a0}b = 1\n", "a b = 1", "x"), "x\n");
+        is("trailing spaces", edit("foo   \nbar\n", "foo\nbar", "X"), "X\n");
+        is("bom", edit("\u{feff}one\ntwo\n", "one", "1"), "\u{feff}1\ntwo\n");
+        is("full width", edit("ｆｏｏ（１）\n", "foo(1)", "y"), "y\n");
+        let d = room();
+        for n in ["Capture d\u{2019}\u{e9}cran.txt", "cafe\u{301}.txt", "Screenshot 10.30.00\u{202f}AM.txt", "会議　メモ.md"] { std::fs::write(d.join(n), "ok").unwrap(); }
+        for (n, asked) in [("curly name", "Capture d'\u{e9}cran.txt"), ("nfd name", "caf\u{e9}.txt"), ("narrow space", "Screenshot 10.30.00 AM.txt"), ("ideographic space", "会議 メモ.md"), ("at sign", "@会議　メモ.md")] {
+            let mut a = serde_json::json!({ "path": asked });
+            name_as_there("read_file", &mut a, &d);
+            let got = tool_read_file(&d, a["path"].as_str().unwrap());
+            if !got.as_ref().is_ok_and(|t| t.contains("ok")) { bad.push(format!("{n}: {}", got.unwrap_err_or())); }
+        }
+        std::fs::write(d.join(".gitignore"), "gen/\n*.min.js\n").unwrap();
+        for (f, t) in [("gen/x.js", "needle"), ("a.min.js", "needle"), ("src.js", "needle"), (".github/w.yml", "needle")] { std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap(); std::fs::write(d.join(f), t).unwrap(); }
+        let g = tool_grep_search(&d, "needle", ".", "", true, 0).unwrap();
+        if g.contains("gen/x.js") || g.contains("a.min.js") { bad.push("gitignore is not followed".into()); }
+        if !g.contains("w.yml") { bad.push("hidden folders are not searched".into()); }
+        std::fs::remove_dir_all(d).unwrap();
+        println!("{}", bad.join("\n"));
+        assert!(bad.is_empty(), "{} cases", bad.len());
+    }
+    #[test]
+    fn what_a_project_leaves_out() {
+        let d = room();
+        for (f, t) in [(".gitignore", "# x\n*.log\n!keep.log\n/top.txt\nout/\ndocs/*.tmp\n"), ("a.log", "n"), ("keep.log", "n"), ("sub/b.log", "n"), ("top.txt", "n"), ("sub/top.txt", "n"), ("sub/out/c", "n"), ("docs/d.tmp", "n"), ("docs/d.md", "n"),
+            ("sub/.gitignore", "local.md\n"), ("sub/local.md", "n"), ("local.md", "n")] { std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap(); std::fs::write(d.join(f), t).unwrap(); }
+        let mut l: Vec<String> = walk_workspace_files(&d).0.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).filter(|f| !f.ends_with(".gitignore")).collect();
+        l.sort();
+        assert_eq!(l, ["docs/d.md", "keep.log", "local.md", "sub/top.txt"]);
+        assert!(nowhere(&d, vec!["c".into()]).is_empty(), "made in a folder that is left out, it is there");
+        // asked for by name it is found all the same
+        assert!(tool_grep_search(&d, "n", "sub/out", "", true, 0).unwrap().contains("c"));
+        // two that look the same: none is chosen
+        for n in ["caf\u{e9}.md", "cafe\u{301}.md"] { std::fs::write(d.join(n), "x").unwrap(); }
+        assert!(as_there(d.join("caf\u{e9} .md")).ends_with("caf\u{e9} .md"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    /// The name is found before the question, and only there: a tool given a name that looks like another opens nothing.
+    #[test]
+    fn a_name_that_looks_the_same_is_asked_for_by_its_own() {
+        use crate::permissions::{by_itself, secret_place, target};
+        let d = room();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["AGENTS.md", "sub/CLAUDE.md", ".envrc", ".mcp.json", "id_ed25519"] { std::fs::write(d.join(f), "x").unwrap(); }
+        for (asked, is) in [("@AGENTS.md", "AGENTS.md"), ("ＡＧＥＮＴＳ．ｍｄ", "AGENTS.md"), ("sub/@CLAUDE.md", "sub/CLAUDE.md"), ("@.envrc", ".envrc"), ("．ｍｃｐ．ｊｓｏｎ", ".mcp.json"), ("@id_ed25519", "id_ed25519"), (" @AGENTS.md ", "AGENTS.md")] {
+            assert!(tool_edit_file_multi(&d, asked, &[("x".into(), "y".into())], false).is_err() && tool_read_file(&d, asked).is_err(), "{asked}");
+            let mut a = serde_json::json!({ "path": asked });
+            name_as_there("edit_file", &mut a, &d);
+            assert_eq!(a["path"], is);
+            let real = target("edit_file", &a, &d).unwrap();
+            assert!(by_itself(&real) || secret_place(&real.to_string_lossy()), "{asked}");
+        }
+        // a new file keeps the name it is given
+        let mut a = serde_json::json!({ "path": "@AGENTS.md" });
+        name_as_there("write_file", &mut a, &d);
+        assert_eq!(a["path"], "@AGENTS.md");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    trait E { fn unwrap_err_or(self) -> String; }
+    impl E for Result<String, String> { fn unwrap_err_or(self) -> String { match self { Ok(s) | Err(s) => s } } }
 }

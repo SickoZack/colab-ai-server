@@ -19,12 +19,14 @@
 
     startNewChat(); $("chatInput").value = "lead"; await sendChat();
     ok("while they work each one has its line", await till(() => lines().length === 3 && lines().some((l) => /work/.test(l)), 15000), lines());
+    ok("above the message box it says how many are at work", !$("teamStrip").hidden && /al lavoro|in attesa|ha finito/.test($("teamStrip").textContent), $("teamStrip").textContent);
     ok("the answer ends", await till(() => /RESULTS/.test(last().content || "") && !last().isStreaming, 40000), [last().content, (last().toolSteps || []).map((s) => s.label)]);
     const [reports, file, system] = JSON.parse((last().content || "RESULTS[]").split("RESULTS")[1]);
     ok("the leader is told who it has", /YOU LEAD A TEAM: `alpha` \(API, context 60k\), `beta`/.test(system), system.slice(0, 2500));
     ok("every job goes to its model", /«page» \(alpha, \d+ s\)[^]*alpha\.txt[^]*Done by alpha[^]*«data» \(beta, \d+ s\)[^]*beta\.txt[^]*Done by beta/.test(reports), reports);
     ok("the job of a model that is not there goes to another", /«lost» \(alpha, \d+ s\)\nDone by alpha/.test(reports), reports);
     ok("their files are in the same folder", /beta\.txt/.test(file), file);
+    ok("and then nothing more", await till(() => $("teamStrip").hidden, 3000), $("teamStrip").textContent);
     last().timelineCollapsed = false; renderChat(true); await wait(200);
     ok("at the end the card says how it went", lines().join() === "page|alpha|done,data|beta|done,lost|alpha|done" && /3 aiutanti hanno finito/.test(document.querySelector(".team-head").textContent), [lines(), document.querySelector(".team-head")?.textContent]);
     ok("their steps are not among those of the leader", ![...document.querySelectorAll(".work-timeline > .tool-step")].some((x) => /↳/.test(x.textContent)), $("chatMessages").textContent.slice(0, 900));

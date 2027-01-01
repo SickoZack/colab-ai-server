@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "colab-ai-server"
-version = "1.1.31"
+version = "1.1.34"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -622,6 +622,7 @@ dependencies = [
  "tinyasr",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
  "url",
  "uuid",
  "webkit2gtk",

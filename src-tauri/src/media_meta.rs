@@ -1362,6 +1362,13 @@ fn is_double(v: &MediaVariant, variants: &[MediaVariant]) -> bool {
     })
 }
 
+/// A file in full precision that on this GPU is cut down to fp8 while it is loaded, where one already made in 8 bits is there: that
+/// one is half the download, and was cut down with more care.
+fn is_cut_down(v: &MediaVariant, est: &Value, variants: &[MediaVariant], fits: &dyn Fn(&MediaVariant) -> bool) -> bool {
+    matches!(v.dtype.as_str(), "fp16" | "bf16" | "fp32") && est.get("weightDtype").and_then(Value::as_str).is_some_and(|d| d.starts_with("fp8"))
+        && same_family(variants, &v.file).iter().any(|w| matches!(w.dtype.as_str(), "fp8" | "int8") && w.packaging == v.packaging && w.size < v.size && !w.incompatible_quant && unloadable_format(&w.file).is_none() && !needs_blackwell(&w.file) && fits(w))
+}
+
 fn pick_media_variant_pass<'a>(variants: &'a [MediaVariant], arch: &str, vram_gib: f64, allow_offload: bool) -> Option<(&'a MediaVariant, Value)> {
     let mut best: Option<(&MediaVariant, Value, f64)> = None;
     for v in variants {
@@ -1375,6 +1382,8 @@ fn pick_media_variant_pass<'a>(variants: &'a [MediaVariant], arch: &str, vram_gi
         if !allow_offload && est.get("cpuOffload").and_then(|x| x.as_bool()).unwrap_or(false) {
             continue;
         }
+        let runs = |w: &MediaVariant| { let e = estimate_media_vram(w.size, &w.dtype, arch, &w.packaging, vram_gib, None, None, None); let is = |k: &str| e.get(k).and_then(Value::as_bool).unwrap_or(false); is("fits") && (allow_offload || !is("cpuOffload")) };
+        if is_cut_down(v, &est, variants, &runs) { continue; }
         // Score prefers native precision (bf16/fp16) > fp8 > large GGUF > small GGUF, while fitting comfortably
         let dtype_bonus = match v.dtype.as_str() {
             "bf16" | "fp16" => 1.35,
@@ -1859,14 +1868,15 @@ pub fn lora_base_from_header(header: &Value) -> &'static str {
     }
     let keys: Vec<String> = obj.keys().filter(|k| *k != "__metadata__").map(|k| k.to_ascii_lowercase()).collect();
     let has = |p: &str| keys.iter().any(|k| k.contains(p));
-    if has("img_mlp") || has("txt_mlp") || has("add_q_proj") && has("img_mod") {
+    // two rows of blocks, double and single: Flux, and who is made like it (Chroma, HunyuanVideo), that have "img_mlp" too
+    if has("double_blocks") || has("single_blocks") || has("single_transformer_blocks") {
+        "flux"
+    } else if has("img_mlp") || has("txt_mlp") || has("add_q_proj") && has("img_mod") {
         "qwen_image"
     } else if has("audio_attn") || has("audio_ff") || has("video_to_audio") || has("audio_to_video") {
         "ltx2"
     } else if has("cross_attn") && has("self_attn") && (has("blocks.") || has("blocks_")) {
         "wan14"
-    } else if has("double_blocks") || has("single_blocks") || has("single_transformer_blocks") {
-        "flux"
     } else if has("lora_te2") || has("input_blocks_4_1_transformer_blocks_1") || has("text_encoder_2") {
         "sdxl"
     } else if has("lora_unet_down_blocks") || has("lora_unet_input_blocks") || has("lora_te_text_model") {
@@ -1874,6 +1884,27 @@ pub fn lora_base_from_header(header: &Value) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The family of a LoRA. The names of its tensors tell only the kind ("flux" also for Flux.2, "qwen_image" also for 2.1, "wan14" for
+/// every Wan): what its page and its name say is more exact, and it is believed when it is of that kind.
+pub fn lora_base(header: Option<&Value>, file: &str, of_page: &str, rest: &str) -> &'static str {
+    let kind = |b: &str| match b {
+        b if b.starts_with("flux") => "flux",
+        b if b.starts_with("qwen_image") => "qwen",
+        b if b.starts_with("wan") => "wan",
+        b if b.starts_with("ltx") => "ltx",
+        b if b.starts_with("minimax") => "minimax",
+        "sdxl" | "sd15" | "sd20" => "sd",
+        "chroma" | "chroma_radiance" | "hunyuan_video" | "hunyuan_video15" => "flux",
+        _ => "",
+    };
+    let shape = header.map(lora_base_from_header).unwrap_or("");
+    for text in [of_page, file, rest] {
+        let b = lora_base_from_text(text);
+        if !b.is_empty() && (shape.is_empty() || kind(b).is_empty() || kind(b) == kind(shape)) { return b; }
+    }
+    shape
 }
 
 /// LoRA base a model accepts, from its architecture (or its name when the architecture is unknown).
@@ -2255,6 +2286,28 @@ mod tests {
         assert_eq!(lora_target("example/other-model", "").1, None);
     }
 
+    #[test]
+    fn what_would_be_cut_down_is_not_downloaded_whole() {
+        let mk = |f: &str, gb: f64, d: &str| MediaVariant { name: f.into(), file: format!("{f}.safetensors"), size: (gb * 1e9) as u64, packaging: "unet".into(), dtype: d.into(), low_noise_file: Some("low.safetensors".into()), civitai_url: None, warning: None, incompatible_quant: false, low_noise_civitai_url: None };
+        let (whole, cut) = (mk("wan2.2_i2v_high_noise_14B_fp16", 28.6, "fp16"), mk("wan2.2_i2v_high_noise_14B_fp8_scaled", 14.3, "fp8"));
+        let pick = |v: &[MediaVariant], g: f64| pick_media_variant(v, "wan_i2v", g).map(|x| x.0.dtype.clone());
+        let both = [whole.clone(), cut];
+        assert_eq!((pick(&both, 22.5), pick(&both, 80.0)), (Some("fp8".into()), Some("fp16".into())));
+        assert_eq!(pick(&[whole], 22.5), Some("fp16".into()), "alone it is still used");
+    }
+    #[test]
+    fn a_lora_is_of_the_family_its_page_says() {
+        let h = |k: &str| json!({ k: { "dtype": "F16" } });
+        let (two, qwen, wan) = (h("diffusion_model.double_blocks.0.img_mlp.lora_A.weight"), h("transformer_blocks.0.img_mlp.net.lora_A.weight"), h("blocks.0.cross_attn.k.lora_A.weight x self_attn"));
+        for (head, file, page, rest, is) in [
+            (&two, "a.safetensors", "\"black-forest-labs/FLUX.2-klein-9B\"", "", "flux2_klein9b"), (&two, "a.safetensors", "\"black-forest-labs/FLUX.1-dev\"", "", "flux"),
+            (&two, "a.safetensors", "\"tencent/HunyuanVideo\"", "", "hunyuan_video"), (&two, "x.safetensors", "", "someone/NiceThings_Chroma", "chroma"), (&two, "x.safetensors", "", "", "flux"),
+            (&qwen, "a.safetensors", "\"Qwen/Qwen-Image-2.1\"", "", "qwen_image21"), (&qwen, "a.safetensors", "\"Qwen/Qwen-Image\"", "", "qwen_image"),
+            // the page says another kind than the weights: the weights win
+            (&qwen, "a.safetensors", "\"stabilityai/stable-diffusion-xl-base-1.0\"", "", "qwen_image"), (&wan, "a.safetensors", "\"Wan-AI/Wan2.2-TI2V-5B\"", "", "wan5b"),
+        ] { assert_eq!(lora_base(Some(head), file, page, rest), is, "{file} {page} {rest}"); }
+        assert_eq!(lora_base(None, "ltx-2-19b-lora.safetensors", "", ""), "ltx2");
+    }
     #[test]
     fn lora_bases_match_models() {
         assert_eq!(lora_base_from_text("Wan Video 2.2 I2V-A14B"), "wan14");

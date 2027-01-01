@@ -200,7 +200,7 @@ pub fn state_of(v: &Value) -> State {
 pub fn web() -> reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         let policy = reqwest::redirect::Policy::custom(|a| if a.previous().len() > 5 || crate::guard::home_network(a.url().as_str()).is_some() { a.error("lontano") } else { a.follow() });
-        crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
+        crate::http_client_builder().user_agent(crate::providers::US).connect_timeout(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
     });
     CLIENT.clone()
 }

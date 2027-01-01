@@ -5,7 +5,7 @@
 > **One clean, beautifully designed native app for all your AI — on Linux, Windows, and Android.**
 > Run open models on your **Google Colab GPUs** or connect any **API provider / local server** without juggling notebooks, scripts, or half a dozen different apps.
 
-**Prometio** simplifies everything into a single fast, lightweight Rust/Tauri workspace: LLM chat with web search & Deep Research, a sandboxed AI agent with an embedded browser, an Image & Video Studio, a 24/7 personal bot with synced memory and Android notifications, and 100% offline voice dictation. Open-source (GNU GPL v3.0), private, and zero telemetry — just bring your own Colab account or API keys.
+**Prometio** simplifies everything into a single fast, lightweight Rust/Tauri workspace: LLM chat with web search & Deep Research, a sandboxed AI agent with an embedded browser, an Image & Video Studio, a 24/7 personal bot with synced memory and Android notifications, and a voice to talk with it, made on your own device. Open-source (GNU GPL v3.0), private, and zero telemetry — just bring your own Colab account or API keys.
 
 **[Download the beta](https://github.com/SickoZack/prometio/releases/latest)**: installer for Windows,
 APK for Android, `.deb` and standalone binary for Linux.
@@ -16,7 +16,7 @@ APK for Android, `.deb` and standalone binary for Linux.
 | **Models & GPUs** | Google Colab GPUs (`llama.cpp`, FreeToken, Strata, ComfyUI, Diffusers), any OpenAI-compatible API, or local servers |
 | **Autonomous Agent** | Sandboxed shell & files, built-in browser, app preview, MCP plugins, skills, Deep Research, and file rewind |
 | **Personal Bot** | Clean conversational thread, background tasks, reminders, cross-device memory & Android notifications |
-| **Voice Dictation** | 100% offline on-device speech-to-text (Telegram TinyASR, ~34 MB per language pack) |
+| **Voice** | Talk with the agent and interrupt it, or dictate: ten languages to download, understood on your device (Telegram TinyASR, ~34 MB per language pack) |
 | **Privacy & License** | GNU GPL v3.0 — open-source, zero telemetry, private Google Drive sync |
 
 <p align="center"><img src="design/screens/several-chats.webp" width="820" alt="The desktop app: the agent has read two files, run a script and written a summary, while two other chats go on"></p>
@@ -68,7 +68,7 @@ browser and can ask you things from a notification. The one thing Android does n
 | Remember what you tell it to, in every chat and on every device | yes | yes |
 | Ask you a question with answers to tap, or a permission | in the chat | in the chat and from the notification |
 | Work on what you share from another app | drag and drop | Share → Prometio |
-| Dictate messages offline with your voice (Telegram TinyASR, ~34 MB, audio stays on-device) | yes | yes |
+| Talk with it aloud, or dictate a message: the microphone is understood on the device | yes | yes |
 
 Some things to ask it:
 
@@ -105,7 +105,11 @@ message with everything below it, and *Edit* starts again from it: both ask whet
 **A team of models.** One model leads: it splits the work, hands it out, checks what comes back and has the mistakes repaired.
 Up to four others do the work with the same tools. Each of them can be the model on your GPU, a second Colab session (when
 Colab gives you one) or an API model: a big one that thinks and quick ones that write, for example. When one does not answer,
-its work goes to another.
+its work goes to another. They write in separate copies of the folder, so nobody writes over the work of another: at the end the
+changes come together file by file, and where two disagree the one that leads is told.
+
+**A goal, and it does not stop before.** `/goal` and what must be true at the end: when the agent thinks it has finished it is
+asked to prove it, and goes on until the goal is reached or it can say what is in the way.
 
 **It is made for open models**, also small and very compressed ones. The instructions are short, so little of the context
 goes to them. Every mistake comes back to the model in a form it can use: a call with a wrong name is understood, a broken
@@ -161,7 +165,12 @@ one you are told in plain words which service has stopped and why; nothing is sp
 - **Web search and Deep Research** with one or several sources (academic, coding, social, news). The plan comes from the whole conversation, so *"look into it"* is enough, typos included: as few searches as the question needs, up to three researchers at work together, a report with citations. When it is not clear what to look for, it asks.
 - **Long conversations**: when the context fills up, the model writes a structured memory with the whole conversation in front of it and goes on from there. Nothing is deleted: the original messages stay in the chat, and the model can search them.
 - **Offline voice dictation (TinyASR)**: tap the microphone in Chat or Bot to dictate with streaming live text and punctuated second-pass accuracy — powered by [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0) and [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (~34 MB per language pack). Audio never leaves your device.
+- **Talk with the agent**: with nothing written, the button on the right opens a conversation. It listens, answers aloud while it writes, and stops when you speak over it. What you say is understood on your device; the voice is the one of the system or, on Linux, [Piper](https://github.com/rhasspy/piper), downloaded once. A permission is never given by voice: for that there is the screen.
+- **The languages of the voice** are downloaded and taken away one by one in Settings → Chat: English, Italian, Spanish, French, German, Portuguese, Russian, Ukrainian, Chinese and Japanese (on Linux Japanese is for dictation only).
+- **Commands**: type `/` to see them all, each with what it does. A command takes its colour while you write, so you know it is not read as text.
 - **Attachments**: documents, spreadsheets, PDF, archives, pictures.
+
+<p align="center"><img src="design/screens/commands.webp" width="820" alt="The list of the commands of the chat, each with what it does"></p>
 
 ## The same on every device
 
@@ -169,8 +178,8 @@ Everything stays in one private folder of your Google Drive (the app sees only t
 their settings, LoRAs, API providers, and the gallery of pictures and videos.
 
 **A chat at work on another device is there live.** Start something on the computer, open the same chat on the phone and see
-every step as it happens: answer the agent's questions, give a permission, add something, or stop it from there. No port is
-opened on the computer.
+every step as it happens: answer the agent's questions, give a permission, add something, or stop it from there. With the app closed a
+notification on the phone brings you the question, with the buttons to answer. No port is opened on the computer.
 
 ## Models and GPUs
 
@@ -220,6 +229,7 @@ length, the frame rates, and only the settings that change something.
 
 - **Create** a picture, **edit** a photo with words (*"put the scarf of photo 2 on the fox of photo 1"*, up to four photos with the models made for it), **retouch** the part you paint over (the rest of the photo stays the original, pixel by pixel), or make a **variation**.
 - **Videos** from a text or a picture, with sound where the model has it, ending on a picture of your choice, or **going on from a video** you already have. LTX-2 makes Full HD, 2K and 4K in two passes, as its authors do.
+- **LoRAs from a link**: paste the page of a LoRA on Hugging Face or CivitAI. If it has more than one you choose which; the app tells which models it is for, adds the words its author asks for, takes both halves of a Wan 2.2 pair, and with a fast one (4, 6 or 8 steps) sets the steps by itself and puts them back when you take it away.
 - **Enlarge** any picture or video up to 4K and make a video **smoother**, right after making it or later from the gallery.
 - **The fast versions of a model** (Turbo, Lightning, Hyper, DMD, LCM) are recognised, and each one has its own steps, guidance and sampler.
 
@@ -268,6 +278,9 @@ check of the syntax): [pi](https://github.com/earendil-works/pi), [opencode](htt
 [deepagents](https://github.com/langchain-ai/deepagents) and [lossless-claw](https://github.com/Martian-Engineering/lossless-claw).
 For the jobs of the bot and the one home for all the devices: [PicoClaw](https://github.com/sipeed/picoclaw) and
 [OpenClaw](https://github.com/openclaw/openclaw).
+
+The voices for Linux are the ones of [piper-voices](https://huggingface.co/rhasspy/piper-voices), each with its own licence; the separate copies for
+the team were suggested by the worktrees of pi-roam-projects (MIT).
 
 The sizes and the prices that a provider does not publish come from the open catalogue of
 [models.dev](https://github.com/anomalyco/models.dev) (MIT).

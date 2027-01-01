@@ -18,7 +18,7 @@ fn keyed() -> reqwest::Client {
             let home = a.previous().last().is_some_and(|u| same_house(u.as_str(), a.url().as_str()) && (u.scheme() == a.url().scheme() || a.url().scheme() == "https"));
             if home && a.previous().len() < 6 { a.follow() } else { a.stop() }
         });
-        crate::http_client_builder().user_agent("Prometio").tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(20)).redirect(stay).build().unwrap_or_default()
+        crate::http_client_builder().user_agent(super::US).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(20)).redirect(stay).build().unwrap_or_default()
     }
     static ONE: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(new);
     // each test has a world of its own, that ends with it
@@ -81,6 +81,19 @@ impl Signs {
 impl Iterator for Signs {
     type Item = String;
     fn next(&mut self) -> Option<String> { let s = self.left.pop_front()?; self.done.insert(s.clone()); Some(s) }
+}
+
+/// The header where a service wants to be told which conversation a request is of ("Request is missing x-acme-session"), to
+/// answer from the machine that already has it in memory. None = the refusal is about something else.
+pub fn session_told(refusal: &str) -> Option<String> {
+    let low: String = refusal.chars().take(4000).collect::<String>().to_lowercase();
+    if !["missing", "require", "must", "need", "without"].iter().any(|w| low.contains(w)) { return None; }
+    low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).find(|w| w.starts_with("x-") && w.contains("session") && w.len() <= 60).map(String::from)
+}
+
+/// The same for who does not refuse, but says in its guide that it keeps a conversation in memory only so (read on 31 Dec 2026).
+pub fn session_known(url: &str) -> Option<&'static str> {
+    (host(url)?.as_str() == "opencode.ai").then_some("x-opencode-session")
 }
 
 /// Sends a question that can be asked twice: a lost answer, or a service that is busy for a moment, is not a "no".
@@ -162,6 +175,8 @@ pub struct Door {
     /// How the key is shown where the answers are written ("" = the usual way)
     pub sign: String,
     pub list: Vec<Value>,
+    /// The header for the conversation, where one is wanted ("" = none)
+    pub session: String,
     /// Was the key accepted where the answers are written? None = it could not be told
     pub key: Option<bool>,
 }
@@ -206,20 +221,53 @@ fn next_piece(v: &Value) -> Option<(&'static str, String)> {
     None
 }
 
+/// Is this "no" about the key? A 403 can also be about the model asked for.
+fn of_the_key(why: &str) -> bool {
+    let low = why.to_lowercase();
+    ["api key", "api_key", "apikey", "credential", "authenticat", "unauthorized", "token"].iter().any(|w| low.contains(w))
+}
+
 /// A request that no server can carry out: what comes back tells whether there is somebody, whether the key is good and how
 /// it has to be shown. Nothing is written and nothing is spent.
-async fn chat_at(http: &reqwest::Client, root: &str, key: &str) -> Option<(bool, String)> {
+async fn chat_at(http: &reqwest::Client, root: &str, key: &str, session: &mut String) -> Option<(bool, String)> {
     let mut refused = false;
     let mut signs = Signs::from("");
+    if let Some(h) = session_known(root) { *session = h.into(); }
     while let Some(how) = signs.next() {
-        let r = signed(http.post(format!("{root}/chat/completions")), &how, key).json(&json!({ "model": "-", "messages": "-" })).timeout(Duration::from_secs(15)).send().await.ok()?;
-        let (code, page) = (r.status().as_u16(), r.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("html")));
-        match code {
-            401 | 403 if !page => { refused = true; signs.hear(&r.text().await.unwrap_or_default()); }
-            404 | 405 => return (!page && r.text().await.is_ok_and(|t| t.to_lowercase().contains("model"))).then_some((true, how)), // "the model - does not exist"
-            400 | 402 | 409 | 413 | 415 | 422 | 429 => return Some((true, how)),
-            _ => return None,
+        let ask = |session: &str, key: &str, body: Value| {
+            let req = signed(http.post(format!("{root}/chat/completions")), &how, key).json(&body).timeout(Duration::from_secs(15));
+            if session.is_empty() { req } else { req.header(session, "ses_prova") }
+        };
+        let blank = json!({ "model": "-", "messages": "-" });
+        let mut r = ask(session, key, blank.clone()).send().await.ok()?;
+        if r.status().as_u16() == 400 && session.is_empty() {
+            // it looks at the conversation before the key: only with one does it say whether the key is good
+            if let Some(h) = session_told(&r.text().await.unwrap_or_default()) { *session = h; }
+            r = ask(session, key, blank.clone()).send().await.ok()?;
         }
+        let (code, page) = (r.status().as_u16(), r.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("html")));
+        let open = match code {
+            401 | 403 if !page => { signs.hear(&r.text().await.unwrap_or_default()); false }
+            404 | 405 => { if page || !r.text().await.is_ok_and(|t| t.to_lowercase().contains("model")) { return None; } true } // "the model - does not exist"
+            // some look at the question before the key: one written well, for a model that does not exist, gets them to the key
+            400 | 422 if !key.is_empty() => match ask(session, key, json!({ "model": "-", "messages": [{ "role": "user", "content": "-" }], "max_tokens": 1 })).send().await {
+                Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
+                    let (code, why) = (r.status().as_u16(), r.text().await.unwrap_or_default());
+                    let no = code == 401 || of_the_key(&why);
+                    if no { signs.hear(&why); }
+                    !no
+                }
+                _ => true,
+            },
+            400 | 402 | 409 | 413 | 415 | 422 | 429 => true,
+            _ => return None,
+        };
+        if open {
+            // refused when it was shown one way and let in another: is the key read there, or is that how it answers to anybody?
+            let anybody = refused && ask(session, "", blank).send().await.is_ok_and(|r| !matches!(r.status().as_u16(), 401 | 403));
+            if !anybody { return Some((true, how)); }
+        }
+        refused = true;
         if key.is_empty() { break; }
     }
     refused.then(|| (false, String::new()))
@@ -286,8 +334,9 @@ pub async fn knock(http: &reqwest::Client, base: &str, key: &str, book: Option<&
         match found {
             Found::List(list) => {
                 drop(tries);
-                let said = chat_at(http, &root, key).await;
-                return Ok(Door { root, key: said.as_ref().map(|s| s.0), sign: said.map(|s| s.1).unwrap_or_default(), list });
+                let mut session = String::new();
+                let said = chat_at(http, &root, key, &mut session).await;
+                return Ok(Door { root, session, key: said.as_ref().map(|s| s.0), sign: said.map(|s| s.1).unwrap_or_default(), list });
             }
             Found::Locked => { mute = -99; locked.get_or_insert(root); }
             Found::Nothing => mute = -99,
@@ -301,9 +350,10 @@ pub async fn knock(http: &reqwest::Client, base: &str, key: &str, book: Option<&
     drop(tries);
     // no list of models: is there somebody who answers?
     for root in locked.clone().iter().chain(all.iter().take(5)) {
-        if let Some((good, how)) = chat_at(http, root, key).await {
+        let mut session = String::new();
+        if let Some((good, how)) = chat_at(http, root, key, &mut session).await {
             if !good { locked.get_or_insert_with(|| root.clone()); break; }
-            return Ok(Door { root: root.clone(), sign: how, key: Some(true), ..Default::default() });
+            return Ok(Door { root: root.clone(), sign: how, session, key: Some(true), ..Default::default() });
         }
     }
     Err(if locked.is_some() { Shut { key: true, why: bad_key(base), ..Default::default() } } else { Shut { why: format!("A {who} non risponde nessun servizio di modelli: controlla l'indirizzo."), ..Default::default() } })

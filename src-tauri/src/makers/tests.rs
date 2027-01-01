@@ -27,7 +27,7 @@ fn order(pid: &str, s: &Shelf, video: bool, key: &str) -> Order {
 }
 async fn ask(o: &Order, w: &Wish) -> Result<Vec<Made>, String> { make(&media::web(), o, w, &|_| {}).await.map(|x| x.0) }
 /// The requests that were not a try with nothing in it.
-fn real(s: &Service) -> Vec<Asked> { s.seen.lock().unwrap().iter().filter(|q| q.method == "POST" && !(q.json()["prompt"] == 0 || q.json()["messages"] == "-")).cloned().collect() }
+fn real(s: &Service) -> Vec<Asked> { s.seen.lock().unwrap().iter().filter(|q| q.method == "POST" && !(q.json()["prompt"] == 0 || q.json()["messages"] == "-" || q.json()["model"] == "-")).cloned().collect() }
 
 /// It publishes the description of its API, with words all its own; the model is in the address and the file comes as it is.
 #[tokio::test]

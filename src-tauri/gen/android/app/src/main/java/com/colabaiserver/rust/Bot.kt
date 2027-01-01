@@ -55,7 +55,9 @@ object Bot {
     val o = try { JSONObject(json) } catch (_: Exception) { return }
     when (what) {
       "says" -> if (o.optBoolean("remind") || !Page.front || Page.at != "bot") BotNotice.show(ctx, o)
-      "asks" -> if (!Page.front || Page.at != "bot") PermissionNotice.show(ctx, o.optString("id"), o.optString("label").take(300), bot = o)
+      // of a chat of the computer ("open"): with the app in front the page itself says it
+      "asks" -> if (!Page.front || (!o.has("open") && Page.at != "bot")) PermissionNotice.show(ctx, o.optString("id"), o.optString("label").take(300),
+        o.optJSONArray("choices")?.let { l -> (0 until minOf(l.length(), 4)).map { i -> l.optString(i).take(80) } }, o)
       "asked" -> PermissionNotice.clear(ctx, o.optString("id"))
       "read" -> BotNotice.clearAll(ctx)
     }
@@ -118,7 +120,7 @@ object Bot {
     } finally {
       if (activeAsks.decrementAndGet() == 0 && web != null) closeBrowser()
     }
-    if (r.has("next")) { r.optLong("next").let { schedule(ctx, if (it > 0) maxOf(it, System.currentTimeMillis() + rest) else it, r.optBoolean("look")) }; BotLook.keep(ctx, r.optBoolean("on"), r.optBoolean("away")) }
+    if (r.has("next")) { r.optLong("next").let { schedule(ctx, if (it > 0) maxOf(it, System.currentTimeMillis() + rest) else it, r.optBoolean("look")) }; BotLook.keep(ctx, r.optBoolean("on") || r.optBoolean("follow"), r.optBoolean("away") || r.optBoolean("follow")) }
     return r
   }
 
@@ -129,8 +131,18 @@ object Bot {
     for (i in 0 until (said?.length() ?: 0)) show("says", said!!.getJSONObject(i).toString())
   }
 
+  /** When the next alarm rings (0 = none), as far as this process knows. */
+  @Volatile private var ringsAt = 0L
+
+  /** The app goes behind while a chat of the computer is at work: a look soon, unless something rings before. */
+  fun followSoon(ctx: Context) {
+    val at = System.currentTimeMillis() + 60_000L
+    if (ringsAt <= 0L || ringsAt > at) schedule(ctx, at, look = true)
+  }
+
   /** The alarm for the next thing to do; none = no alarm. `look`: only to see if the bot, that lives elsewhere, has something to say. */
   fun schedule(ctx: Context, next: Long, look: Boolean = false) {
+    ringsAt = next
     val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
     val ring = PendingIntent.getBroadcast(ctx, 0, Intent(ctx, BotAlarm::class.java).setAction(BotAlarm.RING).putExtra("look", look), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     if (next <= 0L) { am.cancel(ring); return }

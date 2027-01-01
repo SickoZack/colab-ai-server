@@ -276,7 +276,7 @@
     document.addEventListener("pointercancel", () => endDrag(false));
     load().then(render);
   }
-  window.ChatFolders = { load, render, trim, titleOf, drop, restore, save: () => saveAll("Le chat non sono state salvate su disco") };
+  window.ChatFolders = { rename: (id, title) => setPlace(id, { title }), load, render, trim, titleOf, drop, restore, save: () => saveAll("Le chat non sono state salvate su disco") };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
 })();

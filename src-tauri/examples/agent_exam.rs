@@ -12,6 +12,8 @@ async fn main() {
     let request = std::fs::read_to_string(&a[4]).unwrap();
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/com.colabaiserver.rust");
     colab_ai_server_lib::catalog::init_api_key(&home);
+    // DATI=<folder with a prefs.json of its own>: the model is of the provider saved there
+    if let Ok(d) = std::env::var("DATI") { colab_ai_server_lib::providers::init(std::path::Path::new(&d)); }
     let data = ws.with_extension("data");
     colab_ai_server_lib::journal::global().set_dir(data.join("journal"));
     let client = Arc::new(LlmChatClient::new());

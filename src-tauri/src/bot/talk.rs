@@ -214,7 +214,7 @@ const INBOX: &str = "bot_inbox.json";
 
 // ---------------------------------------------------------------- an answer becomes a message
 /// What the work of an answer looks like, in order: thoughts, notes, steps. The page makes the same one while it is written.
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct Line(Vec<Value>, String);
 impl Line {
     pub fn apply(&mut self, ev: &ChatDeltaEvent) {

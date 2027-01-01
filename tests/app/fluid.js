@@ -8,7 +8,7 @@
   /** Each frame for `ms`: how many letters have come. */
   const watch = (id, ms) => new Promise((done) => { const n = [], t0 = performance.now(); let was = shown(id).length, last = t0, gap = 0, at = t0; const f = (now) => { const l = shown(id).length; n.push(l - was); if (l !== was) { gap = Math.max(gap, now - at); at = now; } was = l; if (now - t0 < ms) requestAnimationFrame(f); else done({ frames: n.length, moved: n.filter((x) => x > 0).length, most: Math.max(...n), back: n.filter((x) => x < 0).length, gap: Math.round(gap), hz: Math.round(n.length / (now - t0) * 1000) }); }; requestAnimationFrame(f); });
   try {
-    I18N.setLang("it"); localStorage.setItem("smoothText", "1"); switchToTab("chat"); setPerm("full"); await wait(1500);
+    I18N.setLang("it"); localStorage.setItem("smoothText", "1"); switchToTab("chat"); setPerm("full"); await till(() => snap?.activeUrl); await wait(1500);
     for (const b of ["btnAgentMode", "btnWebSearch"]) if ($(b).getAttribute("aria-pressed") === "true") $(b).click();
     startNewChat(); $("chatInput").value = "slow 220 river"; await sendChat(); const id = () => chatHistory.at(-1)?.id;
     await till(() => shown(id()).length > 60); const w = await watch(id(), 5000);

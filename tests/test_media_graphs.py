@@ -70,6 +70,51 @@ def one(g, kind):
     return next(n["inputs"] for n in g.values() if n["class_type"] == kind)
 
 
+class Loras(unittest.TestCase):
+    """What a link to a LoRA leads to, and the two halves of a pair."""
+    def setUp(self):
+        self.s = Server("z_image")
+        self.ns = self.s.ns
+
+    def test_links(self):
+        of = self.ns["_hf_lora"]
+        for u in ("https://huggingface.co/a-b/c.d/blob/main/x/y%20z.safetensors?download=true", "a-b/c.d::x/y z.safetensors", "hf.co/a-b/c.d/resolve/main/x/y%20z.safetensors"):
+            self.assertEqual(of(u), ("a-b/c.d", "x/y z.safetensors", "main"), u)
+        self.assertIsNone(of("https://example.com/a/b.safetensors"))
+        self.ns["_hf_json"] = lambda u: [{"type": "file", "path": p} for p in ("model.safetensors", "my_low_noise_lora.safetensors", "my_high_noise_lora.safetensors")]
+        for u in ("https://huggingface.co/a/b", "a/b", "https://huggingface.co/a/b/tree/main"):
+            self.assertEqual(of(u), ("a/b", "my_high_noise_lora.safetensors", "main"), u)
+
+    def test_names(self):
+        name = self.ns["_lora_file_name"]
+        self.assertEqual(name("who/lcm-lora-sdxl", "pytorch_lora_weights.safetensors"), "lcm-lora-sdxl_pytorch_lora_weights.safetensors")
+        self.assertEqual(name("who/pixel", "pytorch_lora_weights.comfyui.safetensors"), "pixel_pytorch_lora_weights.comfyui.safetensors")
+        self.assertEqual(name("who/x", "d/orbit_style.safetensors"), "orbit_style.safetensors")
+
+    def test_pairs(self):
+        d = Path(self.ns["LORAS_DIR"])
+        d.mkdir(parents=True, exist_ok=True)
+        pairs = [("wan22_14b_i2v_orbit_high_noise.safetensors", "wan22_14b_i2v_orbit_low_noise.safetensors"), ("Style-HIGH-v1.safetensors", "Style-LOW-v1.safetensors")]
+        for n in [*pairs[0], *pairs[1], "slow_flow.safetensors", "highlands.safetensors"]:
+            (d / n).write_bytes(b"x")
+        for hi, lo in pairs:
+            self.assertEqual(self.ns["_halves"](hi), (hi, lo))
+            self.assertEqual(self.ns["_halves"](lo), (hi, lo))
+        self.assertEqual(self.ns["_halves"]("slow_flow.safetensors"), ("slow_flow.safetensors",) * 2)
+        seen = self.ns["_list_loras"]()
+        self.assertEqual([n for n in seen if "low" in n.lower() and "slow" not in n], [], "one for each pair")
+        self.assertTrue({"slow_flow.safetensors", "highlands.safetensors", pairs[0][0], pairs[1][0]} <= set(seen))
+
+    def test_words(self):
+        d = Path(self.ns["LORAS_DIR"])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "px.safetensors").write_bytes(b"x")
+        said = lambda **b: json.dumps(self.s.run(mode="t2i", width=1024, height=1024, **b)[0])
+        self.assertIn("pixel art, a red fox", said(lora="px.safetensors", lora_words="pixel art"))
+        self.assertEqual(said(lora="px.safetensors", lora_words="pixel art", prompt="a fox, Pixel Art").lower().count("pixel art"), 1)
+        self.assertNotIn("pixel art", said(lora_words="pixel art"), "without the LoRA they say nothing")
+
+
 class Graphs(unittest.TestCase):
     def linked(self, g, what):
         for k, n in g.items():

@@ -26,8 +26,25 @@ const LOST_MS: i64 = 80_000;
 /// A request older than this is not done any more.
 const LATE_MS: i64 = 120_000;
 
+/// The same, while somebody is reading the chat on another device.
+const PACE_SEEN: Duration = Duration::from_millis(1000);
+/// Who reads says so every now and then ("watch"): for this long it is believed.
+const SEEN_FOR: Duration = Duration::from_secs(40);
+/// Letters of the details of the steps that travel, from the last step back; the older ones only say what they were.
+const DETAILS: usize = 32_000;
+
 /// The chats of this device are shared with the others (the switch of the settings).
 static SHARED: AtomicBool = AtomicBool::new(true);
+/// What happens here has reached Drive: the other devices see it.
+static HEARD: AtomicBool = AtomicBool::new(false);
+static SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+/// Since when each open question waits, in milliseconds of the clock.
+static SINCE: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+
+/// How long a question of the agent waits. A phone asleep looks every few minutes, or every quarter of an hour.
+pub fn patience() -> Duration {
+    Duration::from_secs(if SHARED.load(Ordering::SeqCst) && HEARD.load(Ordering::SeqCst) { 25 * 60 } else { 10 * 60 })
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -58,12 +75,28 @@ fn short(state: &ChatStreamState) -> Value {
     let mut v = serde_json::to_value(state).unwrap_or_default();
     let thoughts = state.reasoning.chars().count();
     if thoughts > 5000 { v["reasoning"] = json!(format!("…{}", state.reasoning.chars().skip(thoughts - 5000).collect::<String>())); }
-    let n = state.tool_steps.len();
-    for (i, st) in v["toolSteps"].as_array_mut().into_iter().flatten().enumerate() {
+    let mut left = DETAILS;
+    for st in v["toolSteps"].as_array_mut().into_iter().flatten().rev() {
         // a question, a permission and the list of the steps are read whole
         let whole = st["kind"] == "todo" || st["kind"] == "agent" || st["done"] == false && (st["kind"] == "approval" || st["kind"] == "question");
-        if let Some(d) = st["detail"].as_str().filter(|_| !whole).map(|d| cut(d, if i + 4 >= n { 2500 } else { 160 })) { st["detail"] = json!(d); }
+        if let Some(d) = st["detail"].as_str().filter(|_| !whole).map(|d| cut(d, left.clamp(160, 6000))) { left = left.saturating_sub(d.chars().count()); st["detail"] = json!(d); }
     }
+    // what it wrote between a step and the next, and its thoughts where they came
+    let mut thoughts = 12_000usize;
+    let mut line: Vec<Value> = state.line.all().iter().rev().map(|x| {
+        let mut x = x.clone();
+        if x["t"] == "think" {
+            // of a long one the end: it is what it is thinking now
+            let (t, most) = (x["text"].as_str().unwrap_or(""), thoughts.clamp(200, 5000));
+            let n = t.chars().count();
+            let t = if n > most { format!("…{}", t.chars().skip(n - most).collect::<String>()) } else { t.to_string() };
+            thoughts = thoughts.saturating_sub(t.chars().count());
+            x["text"] = json!(t);
+        }
+        x
+    }).collect();
+    line.reverse();
+    v["timeline"] = json!(line);
     for s in v["sources"].as_array_mut().into_iter().flatten() {
         if let Some(o) = s.as_object_mut() { o.retain(|k, _| matches!(k.as_str(), "title" | "url" | "domain")); }
     }
@@ -97,8 +130,57 @@ fn report(ctrl: &AppController, known: &mut HashMap<String, Value>) -> Vec<Value
     }
     now.into_iter().filter_map(|(m, waiting)| {
         let state = states.iter().rfind(|s| s.message_id == m)?;
-        Some(json!({ "chat": known.get(&m)?, "state": short(state), "waiting": waiting }))
+        let asked: serde_json::Map<String, Value> = open_questions(&state.tool_steps).map(|(id, _, _)| (id.to_string(), json!(since(id)))).collect();
+        Some(json!({ "chat": known.get(&m)?, "state": short(state), "waiting": waiting, "asked": asked }))
     }).collect()
+}
+
+/// The questions and the permissions an answer waits for: (id, what comes after it, the step).
+fn open_questions(steps: &[crate::chat::ToolStep]) -> impl Iterator<Item = (&str, &str, &crate::chat::ToolStep)> {
+    steps.iter().filter(|s| !s.done && (s.kind == "approval" || s.kind == "question")).filter_map(|s| s.detail.as_deref()?.split_once('\u{1}').map(|(id, more)| (id, more, s)))
+}
+
+fn since(id: &str) -> i64 {
+    let mut l = lock(&SINCE);
+    if let Some(x) = l.iter().find(|x| x.0 == id) { return x.1; }
+    let now = chrono::Utc::now().timestamp_millis();
+    if l.len() > 40 { l.remove(0); }
+    l.push((id.to_string(), now));
+    now
+}
+
+/// With the user in front of the window where the question is, the phone waits a little before it rings.
+const AT_THE_DESK: i64 = 45_000;
+
+/// The chats at work on the other devices, for a phone with the app closed: is there any, and the questions to show here.
+/// None = Drive did not answer: nothing is known, and what is shown stays.
+pub async fn elsewhere(ctrl: &AppController, (token, qp): &(String, String)) -> Option<(bool, Vec<Value>)> {
+    let mut out = (false, vec![]);
+    let l = sync::find(token, Some(qp), &format!("name contains '{NOW}'")).await.ok()?;
+    for f in l.iter().filter(|f| f.name.starts_with(NOW) && f.name[NOW.len()..] != *me(ctrl) && f.age_ms < LOST_MS) {
+        let v = sync::download(token, Some(qp), &f.id).await.ok()?;
+        let (busy, asks) = questions_of(&v, chrono::Utc::now().timestamp_millis());
+        out.0 |= busy;
+        out.1.extend(asks);
+    }
+    Some(out)
+}
+
+/// What a device says of itself → is a chat (not the bot, that has its own way) at work there, and what its agent asks.
+fn questions_of(v: &Value, now: i64) -> (bool, Vec<Value>) {
+    let (mut busy, mut asks) = (false, vec![]);
+    for c in v["chats"].as_array().into_iter().flatten().filter(|c| c["state"]["done"] == false) {
+        let Some(chat) = c["chat"]["id"].as_str().filter(|id| !crate::bot::is_chat(id)) else { continue };
+        busy = true;
+        let steps: Vec<crate::chat::ToolStep> = serde_json::from_value(c["state"]["toolSteps"].clone()).unwrap_or_default();
+        for (id, more, s) in open_questions(&steps) {
+            if v["front"] == true && c["asked"][id].as_i64().is_some_and(|t| now - t < AT_THE_DESK) { continue; }
+            let mut q = json!({ "id": id, "chat": chat, "label": s.label, "device": v["device"], "open": format!("chat:{chat}") });
+            if s.kind == "question" { q["choices"] = serde_json::from_str::<Value>(more).ok().filter(Value::is_array).unwrap_or(json!([])); }
+            asks.push(q);
+        }
+    }
+    (busy, asks)
 }
 
 /// Follows the work of this device for as long as the app is open. Where the bot lives it is always there: the others know
@@ -124,17 +206,18 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
             };
             let turn = Instant::now();
             let chats = report(&ctrl, &mut known);
-            let text = format!("{home}{}", serde_json::to_string(&chats).unwrap_or_default());
+            let front = app.as_ref().is_some_and(|a| tauri::Manager::get_window(a, "main").is_some_and(|w| w.is_focused().unwrap_or(false)));
+            let text = format!("{home}{front}{}", serde_json::to_string(&chats).unwrap_or_default());
             let news = !chats.is_empty() && (text != said || at.elapsed() > ALIVE) || home && (file.is_none() || text != said || at.elapsed() > crate::bot::link::SIGN);
             let name = format!("{NOW}{}", me(&ctrl));
             let asks = if home { format!("name='{ASK}{}' or name='{}'", me(&ctrl), crate::bot::link::NAME) } else { format!("name='{ASK}{}'", me(&ctrl)) };
-            let body = json!({ "device": me(&ctrl), "os": std::env::consts::OS, "home": home, "chats": chats });
+            let body = json!({ "device": me(&ctrl), "os": std::env::consts::OS, "home": home, "front": front, "chats": chats });
             // said and heard at the same time: each one is a second and a half away
             let (told, asked) = tokio::join!(async { if news { Some(leave(&token, &qp, file.as_deref(), &name, &body).await) } else { None } }, sync::find(&token, Some(&qp), &asks));
             match told {
-                Some(Ok(id)) => { file = Some(id).filter(|i| !i.is_empty()); said = text; at = Instant::now(); }
+                Some(Ok(id)) => { file = Some(id).filter(|i| !i.is_empty()); said = text; at = Instant::now(); HEARD.store(true, Ordering::SeqCst); }
                 // gone from Drive (emptied by hand): a new one the next time
-                Some(Err(_)) => { file = None; tokio::time::sleep(PACE).await; }
+                Some(Err(_)) => { file = None; HEARD.store(false, Ordering::SeqCst); tokio::time::sleep(PACE).await; }
                 None => {}
             }
             for f in asked.unwrap_or_default().iter().rev() {
@@ -151,7 +234,8 @@ pub fn start(ctrl: Arc<AppController>, app: Option<AppHandle>) {
                     (said, quiet) = (String::new(), None);
                 }
             }
-            let pace = if busy || quiet.is_some_and(|q| q.elapsed() < Duration::from_secs(150)) { PACE } else { LISTEN };
+            let seen = lock(&SEEN).is_some_and(|t| t.elapsed() < SEEN_FOR);
+            let pace = if busy && seen { PACE_SEEN } else if busy || quiet.is_some_and(|q| q.elapsed() < Duration::from_secs(150)) { PACE } else { LISTEN };
             tokio::time::sleep(pace.saturating_sub(turn.elapsed()).max(Duration::from_millis(500))).await;
         }
     });
@@ -176,6 +260,7 @@ async fn obey(ctrl: &Arc<AppController>, app: Option<&AppHandle>, v: &Value) {
             crate::shell::stop_of(&chat).await;
             if let Some(a) = app { ctrl.emit_snapshot(a).await; }
         }
+        "watch" => *lock(&SEEN) = Some(Instant::now()),
         "now" => if let Some(r) = run { let _ = r.client.answer_now().await; },
         // for the bot, that lives here
         "tell" | "try" => crate::bot::hands::told(ctrl, app, v).await,
@@ -244,7 +329,7 @@ pub async fn sync_look(ctrl: State<'_, Arc<AppController>>) -> Result<Value, Str
     Ok(json!({ "stamp": stamp, "live": live, "botOn": home == *me(&ctrl) || crate::bot::link::home_on() }))
 }
 
-/// Asks something to the device where a chat is at work: { chat, kind: stop | now | allow | reply | say, id, yes, text }.
+/// Asks something to the device where a chat is at work: { chat, kind: stop | now | allow | reply | say | watch, id, yes, text }.
 #[tauri::command]
 pub async fn live_ask(device: String, order: Value, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     ask(&ctrl, &device, &order).await
@@ -277,8 +362,34 @@ mod tests {
         assert_eq!(v["content"], s.content);
         assert!(v["reasoning"].as_str().unwrap().chars().count() <= 5001);
         let len = |i: usize| v["toolSteps"][i]["detail"].as_str().unwrap().chars().count();
-        assert_eq!((len(0), len(3), len(5), len(31)), (161, 700, 3004, 2501));
-        assert!(v.to_string().len() < 110_000, "{}", v.to_string().len());
+        assert_eq!((len(0), len(3), len(5), len(31), len(24)), (161, 700, 3004, 6001, 161));
+        assert!(v.to_string().len() < 130_000, "{}", v.to_string().len());
+    }
+
+    #[test]
+    fn what_is_written_between_the_steps_travels() {
+        let mut s = ChatStreamState::start("m");
+        let ev = |f: &dyn Fn(&mut crate::chat::ChatDeltaEvent)| { let mut e = crate::chat::ChatDeltaEvent { message_id: "m".into(), ..Default::default() }; f(&mut e); e };
+        s.apply(&ev(&|e| e.reasoning_delta = format!("{}fine", "p".repeat(9000))));
+        s.apply(&ev(&|e| e.content_delta = "Prima guardo i file.".into()));
+        s.apply(&ev(&|e| e.tool_step = Some(step("a", "shell", "ls", false))));
+        s.apply(&ev(&|e| e.content_delta = "Ora scrivo".into()));
+        let l = short(&s)["timeline"].clone();
+        assert_eq!((l[0]["t"].clone(), l[1].clone(), l[2].clone(), l.as_array().unwrap().len()), (json!("think"), json!({ "t": "note", "text": "Prima guardo i file." }), json!({ "t": "step", "id": "a" }), 3));
+        assert!(l[0]["text"].as_str().unwrap().chars().count() == 5001 && l[0]["text"].as_str().unwrap().ends_with("fine"));
+    }
+
+    #[test]
+    fn a_question_reaches_a_phone_with_the_app_closed() {
+        let steps = json!([step("1", "shell", "x", true), step("2", "approval", "m:2:7\u{1}rm -r build", false), step("3", "question", "m:3:8\u{1}[\"Red\",\"Blue\"]", false), step("4", "question", "Red", true)]);
+        let v = |front: bool, chat: &str, done: bool| json!({ "device": "pc1", "front": front, "chats": [{ "chat": { "id": chat }, "state": { "done": done, "toolSteps": steps }, "asked": { "m:2:7": 100_000, "m:3:8": 100_000 } }] });
+        let (busy, l) = questions_of(&v(false, "c9", false), 101_000);
+        assert!(busy);
+        assert_eq!(l, vec![json!({ "id": "m:2:7", "chat": "c9", "label": "2", "device": "pc1", "open": "chat:c9" }), json!({ "id": "m:3:8", "chat": "c9", "label": "3", "device": "pc1", "open": "chat:c9", "choices": ["Red", "Blue"] })]);
+        assert!(questions_of(&v(true, "c9", false), 101_000).1.is_empty(), "the user is there: they have a moment to answer");
+        assert_eq!(questions_of(&v(true, "c9", false), 200_000).1.len(), 2);
+        assert_eq!(questions_of(&v(false, "c9", true), 200_000), (false, vec![]), "it is over");
+        assert_eq!(questions_of(&v(false, crate::bot::talk::CHAT, false), 200_000), (false, vec![]), "the bot asks by itself");
     }
 
     /// With the real Drive of who runs it: a small file of the app is made, found, changed and removed.

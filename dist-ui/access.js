@@ -3,6 +3,7 @@
 // now, shows the link and, where the app can check it, notices by itself when the access works.
 const Access = (() => {
   const KEY_PAGES = [
+    [/opencode/i, "https://opencode.ai/console"], [/vercel/i, "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"],
     [/openrouter/i, "https://openrouter.ai/settings/keys"], [/generativelanguage|google ai studio/i, "https://aistudio.google.com/apikey"],
     [/deepseek/i, "https://platform.deepseek.com/api_keys"], [/groq/i, "https://console.groq.com/keys"],
     [/mistral/i, "https://console.mistral.ai/api-keys"], [/openai/i, "https://platform.openai.com/api-keys"],

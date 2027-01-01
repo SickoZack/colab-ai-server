@@ -1443,15 +1443,20 @@ function updateSendButton(llmReadyArg) {
   const ci = $("chatInput");
   const atWork = answering();
   if (ci) window.ChatTools?.hint();
+  if (typeof markCommand === "function") markCommand();
   const wantStop = atWork && !typed;
-  if (sendBtn.dataset.mode !== (wantStop ? "stop" : "send")) {
+  // with nothing written there is nothing to send: one can talk
+  const wantTalk = !wantStop && !typed && llmReady && !pendingAttachments.length && !remoteOpen() && !!window.Talk, mode = wantStop ? "stop" : wantTalk ? "talk" : "send";
+  sendBtn.classList.toggle("live", wantTalk && Talk.on());
+  if (sendBtn.dataset.mode !== mode) {
     const old = sendBtn.dataset.mode ? sendBtn.firstElementChild : null;
-    sendBtn.dataset.mode = wantStop ? "stop" : "send";
+    sendBtn.dataset.mode = mode;
     sendBtn.innerHTML = wantStop
       ? '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></svg>'
-      : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+      : wantTalk ? Talk.ICON : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
     Details.swap(sendBtn, old, wantStop);
-    sendBtn.setAttribute("aria-label", wantStop ? "Ferma la risposta" : "Invia");
+    sendBtn.setAttribute("aria-label", wantStop ? "Ferma la risposta" : wantTalk ? "Parla con l'agente" : "Invia");
+    sendBtn.title = wantStop ? "Ferma" : wantTalk ? "Parla con l'agente" : "Invia";
   }
   sendBtn.classList.toggle("stop", wantStop);
   sendBtn.disabled = !llmReady && !atWork;
@@ -1552,6 +1557,7 @@ function attachmentDetail(a) {
 }
 
 function renderAttachments() {
+  updateSendButton();
   const bar = $("attachPreview");
   if (pendingAttachments.length === 0) {
     bar.style.display = "none";
@@ -2985,6 +2991,8 @@ function smoothText(msg) {
     smoothLast = now;
     const m = chatHistory.find((x) => x.isStreaming && x._shown != null && x._shown < (x.content || "").length);
     if (!m) { smoothLast = smoothPart = 0; return; }
+    if (pagesMove()) { smoothRaf = requestAnimationFrame(tick); return; }
+    if (!chatInView()) { m._shown = m.content.length; smoothLast = smoothPart = 0; if (m.id) scheduleStreamingRender(m.id); return; } // nobody sees the letters come
     if (pendingStreamMsgId === m.id && (streamTimer != null || streamRafId != null)) {
       const gap = lastPatchCost > 8 ? Math.min(250, lastPatchCost * 3) : 0;
       if (performance.now() - lastStreamPatch < gap) { smoothRaf = requestAnimationFrame(tick); return; }
@@ -3012,10 +3020,33 @@ function runStreamingPatch() {
   lastPatchCost = lastStreamPatch - t0;
 }
 
+// Nobody is reading: while the pages slide the answer waits until they have stopped, and behind another page it is drawn again
+// only now and then, when no finger is on the screen. An agent that works for minutes made every passage stumble.
+const AWAY_EVERY_MS = 3000;
+let awayTimer = 0, touchedAt = 0, landing = false;
+for (const e of ["touchstart", "touchmove", "touchend", "wheel"]) addEventListener(e, () => { touchedAt = performance.now(); }, { capture: true, passive: true });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) drawWhatWaits(); });
+const pagesMove = () => typeof Pages !== "undefined" && Pages.moving;
+/** True = not now: it will be drawn later by itself. */
+function drawLater() {
+  if (pagesMove()) {
+    if (!landing) { landing = true; Pages.rest().then(() => { landing = false; drawWhatWaits(); }); }
+    return true;
+  }
+  if (chatInView()) return false;
+  awayTimer ||= setTimeout(function look() {
+    awayTimer = 0;
+    if (chatInView() || document.hidden) return drawWhatWaits();
+    if (pagesMove() || performance.now() - touchedAt < 1200) { awayTimer = setTimeout(look, 700); return; }
+    if (pendingStreamMsgId) runStreamingPatch();
+  }, AWAY_EVERY_MS);
+  return true;
+}
+
 const drawWhatWaits = () => { if (pendingStreamMsgId) scheduleStreamingRender(pendingStreamMsgId); };
 function scheduleStreamingRender(msgId, inRaf = false) {
   pendingStreamMsgId = msgId;
-  if (chatGlide) return;
+  if (chatGlide || drawLater()) return;
   const gap = lastPatchCost > 8 ? Math.min(250, lastPatchCost * 3) : 0;
   const wait = Math.max(0, gap - (performance.now() - lastStreamPatch));
   if (inRaf && wait <= 0) {
@@ -3029,7 +3060,7 @@ function scheduleStreamingRender(msgId, inRaf = false) {
     streamTimer = null;
     streamRafId = requestAnimationFrame(() => {
       streamRafId = null;
-      runStreamingPatch();
+      if (!drawLater()) runStreamingPatch();
     });
   }, wait);
 }
@@ -3173,7 +3204,11 @@ function renderChat(preserveScroll = false, again = null) {
         el.appendChild(imgsDiv);
       }
       const textNode = document.createElement("div");
-      textNode.textContent = msg.content || "";
+      // a command shows as it was written, not in the words that went to the model
+      if (msg.cmd && msg.cmd.text === msg.content) {
+        const c = document.createElement("span"); c.className = "msg-cmd"; c.dataset.noI18n = ""; c.textContent = msg.cmd.name;
+        textNode.append(c, msg.cmd.arg || "");
+      } else textNode.textContent = msg.content || "";
       el.appendChild(textNode);
       container.appendChild(el);
       container.appendChild(bot ? bot.tools(msg) : userTools(msg, idx, el));
@@ -3269,6 +3304,7 @@ function switchToTab(tabName) {
     if (inChats || tabName === "chat") window.Bot?.mode(inChats);
     syncReading();
   }, moved);
+  if (inChats || tabName === "chat") Pages.rest().then(drawWhatWaits);
   window.AndroidPowerBridge?.pageIs?.(inChats ? "bot" : tabName);
   if (tabName === "bot") Pages.rest().then(() => window.Bot?.load());
   if (tabName === "media") Studio.shown();
@@ -3432,6 +3468,7 @@ async function sendChat() {
   const snap = chatSnap();
   chatAutoStick = true; // a new message always follows its reply
   if (answering()) {
+    if ($("chatInput").value.trim().startsWith("/") && handleSlash($("chatInput").value.trim())) { updateSendButton(); return; }
     const t = $("chatInput").value.trim();
     if (!t) {
       await stopChat();
@@ -3503,6 +3540,7 @@ async function sendChat() {
     images,
     files,
     statusNote: fileNote,
+    cmd: typeof commandOf === "function" ? commandOf(text) : undefined,
     reasoning: "",
     isStreaming: false,
     page: pageInView(),
@@ -3590,7 +3628,7 @@ async function init() {
     if (card) card.classList.remove("drop-active");
     handleNativeDroppedPaths(ev.payload);
   });
-  await listen("chat-delta", (ev) => chatDelta(ev.payload));
+  await listen("chat-delta", (ev) => { chatDelta(ev.payload); window.Talk?.onDelta(ev.payload); });
 
   // Theme, sound and dropdown menus
   applyTheme(appTheme);
@@ -3883,7 +3921,7 @@ async function init() {
   $("btnCloseCancel").addEventListener("click", () => { $("modalCloseConfirm").style.display = "none"; });
 
   // Chat
-  $("btnSendChat").addEventListener("click", sendChat);
+  $("btnSendChat").addEventListener("click", (e) => (e.currentTarget.dataset.mode === "talk" ? Talk.open() : sendChat()));
   $("btnAttach").addEventListener("click", () => $("fileAttach").click());
   $("fileAttach").addEventListener("change", (e) => {
     handleSelectedFiles(e.target.files);

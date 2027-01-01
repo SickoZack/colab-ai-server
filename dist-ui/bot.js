@@ -615,7 +615,7 @@ window.Bot = (() => {
     el("chatMessages").addEventListener("click", acts);
     await load();
     await refresh();
-    if (window.AndroidPowerBridge?.takeOpen?.() === "bot") openChat();
+    fromNotice();
   }
   let lastResumeAt = 0;
   for (const ev of ["visibilitychange", "focus"]) (ev === "focus" ? window : document).addEventListener(ev, () => {
@@ -627,7 +627,9 @@ window.Bot = (() => {
   });
   window.addEventListener("backupchange", () => load());
   window.onBotWorked = () => { load(); refresh(); };
-  window.onOpenBot = () => { if (data && window.AndroidPowerBridge?.takeOpen?.() === "bot") openChat(); }; // else start() finds it
+  /** Where a notification wants to go: the bot, or a chat at work on the computer. */
+  function fromNotice() { const at = window.AndroidPowerBridge?.takeOpen?.() || ""; if (at === "bot") openChat(); else if (at.startsWith("chat:")) openAfar(at.slice(5)); }
+  window.onOpenBot = () => { if (data) fromNotice(); }; // else start() finds it
   window.addEventListener("langchange", () => { for (const id of ["botBody", "botTopChat", "botTopPage"]) { const b = el(id); if (b) b.drawnHtml = ""; } render(); if (here()) renderChat(true); });
   /** The home has been switched on or off (chat-remote.js looks now and then). */
   function homeIs(on) { if (data && on != null && !data.here && data.homeOn !== on) load(); }

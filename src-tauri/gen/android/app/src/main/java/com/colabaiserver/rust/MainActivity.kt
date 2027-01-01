@@ -139,8 +139,9 @@ class MainActivity : TauriActivity() {
 
   // a notification of the bot was pressed: the page asks for it when it is ready, or is told now
   private fun wantsBot(i: Intent?) {
-    if (i?.getStringExtra("open") != "bot" || i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-    Page.openAt = "bot"
+    val at = i?.getStringExtra("open") ?: return
+    if (at != "bot" && !at.startsWith("chat:") || i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+    Page.openAt = at
     Page.run("window.onOpenBot&&window.onOpenBot()")
   }
 
@@ -150,7 +151,11 @@ class MainActivity : TauriActivity() {
     browser?.end()
     browser = null
     // the bot knows from this that the app is closed (another window may have come meanwhile)
-    if (Page.web?.get() === page) Page.web = null
+    if (Page.web?.get() === page) {
+      Page.web = null
+      VoiceRecorder.stop()
+      Speaker.hush() // closed while it was speaking
+    }
     super.onDestroy()
   }
 
@@ -367,8 +372,10 @@ class PowerBridge(private val activity: Activity) {
     val ctx = activity.applicationContext
     val at = next.toLongOrNull() ?: 0L
     val now = System.currentTimeMillis()
+    // the chats of the user go from a device to the other: their questions are looked for also without the bot
+    val follow = !java.io.File(Bot.dir(ctx), "not_shared.txt").exists()
     if (!on) {
-      Bot.schedule(ctx, 0L)
+      if (follow) Bot.schedule(ctx, now + 15 * 60 * 1000L, look = true) else Bot.schedule(ctx, 0L)
     } else if (away) {
       // Bot lives on another device (PC/server): keep a fast periodic wakeup for replies/updates,
       // and use look = false whenever a local reminder or failover job is due before then.
@@ -381,8 +388,12 @@ class PowerBridge(private val activity: Activity) {
       val localDue = at > 0L && at <= syncAt
       Bot.schedule(ctx, if (localDue) at else syncAt, look = !localDue)
     }
-    BotLook.keep(ctx, on, away)
+    BotLook.keep(ctx, on || follow, away || follow)
   }
+
+  /** The app goes behind, and a chat is at work on the computer. */
+  @JavascriptInterface
+  fun followChats() = Bot.followSoon(activity.applicationContext)
 
   /** Which page of the app is on the screen: what the bot says is not notified to who is reading it. */
   @JavascriptInterface
@@ -418,7 +429,7 @@ class PowerBridge(private val activity: Activity) {
     activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
   }
 
-  /** Where a notification wants the app to open ("bot"), once. */
+  /** Where a notification wants the app to open ("bot", "chat:<id>"), once. */
   @JavascriptInterface
   fun takeOpen(): String = Page.openAt.also { Page.openAt = "" }
 
@@ -429,9 +440,34 @@ class PowerBridge(private val activity: Activity) {
   @JavascriptInterface
   fun voiceStart(): String = VoiceRecorder.start(activity)
 
+  /** The same for who talks with the agent: what comes out of the speaker is taken away from what is heard, and the screen
+   *  stays on. */
+  @JavascriptInterface
+  fun voiceStartTalk(): String = VoiceRecorder.start(activity, talk = true).also { if (it == "ok") awake(true) }
+
   /** Stops microphone capture cleanly. */
   @JavascriptInterface
-  fun voiceStop() = VoiceRecorder.stop()
+  fun voiceStop() { VoiceRecorder.stop(); awake(false) }
+
+  private fun awake(on: Boolean) = activity.runOnUiThread {
+    val f = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+    if (on) activity.window.addFlags(f) else activity.window.clearFlags(f)
+  }
+
+  /** Says a sentence with the voice of the phone; `window.onSpoken(id, ok)` when it is over. "ok", or why not. */
+  @JavascriptInterface
+  fun ttsSpeak(id: String, text: String, lang: String): String = Speaker.say(activity.applicationContext, id, text, lang)
+
+  @JavascriptInterface
+  fun ttsStop() = Speaker.hush()
+
+  /** Where the phone keeps its voices: each language is added there. */
+  @JavascriptInterface
+  fun ttsVoices() = activity.runOnUiThread {
+    for (action in listOf("com.android.settings.TTS_SETTINGS", android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) {
+      try { activity.startActivity(android.content.Intent(action)); break } catch (_: Exception) {}
+    }
+  }
 
   /** Light haptic feedback through the system (no permission, follows the phone's touch-vibration setting).
    *  "tick" = one streamed piece of text, "tap" = a button, "send", "done", "error". */
@@ -1342,6 +1378,59 @@ class AgentBrowserBridge(private val ctx: Context, private val activity: MainAct
   }
 }
 
+/** The voice of the phone (TextToSpeech): one sentence at a time. */
+object Speaker {
+  private var tts: android.speech.tts.TextToSpeech? = null
+  @Volatile private var ready = 0 // 1 = it speaks, -1 = there is none
+  private val before = ArrayList<Triple<String, String, String>>()
+
+  @Synchronized
+  fun say(ctx: android.content.Context, id: String, text: String, lang: String): String {
+    if (ready < 0) { ready = 0; tts = null } // maybe the user has installed one meanwhile
+    val t = tts
+    if (t == null) {
+      before.add(Triple(id, text, lang))
+      tts = android.speech.tts.TextToSpeech(ctx) { status -> begun(status == android.speech.tts.TextToSpeech.SUCCESS) }
+      return "ok"
+    }
+    if (ready == 0) { before.add(Triple(id, text, lang)); return "ok" }
+    return if (speak(t, id, text, lang)) "ok" else "no"
+  }
+
+  @Synchronized
+  private fun begun(ok: Boolean) {
+    ready = if (ok) 1 else -1
+    val t = tts
+    if (ok && t != null) {
+      t.setAudioAttributes(
+        android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_ASSISTANT).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build(),
+      )
+      t.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+        override fun onStart(id: String) {}
+        override fun onDone(id: String) = over(id, true)
+        @Deprecated("Deprecated in Java")
+        override fun onError(id: String) = over(id, false)
+        override fun onError(id: String, code: Int) = over(id, false)
+      })
+    }
+    val l = ArrayList(before)
+    before.clear()
+    for ((id, text, lang) in l) if (!ok || t == null || !speak(t, id, text, lang)) over(id, false)
+  }
+
+  private fun speak(t: android.speech.tts.TextToSpeech, id: String, text: String, lang: String): Boolean {
+    val l = java.util.Locale.forLanguageTag(lang)
+    if (t.isLanguageAvailable(l) < android.speech.tts.TextToSpeech.LANG_AVAILABLE) return false
+    if (t.voice?.locale?.language != l.language) t.language = l
+    return t.speak(text.take(android.speech.tts.TextToSpeech.getMaxSpeechInputLength() - 1), android.speech.tts.TextToSpeech.QUEUE_ADD, null, id) == android.speech.tts.TextToSpeech.SUCCESS
+  }
+
+  private fun over(id: String, ok: Boolean) = Page.run("window.onSpoken&&window.onSpoken(${org.json.JSONObject.quote(id)},$ok)")
+
+  @Synchronized
+  fun hush() { before.clear(); try { tts?.stop() } catch (_: Exception) {} }
+}
+
 /**
  * Native 16 kHz mono 16-bit PCM microphone capture for local TinyASR dictation.
  * Audio stays strictly on-device and is sent in ~320 ms base64 PCM chunks to the page.
@@ -1356,7 +1445,7 @@ object VoiceRecorder {
   private var worker: Thread? = null
 
   @Synchronized
-  fun start(activity: Activity): String {
+  fun start(activity: Activity, talk: Boolean = false): String {
     if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
       activity.runOnUiThread {
         ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), PERM_CODE)
@@ -1373,7 +1462,7 @@ object VoiceRecorder {
     val bufSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
     val audio = try {
       android.media.AudioRecord(
-        android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        if (talk) android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION else android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
         RATE,
         android.media.AudioFormat.CHANNEL_IN_MONO,
         android.media.AudioFormat.ENCODING_PCM_16BIT,
@@ -1388,6 +1477,9 @@ object VoiceRecorder {
       try { audio.release() } catch (_: Exception) {}
       return "err:Impossibile inizializzare il microfono."
     }
+    val echo = if (talk && android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+      try { android.media.audiofx.AcousticEchoCanceler.create(audio.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) { null }
+    } else null
     rec = audio
     running = true
     try {
@@ -1395,6 +1487,7 @@ object VoiceRecorder {
     } catch (e: Exception) {
       running = false
       rec = null
+      try { echo?.release() } catch (_: Exception) {}
       try { audio.release() } catch (_: Exception) {}
       return "err:${e.message ?: "Impossibile avviare la registrazione"}"
     }
@@ -1417,6 +1510,7 @@ object VoiceRecorder {
       } catch (_: Exception) {
       } finally {
         try { audio.stop() } catch (_: Exception) {}
+        try { echo?.release() } catch (_: Exception) {}
         try { audio.release() } catch (_: Exception) {}
       }
     }, "daemon-voice").also { it.start() }

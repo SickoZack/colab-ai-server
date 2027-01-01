@@ -58,7 +58,7 @@ impl Hands for App {
         // Coalesce rapid plain text/reasoning bursts (~16 ms) so fast Bot streaming never floods WebView IPC,
         // with zero added latency at normal speeds and a one-shot timer so trailing tokens never wait.
         static BOT_DELTA: Mutex<(Option<ChatDeltaEvent>, Option<std::time::Instant>, bool)> = Mutex::new((None, None, false));
-        const WIN: Duration = Duration::from_millis(16);
+        const WIN: Duration = Duration::from_millis(if cfg!(target_os = "android") { 32 } else { 16 });
         let plain = !ev.done
             && ev.error.is_none()
             && ev.tool_step.is_none()

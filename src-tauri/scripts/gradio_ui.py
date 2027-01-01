@@ -422,7 +422,27 @@ def _list_loras() -> list[str]:
         for fn in sorted(os.listdir(LORAS_DIR)):
             if fn.lower().endswith((".safetensors", ".pt")) and not fn.endswith(".part"):
                 items.append(fn)
-    return ["Nessun LoRA", *items]
+    # the two halves of a pair are one LoRA: the high noise one stands for both
+    return ["Nessun LoRA", *(n for n in items if not (_noise(n) == "low" and _other_half(n, items)))]
+
+
+def _noise(name: str) -> str:
+    """"high" or "low" for half of a pair (Wan 2.2 has two models, each with its own LoRA), "" for a LoRA like all the others."""
+    words = re.findall(r"high(?=[-_ ]?noise)|low(?=[-_ ]?noise)|(?<![a-z])(?:high|low)(?![a-z])", os.path.basename(name).lower())
+    return words[0] if len(set(words)) == 1 else ""
+
+
+def _other_half(name: str, names: list[str]) -> str:
+    """The file that goes with this one, among these."""
+    mine = _noise(name)
+    key = lambda n: (os.path.dirname(n), re.sub(r"[^a-z0-9]", "", re.sub(r"high|low", "", os.path.basename(n).lower())))
+    return next((n for n in names if mine and _noise(n) not in ("", mine) and key(n) == key(name)), "")
+
+
+def _halves(name: str) -> tuple[str, str]:
+    """For the high and for the low noise model: one LoRA alone goes to both."""
+    other = _other_half(name, sorted(os.listdir(LORAS_DIR)) if os.path.isdir(LORAS_DIR) else [])
+    return (name, other or name) if _noise(name) != "low" else (other or name, name)
 
 
 def install_lora_from_file(file_path: str | None):
@@ -438,7 +458,43 @@ def install_lora_from_file(file_path: str | None):
     return gr.Dropdown(choices=_list_loras(), value=fname), f"LoRA caricato: {fname}"
 
 
-def install_lora_from_url(src_spec: str, token_in: str = ""):
+def _hf_json(url: str):
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    req = urllib.request.Request(url, headers={"User-Agent": "colab-ai-server", **({"Authorization": f"Bearer {tok}"} if tok else {})})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def _hf_lora(spec: str) -> tuple[str, str, str] | None:
+    """(repository, file, version) of a link to Hugging Face, also to the page of the LoRA; None = another site."""
+    rev = "main"
+    if "::" in spec and "://" not in spec:
+        repo, file = (x.strip() for x in spec.split("::", 1))
+    else:
+        m = re.fullmatch(r"(?:(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/)([^/]+/[^/]+)(?:/(blob|resolve|tree)/([^/]+)(?:/(.*))?)?/?", re.split(r"[?#]", spec)[0]) or re.fullmatch(r"([\w-][\w.-]*/[\w.-]+)()()()", spec)
+        if not m:
+            return None
+        repo, rev = urllib.parse.unquote(m[1]), m[3] or "main"
+        file = urllib.parse.unquote(m[4] or "") if m[2] in ("blob", "resolve") else ""
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise gr.Error("Link Hugging Face non riconosciuto.")
+    if not file:
+        names = [f["path"] for f in _hf_json(f"https://huggingface.co/api/models/{repo}/tree/{rev}?recursive=true") if f.get("type") == "file" and f["path"].lower().endswith(".safetensors")]
+        names = [n for n in names if "lora" in n.lower()] or names
+        names = [n for n in names if _noise(n) != "low"] or names
+        if not names:
+            raise gr.Error("In questa pagina non c'è un file LoRA (.safetensors).")
+        file = names[0]
+    return repo, file, rev
+
+
+def _lora_file_name(repo: str, file: str) -> str:
+    """Many have the same name ("pytorch_lora_weights.safetensors"): those take the one of their repository too."""
+    name = os.path.basename(file)
+    return f"{repo.split('/')[-1]}_{name}" if re.match(r"(pytorch_lora_weights|adapter_model|diffusion_pytorch_model|lora|model|weights)([._-]?(comfyui|comfy|high|low)[a-z_]*)?\.", name.lower()) else name
+
+
+def install_lora_from_url(src_spec: str, token_in: str = "", half_of: str = ""):
     spec = (src_spec or "").strip()
     if not spec:
         raise gr.Error("Inserisci un URL CivitAI/HuggingFace o ID versione CivitAI.")
@@ -446,6 +502,7 @@ def install_lora_from_url(src_spec: str, token_in: str = ""):
     tok = (token_in or "").strip() or CFG.get("civitai_token", "")
     dl_url = spec
     fallback_name = ""
+    of_hf = None if re.fullmatch(r"\d+", spec) or "civitai." in spec else _hf_lora(spec)
 
     if re.fullmatch(r"\d+", spec):
         dl_url = f"https://civitai.com/api/download/models/{spec}"
@@ -468,13 +525,10 @@ def install_lora_from_url(src_spec: str, token_in: str = ""):
             vid = str(vers[0]["id"])
         dl_url = f"https://civitai.com/api/download/models/{vid}"
         fallback_name = f"civitai_lora_{vid}.safetensors"
-    elif "::" in spec and "://" not in spec:
-        repo_id, rel_fn = [x.strip() for x in spec.split("::", 1)]
-        dl_url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(rel_fn)}"
-        fallback_name = os.path.basename(rel_fn)
-    elif "huggingface.co/" in spec and "/blob/" in spec:
-        dl_url = spec.replace("/blob/", "/resolve/", 1)
-        fallback_name = os.path.basename(urllib.parse.urlparse(dl_url).path)
+    elif of_hf:
+        repo_id, rel_fn, rev = of_hf
+        dl_url = f"https://huggingface.co/{repo_id}/resolve/{rev}/{urllib.parse.quote(rel_fn)}"
+        fallback_name = _lora_file_name(repo_id, rel_fn)
     else:
         fallback_name = os.path.basename(urllib.parse.urlparse(dl_url).path) or f"lora_{uuid.uuid4().hex[:6]}.safetensors"
 
@@ -484,28 +538,41 @@ def install_lora_from_url(src_spec: str, token_in: str = ""):
         cmd = ["curl", "-fsSL", "--retry", "3", "-D", hdr_path, "-o", tmp_path]
         if "civitai.com" in dl_url and tok:
             cmd.extend(["-H", f"Authorization: Bearer {tok}"])
+        elif of_hf and os.environ.get("HF_TOKEN", "").strip():  # a private one, or one whose licence has been accepted
+            cmd.extend(["-H", f"Authorization: Bearer {os.environ['HF_TOKEN'].strip()}"])
         cmd.append(dl_url)
         r = subprocess.run(cmd, check=False, timeout=600)
         if r.returncode != 0:
-            raise gr.Error(f"Download LoRA fallito (curl codice {r.returncode}).")
+            shut = of_hf and re.search(r"^HTTP/\S+ (401|403)", open(hdr_path, encoding="utf-8", errors="replace").read() if os.path.exists(hdr_path) else "", flags=re.MULTILINE)
+            raise gr.Error(f"Questo LoRA è protetto: apri huggingface.co/{of_hf[0]}, accetta la licenza e riprova." if shut else f"Download LoRA fallito (curl codice {r.returncode}).")
         chosen_name = fallback_name
         if os.path.exists(hdr_path):
             with open(hdr_path, encoding="utf-8", errors="replace") as hf:
                 hdr_txt = hf.read()
             m_cd = re.findall(r'filename="?([^"\r\n;]+)"?', hdr_txt, flags=re.IGNORECASE)
-            if m_cd:
+            if m_cd and not of_hf:
                 chosen_name = os.path.basename(m_cd[-1].strip())
         chosen_name = re.sub(r"[^a-zA-Z0-9._-]", "_", chosen_name or fallback_name)
         if not chosen_name.lower().endswith((".safetensors", ".pt")):
             chosen_name += ".safetensors"
         with open(tmp_path, "rb") as f:
             head = f.read(64).lstrip()
-        if head.startswith((b"<!DOCTYPE", b"<html", b"<HTML")) or os.path.getsize(tmp_path) < 1_000_000:
-            raise gr.Error("Download LoRA fallito o token CivitAI richiesto/non valido.")
+        if head.startswith((b"<!DOCTYPE", b"<html", b"<HTML")) or os.path.getsize(tmp_path) < 100_000:
+            raise gr.Error("Questo link non porta a un file LoRA." if "civitai." not in dl_url else "Download LoRA fallito o token CivitAI richiesto/non valido.")
         dst_path = os.path.join(LORAS_DIR, chosen_name)
         os.replace(tmp_path, dst_path)
         os.utime(LORAS_DIR, None)
         sz_mb = os.path.getsize(dst_path) / (1024 * 1024)
+        if of_hf and not half_of and _noise(rel_fn):
+            try:
+                names = [f["path"] for f in _hf_json(f"https://huggingface.co/api/models/{repo_id}/tree/{rev}?recursive=true") if f["path"].lower().endswith(".safetensors")]
+                other = _other_half(rel_fn, names)
+            except Exception:
+                other = ""
+            if other:
+                install_lora_from_url(f"https://huggingface.co/{repo_id}/resolve/{rev}/{urllib.parse.quote(other)}", token_in, half_of=chosen_name)
+                if _noise(chosen_name) == "low":
+                    chosen_name = _halves(chosen_name)[0]
         return gr.Dropdown(choices=_list_loras(), value=chosen_name), f"LoRA pronto ({sz_mb:.1f} MB): {chosen_name}"
     finally:
         for p in (hdr_path, tmp_path):
@@ -568,13 +635,14 @@ def _build_wan22_workflow(
         hi_ref, lo_ref = ["1", 0], ["2", 0]
 
     if custom_lora_name and custom_lora_name != "Nessun LoRA":
+        for_high, for_low = _halves(custom_lora_name)
         graph["1c"] = {
             "class_type": "LoraLoaderModelOnly",
-            "inputs": {"model": hi_ref, "lora_name": custom_lora_name, "strength_model": float(custom_lora_strength)},
+            "inputs": {"model": hi_ref, "lora_name": for_high, "strength_model": float(custom_lora_strength)},
         }
         graph["2c"] = {
             "class_type": "LoraLoaderModelOnly",
-            "inputs": {"model": lo_ref, "lora_name": custom_lora_name, "strength_model": float(custom_lora_strength)},
+            "inputs": {"model": lo_ref, "lora_name": for_low, "strength_model": float(custom_lora_strength)},
         }
         hi_ref, lo_ref = ["1c", 0], ["2c", 0]
 
@@ -976,6 +1044,8 @@ def _build_custom_media_workflow(
     triggers = udflts.get("triggerWords") or dflts.get("triggerWords") or []
     if isinstance(triggers, str):
         triggers = [t.strip() for t in triggers.split(",") if t.strip()]
+    if use_lora and opts.get("lora_words"):
+        triggers = [*triggers, str(opts["lora_words"])]
     if triggers:
         pl = prompt.lower()
         missing = [t for t in triggers if t and t.lower() not in pl]
@@ -3016,7 +3086,7 @@ def _api_generate_video(body: dict, prompt: str):
     opts = {
         "seconds": secs, "mode": mode, "fps": fps, "steps": steps,
         "sampler": str(body.get("sampler") or vc["sampler_default"]), "scheduler": str(body.get("scheduler") or vc["scheduler_default"]),
-        "lora": lora, "lora_strength": lora_str, **_final_touch(body, vc),
+        "lora": lora, "lora_strength": lora_str, "lora_words": str(body.get("lora_words") or "")[:80], **_final_touch(body, vc),
     }
     if vc["shift"] and body.get("shift") is not None:
         opts["shift"] = _num(body, "shift", 0.5, 12.0, vc["shift"][2])
@@ -3080,7 +3150,7 @@ def _api_generate(body: dict = Body(...), x_api_key: str = Header(default="")):
         "mode": mode, "batch": int(_num(body, "batch", 1, c["batch"], 1)),
         "sampler": str(body.get("sampler") or u.get("defaultSampler") or d.get("sampler") or "euler"),
         "scheduler": str(body.get("scheduler") or u.get("defaultScheduler") or d.get("scheduler") or "simple"),
-        "lora": os.path.basename(str(body.get("lora") or "")), "lora_strength": _num(body, "lora_strength", -2.0, 2.0, 1.0),
+        "lora": os.path.basename(str(body.get("lora") or "")), "lora_strength": _num(body, "lora_strength", -2.0, 2.0, 1.0), "lora_words": str(body.get("lora_words") or "")[:80],
         **(_final_touch(body, {"enlarge": _comfy()}) if mode != "inpaint" else {}),
     }
     if mode == "i2i":

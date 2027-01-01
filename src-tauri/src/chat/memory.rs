@@ -214,7 +214,8 @@ impl LlmChatClient {
     async fn write_memory(&self, su: &Setup, messages: &[Value], recall: bool, previous: &str, used: usize, budget: Budget, rx: &mut watch::Receiver<bool>, on: &mut (dyn FnMut(String) + Send)) -> Result<String, String> {
         let think = if su.ctx == 0 { 1024 } else { (su.ctx / 32).min(1024) };
         let room = budget.summary * 3 / 2;
-        let ask = compact::instructions(budget.summary, !previous.is_empty());
+        let focus = self.options().focus;
+        let ask = format!("{}{}", compact::instructions(budget.summary, !previous.is_empty()), if focus.is_empty() { String::new() } else { format!("\n\nThe user asks to keep above all: {focus}") });
         if su.ctx == 0 || used + 900 + think + room <= su.ctx {
             let mut m = messages.to_vec();
             match m.last_mut() {

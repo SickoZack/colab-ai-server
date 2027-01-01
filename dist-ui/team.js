@@ -34,7 +34,7 @@ const Team = (() => {
     if (!box) return;
     const t = state(), target = window.Providers.target();
     const off = t.helpers.filter((h) => !known(h).on);
-    box.innerHTML = `<p class="team-intro">Chi comanda divide il lavoro, lo affida, controlla i risultati e fa correggere gli errori. Chi lavora ha gli stessi strumenti: file, comandi, browser. Funziona in modalità agente.</p>
+    box.innerHTML = `<p class="team-intro">Chi comanda divide il lavoro, lo affida, controlla i risultati e fa correggere gli errori. Chi lavora ha gli stessi strumenti: file, comandi, browser. Fino a 12 lavori insieme, ognuno con la sua copia della cartella: alla fine le modifiche si uniscono. Funziona in modalità agente.</p>
       <div class="field-label">Chi comanda</div>${seat(target, "lead")}
       <div class="field-label">Chi lavora</div>${t.helpers.map((h, i) => seat(h, `h${i}`, `<button type="button" class="team-x" data-act="x${i}" aria-label="Togli dalla squadra" title="Togli dalla squadra">${icon('<path d="M6 6l12 12M18 6L6 18"/>')}</button>`)).join("")}
       ${t.helpers.length < 4 ? `<button type="button" class="team-add" data-act="add">${icon('<path d="M12 5v14M5 12h14"/>')}<span>${t.helpers.length ? "Aggiungi un altro" : "Scegli chi lavora"}</span></button>` : ""}
@@ -80,17 +80,39 @@ const Team = (() => {
     return !!m && !["approval", "question"].includes(step.kind) && !!crewOf(steps.find((s) => s.id === m[1]));
   }
   const secs = (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`);
+  /** What each one is doing: done | error | ask | work | wait. */
+  function stateOf(st, h, k, steps) {
+    if (h.secs != null) return h.ok ? "done" : "error";
+    const mine = steps.filter((s) => (s.id || "").startsWith(`${st.id}-a${k}-`));
+    return mine.some((s) => s.kind === "approval" && !s.done) ? "ask" : mine.length || h.on ? "work" : "wait";
+  }
+  /** "3 al lavoro · 2 in attesa · 1 chiede permesso" */
+  function counts(st, steps) {
+    const n = {};
+    crewOf(st).forEach((h, k) => { const s = stateOf(st, h, k, steps); n[s] = (n[s] || 0) + 1; });
+    return [["ask", "chiede permesso", "chiedono permesso"], ["work", "al lavoro", "al lavoro"], ["wait", "in attesa", "in attesa"], ["done", "ha finito", "hanno finito"], ["error", "non è riuscito", "non sono riusciti"]].filter(([s]) => n[s]).map(([s, one, many]) => `${n[s]} ${n[s] === 1 ? one : many}`).join(" · ");
+  }
+  /** Above the message box, while more than one is at work: where they are, and a tap leads to their card. */
+  function strip() {
+    const box = $("teamStrip"); if (!box) return;
+    const msg = chatHistory.findLast((m) => m.isStreaming), steps = msg?.toolSteps || [], st = steps.findLast((s) => !s.done && (crewOf(s)?.length || 0) > 1);
+    box.hidden = !st;
+    if (!st) return;
+    const text = counts(st, steps);
+    box.dataset.ask = /permesso/.test(text) ? "1" : "";
+    if (box.lastElementChild.textContent !== text) box.lastElementChild.textContent = text;
+  }
+
   /** `keep(details, key)` opens again what the user had opened: the chat is redrawn at every step. */
   function card(st, steps, keep) {
     const crew = crewOf(st), box = document.createElement("div");
     box.className = `team-card${st.done ? " done" : ""}`;
-    box.innerHTML = `<div class="team-head">${icon('<circle cx="12" cy="6" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M12 9v3M12 12H5v3M12 12h7v3"/>')}<b>${st.done ? (crew.length > 1 ? `${crew.length} aiutanti hanno finito` : "L'aiutante ha finito") : crew.length > 1 ? `${crew.length} aiutanti al lavoro` : "Un aiutante al lavoro"}</b></div>`;
+    box.innerHTML = `<div class="team-head">${icon('<circle cx="12" cy="6" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M12 9v3M12 12H5v3M12 12h7v3"/>')}<b>${st.done ? (crew.length > 1 ? `${crew.length} aiutanti hanno finito` : "L'aiutante ha finito") : crew.length > 1 ? `${crew.length} aiutanti` : "Un aiutante al lavoro"}</b>${!st.done && crew.length > 1 ? `<small>${escapeHtml(counts(st, steps))}</small>` : ""}</div>`;
     crew.forEach((h, k) => {
       const mine = mergeRetries(steps.filter((s) => (s.id || "").startsWith(`${st.id}-a${k}-`)).map((s) => ({ ...s }))), last = mine[mine.length - 1];
       const words = (s) => String(s.label || "").replace(/^↳ \[[^\]]*\]\s*/, "");
-      const asks = mine.some((s) => s.kind === "approval" && !s.done);
-      const over = h.secs != null, state = over ? (h.ok ? "done" : "error") : asks ? "ask" : last || h.on ? "work" : "wait";
-      const now = over ? (h.ok ? [secs(h.secs), h.files?.length ? h.files.slice(0, 3).join(", ") + (h.files.length > 3 ? ` e altri ${h.files.length - 3}` : "") : ""].filter(Boolean).join(" · ") : "non è riuscito") : asks ? "chiede permesso" : last ? words(last) : h.on ? "al lavoro" : "aspetta il suo turno";
+      const over = h.secs != null, state = stateOf(st, h, k, steps), asks = state === "ask";
+      const now = over ? (h.ok ? [secs(h.secs), h.files?.length ? h.files.slice(0, 3).join(", ") + (h.files.length > 3 ? ` e altri ${h.files.length - 3}` : "") : "", h.left?.length ? (h.left.length === 1 ? "1 file da unire a mano" : `${h.left.length} file da unire a mano`) : ""].filter(Boolean).join(" · ") : "non è riuscito") : asks ? "chiede permesso" : last ? words(last) : h.on ? "al lavoro" : "aspetta il suo turno";
       const row = document.createElement("details");
       row.className = "team-line";
       row.dataset.state = state;
@@ -100,5 +122,7 @@ const Team = (() => {
     });
     return box;
   }
-  return { tile, open, render, crewOf, isHelpers, card, known, state };
+  document.addEventListener("click", (e) => { if (e.target.closest?.("#teamStrip")) [...document.querySelectorAll(".team-card")].at(-1)?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
+  return { strip, tile, open, render, crewOf, isHelpers, card, known, state };
 })();
+window.Team = Team;

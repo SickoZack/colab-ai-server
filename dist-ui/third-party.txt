@@ -74,4 +74,9 @@ TelegramMessenger/TinyASR models (Apache License 2.0) - https://huggingface.co/T
 Silero VAD (MIT License) - https://github.com/snakers4/silero-vad - voice activity detection used with tinyasr
 pdf.js (Apache License 2.0) - https://github.com/mozilla/pdf.js - dist-ui/vendor/pdfjs-LICENSE
 Google Sans Flex and Silkscreen (SIL Open Font License 1.1) - dist-ui/fonts/OFL-googlesansflex.txt, OFL-silkscreen.txt
+
+Not inside the app, downloaded from their authors when the voice is asked for on Linux:
+
+Piper (MIT License, with espeak-ng under GPL-3.0) - https://github.com/rhasspy/piper - the program that speaks
+Voices of rhasspy/piper-voices - https://huggingface.co/rhasspy/piper-voices - each with its own licence, in its MODEL_CARD
 ----------------------------------------

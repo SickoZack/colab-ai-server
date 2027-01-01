@@ -6,11 +6,12 @@ use colab_ai_server_lib::providers;
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    providers::init(&std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/com.colabaiserver.rust"));
-    let base = "https://openrouter.ai/api".to_string();
+    // DATI=<folder with a prefs.json of its own>: nothing of the app is touched. BASE=<the provider saved there>
+    providers::init(&std::env::var("DATI").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/com.colabaiserver.rust")));
+    let base = std::env::var("BASE").unwrap_or_else(|_| "https://openrouter.ai/api".into());
     let team = a[3..].iter().map(|m| Helper { name: m.rsplit('/').next().unwrap().trim_end_matches(":free").into(), url: base.clone(), alias: m.clone(), about: "API, free, with limits".into(), places: 2 }).collect();
     let c = LlmChatClient::new();
-    c.set_options(ChatOptions { team, ..Default::default() });
+    c.set_options(ChatOptions { team, subagents: true, ..Default::default() });
     let (t, mut said, mut calls) = (std::time::Instant::now(), String::new(), 0);
     c.stream_chat(&base, &a[2], vec![WireMessage::user(std::fs::read_to_string(&a[1]).unwrap())], "medium", false, true, a[0].clone().into(), None, None, "m1".into(), |ev| {
         if let Some(st) = &ev.tool_step {

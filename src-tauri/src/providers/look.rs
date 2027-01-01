@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 pub struct Look {
     pub root: String,
     pub sign: String,
+    /// The header for the conversation, where one is wanted
+    pub session: String,
     /// Was the key accepted? None = it could not be told
     pub key: Option<bool>,
     /// The models of the chat, the newest first
@@ -34,7 +36,7 @@ pub struct Look {
 impl Look {
     /// Saved with the provider, so that the other devices have it too.
     pub fn save(&self, p: &mut Value) {
-        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("cost", json!(self.cost)), ("sees", json!(self.sees)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
+        for (k, v) in [("root", json!(self.root)), ("say", json!(self.sign)), ("session", json!(self.session)), ("models", json!(self.names)), ("ctx", json!(self.ctx)), ("ctxKnown", json!(self.ctx_known)), ("think", json!(self.think)), ("cost", json!(self.cost)), ("sees", json!(self.sees)), ("img", json!(self.img)), ("vid", json!(self.vid))] { p[k] = v; }
     }
 }
 
@@ -42,6 +44,12 @@ impl Look {
 fn one_step_up(root: &str) -> Option<String> {
     let (up, last) = root.trim_end_matches('/').rsplit_once('/')?;
     (up.contains("://") && !up.ends_with('/') && !last.is_empty()).then(|| up.to_string())
+}
+
+/// Models in the list that answer only inside the program of who runs the service: the others get a 403 (OpenCode's guide, read
+/// on 31 Dec 2026: "Free-tier chat models are only available from within OpenCode"). Its subscription has no such limit.
+fn only_for_its_own_app(root: &str, m: &Value) -> bool {
+    door::host(root).as_deref() == Some("opencode.ai") && !root.contains("/go") && facts::prices_of(m) == Some((0.0, 0.0))
 }
 
 pub async fn look(http: &reqwest::Client, base: &str, key: &str) -> Result<Look, String> {
@@ -79,13 +87,15 @@ pub async fn look(http: &reqwest::Client, base: &str, key: &str) -> Result<Look,
     }
     // no list at all: the names are the ones of the catalogue
     if order.is_empty() { order = book.iter().flat_map(|b| b.shops_at(base).into_iter().take(1)).flat_map(|s| s.models.iter()).filter(|(_, k)| k.2 != "-").map(|(id, _)| id.clone()).collect(); }
-    let mut out = Look { root: door.root, sign: door.sign, key: door.key, ..Default::default() };
+    let mut out = Look { root: door.root, sign: door.sign, session: door.session, key: door.key, ..Default::default() };
     for id in &order {
         let l = said.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        if l.iter().any(|m| only_for_its_own_app(&out.root, m)) { continue; }
         let k = book.as_ref().and_then(|b| b.find(base, id)).unwrap_or_default();
         let makes = l.iter().map(facts::makes_of).fold(facts::Makes::default(), facts::Makes::and).settle(id, &k.2);
         // the routers ("openrouter/auto") choose a model each time: they answer, whatever they could do
         let makes = if id.starts_with("openrouter/") { facts::Makes { said: true, text: true, ..Default::default() } } else { makes };
+        if (makes.image || makes.video) && l.iter().any(|m| facts::answers_elsewhere(m, &out.root)) { continue; }
         if makes.image { out.img.push(id.clone()); out.raw.extend(l.iter().map(|m| (id.clone(), false, m.clone()))); }
         if makes.video { out.vid.push(id.clone()); out.raw.extend(l.iter().map(|m| (id.clone(), true, m.clone()))); }
         if k.2.is_empty() && !l.iter().any(|m| facts::makes_of(m).said) { out.unsure.push(id.clone()); }

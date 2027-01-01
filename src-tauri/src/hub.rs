@@ -2592,10 +2592,72 @@ pub async fn check_media_models(ctrl: &AppController) -> usize {
     n
 }
 
-/// What a LoRA link points to: its base model family (header metadata / CivitAI "baseModel").
-async fn lora_probe(url: &str, ctrl: &AppController) -> Option<(String, Option<bool>, String)> {
+/// What a link to a LoRA leads to.
+#[derive(Debug, Default)]
+pub struct LoraLook {
+    /// The family of models it is for ("" = it does not say)
+    pub base: String,
+    pub is_lora: Option<bool>,
+    pub name: String,
+    /// The link to keep: the very file, when it is known which one
+    pub url: String,
+    /// The LoRAs of a page with more than one: (file, bytes). The first is the one looked at
+    pub files: Vec<(String, u64)>,
+    /// The words its author says to write
+    pub words: String,
+}
+
+/// "owner/name", "owner/name::file", a page, a folder or a file of Hugging Face: (repository, file, folder). None = another site.
+fn hf_place(u: &str) -> Option<(String, String, String)> {
+    if let Some((r, f)) = u.split_once("::") { return Some((r.trim().into(), f.trim().into(), String::new())); }
+    let u = u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let rest = ["https://", "http://", ""].iter().find_map(|p| u.strip_prefix(p)).unwrap_or(u);
+    let rest = ["www.huggingface.co/", "huggingface.co/", "hf.co/"].iter().find_map(|h| rest.strip_prefix(h));
+    let parts: Vec<String> = match rest {
+        Some(r) => r.split('/').map(|p| url::form_urlencoded::parse(format!("x={}", p.replace('+', "%2B").replace('&', "%26")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()).collect(),
+        None if u.split('/').count() == 2 && !u.contains([' ', ':']) && !u.split('/').next().unwrap_or("").contains('.') => u.split('/').map(String::from).collect(),
+        None => return None,
+    };
+    if parts.len() < 2 || parts.iter().take(2).any(|p| p.is_empty()) { return None; }
+    let (repo, end) = (format!("{}/{}", parts[0], parts[1]), if parts.len() > 4 { parts[4..].join("/") } else { String::new() });
+    Some(match parts.get(2).map(String::as_str) {
+        Some("blob" | "resolve") => (repo, end, String::new()),
+        Some("tree") => (repo, String::new(), end),
+        _ => (repo, String::new(), String::new()),
+    })
+}
+
+/// The LoRAs among the files of a repository, the most likely one first. The two halves of a pair (high and low noise) are one.
+fn loras_among(tree: &Value, folder: &str) -> Vec<(String, u64)> {
+    let low = |p: &str| p.to_ascii_lowercase();
+    let part = |p: &str| low(p).split('/').rev().skip(1).any(|d| ["transformer", "transformer_2", "unet", "vae", "tokenizer", "vocoder", "connectors"].contains(&d) || d.starts_with("text_encoder") || d.ends_with("_vae"));
+    let mut l: Vec<(String, u64)> = tree.as_array().into_iter().flatten().filter_map(|f| {
+        let p = f.get("path")?.as_str()?;
+        let n = f.pointer("/lfs/size").or_else(|| f.get("size")).and_then(Value::as_u64).unwrap_or(0);
+        let good = low(p).ends_with(".safetensors") && (100_000..8_000_000_000).contains(&n) && !part(p) && !low(p).contains("-of-0") && (folder.is_empty() || p.starts_with(&format!("{folder}/")));
+        good.then(|| (p.to_string(), n))
+    }).collect();
+    // next to whole models the ones that say what they are; what comes from a training is for who goes on training
+    for keep in [&(|p: &str| p.contains("lora") || p.contains("locon") || p.contains("lokr")) as &dyn Fn(&str) -> bool, &|p: &str| !p.contains("adapter_model"), &|p: &str| !p.contains("checkpoint-")] {
+        if l.iter().any(|(p, _)| keep(&low(p))) { l.retain(|(p, _)| keep(&low(p))); }
+    }
+    let highs: Vec<String> = l.iter().filter(|(p, _)| media_meta::wan_expert(p) == Some(true)).map(|(p, _)| media_meta::wan_pair_key(p)).collect();
+    l.retain(|(p, _)| media_meta::wan_expert(p) != Some(false) || !highs.contains(&media_meta::wan_pair_key(p)));
+    // the form ComfyUI reads before the others, then the newest: "v0.10" comes before "v0.9"
+    let key = |p: &str| { let mut out = String::new(); let mut num = String::new(); for c in low(p).chars().chain(['/']) { if c.is_ascii_digit() { num.push(c); } else { if !num.is_empty() { out.push_str(&format!("{num:0>8}")); num.clear(); } out.push(c); } } out };
+    l.sort_by(|a, b| low(&b.0).contains("comfy").cmp(&low(&a.0).contains("comfy")).then(key(&b.0).cmp(&key(&a.0))));
+    l
+}
+
+/// The words to write, when they are words: an example of a whole sentence is not.
+fn lora_words(v: Option<&Value>) -> String {
+    let one = v.and_then(|v| v.as_str().or_else(|| v.as_array().and_then(|l| l.first()).and_then(Value::as_str))).unwrap_or("").trim().trim_matches(',');
+    if one.chars().count() <= 60 && !one.contains(['<', '\n', '[']) && !matches!(one.to_ascii_lowercase().as_str(), "null" | "none" | "-") { one.to_string() } else { String::new() }
+}
+
+/// What a LoRA link points to: its base model family (what its page and its header say), and which files there are to choose from.
+pub async fn lora_look(url: &str, civ: &str, hf: &str) -> Option<LoraLook> {
     let u = url.trim();
-    let civ = ctrl.auth.get_civitai_token().await;
     // CivitAI: version id, download link or model page
     let vid = if u.chars().all(|c| c.is_ascii_digit()) && !u.is_empty() {
         u.parse::<u64>().ok()
@@ -2604,74 +2666,55 @@ async fn lora_probe(url: &str, ctrl: &AppController) -> Option<(String, Option<b
     } else {
         None
     };
+    let s = |j: &Value, p: &str| j.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let civ_info = if let Some(v) = vid {
-        civitai_get(&format!("https://civitai.com/api/v1/model-versions/{v}"), &civ)
-            .await
-            .ok()
-            .map(|j| (j.get("baseModel").and_then(|x| x.as_str()).unwrap_or("").to_string(), j.pointer("/model/type").and_then(|x| x.as_str()).unwrap_or("").to_string(), j.pointer("/model/name").and_then(|x| x.as_str()).unwrap_or("").to_string()))
+        civitai_get(&format!("https://civitai.com/api/v1/model-versions/{v}"), civ).await.ok()
+            .map(|j| (s(&j, "/baseModel"), s(&j, "/model/type"), s(&j, "/model/name"), lora_words(j.get("trainedWords"))))
     } else if let Some((mid, ver)) = media_meta::parse_civitai_ref(u) {
-        let j = civitai_get(&format!("https://civitai.com/api/v1/models/{mid}"), &civ).await.ok()?;
+        let j = civitai_get(&format!("https://civitai.com/api/v1/models/{mid}"), civ).await.ok()?;
         let vers = j.get("modelVersions").and_then(|x| x.as_array()).cloned().unwrap_or_default();
         let v = ver.and_then(|id| vers.iter().find(|x| x.get("id").and_then(|i| i.as_u64()) == Some(id)).cloned()).or_else(|| vers.first().cloned()).unwrap_or(json!({}));
-        Some((v.get("baseModel").and_then(|x| x.as_str()).unwrap_or("").to_string(), j.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string(), j.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string()))
+        Some((s(&v, "/baseModel"), s(&j, "/type"), s(&j, "/name"), lora_words(v.get("trainedWords"))))
     } else {
         None
     };
-    if let Some((base, typ, name)) = civ_info {
+    if let Some((base, typ, name, words)) = civ_info {
         let t = typ.to_ascii_lowercase();
         let is_lora = if t.is_empty() { None } else { Some(["lora", "locon", "lycoris", "dora"].contains(&t.as_str())) };
-        return Some((media_meta::lora_base_from_text(&format!("{base} {name}")).to_string(), is_lora, name));
+        // what the site says is the truth; the name only when it says nothing known
+        let mut b = media_meta::lora_base_from_text(&base);
+        if b.is_empty() { b = media_meta::lora_base_from_text(&format!("{base} {name}")); }
+        return Some(LoraLook { base: b.into(), is_lora, name, url: u.into(), files: vec![], words });
     }
-    // Hugging Face: "repo::file", a file link, or a repo (first small .safetensors)
-    let hf = ctrl.auth.get_hf_token().await;
-    let (repo, file) = if let Some((r, f)) = u.split_once("::") {
-        (r.trim().to_string(), f.trim().to_string())
-    } else if let Some(rest) = u.strip_prefix("https://huggingface.co/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() >= 5 && (parts[2] == "blob" || parts[2] == "resolve") {
-            (format!("{}/{}", parts[0], parts[1]), parts[4..].join("/"))
-        } else if parts.len() >= 2 {
-            (format!("{}/{}", parts[0], parts[1]), String::new())
-        } else {
-            return None;
-        }
-    } else if u.split('/').count() == 2 && !u.contains(' ') {
-        (u.to_string(), String::new())
-    } else {
-        return None;
-    };
-    let file = if file.is_empty() {
-        let tree = hf_get(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"), &hf).await.ok()?;
-        tree.as_array()?
-            .iter()
-            .filter_map(|f| {
-                let p = f.get("path")?.as_str()?;
-                let sz = f.pointer("/lfs/size").and_then(|x| x.as_u64()).or_else(|| f.get("size").and_then(|x| x.as_u64())).unwrap_or(0);
-                (p.ends_with(".safetensors") && sz > 100_000).then(|| (sz, p.to_string()))
-            })
-            .min()?
-            .1
-    } else {
-        file
-    };
-    let info = hf_get(&format!("https://huggingface.co/api/models/{repo}"), &hf).await.ok();
-    let hint = info.as_ref().map(|i| format!("{} {}", i.pointer("/cardData/base_model").map(|v| v.to_string()).unwrap_or_default(), i.get("tags").map(|t| t.to_string()).unwrap_or_default())).unwrap_or_default();
-    let hdr = media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{file}"), &hf).await.ok();
+    let (repo, mut file, folder) = hf_place(u)?;
+    let mut files = vec![];
+    if file.is_empty() {
+        let tree = hf_get(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"), hf).await.ok()?;
+        files = loras_among(&tree, &folder);
+        file = files.first()?.0.clone();
+    }
+    let info = hf_get(&format!("https://huggingface.co/api/models/{repo}"), hf).await.ok().unwrap_or_default();
+    let hdr = media_meta::fetch_model_header(http(), &format!("https://huggingface.co/{repo}/resolve/main/{}", file.replace('%', "%25").replace('#', "%23").replace('?', "%3F")), hf).await.ok();
     let is_lora = hdr.as_ref().map(|h| matches!(media_meta::weight_problem(h), Some(media_meta::WeightProblem::Lora { .. })));
-    let mut base = hdr.as_ref().map(media_meta::lora_base_from_header).unwrap_or("");
-    if base.is_empty() {
-        base = media_meta::lora_base_from_text(&format!("{hint} {repo} {file}"));
-    }
-    Some((base.to_string(), is_lora, repo.rsplit('/').next().unwrap_or(&repo).to_string()))
+    let of_page = info.pointer("/cardData/base_model").map(|v| v.to_string()).unwrap_or_default();
+    let tags = info.get("tags").map(|t| t.to_string()).unwrap_or_default();
+    let base = media_meta::lora_base(hdr.as_ref(), &file, &of_page, &format!("{repo} {tags}"));
+    // the link that was given stays, when it is of another version of the repository
+    let other = ["/blob/", "/resolve/"].iter().any(|k| u.split_once(k).is_some_and(|(_, r)| !r.starts_with("main/")));
+    Some(LoraLook { base: base.into(), is_lora, name: repo.rsplit('/').next().unwrap_or(&repo).to_string(), url: if other { u.into() } else { format!("{repo}::{file}") }, files, words: lora_words(info.pointer("/cardData/instance_prompt")) })
 }
 
-/// Studio: checks a LoRA link before downloading it. `base` = its family ("" = unknown).
+async fn lora_probe(url: &str, ctrl: &AppController) -> Option<LoraLook> {
+    lora_look(url, &ctrl.auth.get_civitai_token().await, &ctrl.auth.get_hf_token().await).await
+}
+
+/// Studio: checks a LoRA link before downloading it. `base` = its family ("" = unknown); `files` = to choose from, when there is more than one.
 #[tauri::command]
 pub async fn lora_inspect(url: String, ctrl: State<'_, Arc<AppController>>) -> Result<Value, String> {
-    match lora_probe(&url, &ctrl).await {
-        Some((base, is_lora, name)) => Ok(json!({"base": base, "label": media_meta::lora_base_label(&base), "isLora": is_lora, "name": name})),
-        None => Ok(json!({"base": "", "label": "", "isLora": null, "name": ""})),
-    }
+    let l = lora_probe(&url, &ctrl).await.unwrap_or_default();
+    let files: Vec<Value> = if l.files.len() > 1 { l.files.iter().map(|(f, n)| json!({ "file": f, "size": n, "base": media_meta::lora_base_from_text(f), "url": format!("{}::{f}", l.url.split("::").next().unwrap_or("")) })).collect() } else { vec![] };
+    let label = if l.base.is_empty() { "" } else { media_meta::lora_base_label(&l.base) };
+    Ok(json!({"base": l.base, "label": label, "isLora": l.is_lora, "name": l.name, "url": if l.url.is_empty() { url } else { l.url }, "files": files, "words": l.words}))
 }
 
 /// Gives every saved LoRA its base family (older entries only knew the model they were added with).
@@ -2684,7 +2727,7 @@ pub async fn classify_loras(ctrl: &AppController) -> usize {
     for mut e in todo {
         let url = e.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let fam = e.get("family").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let mut base = lora_probe(&url, ctrl).await.map(|x| x.0).unwrap_or_default();
+        let mut base = lora_probe(&url, ctrl).await.map(|x| x.base).unwrap_or_default();
         if base.is_empty() {
             // fall back to the model it was added with
             base = if let Some(m) = custom_spec(&fam) {
@@ -2832,6 +2875,33 @@ pub async fn hub_remove(id: String, bin: Option<bool>, ctrl: State<'_, Arc<AppCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_a_link_to_a_lora_leads() {
+        let p = |u: &str| hf_place(u).map(|(r, f, d)| format!("{r}|{f}|{d}")).unwrap_or_default();
+        for u in ["https://huggingface.co/a-b/c.d", "huggingface.co/a-b/c.d/", "https://hf.co/a-b/c.d?x=1", "a-b/c.d", "https://huggingface.co/a-b/c.d/tree/main", "https://huggingface.co/a-b/c.d#use"] { assert_eq!(p(u), "a-b/c.d||", "{u}"); }
+        assert_eq!(p("https://huggingface.co/a/b/blob/main/x/y%20(1).safetensors?download=true"), "a/b|x/y (1).safetensors|");
+        assert_eq!(p("a/b::x/y.safetensors"), "a/b|x/y.safetensors|");
+        assert_eq!(p("https://huggingface.co/a/b/tree/main/style"), "a/b||style");
+        for u in ["https://example.com/a/b", "example.com/a", "civitai.com/models/12", "12", "https://huggingface.co/a", "two words/x"] { assert_eq!(p(u), "", "{u}"); }
+    }
+
+    #[test]
+    fn the_loras_of_a_page() {
+        let of = |l: &[(&str, u64)], d: &str| loras_among(&json!(l.iter().map(|(p, n)| json!({ "path": p, "size": 130, "lfs": { "size": n } })).collect::<Vec<_>>()), d).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        // whole models next to the LoRAs, and what is left of the training
+        assert_eq!(of(&[("v0.9-lora-r128.safetensors", 7e8 as u64), ("v0.10-lora-r128.safetensors", 7e8 as u64), ("v0.10-int8.safetensors", 7e9 as u64), ("transformer/diffusion_pytorch_model.safetensors", 7e9 as u64), ("peft/adapter_model.safetensors", 7e8 as u64), ("x.gguf", 7e8 as u64)], ""), ["v0.10-lora-r128.safetensors", "v0.9-lora-r128.safetensors"]);
+        // a pair is one
+        assert_eq!(of(&[("orbit_low_noise.safetensors", 153_000_000), ("orbit_high_noise.safetensors", 153_000_000), ("only_low_noise.safetensors", 153_000_000)], ""), ["orbit_high_noise.safetensors", "only_low_noise.safetensors"]);
+        assert_eq!(of(&[("pytorch_lora_weights.safetensors", 325_000_000), ("pytorch_lora_weights.comfyui.safetensors", 325_000_000)], ""), ["pytorch_lora_weights.comfyui.safetensors", "pytorch_lora_weights.safetensors"]);
+        assert_eq!(of(&[("a/x.safetensors", 200_000), ("b/y.safetensors", 200_000), ("b/small.safetensors", 90)], "b"), ["b/y.safetensors"]);
+    }
+
+    #[test]
+    fn words_to_write_for_a_lora() {
+        for (v, is) in [(json!("pixel art"), "pixel art"), (json!(["a", "b"]), "a"), (json!(null), ""), (json!("None"), ""), (json!("<lora:x:1> y"), ""), (json!("a very long sentence that is an example of all that one could ask to the model"), "")] { assert_eq!(lora_words(Some(&v)), is, "{v}"); }
+    }
+
 
     #[test]
     fn what_was_taken_away_is_in_the_bin() {

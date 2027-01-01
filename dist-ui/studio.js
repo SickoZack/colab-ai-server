@@ -579,11 +579,30 @@ const Studio = (() => {
   const savedLoras = () => loraLib.filter((e) => !e.deleted && e.file && (e.base ? loraFits(e.base, curModel?.loraBase) : e.family === info?.family));
   const onVm = (f) => (info?.loras || []).includes(f);
   const loraName = (v) => v.replace(/\.(safetensors|pt)$/i, "");
-  async function rememberLora(u, file, base) {
+  /** A LoRA that makes a model quick says it in its name: how many steps it wants. 0 = it is not one of them. */
+  function quickSteps(file) {
+    const n = file.toLowerCase(), m = n.match(/(?:^|[^\d.])(\d{1,2})[-_ ]?steps?(?![a-z])/), k = m ? +m[1] : 0;
+    return k > 0 && k <= 16 ? k : /lightning|hyper[-_ ]?sd|(^|[^a-z])(lcm|dmd2?)([^a-z]|$)|distill|lightx2v|causvid/.test(n) ? 8 : 0;
+  }
+  /** The LoRA to use, and the settings it wants; taken away, the ones of before come back. */
+  function wear(file) {
+    const c = info.caps, was = S.lora;
+    S.lora = file;
+    if (was === file) return;
+    if (S.before) { Object.assign(S, S.before); S.before = null; }
+    const k = file && c.steps ? Math.max(c.steps[0], Math.min(c.steps[1], quickSteps(file))) : 0;
+    if (!file || !quickSteps(file) || !c.steps || k >= S.steps) return;
+    S.before = { steps: S.steps, cfg: S.cfg, sampler: S.sampler, scheduler: S.scheduler };
+    S.steps = k;
+    if (c.cfg) S.cfg = Math.max(c.cfg[0], 1);
+    if (/^sd/.test(curModel?.loraBase || "")) { S.sampler = /lcm|dmd/i.test(file) ? "lcm" : "euler"; S.scheduler = "sgm_uniform"; }
+    notify(`LoRA veloce: ${k} passi. Se la togli tornano i valori di prima.`, "ok", 4500);
+  }
+  async function rememberLora(u, file, base, words) {
     if (!info?.family || !file) return;
     const old = loraLib.find((e) => e.url === u && !e.deleted);
     try {
-      loraLib = await invoke("lora_library_put", { entry: { id: old?.id || `${info.family}|${u}`, url: u, file, family: old?.family || info.family, base: base || old?.base || curModel?.loraBase || undefined } });
+      loraLib = await invoke("lora_library_put", { entry: { id: old?.id || `${info.family}|${u}`, url: u, file, family: old?.family || info.family, base: base || old?.base || curModel?.loraBase || undefined, words: words || old?.words || undefined } });
       if (typeof scheduleSync === "function") scheduleSync(500);
     } catch (_) {}
   }
@@ -592,7 +611,7 @@ const Studio = (() => {
       loraLib = await invoke("lora_library_put", { entry: { id: e.id, url: e.url, file: e.file, family: e.family, deleted: true } });
       if (typeof scheduleSync === "function") scheduleSync(500);
     } catch (_) {}
-    if (S.lora === e.file && !onVm(e.file)) S.lora = "";
+    if (S.lora === e.file && !onVm(e.file)) wear("");
     fillLoras(); syncForm(); saveSettings();
   }
   // Downloads a saved LoRA to this GPU if it isn't there yet (new Colab VMs start empty)
@@ -619,7 +638,9 @@ const Studio = (() => {
     const menu = el("stLoraMenu");
     menu.innerHTML = "";
     const saved = savedLoras();
-    const list = ["", ...new Set([...(info.loras || []), ...saved.map((e) => e.file)])];
+    // on the GPU there can be the ones of the model that was there before: with this one they do nothing
+    const others = new Set(loraLib.filter((e) => e.base && curModel?.loraBase && !loraFits(e.base, curModel.loraBase)).map((e) => e.file));
+    const list = ["", ...new Set([...(info.loras || []).filter((f) => !others.has(f)), ...saved.map((e) => e.file)])];
     for (const v of list) {
       const it = document.createElement("button");
       it.className = "dd-item lora-item";
@@ -641,7 +662,7 @@ const Studio = (() => {
         it.appendChild(x);
       }
       it.addEventListener("click", async () => {
-        closeDropdown(); S.lora = v; syncForm(); saveSettings(); SoundFX.click();
+        closeDropdown(); wear(v); syncForm(); saveSettings(); SoundFX.click();
         if (v && !onVm(v)) await ensureLora(v);
       });
       menu.appendChild(it);
@@ -900,6 +921,8 @@ const Studio = (() => {
       mode: m, prompt: S.prompt, negative: c.negative ? S.negative || "" : "", width: S.w, height: S.h,
       seed: S.seed === "" || S.seed == null ? -1 : Number(S.seed), lora: c.lora ? S.lora || "" : "", lora_strength: S.lora_strength,
     };
+    const words = body.lora && savedLoras().find((e) => e.file === body.lora)?.words;
+    if (words) body.lora_words = words;
     if (c.steps) body.steps = S.steps;
     if (c.cfg) body.cfg = S.cfg;
     if (c.sampler) body.sampler = S.sampler;
@@ -1506,13 +1529,22 @@ const Studio = (() => {
     setupDropdown("stSchedBtn", "stSchedMenu");
     setupDropdown("stLoraBtn", "stLoraMenu");
     el("stLoraAdd").addEventListener("click", async () => {
-      const u = el("stLoraUrl").value.trim();
+      let u = el("stLoraUrl").value.trim();
       if (!u) { notify("Incolla il link o l'ID del LoRA.", "warn"); return; }
       const btn = el("stLoraAdd");
       btn.disabled = true; btn.textContent = "Controllo…";
       // check what the link is BEFORE downloading it on the GPU
       let chk = null;
       try { chk = await invoke("lora_inspect", { url: u }); } catch (_) {}
+      // a page with more than one: which?
+      if (chk?.files?.length > 1) {
+        const fit = (f) => (!f.base ? 1 : loraFits(f.base, curModel?.loraBase) ? 0 : 2); // some keep the ones of many models together
+        chk.files = chk.files.map((f, i) => [fit(f), i, f]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
+        const k = await askChoice("Quale LoRA vuoi?", "Questa pagina ne ha più di uno.", chk.files.slice(0, 200).map((f) => ({ label: f.file.replace(/\.safetensors$/i, ""), note: `${Math.max(1, Math.round(f.size / 1e6))} MB` })));
+        if (k < 0) { btn.disabled = false; btn.textContent = "Aggiungi"; return; }
+        u = chk.files[k].url;
+        try { chk = await invoke("lora_inspect", { url: u }); } catch (_) {}
+      } else if (chk?.url) u = chk.url;
       const mb = curModel?.loraBase || "";
       const modelName = curModel ? splitModelLabel(curModel.label).name : "questo modello";
       if (chk?.isLora === false) {
@@ -1521,7 +1553,7 @@ const Studio = (() => {
       } else if (chk?.base && mb && !loraFits(chk.base, mb)) {
         btn.disabled = false; btn.textContent = "Aggiungi";
         if (!(await askConfirm(`Questo LoRA è per ${chk.label}, mentre ${modelName} accetta LoRA ${LORA_BASE_LABELS[mb] || mb}: con questo modello non funzionerebbe. Lo salvo comunque tra i LoRA (comparirà nei modelli ${chk.label})?`, "Salva tra i LoRA", false))) return;
-        loraLib = await invoke("lora_library_put", { entry: { id: `none:${chk.base}|${u}`, url: u, file: String(chk.name || "lora").replace(/[^\w.-]+/g, "_") + ".safetensors", family: `none:${chk.base}`, base: chk.base, name: chk.name } });
+        loraLib = await invoke("lora_library_put", { entry: { id: `none:${chk.base}|${u}`, url: u, file: String(chk.name || "lora").replace(/[^\w.-]+/g, "_") + ".safetensors", family: `none:${chk.base}`, base: chk.base, name: chk.name, words: chk.words || undefined } });
         if (typeof scheduleSync === "function") scheduleSync(500);
         el("stLoraUrl").value = "";
         notify(`Salvato tra i LoRA di ${chk.label}.`, "ok", 4500);
@@ -1533,7 +1565,7 @@ const Studio = (() => {
         info.loras = r.loras || info.loras;
         const fromMsg = (r.message || "").split(": ").pop();
         const added = onVm(fromMsg) ? fromMsg : (info.loras || []).find((x) => r.message && r.message.includes(x));
-        if (added) { S.lora = added; await rememberLora(u, added, chk?.base); }
+        if (added) { await rememberLora(u, added, chk?.base, chk?.words); wear(added); }
         fillLoras(); syncForm(); saveSettings();
         el("stLoraUrl").value = "";
         notify(r.message || "LoRA pronto.", "ok");

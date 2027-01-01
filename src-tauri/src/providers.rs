@@ -16,6 +16,8 @@ mod unknown;
 
 static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 const PREF_ID: &str = "apiProviders";
+/// Who is asking, for the services that want to know the program and its version.
+pub const US: &str = concat!("Prometio/", env!("CARGO_PKG_VERSION"));
 
 pub fn init(data_dir: &std::path::Path) {
     let _ = DATA_DIR.set(data_dir.to_path_buf());
@@ -117,6 +119,18 @@ fn provider_for(url: &str) -> Option<Value> {
 /// The key of the provider an endpoint belongs to and how it is shown. None = the Colab server; an empty key = it wants none.
 pub fn pass_for(url: &str) -> Option<(String, String)> {
     provider_for(url).map(|p| (p["key"].as_str().unwrap_or("").to_string(), p["say"].as_str().unwrap_or("").to_string()))
+}
+
+/// The header where the provider of this endpoint wants to be told which conversation it is.
+pub fn session_for(url: &str) -> Option<String> {
+    let p = provider_for(url)?;
+    p["session"].as_str().filter(|h| !h.is_empty()).map(String::from).or_else(|| door::session_known(url).map(String::from))
+}
+
+/// A refusal asks for that header: from now on it gets it. True = the next try will be different.
+pub fn learn_session(url: &str, err: &str) -> bool {
+    let (Some(h), Some(p)) = (door::session_told(err), provider_for(url)) else { return false };
+    session_for(url).as_deref() != Some(h.as_str()) && write_in(&p["id"], |p| p["session"] = json!(h)).is_ok()
 }
 
 /// true for an API provider: no llama.cpp extras (thinking budgets, /props) in the requests.
@@ -264,7 +278,7 @@ fn thinking_of_model(m: &Value, id: &str) -> Option<String> {
     if r.is_null() {
         // the routers ("openrouter/free") pick another model each time: the level is made fit for that one there
         let any = id.starts_with("openrouter/") || params.iter().any(|p| p == "reasoning");
-        return if any { join(vec!["low", "medium", "high"], true) } else { facts::think_of(m).or(Some("-".into())) };
+        return if any { facts::think_of(m).filter(|t| t != "-").or_else(|| join(vec!["low", "medium", "high"], true)) } else { facts::think_of(m).or(Some("-".into())) };
     }
     match &r["supported_efforts"] {
         Value::Array(said) => join(LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect(), off),
@@ -520,7 +534,7 @@ pub async fn providers_set_target(target: String) -> Result<Value, String> {
 fn http() -> Result<reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| crate::http_client_builder().user_agent("Prometio").connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string()))
+        .get_or_init(|| crate::http_client_builder().user_agent(US).connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string()))
         .clone()
 }
 

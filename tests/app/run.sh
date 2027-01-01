@@ -9,8 +9,10 @@ cat > "$T/bus.conf" <<'BUS'
 <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
 BUS
 UPDATE_DIR="$T" python3 "$D/server.py" $PORT "${3:-2}" & SERVER=$!
+# talk.js needs the voices, that the app downloads when asked: a folder with "tts" and "asr" in it, already there
+[ -n "$VOICES" ] && mkdir -p "$T/colab-ai-selftest" && cp -r "$VOICES/tts" "$VOICES/asr" "$T/colab-ai-selftest/"
 # kwin does not pass TMPDIR on
-COLAB_AB_RELEASES="http://127.0.0.1:$PORT/releases" COLAB_AB_UPDATE_KEY="$T/key.der" COLAB_AB_UPDATE_EXE="$T/program" \
+COLAB_AB_RELEASES="http://127.0.0.1:$PORT/releases" COLAB_AB_VOICES="http://127.0.0.1:$PORT/voices" COLAB_AB_UPDATE_KEY="$T/key.der" COLAB_AB_UPDATE_EXE="$T/program" \
 COLAB_AB_SELFTEST="$T/report.txt" COLAB_AB_PAGE="$(readlink -f "$2")" COLAB_AB_LLM_URL="http://127.0.0.1:$PORT" COLAB_AB_WAIT="${SECONDS_MAX:-90}" \
   timeout "$((${SECONDS_MAX:-90} + 15))" dbus-run-session --config-file="$T/bus.conf" -- kwin_wayland --virtual --width 1300 --height 900 --no-lockscreen \
   --socket "daemon-test-$$" --exit-with-session "env TMPDIR=$T $(readlink -f "$1")" > "$T/output.txt" 2>&1

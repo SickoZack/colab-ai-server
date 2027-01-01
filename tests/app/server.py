@@ -1,6 +1,7 @@
 """A pretend llama-server for the tests of the whole app (run.sh, windows.yml): a few places, and answers that depend
 on the first words of the chat.   python server.py <port> [places]"""
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -209,6 +210,12 @@ class Server(BaseHTTPRequestHandler):
             self.flame((200, b"<!doctype html><title>Glide</title><style>button{position:fixed;padding:14px}</style><button style='left:20px;top:20px'>First</button><button style='right:20px;bottom:20px'>Second</button>"
                              b"<script>if(matchMedia('(prefers-reduced-motion: reduce)').matches)console.log('calm');const say=()=>console.log('page '+document.visibilityState);say();document.addEventListener('visibilitychange',say);let was='';const on=(e)=>console.log('click '+e.target.textContent);document.querySelectorAll('button').forEach((b)=>b.onclick=on);"
                              b"(function look(){const m=document.querySelector('#__daemon_mouse > div');if(m){const r=m.getBoundingClientRect(),n=Math.round(r.left)+','+Math.round(r.top);if(n!==was){was=n;console.log('at '+n)}}requestAnimationFrame(look)})()</script>"))
+        elif self.path.startswith("/voices/"):  # what the app downloads to hear and to speak, from the folder VOICES
+            name, home = os.path.basename(self.path), os.environ.get("VOICES", "")
+            file = next((f for f in (os.path.join(home, d, name) for d in ("", "tts", "asr")) if os.path.isfile(f)), "")
+            packed = next((f for f in [os.path.join(home, "asr", name[:-3])] if name.endswith(".gz") and os.path.isfile(f)), "")
+            data = open(file, "rb").read() if file else gzip.compress(open(packed, "rb").read(), 1) if packed else b""
+            self.flame((200 if data else 404, data))
         elif self.path.startswith("/releases/mode/"):
             Release.mode = self.path.split("/")[-1].split("?")[0]
             self.flame((200, b""))
@@ -365,6 +372,8 @@ class Server(BaseHTTPRequestHandler):
         elif words[0] == "command" and step < 1:
             self.call("run_shell", command="echo started; sleep 47")
         elif words[0] == "ask" and step < 1:  # ask <anything>: a question for the user, then the answer it got
+            if "colour" in words[:4]:
+                self.say(content="I need to know one thing. ")
             self.call("ask_user", question="Which colour?", options=["Red", "Blue"])
         elif words[0] == "ask":
             self.say(content="chosen: " + results[0])

@@ -22,67 +22,146 @@ function renderGoalBar() {
 
 // ---------------------------------------------------------------- slash commands
 const SLASH = [
-  { cmd: "/goal", args: "<obiettivo>", desc: "Obiettivo della sessione: l'agente lavora finché non è raggiunto", run: (a) => { setGoal(a); notify(a ? "Obiettivo impostato" : "Obiettivo rimosso", "ok", 2500); } },
-  { cmd: "/plan", desc: "Modalità Plan (sola lettura): esplora e progetta senza modificare file", run: () => { setPerm("plan"); notify("Modalità Plan (sola lettura) attiva", "ok", 2500); } },
-  { cmd: "/build", desc: "Torna in modalità Auto/Build (modifica file nella workspace)", run: () => { setPerm("auto"); notify("Modalità Auto/Build attiva", "ok", 2500); } },
+  { cmd: "/goal", also: ["/obiettivo"], args: "<obiettivo>", desc: "Obiettivo della sessione: l'agente lavora finché non è raggiunto", run: (a) => { setGoal(a); notify(a ? "Obiettivo impostato: l'agente si ferma quando è raggiunto" : "Obiettivo rimosso", "ok", 3000); if (a && !agentModeEnabled) $("btnAgentMode")?.click(); }, send: (a) => a },
+  { cmd: "/plan", desc: "Solo lettura: guarda e prepara un piano, senza toccare i file", run: () => { setPerm("plan"); notify("Modalità Plan (sola lettura) attiva", "ok", 2500); } },
+  { cmd: "/build", desc: "Torna a lavorare: può modificare i file della cartella", run: () => { setPerm("auto"); notify("Modalità Auto/Build attiva", "ok", 2500); } },
   { cmd: "/deep", args: "[domanda]", desc: "Attiva/usa Deep Research multi-step con verifica fonti", run: (a) => {
     if (!deepResearchEnabled) $("btnDeepResearch")?.click();
     if (!a) notify("Deep Research attiva", "ok", 2500);
   }, send: (a) => a },
-  { cmd: "/ricorda", args: "<nota>", desc: "Salva una preferenza/nota nella memoria persistente (sincronizzata su Drive)", run: async (a) => {
+  { cmd: "/ricorda", also: ["/remember"], args: "<nota>", desc: "Salva una preferenza/nota nella memoria persistente (sincronizzata su Drive)", run: async (a) => {
     if (!a) { notify("Scrivi cosa ricordare dopo /ricorda", "info", 2500); return; }
     try { await invoke("memory_put", { text: a, category: "preferenze" }); if (typeof refreshMemoryList === "function") refreshMemoryList(); scheduleSync(800); notify("Salvato nella memoria persistente", "ok", 2500); } catch (e) { notify(errText(e), "warn"); }
   } },
-  { cmd: "/undo", desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => { const b = $("btnUndoEdit"); if (b) b.click(); else invoke("undo_last_agent_edit", { messageIds: answerIds() }).then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")); } },
-  { cmd: "/piano", args: "<compito>", desc: "Prima crea la lista dei passi (to-do), poi esegui", send: (a) => `Prima crea il piano con todo_write, poi eseguilo passo per passo:\n${a}` },
-  { cmd: "/cerca", args: "<domanda>", desc: "Ricerca web approfondita con fonti", send: (a) => `Cerca sul web in modo approfondito (più query, leggi le pagine) e rispondi con le fonti:\n${a}`, web: true },
+  { cmd: "/undo", also: ["/annulla"], desc: "Annulla l'ultima modifica ai file fatta dall'agente", run: () => { const b = $("btnUndoEdit"); if (b) b.click(); else invoke("undo_last_agent_edit", { messageIds: answerIds() }).then((m) => { notify(m, "ok", 3500); refreshUndoBtn?.(); }).catch((e) => notify(errText(e), "warn")); } },
+  { cmd: "/piano", also: ["/steps"], args: "<compito>", desc: "Prima crea la lista dei passi (to-do), poi esegui", send: (a) => `Prima crea il piano con todo_write, poi eseguilo passo per passo:\n${a}` },
+  { cmd: "/cerca", also: ["/search"], args: "<domanda>", desc: "Ricerca web approfondita con fonti", send: (a) => `Cerca sul web in modo approfondito (più query, leggi le pagine) e rispondi con le fonti:\n${a}`, web: true },
   { cmd: "/browser", args: "<url o compito>", desc: "Usa il browser integrato", send: (a) => `Usa il browser integrato (browser_open ecc.) per: ${a}` },
-  { cmd: "/prova", args: "[file o indirizzo]", desc: "L'agente apre la tua app, la usa come una persona e sistema quello che non va", send: (a) => `Prova con preview_app ${a || "l'app di questo progetto"} come farebbe una persona: sul telefono e sul computer, premi ogni pulsante, compila i campi, guarda la console. Correggi quello che non va e riprova finché funziona tutto; alla fine dimmi che cosa hai provato e che cosa hai sistemato.` },
-  { cmd: "/immagine", args: "<descrizione>", desc: "Genera un'immagine (serve un modello immagini attivo)", send: (a) => `Genera un'immagine con generate_image: ${a}` },
+  { cmd: "/prova", also: ["/test"], args: "[file o indirizzo]", desc: "L'agente apre la tua app, la usa come una persona e sistema quello che non va", send: (a) => `Prova con preview_app ${a || "l'app di questo progetto"} come farebbe una persona: sul telefono e sul computer, premi ogni pulsante, compila i campi, guarda la console. Correggi quello che non va e riprova finché funziona tutto; alla fine dimmi che cosa hai provato e che cosa hai sistemato.` },
+  { cmd: "/immagine", also: ["/image"], args: "<descrizione>", desc: "Genera un'immagine (serve un modello immagini attivo)", send: (a) => `Genera un'immagine con generate_image: ${a}` },
   { cmd: "/video", args: "<descrizione>", desc: "Genera un video (serve un modello video attivo)", send: (a) => `Genera un video con generate_video: ${a}` },
   { cmd: "/visual", args: "<argomento>", desc: "Spiegazione con grafico interattivo", send: (a) => `Spiegamelo con una spiegazione visiva interattiva (blocco \`\`\`visual): ${a}` },
-  { cmd: "/compatta", desc: "Compatta subito il contesto", run: () => compactChat() },
-  { cmd: "/nuova", desc: "Nuova conversazione", run: () => $("btnClearChat")?.click() },
-  { cmd: "/agente", desc: "Accende/spegne la modalità agente", run: () => $("btnAgentMode")?.click() },
+  { cmd: "/compatta", also: ["/compact"], args: "[che cosa tenere]", desc: "Compatta subito il contesto", run: (a) => compactChat(false, a) },
+  { cmd: "/nuova", also: ["/new"], desc: "Nuova conversazione", run: () => $("btnClearChat")?.click() },
+  { cmd: "/agente", also: ["/agent"], desc: "Accende/spegne la modalità agente", run: () => $("btnAgentMode")?.click() },
   { cmd: "/web", desc: "Accende/spegne la ricerca web", run: () => $("btnWebSearch")?.click() },
-  { cmd: "/sottoagenti", desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; setChoice("subagentsEnabled", subagentsEnabled); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
-  { cmd: "/squadra", desc: "Un modello comanda, gli altri lavorano: scegli chi", run: () => Team.open() },
-  { cmd: "/esporta", desc: "Esporta la chat in Markdown", run: () => $("btnExportChat")?.click() },
+  { cmd: "/sottoagenti", also: ["/subagents"], desc: "Accende/spegne i sotto-agenti", run: () => { subagentsEnabled = !subagentsEnabled; setChoice("subagentsEnabled", subagentsEnabled); notify(`Sotto-agenti ${subagentsEnabled ? "attivi" : "spenti"}`, "ok", 2500); } },
+  { cmd: "/squadra", also: ["/team", "/swarm", "/sciame"], desc: "Un modello comanda, gli altri lavorano: scegli chi", run: () => Team.open() },
+  { cmd: "/modello", also: ["/model"], args: "[nome]", desc: "Cambia il modello della chat", run: (a) => pickModel(a) },
+  { cmd: "/ragiona", also: ["/thinking"], args: "[livello]", desc: "Quanto ragiona il modello", run: (a) => pickEffort(a) },
+  { cmd: "/copia", also: ["/copy"], desc: "Copia l'ultima risposta", run: () => {
+    const m = chatHistory.findLast((x) => x.role === "assistant" && (x.content || "").trim());
+    if (!m) return notify("Non c'è ancora una risposta da copiare", "info", 2500);
+    Promise.resolve(navigator.clipboard?.writeText(m.content)).then(() => notify("Risposta copiata", "ok", 2000), () => notify("Non riesco a copiare", "warn", 2500));
+  } },
+  { cmd: "/nome", also: ["/name"], args: "<titolo>", desc: "Dai un nome a questa chat", run: (a) => {
+    if (!a || !currentChatId || !savedChats.some((c) => c.id === currentChatId)) return notify(a ? "Scrivi prima un messaggio: la chat è ancora vuota" : "Scrivi il nome dopo il comando", "info", 2500);
+    ChatFolders.rename(currentChatId, a.slice(0, 120)); notify("Chat rinominata", "ok", 2000);
+  } },
+  { cmd: "/duplica", also: ["/clone", "/fork"], desc: "Copia questa chat e continua nella copia", run: () => cloneChat() },
+  { cmd: "/riprendi", also: ["/resume"], desc: "Apri una chat di prima", run: () => openChatDrawer() },
+  { cmd: "/sessione", also: ["/session"], desc: "Modello, contesto e cartella di questa chat", run: () => sessionInfo() },
+  { cmd: "/impostazioni", also: ["/settings"], desc: "Apri le impostazioni", run: () => window.Settings?.open() },
+  { cmd: "/provider", also: ["/login"], desc: "Aggiungi la chiave di un provider API", run: () => window.openProviders?.() },
+  { cmd: "/esporta", also: ["/export"], desc: "Esporta la chat in Markdown", run: () => $("btnExportChat")?.click() },
   { cmd: "/skill", desc: "Crea, modifica o importa le skill", run: () => window.Addons?.open("skill") },
   { cmd: "/plugin", desc: "Collega o gestisci i plugin", run: () => window.Addons?.open("plugin") },
-  { cmd: "/aiuto", desc: "Elenco dei comandi", run: () => showSlashMenu("/", true) },
+  { cmd: "/aiuto", also: ["/help"], desc: "Elenco dei comandi", run: () => showSlashMenu("/", true) },
 ];
+
+/** The command with this name, in any of its languages. */
+const slashOf = (name) => { const n = String(name || "").toLowerCase(); return SLASH.find((x) => x.cmd === n || x.also?.includes(n)) || window.Addons?.slash().find((x) => x.cmd === n); };
+/** The name to show: who does not use the app in Italian reads the English one. */
+const slashName = (c) => ((window.I18N?.lang || "it") === "it" ? c.cmd : c.also?.find((x) => !["/obiettivo", "/annulla", "/sciame"].includes(x)) || c.cmd);
+/** "/goal make it work" → [the command, its name as written, the rest]; null = it is only text. */
+function readSlash(text) {
+  const m = String(text || "").match(/^(\/[a-zà-ù0-9-]+)(?:\s+([\s\S]*))?$/i), c = m && slashOf(m[1]);
+  return c ? [c, m[1], (m[2] || "").trim()] : null;
+}
+
+function pickModel(words) {
+  if (!words) return $("chatModelInfo").click();
+  const w = words.toLowerCase().split(/[\s/]+/).filter(Boolean), found = [];
+  for (const p of Providers.all()) for (const m of p.models || []) if (!(p.img || []).includes(m) && w.every((x) => `${p.name} ${m} ${shortModel(m)}`.toLowerCase().includes(x))) found.push([p, m]);
+  if (/^(gpu|colab)$/i.test(words)) return Providers.choose("");
+  if (!found.length) return notify(`Nessun modello con «${words}»: apro l'elenco`, "info", 2800), $("chatModelInfo").click();
+  found.sort((a, b) => a[1].length - b[1].length);
+  Providers.choose(`${found[0][0].id}|${found[0][1]}`);
+}
+function pickEffort(words) {
+  const has = effortChoices(), w = words.toLowerCase(), by = has.find((l) => l === w || String(EFFORT_LABELS[l] || "").toLowerCase() === w || (window.I18N ? I18N.t(EFFORT_LABELS[l] || "") : "").toLowerCase() === w);
+  if (!words || !by) { if (words) notify(has.length ? `Questo modello ha: ${has.map((l) => EFFORT_LABELS[l]).join(", ")}` : "Questo modello non ha livelli", "info", 3500); else setTimeout(() => $("effortBtn").click()); return; }
+  chooseEffort(by); notify(`Ragionamento: ${EFFORT_LABELS[by]}`, "ok", 2000);
+}
+/** The same conversation under another name: what is done there does not touch this one. */
+async function cloneChat() {
+  const chat = savedChats.find((c) => c.id === currentChatId);
+  if (!chat || window.Bot?.here() || remoteOpen()) return notify("Qui non c'è una chat da copiare", "info", 2500);
+  if (answering()) return notify("Aspetta la fine della risposta, poi copia la chat", "info", 3000);
+  await persistChats();
+  const now = Date.now(), name = (id) => (id ? `${id}-c${now.toString(36)}` : id), t = ChatFolders.titleOf(chat);
+  const copy = { ...structuredClone(savedChats.find((c) => c.id === chat.id)), id: `chat-${now}`, updatedAt: now, createdAt: now };
+  copy.messages = copy.messages.map((m) => ({ ...m, id: name(m.id), ...(m.until ? { until: name(m.until) } : {}) }));
+  delete copy.rewound;
+  savedChats.unshift(copy);
+  await ChatFolders.save();
+  showChat(copy);
+  ChatFolders.rename(copy.id, `${t} (copia)`);
+  notify("Sei nella copia: la chat di prima è rimasta com'era", "ok", 3000);
+}
+function sessionInfo() {
+  const n = chatHistory.filter((m) => m.role === "user").length, used = $("ctxLabel")?.textContent || "", goal = currentGoal();
+  askChoice("Questa chat", [`Modello: ${chatModelName() || "nessuno"}`, `Messaggi: ${n}`, used && `Contesto: ${used}`, `Cartella: ${$("csFolder")?.textContent?.trim() || "—"}`, goal && `Obiettivo: ${goal}`].filter(Boolean).join(" · "), [{ label: "Chiudi" }]);
+}
+
+// ---------------------------------------------------------------- a command is seen as one
+/** Over the first word of the message box, when it is a command: the same letters in the same place, in colour. */
+function markCommand() {
+  const input = $("chatInput"), mark = $("cmdMark");
+  if (!input || !mark) return;
+  const at = input.value.startsWith("/") && !window.Bot?.here() ? readSlash(input.value) : null;
+  mark.hidden = !at;
+  if (!at) return;
+  const [c, name, arg] = at, hint = c.args && !arg ? (window.I18N ? I18N.t(c.args) : c.args) : "";
+  if (mark.dataset.now !== name + hint) { mark.dataset.now = name + hint; mark.innerHTML = `<b>${escapeHtml(name)}</b>${hint ? ` <i>${escapeHtml(hint)}</i>` : ""}`; }
+  mark.style.transform = input.scrollTop ? `translateY(${-input.scrollTop}px)` : "";
+}
+/** What was written, for a message that went to the model in other words. */
+let sentCommand = null;
+const commandOf = (text) => (sentCommand?.text === text ? sentCommand : undefined);
 
 // returns true when the text was a command (handled here)
 function handleSlash(text) {
-  const m = text.match(/^(\/[a-zà-ù0-9-]+)\s*([\s\S]*)$/i);
-  if (!m) return false;
-  const c = SLASH.find((x) => x.cmd === m[1].toLowerCase()) || window.Addons?.slash().find((x) => x.cmd === m[1].toLowerCase());
-  if (!c) return false;
-  const arg = m[2].trim();
-  if (c.skill) { $("chatInput").value = Addons.use(c.skill, arg); hideSlashMenu(); return false; }
+  const at = readSlash(text);
+  if (!at) return false;
+  const [c, name, arg] = at;
+  const goes = (t) => { $("chatInput").value = t; sentCommand = { name, arg, text: t.trim() }; hideSlashMenu(); return false; };
+  if (c.skill) return goes(Addons.use(c.skill, arg));
   if (c.run && (!c.send || !arg)) { c.run(arg); $("chatInput").value = ""; hideSlashMenu(); return true; }
   if (c.send) {
-    if (!arg) { notify(`Scrivi cosa dopo ${c.cmd}`, "info", 2500); return true; }
+    if (!arg) { notify(`Scrivi cosa dopo ${name}`, "info", 2500); return true; }
     if (c.run) c.run(arg);
     if (c.web && !webSearchEnabled) $("btnWebSearch")?.click();
-    $("chatInput").value = c.send(arg);
-    hideSlashMenu();
-    return false; // continue as a normal message with the rewritten text
+    return goes(c.send(arg)); // continue as a normal message with the rewritten text
   }
   return false;
 }
 
 let slashSel = 0;
+const SLASH_GROUPS = [["Lavoro", ["/goal", "/plan", "/build", "/piano", "/prova", "/undo", "/squadra", "/sottoagenti", "/agente"]], ["Ricerca", ["/cerca", "/deep", "/browser", "/web"]], ["Creare", ["/immagine", "/video", "/visual"]], ["Chat", ["/nuova", "/riprendi", "/nome", "/duplica", "/copia", "/compatta", "/sessione", "/esporta"]], ["Modello e app", ["/modello", "/ragiona", "/provider", "/ricorda", "/skill", "/plugin", "/impostazioni", "/aiuto"]]];
+/** All of them in the order of the groups; what the skills and the plugins add comes last. */
+const slashList = () => [...SLASH_GROUPS.flatMap(([group, l]) => l.map((n) => ({ ...SLASH.find((x) => x.cmd === n), group }))), ...(window.Addons?.slash() || []).map((x) => ({ ...x, group: "Le tue skill" }))];
 function showSlashMenu(prefix, all) {
   const box = $("slashMenu");
   if (!box) return;
   const q = (prefix || "").toLowerCase();
-  const items = [...SLASH, ...(window.Addons?.slash() || [])].filter((x) => all || x.cmd.startsWith(q.split(/\s/)[0]));
+  const items = slashList().filter((x) => all || [x.cmd, ...(x.also || [])].some((n) => n.startsWith(q.split(/\s/)[0])));
   if (!items.length || (!all && /\s/.test(q))) { hideSlashMenu(); return; }
   slashSel = Math.min(slashSel, items.length - 1);
-  box.innerHTML = items.map((x, i) => `<button class="slash-item${i === slashSel ? " sel" : ""}" data-cmd="${escapeHtml(x.cmd)}"><b>${escapeHtml(x.cmd)}</b>${x.args ? ` <i>${escapeHtml(x.args)}</i>` : ""}<span>${escapeHtml(x.desc)}</span></button>`).join("");
+  const named = all || q === "/"; // the whole list has its groups, a search only what it has found
+  box.innerHTML = items.map((x, i) => `${named && x.group !== items[i - 1]?.group ? `<div class="slash-cap">${escapeHtml(x.group)}</div>` : ""}<button type="button" class="slash-item${i === slashSel ? " sel" : ""}" data-cmd="${escapeHtml(slashName(x))}"><span class="slash-name"><b data-no-i18n>${escapeHtml(slashName(x))}</b>${x.args ? `<i>${escapeHtml(x.args)}</i>` : ""}</span><span class="slash-desc">${escapeHtml(x.desc)}</span></button>`).join("");
   box.hidden = false;
+  if (slashSel) box.querySelector(".slash-item.sel")?.scrollIntoView({ block: "nearest" }); else box.scrollTop = 0;
   box.querySelectorAll(".slash-item").forEach((b) => b.addEventListener("mousedown", (e) => {
     e.preventDefault();
     pickSlash(b.dataset.cmd);
@@ -90,11 +169,12 @@ function showSlashMenu(prefix, all) {
 }
 function hideSlashMenu() { const b = $("slashMenu"); if (b) b.hidden = true; slashSel = 0; }
 function pickSlash(cmd) {
-  const c = SLASH.find((x) => x.cmd === cmd);
+  const c = slashOf(cmd);
   const input = $("chatInput");
   if (c && !c.args) { input.value = cmd; hideSlashMenu(); sendChat(); return; }
   input.value = cmd + " ";
   input.focus();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
   hideSlashMenu();
 }
 function slashKeydown(e) {
@@ -120,18 +200,19 @@ function slashKeydown(e) {
 function parseTodo(st) {
   try { return JSON.parse(st.detail || "[]"); } catch (_) { return []; }
 }
-// the same small squares as who works in the chats and in a team: empty, alive, full
+// Folded it is one line: the step of now, how many are done, and a bar with a piece for each. Open, the whole list: done with its
+// mark, the one of now in orange, the others still empty.
 const TODO_STATE = { in_progress: "work", completed: "done" };
+const TODO_DONE = '<svg class="todo-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 function todoHtml(items, open = true) {
-  const done = items.filter((i) => i.status === "completed").length;
-  // the step to keep in view when the list is folded: the running one, else the next to do, else the last
-  const cur = Math.max(0, items.findIndex((i) => i.status === "in_progress") >= 0
-    ? items.findIndex((i) => i.status === "in_progress")
-    : (items.findIndex((i) => i.status !== "completed") >= 0 ? items.findIndex((i) => i.status !== "completed") : items.length - 1));
-  return `<button type="button" class="todo-head" aria-expanded="${open}" title="${open ? "Comprimi" : "Mostra tutto"}"><span>To-do</span><span class="todo-count">${done}/${items.length} completati</span><svg class="ic todo-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>` +
-    items.map((i, k) => `<div class="todo-item ${i.status}${k === cur ? " current" : ""}" data-state="${TODO_STATE[i.status] || "wait"}"><i class="lc-mark" aria-hidden="true"></i><span>${escapeHtml(i.content || "")}</span></div>`).join("");
+  const done = items.filter((i) => i.status === "completed").length, state = (i) => TODO_STATE[i.status] || "wait";
+  // the step to keep in view when the list is folded: the running one, else the next to do
+  const cur = items.find((i) => i.status === "in_progress") || items.find((i) => i.status !== "completed");
+  return `<button type="button" class="todo-head" aria-expanded="${open}" title="${open ? "Comprimi" : "Mostra tutto"}"><span class="todo-now"${cur ? " data-no-i18n" : ""}>${cur ? escapeHtml(cur.content || "") : "Tutto fatto"}</span><span class="todo-title">Passi</span>` +
+    `<span class="todo-count" data-no-i18n>${done}/${items.length}</span><svg class="ic todo-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>` +
+    `<span class="todo-bar" aria-hidden="true">${items.map((i) => `<i data-state="${state(i)}"></i>`).join("")}</span></button>` +
+    `<ol class="todo-list">${items.map((i) => `<li class="todo-item ${i.status}" data-state="${state(i)}"${i === cur ? ' aria-current="step"' : ""}>${i.status === "completed" ? TODO_DONE : '<i class="lc-mark" aria-hidden="true"></i>'}<span data-no-i18n>${escapeHtml(i.content || "")}</span></li>`).join("")}</ol>`;
 }
-// folds / unfolds a to-do card when its head is tapped; `save` remembers the choice
 function wireTodoFold(card, isOpen, save) {
   card.classList.toggle("collapsed", !isOpen);
   card.addEventListener("click", (e) => {
@@ -519,9 +600,11 @@ function wireChatExtras() {
   const input = $("chatInput");
   input?.addEventListener("input", () => {
     const v = input.value;
-    if (v.startsWith("/") && !v.includes("\n")) showSlashMenu(v); else hideSlashMenu();
+    if (v.startsWith("/") && !v.includes("\n") && !window.Bot?.here()) showSlashMenu(v); else hideSlashMenu();
+    markCommand();
   });
   input?.addEventListener("blur", () => setTimeout(hideSlashMenu, 120));
+  input?.addEventListener("scroll", markCommand, { passive: true });
   $("goalClear")?.addEventListener("click", () => setGoal(""));
   const chk = $("chkSubagents");
   if (chk) {

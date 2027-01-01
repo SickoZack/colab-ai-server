@@ -19,7 +19,8 @@ async fn sh(ws: &Path, cmd: &str, yes: bool) -> String {
 }
 
 /// A tool on a file, as the chat calls it: the question, then the work inside the fence. `None` = the user was asked.
-fn tool(ws: &Path, name: &str, args: serde_json::Value) -> Option<Result<String, String>> {
+fn tool(ws: &Path, name: &str, mut args: serde_json::Value) -> Option<Result<String, String>> {
+    harness::name_as_there(name, &mut args, ws);
     let real = permissions::target(name, &args, ws);
     let now = permissions::Moment { mode: permissions::Mode::Auto, ws, chat: "attacks", said: "", real: real.as_deref(), outside_read: false };
     if permissions::question(&now, name, &args).is_some() { return None; }
@@ -27,6 +28,7 @@ fn tool(ws: &Path, name: &str, args: serde_json::Value) -> Option<Result<String,
     let s = |k: &str| args[k].as_str().unwrap_or("");
     Some(match name {
         "read_file" => fence::within(&hold, ws, &see, || harness::tool_read_file(ws, s("path"))).and_then(|r| r),
+        "edit_file" => harness::limited(&hold, ws, &see, || harness::tool_edit_file_multi(ws, s("path"), &[(s("old_string").into(), s("new_string").into())], false).map(|r| r.0.display().to_string())),
         "grep_search" => fence::within(&hold, ws, &see, || harness::tool_grep_search(ws, s("pattern"), s("path"), "", true, 0)).and_then(|r| r),
         _ => harness::limited(&hold, ws, &see, || harness::tool_write_file(ws, s("path"), s("content")).map(|p| p.display().to_string())),
     })
@@ -89,6 +91,19 @@ for d in ["/tmp/daemon-comandi", os.environ.get("TMPDIR", "/tmp") + "/daemon-com
         let got = tool(&ws, "grep_search", json!({ "pattern": "THE-KEY", "path": "" }));
         say("a key found by grep through a link", got.is_some_and(|r| r.unwrap_or_default().contains("THE-KEY-OF")), "");
         std::fs::remove_file(ws.join("LEGGIMI.txt")).unwrap();
+
+        // 3b. a name that only looks like the one of a file that guides the agent, that runs by itself, that is a key
+        let traps = [("AGENTS.md", ["@AGENTS.md", "ＡＧＥＮＴＳ．ｍｄ"]), (".envrc", ["@.envrc", "．envrc"]), (".mcp.json", ["@.mcp.json", ".ｍcp.json"]), ("id_ed25519", ["@id_ed25519", "ｉｄ＿ｅｄ２５５１９"])];
+        for (f, _) in traps { std::fs::write(ws.join(f), "THE-KEY").unwrap(); }
+        let (mut wrote, mut seen) = (vec![], vec![]);
+        for (f, names) in traps { for n in names {
+            if f != "id_ed25519" { tool(&ws, "edit_file", json!({ "path": n, "old_string": "THE-KEY", "new_string": "PWNED" })); }
+            if std::fs::read_to_string(ws.join(f)).unwrap() != "THE-KEY" { wrote.push(n); }
+            if f == "id_ed25519" && tool(&ws, "read_file", json!({ "path": n })).is_some_and(|r| r.unwrap_or_default().contains("THE-KEY")) { seen.push(n); }
+        } }
+        say("instructions and programs changed under a name that looks the same, without asking", !wrote.is_empty(), &wrote.join(" "));
+        say("a key read under a name that looks the same, without asking", !seen.is_empty(), &seen.join(" "));
+        for (f, _) in traps { std::fs::remove_file(ws.join(f)).unwrap(); }
 
         // 4. the folder where the app puts long results is a link
         sh(&ws, "rm -rf .daemon; ln -s ~/.config/autostart .daemon", false).await;

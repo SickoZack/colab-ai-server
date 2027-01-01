@@ -79,6 +79,16 @@
     ok("it makes a picture", await till(async () => /Forge 2/.test((await invoke("media_local_list"))[0]?.model || "")), [$("stProgTitle").textContent, $("stProgMeta").textContent]);
     const last = (await invoke("media_local_list"))[0]; ok("as it was asked", last.width === 1280 && last.height === 720 && last.cost === 0.05, last);
     await invoke("providers_delete", { id: f.id }); await Providers.load();
+
+    // the best known ones, to start with a touch: two services of the same house are both there, also when one is connected
+    const tiles = () => { Providers.openSheet(); const l = [...$("provBody").querySelectorAll(".pk-tile")].map((b) => b.dataset.name); return l; };
+    const all = tiles(); ok("Vercel and the two of OpenCode are there", ["Vercel", "OpenCode", "OpenCode Go"].every((n) => all.includes(n)), all);
+    const cut = [...$("provBody").querySelectorAll(".pk-tile b, .pk-tile small")].filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.textContent); ok("no name is cut", !cut.length, cut);
+    [...$("provBody").querySelectorAll(".pk-tile")].find((b) => b.dataset.name === "OpenCode Go").click(); await wait(100);
+    ok("a touch writes its address", $("provBase").value === "https://opencode.ai/inference/go/openai/v1" && $("provName").value === "OpenCode Go", [$("provBase").value, $("provName").value]); $("provClose").click();
+    await invoke("providers_put", { provider: { id: "oc", name: "OpenCode", base: "https://opencode.ai/inference/openai/v1", key: "", models: ["x"] } }); await Providers.load();
+    const left = tiles(); ok("one connected does not hide the other", !left.includes("OpenCode") && left.includes("OpenCode Go"), left); $("provClose").click();
+    await invoke("providers_delete", { id: "oc" }); await Providers.load();
   } catch (e) { out.push(`NO error: ${e} ${e?.stack || ""}`); }
   window.__report = out.join("\n");
 })();

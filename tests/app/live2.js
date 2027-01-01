@@ -26,6 +26,8 @@
     document.querySelector(".ask-option")?.click();
     ok("the answer goes back", await till(() => /answered: Red/.test(live().content), 25000), live());
 
+    ok("what it wrote before the question is here, in its place", (live().timeline || []).map((x) => x.t).join().includes("note,step") && live().timeline.some((x) => x.t === "note" && /I need to know one thing/.test(x.text)), live().timeline);
+
     const c = await find("command touch"); await till(() => remoteState(c)?.[0] === "ask", 9000);
     goToChat(c); await till(() => document.querySelector('[data-allow="0"]'), 5000);
     document.querySelector('[data-allow="0"]')?.click();

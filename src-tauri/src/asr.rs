@@ -34,6 +34,9 @@ pub(crate) struct PackSpec {
     pub size_mb: u32,
 }
 
+/// The languages it understands.
+pub(crate) const LANGS: [&str; 10] = ["it", "en", "es", "fr", "de", "pt", "ru", "uk", "zh", "ja"];
+
 /// Maps an app language code (`it`, `en`, `es`, `ru`, `zh`, `ja`, `fr`, `de`, `pt`, `uk`) to the
 /// matching TinyASR INT4 model pack and recognizer language code.
 pub(crate) fn pack_for_lang(raw: &str) -> PackSpec {
@@ -51,6 +54,20 @@ pub(crate) fn pack_for_lang(raw: &str) -> PackSpec {
         "ja" => PackSpec { pack: "ja", lang: "ja", size_mb: 35 },
         _ => PackSpec { pack: "en-es-it-pt", lang: "en", size_mb: 34 },
     }
+}
+
+/// Is there what is needed to understand this language?
+pub(crate) fn has(data_dir: &Path, lang: &str) -> bool { files_ready(data_dir, pack_for_lang(lang).pack) }
+
+/// Takes away the file of a language, and with it the ones that are in the same file.
+pub(crate) fn forget(data_dir: &Path, lang: &str) -> std::io::Result<()> {
+    let pack = pack_for_lang(lang).pack;
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if loaded.as_ref().is_some_and(|l| l.0 == pack) {
+        stop_active_session();
+        *loaded = None;
+    }
+    std::fs::remove_file(pack_paths(data_dir, pack).0)
 }
 
 fn asr_dir(data_dir: &Path) -> PathBuf {
@@ -138,6 +155,8 @@ pub struct TranscriptChunk {
     pub committed: String,
     pub partial: String,
     pub text: String,
+    /// Who speaks has finished what they wanted to say
+    pub ended: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,6 +355,7 @@ fn spawn_session_worker(models: Arc<tinyasr::Models>, lang: String) -> Result<mp
                 match cmd {
                     Cmd::Push(samples, reply) => {
                         let events = session.push(&samples);
+                        let ended = events.iter().any(|e| matches!(e, tinyasr::Event::Eou { .. }));
                         apply(events, &mut committed, &mut partial);
                         let mut all = Vec::with_capacity(committed.len() + partial.len());
                         all.extend(committed.iter().cloned());
@@ -344,6 +364,7 @@ fn spawn_session_worker(models: Arc<tinyasr::Models>, lang: String) -> Result<mp
                             committed: format_words(&committed),
                             partial: format_words(&partial),
                             text: format_words(&all),
+                            ended,
                         }));
                     }
                     Cmd::Finish(reply) => {
@@ -389,7 +410,8 @@ pub async fn asr_status(lang: Option<String>, ctrl: State<'_, Arc<AppController>
 }
 
 #[tauri::command]
-pub async fn asr_prepare(lang: Option<String>, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<AsrStatus, String> {
+/// `load: false` = only downloaded, for later.
+pub async fn asr_prepare(lang: Option<String>, load: Option<bool>, app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<AsrStatus, String> {
     let spec = pack_for_lang(lang.as_deref().unwrap_or("it"));
     let data_dir = ctrl.data_dir.clone();
 
@@ -403,23 +425,26 @@ pub async fn asr_prepare(lang: Option<String>, app: AppHandle, ctrl: State<'_, A
         }
         let _reset = Reset;
 
+        let base = crate::update::pretend("COLAB_AB_VOICES").unwrap_or_else(|| HF_BASE.into());
         let (asr_path, vad_path) = pack_paths(&data_dir, spec.pack);
         let _ = app.emit("asr-progress", ProgressEvent { stage: "download", percent: 2, pack: spec.pack });
 
         if !std::fs::metadata(&vad_path).is_ok_and(|m| m.len() > 100_000) {
-            download_and_gunzip(&format!("{HF_BASE}/{VAD_GZ}"), &vad_path, &app, spec.pack, 2, 6).await?;
+            download_and_gunzip(&format!("{base}/{VAD_GZ}"), &vad_path, &app, spec.pack, 2, 6).await?;
         }
         if !std::fs::metadata(&asr_path).is_ok_and(|m| m.len() > 1_000_000) {
-            let url = format!("{HF_BASE}/{}.tzf.gz", spec.pack);
+            let url = format!("{base}/{}.tzf.gz", spec.pack);
             download_and_gunzip(&url, &asr_path, &app, spec.pack, 8, 87).await?;
         }
     }
 
-    let _ = app.emit("asr-progress", ProgressEvent { stage: "load", percent: 98, pack: spec.pack });
-    let pack = spec.pack.to_string();
-    tokio::task::spawn_blocking(move || load_models(&data_dir, &pack))
-        .await
-        .map_err(|e| format!("Errore caricamento modello vocale: {e}"))??;
+    if load != Some(false) {
+        let _ = app.emit("asr-progress", ProgressEvent { stage: "load", percent: 98, pack: spec.pack });
+        let pack = spec.pack.to_string();
+        tokio::task::spawn_blocking(move || load_models(&data_dir, &pack))
+            .await
+            .map_err(|e| format!("Errore caricamento modello vocale: {e}"))??;
+    }
     let _ = app.emit("asr-progress", ProgressEvent { stage: "ready", percent: 100, pack: spec.pack });
 
     Ok(AsrStatus {

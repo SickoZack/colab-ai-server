@@ -892,3 +892,19 @@ async fn the_work_of_two_that_cannot_goes_to_the_leader() {
     models[1..3].sort();
     assert_eq!(models, ["m", "alfa", "beta", "m", "m", "m"]);
 }
+
+/// With a goal it does not stop at the first "done": it is sent back to prove it, and the line about the goal is not for the user.
+#[tokio::test]
+async fn a_goal_is_reached_or_it_goes_on() {
+    let write = json!({ "path": "a.txt", "content": "uno" }).to_string();
+    let r = rig(vec![Turn::Say("Fatto."), Turn::Call("write_file", write), Turn::Say("Ora ho fatto."), Turn::Say("Il file c'è.\n\nGOAL: REACHED")], true).await;
+    r.client.set_options(ChatOptions { goal: "a.txt dice uno".into(), data_dir: Some(r.root.join("data")), ..Default::default() });
+    assert_eq!(r.send(vec![m("user", "comincia", "u1")], "e2e-goal").await, "Il file c'è.");
+    let b = r.body(1).to_string();
+    assert!(b.contains("a.txt dice uno") && b.contains("GOAL: REACHED"), "{b}");
+    // who only repeats the same is not asked for ever
+    let r = rig((0..9).map(|_| Turn::Say("Ho finito.")).collect(), true).await;
+    r.client.set_options(ChatOptions { goal: "x".into(), data_dir: Some(r.root.join("data")), ..Default::default() });
+    assert_eq!(r.send(vec![m("user", "vai", "u1")], "e2e-goal2").await, "Ho finito.");
+    assert_eq!(r.seen.bodies.lock().unwrap().len(), 3);
+}

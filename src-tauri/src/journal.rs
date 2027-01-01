@@ -103,7 +103,6 @@ pub async fn for_answer<T>(id: &str, work: impl std::future::Future<Output = T>)
 pub fn answer() -> String {
     ANSWER.try_with(|a| a.clone()).unwrap_or_default()
 }
-#[cfg(test)]
 pub(crate) fn as_answer<T>(id: &str, work: impl FnOnce() -> T) -> T {
     ANSWER.sync_scope(id.to_string(), work)
 }
@@ -261,7 +260,7 @@ impl Journal {
     pub fn record(&self, paths: &[PathBuf], action: &str) -> Vec<u64> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let msg = answer();
-        let out = paths.iter().map(|p| {
+        let out = paths.iter().filter(|p| !crate::chat::copies::ours(p)).map(|p| {
             let seq = s.push(p, action, &msg, p.is_file().then_some(p.as_path()), p.exists() && !p.is_file());
             if let Some(e) = s.list.last_mut() { e.folders = p.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect(); }
             seq
@@ -390,7 +389,7 @@ impl Journal {
     pub fn watch(&self, ws: &Path, msg: String) -> Watch {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _copying = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(seen) = scan(ws) else { return Watch { ws: ws.to_path_buf(), seen: None, shadow: None, msg } };
+        let Some(seen) = scan(ws).filter(|_| !crate::chat::copies::ours(ws)) else { return Watch { ws: ws.to_path_buf(), seen: None, shadow: None, msg } };
         let (dir, shadow, in_use) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.in_use.retain(|w| w.strong_count() > 0);
@@ -434,6 +433,7 @@ impl Journal {
 
     /// After the command: every file it changed, created or deleted goes in the journal.
     pub fn changed_since(&self, w: Watch, cmd: &str) -> usize {
+        if crate::chat::copies::ours(&w.ws) { return 0; }
         let action = format!("comando `{}`", cmd.chars().take(60).collect::<String>());
         let (Some(was), Some(after)) = (&w.seen, scan(&w.ws)) else {
             // too big to be followed: whoever goes back must know it
@@ -484,7 +484,7 @@ pub struct Watch {
 }
 
 /// A copy that shares its blocks with the original, where the disk can: no time and no space.
-fn share(from: &Path, to: &Path) -> bool {
+pub(crate) fn share(from: &Path, to: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
