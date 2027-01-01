@@ -345,7 +345,9 @@ mod tests {
 
     #[test]
     fn a_folder_too_big_is_shared() {
-        assert!(Copies::make(&PathBuf::from(std::env::var("HOME").unwrap_or("/".into())), 2).is_none(), "the home holds the copies");
+        // whatever holds the copies, up to the disk (HOME says nothing of it on Windows)
+        let place = crate::permissions::real(&home().unwrap());
+        for up in place.ancestors().filter(|p| p.is_dir()) { assert!(Copies::make(up, 2).is_none(), "{up:?} holds the copies"); }
         let ws = folder("one");
         assert!(Copies::make(&ws, 1).is_none());
         std::fs::remove_dir_all(ws).unwrap();
