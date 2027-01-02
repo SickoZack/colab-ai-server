@@ -2,6 +2,9 @@
 # run.sh <program> <test.js> [places]: the real app on a screen that does not exist (kwin_wayland), with data of its own
 # and a pretend model server. Prints the report; the exit code says if everything is ok. On Windows: windows.yml.
 D=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); PORT=$((20000 + $$ % 20000))
+# the sounds of the app go to an output that is not there: who works at this computer hears nothing
+MUTE=$(pactl load-module module-null-sink sink_name=daemon_test_$$ sink_properties=device.description=Test 2>/dev/null) && export PULSE_SINK=daemon_test_$$
+trap '[ -n "$MUTE" ] && pactl unload-module "$MUTE"' EXIT
 # a session bus that starts no service: nothing stays open afterwards
 cat > "$T/bus.conf" <<'BUS'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">

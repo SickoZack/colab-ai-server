@@ -595,27 +595,61 @@ class FileBridge(private val activity: Activity) {
     }
   }
 
-  /** May the app give an APK to the installer of the system? The user says it once, in a page of Android. */
-  @JavascriptInterface
-  fun canInstall(): Boolean = Build.VERSION.SDK_INT < 26 || activity.packageManager.canRequestPackageInstalls()
+  /** The versions of the app that it has put among the downloads itself: never one that the user took from the browser. */
+  private fun myUpdates(): List<Triple<android.net.Uri, String, Long>> {
+    if (Build.VERSION.SDK_INT < 29) return emptyList()
+    val at = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+    val out = mutableListOf<Triple<android.net.Uri, String, Long>>()
+    activity.contentResolver.query(at, arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
+      "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE 'prometio-beta-%.apk'", arrayOf(activity.packageName), null)?.use { c ->
+      while (c.moveToNext()) out.add(Triple(android.content.ContentUris.withAppendedId(at, c.getLong(0)), c.getString(1) ?: "", c.getLong(2)))
+    }
+    return out
+  }
 
-  /** A new version of the app, downloaded and checked by update.rs: Android asks the user, and takes it only with the signature
-   *  this one has. "ask" = the permission is missing, its page is open now. */
+  /** The new version is in: its file among the downloads is of no use any more. */
   @JavascriptInterface
-  fun installUpdate(path: String): String {
+  fun forgetUpdates() {
+    try { for ((uri, _, _) in myUpdates()) activity.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+  }
+
+  /** A new version of the app, downloaded and checked by update.rs, is put among the downloads and they are opened: the user
+   *  touches it, and Android takes it only with the signature this one has. The app itself installs nothing, and has no
+   *  permission to. `words` = what to do there, said over that page. "ok:<name of the file>", "page" = not on this Android. */
+  @JavascriptInterface
+  fun showUpdate(path: String, words: String): String {
     return try {
       val f = File(path)
       if (!f.isFile || f.extension != "apk" || f.canonicalFile.parentFile != File(activity.cacheDir, "update").canonicalFile) return "err:Percorso non consentito o file inesistente"
-      if (!canInstall()) {
-        val i = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.fromParts("package", activity.packageName, null))
-        activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
-        return "ask"
+      if (Build.VERSION.SDK_INT < 29) return "page"
+      val resolver = activity.contentResolver
+      val there = myUpdates()
+      var name = there.firstOrNull { it.third == f.length() && it.second == f.name }?.second
+      if (name == null) {
+        for ((uri, _, _) in there) resolver.delete(uri, null, null)
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+          put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+          put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+          put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }) ?: return "err:Impossibile creare il file in Download"
+        try {
+          (resolver.openOutputStream(uri) ?: throw java.io.IOException("Impossibile scrivere in Download")).use { o -> f.inputStream().use { it.copyTo(o) } }
+          resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) {
+          try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+          throw e
+        }
+        // with one of the user already there, Android gives it another name
+        name = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: f.name
       }
-      val i = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(contentUri(f), "application/vnd.android.package-archive")
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      activity.runOnUiThread { try { activity.startActivity(i) } catch (_: Exception) {} }
-      "ok"
+      activity.runOnUiThread {
+        try {
+          activity.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+          android.widget.Toast.makeText(activity.applicationContext, words.replace(f.name, name), android.widget.Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {} // no such page on this phone: the card says where the file is
+      }
+      "ok:$name"
     } catch (e: Exception) {
       "err:" + (e.message ?: e.javaClass.simpleName)
     }

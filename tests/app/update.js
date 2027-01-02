@@ -41,6 +41,12 @@
     const done = await invoke("update_install").catch(String); ok("the new one takes its place", /^(riavvio|installo) .*(program|99\.0\.0)/.test(done), done);
     for (const l of ["en", "ru", "ja"]) { I18N.setLang(l); await wait(120); ok(`said in ${l}`, !/Riavvia|pronta|Installa/.test(says()), says()); }
     I18N.setLang("it");
+    // on a phone: it goes among the downloads, and the card says what to touch there (a pretend phone)
+    { const real = window.AndroidFileBridge, is = Update.state(), asked = [], send = (v) => window.__TAURI__.event.emit("update", { ...is, ...v });
+      window.AndroidFileBridge = { ...(real || {}), showUpdate: (...a) => (asked.push(a), "ok:prometio-beta-99.0.0-android (1).apk") };
+      await send({ stage: "ready", way: "apk" }); ok("on a phone it says where the new version is", await till(() => /nei Download del telefono/.test(says()) && /Apri i Download/.test(card().querySelector("button").textContent)), says());
+      press("install"); ok("and the name it has there", await till(() => says().includes("tocca prometio-beta-99.0.0-android (1).apk")) && asked.length === 1 && /^Tocca .+ per aggiornare Prometio$/.test(asked[0][1]), [says(), asked]);
+      ok("nothing sticks out there either", card().scrollWidth <= card().clientWidth + 1); window.AndroidFileBridge = real; await send({}); await wait(100); }
     ok("nothing sticks out", card().scrollWidth <= card().clientWidth + 1);
   } catch (e) { out.push(`NO error: ${e} ${e?.stack || ""}`); }
   window.__report = out.join("\n");

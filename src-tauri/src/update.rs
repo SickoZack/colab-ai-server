@@ -53,7 +53,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// How a new version takes the place of this one.
 #[derive(Debug, PartialEq)]
 enum Way {
-    /// Android: the system asks the user, and wants the same signature.
+    /// Android: it goes among the downloads, where the user opens it. The system wants the same signature.
     Apk,
     /// Windows: its installer, that closes the app and opens it again.
     Setup,
@@ -177,7 +177,7 @@ pub async fn update_check(force: bool, ctrl: State<'_, Arc<AppController>>) -> R
     Ok(view(dir))
 }
 
-/// Where the file waits: on Android where the app can show it to the installer of the system.
+/// Where the file waits: on Android where MainActivity.kt takes it from.
 fn waits_in(app: &AppHandle, dir: &Path) -> PathBuf {
     use tauri::Manager;
     let base = if cfg!(target_os = "android") { app.path().app_cache_dir().ok() } else { None };
@@ -304,7 +304,7 @@ fn swap(data: &[u8], exe: &Path) -> Result<(), String> {
     r.map_err(no)
 }
 
-/// "Installa" or "Riavvia". Android: the path of the file, checked once more, for the installer of the system.
+/// "Installa" or "Riavvia". Android: the path of the file, checked once more, for the page that puts it among the downloads.
 #[tauri::command]
 pub async fn update_install(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
     let dir = ctrl.data_dir.clone();

@@ -2,7 +2,7 @@
 // downloads it, checks it and puts it in its own place. The same card is on the first page of the chat and in the Settings;
 // a dot on the gear says it from everywhere else.
 const Update = window.Update = (() => {
-  let st = null, wait = false; // `wait`: the user is in the page of Android where the permission is given
+  let st = null, apk = ""; // `apk`: the name that the new version has among the downloads of the phone
   const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0).replace(".", ",")} MB`;
   const PAGE = () => st?.page || "https://github.com/SickoZack/prometio/releases/latest";
 
@@ -13,7 +13,7 @@ const Update = window.Update = (() => {
     if (st.stage === "downloading") return [`Scarico la versione ${v}`, `${mb(st.got)} di ${mb(f.size)}`, [["stop", "Ferma"]], f.size > 0 ? Math.min(1, st.got / f.size) : 0];
     if (st.stage === "error") return ["Aggiornamento non riuscito", st.error, [["get", "Riprova"], ["page", "Apri GitHub"]]];
     if (st.stage === "installed") return [`La versione ${v} è pronta`, "Riavvia Prometio per usarla. Una GPU accesa resta accesa.", [["install", "Riavvia"]]];
-    if (st.stage === "ready") return [`La versione ${v} è pronta`, { apk: "Android ti chiede se aggiornare. Chat e impostazioni restano.", setup: "Prometio si chiude, si aggiorna e si riapre da solo." }[st.way] || "Si apre il programma di installazione del sistema.", [["install", "Installa"]]];
+    if (st.stage === "ready") return [`La versione ${v} è pronta`, { apk: apk ? `È nei Download del telefono: tocca ${apk}. Chat e impostazioni restano.` : "La trovi nei Download del telefono: toccala per aggiornare. Chat e impostazioni restano.", setup: "Prometio si chiude, si aggiorna e si riapre da solo." }[st.way] || "Si apre il programma di installazione del sistema.", [["install", st.way === "apk" ? "Apri i Download" : "Installa"]]];
     if (!f.here) return [`È uscita la versione ${v}`, `Hai la ${st.current}. Questa si scarica da GitHub.`, [["page", "Scarica"]]];
     return [`È uscita la versione ${v}`, `Hai la ${st.current} · ${mb(f.size)} da GitHub`, [["get", "Aggiorna"], ["news", "Novità"]]];
   }
@@ -57,10 +57,12 @@ const Update = window.Update = (() => {
     try {
       const path = await invoke("update_install");
       if (st?.way !== "apk" || !path) return;
-      const r = String(window.AndroidFileBridge.installUpdate(path));
-      wait = r === "ask";
-      if (wait) notify("Permetti a Prometio di installare gli aggiornamenti, poi torna qui.", "info", 9000);
-      else if (r !== "ok") throw new Error(r.replace(/^err:/, ""));
+      const name = path.split("/").pop(), words = `Tocca ${name} per aggiornare Prometio`;
+      const r = String(window.AndroidFileBridge.showUpdate(path, window.I18N ? I18N.t(words) : words));
+      if (r === "page") return DO.page(); // an old Android: its browser does it
+      if (!r.startsWith("ok:")) throw new Error(r.replace(/^err:/, ""));
+      apk = r.slice(3);
+      paint();
     } catch (e) { notify(errText(e)); }
   }
   const DO = { get, install, stop: () => invoke("update_stop"), page: () => openExternal(PAGE()), news: () => openExternal(PAGE()) };
@@ -68,13 +70,10 @@ const Update = window.Update = (() => {
   function wire() {
     document.addEventListener("click", (e) => { const b = e.target.closest("[data-up]"); if (b) { SoundFX.click(); DO[b.dataset.up]?.(); } });
     listen("update", (ev) => got(ev.payload));
-    invoke("update_state").then(got).catch(() => {});
+    invoke("update_state").then((v) => { got(v); if (v && !v.found) window.AndroidFileBridge?.forgetUpdates?.(); }).catch(() => {});
     setTimeout(() => check(), 4000);
     setInterval(() => check(), 3_600_000);
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) return;
-      if (wait && window.AndroidFileBridge?.canInstall?.()) { wait = false; install(); } else check();
-    });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();

@@ -31,7 +31,8 @@ NOTES="$(git log -1 --grep="^Prometio beta ${V//./\\.}" --format=%b | sed '/^Co-
 - **Linux**: \`$N-linux.deb\` for Debian and Ubuntu; elsewhere \`$N-linux\`, to make executable and run (it needs WebKitGTK 4.1).
 
 You need a Google account that can use Colab, or the key of an API provider. Updating keeps your chats and settings. From
-beta 1.1.8 on the app tells you by itself when there is a new version, and installs it when you say so.
+beta 1.1.8 on the app tells you by itself when there is a new version, and installs it when you say so; on Android, from beta
+1.1.41 on, it puts it among your downloads, where you open it.
 
 $SIGNED"
 gh release create "v$V" "${FILES[@]}" --target "$(git rev-parse HEAD)" --title "Prometio beta $V" --latest --notes "$NOTES"

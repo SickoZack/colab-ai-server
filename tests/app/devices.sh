@@ -2,6 +2,9 @@
 # devices.sh <program> <first.js> <second.js>: two devices of the same user (two copies of the real app, each with its own
 # data and screen) with a pretend model and a pretend Drive between them. Only with the debug program.
 D=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); PORT=$((20000 + $$ % 20000)); OK=0
+# the sounds of the app go to an output that is not there: who works at this computer hears nothing
+MUTE=$(pactl load-module module-null-sink sink_name=daemon_test_$$ sink_properties=device.description=Test 2>/dev/null) && export PULSE_SINK=daemon_test_$$
+trap '[ -n "$MUTE" ] && pactl unload-module "$MUTE"' EXIT
 cat > "$T/bus.conf" <<'BUS'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>
