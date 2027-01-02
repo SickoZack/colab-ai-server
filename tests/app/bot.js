@@ -81,6 +81,13 @@
     say("slow 200 stop"); await till(() => /stop5/.test($("chatMessages").textContent)); $("chatInput").value = ""; await sendChat(); await over();
     ok("Stop stops it, and what it had written stays", last().halted && /stop3/.test(last().content) && !/end\./.test(last().content), last());
 
+    // a switch at the end of its page takes the focus (coming back from the memories): the page stays where it is
+    Bot.go("set"); await wait(600); document.querySelector(".bot-scroll").scrollTop = 99999;
+    [...document.querySelectorAll("#botBody input")].at(-1)?.focus(); await wait(200);
+    const pushed = []; for (let e = $("tab-bot"); e; e = e.parentElement) { e.scrollTop = 400; if (e.scrollTop) pushed.push(e.id || e.className); }
+    ok("nothing pushes the whole page out of sight", !pushed.length && $("botTopPage").getBoundingClientRect().top >= 0, pushed);
+    Bot.openChat(); await wait(400);
+
     // the other chats
     document.querySelector('.nav-btn[data-tab="chat"]').click(); await wait(400);
     ok("the other chats are as they were", currentChatId === other && !Bot.here() && messagesOf().length === 2 && !$("tab-chat").classList.contains("of-bot"), [currentChatId, other, messagesOf().length]);

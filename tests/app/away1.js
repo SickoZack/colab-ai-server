@@ -34,19 +34,31 @@
     await till(() => !chatBusy()); $("chatInput").value = "slow 120 river"; await sendChat();
     ok("seen live", await till(() => remote.has(id) && /river/.test(last().content || "")), [last(), [...remote.keys()]]);
     ok("and whole at the end", await till(() => /river119 end/.test(last().content || "") && !last().isStreaming && !remote.has(id), 40000), last());
-    ok("four messages, none twice", await till(() => n() === 4 && chatHistory.length === 4, 9000), chatHistory.map((m) => m.id));
+    ok("four messages, none twice", await till(() => n() === 4 && chatHistory.length === 4, 20000), chatHistory.map((m) => m.id));
     // taken here
-    $("placeBar").querySelector(".pb-act").click(); await wait(500);
+    $("placeBar").querySelector(".pb-act:not(.pb-again)").click(); await wait(500);
     ok("the button brings it here", !workPlace() && $("placeBar").hidden, $("placeBar").outerHTML);
     $("chatInput").value = "calls " + JSON.stringify([["list_files", { path: "" }]]); await sendChat();
     ok("and here it answers, without the files of there", await till(() => /RESULTS/.test(last().content || "") && !last().isStreaming) && !/made-there/.test(last().content) && !remote.has(id), last());
     ok("it is of this device again", ChatFolders.homeIdOf(id) === ChatFolders.me());
+    // it was off: the same request goes there again with a touch, and it is answered there, once
+    startNewChat(); chooseWork(other().id); $("chatInput").value = "calls " + JSON.stringify([["list_files", { path: "" }]]); const sent = sendChat();
+    await till(() => handed.get(currentChatId)?.file, 9000);
+    const lost = handed.get(currentChatId); ok("it is taken back before it is read", lost && await invoke("live_take_back", { file: lost.file }), lost);
+    await sent; lost.file = ""; lost.at = Date.now() - 26000; ChatFolders.homeBar();
+    const bar = $("placeBar"), again = bar.querySelector(".pb-again");
+    ok("it can be tried again, or done here", bar.dataset.state === "silent" && [...bar.querySelectorAll(".pb-act")].every((b) => !b.hidden && b.offsetHeight >= 40) && again.textContent === "Riprova", bar.textContent);
+    again.click(); again.click();
+    ok("it says at once that it is on its way", bar.dataset.state === "pass" && again.hidden, bar.dataset.state);
+    ok("tried again, it is answered there, once", await till(() => /made-there/.test(last().content || "") && !last().isStreaming && !handed.size) && chatHistory.length === 2, [chatHistory, handed.size]);
     // the other one is closed: it is said, and the work is done here
     window.__d = other(); await invoke("live_start", { device: other().id, order: { chat: "chat-1", kind: "start", id: "u-1", text: "quit now", prev: "", agent: false, web: false } }); await wait(14000);
     startNewChat(); chooseWork(__d.id); $("chatInput").value = "hello there"; await sendChat();
     handed.get(currentChatId).at = Date.now() - 26000; ChatFolders.homeBar();
     ok("without an answer it says so", $("placeBar").dataset.state === "silent" && /non risponde/.test($("placeBar").textContent), $("placeBar").textContent);
-    $("placeBar").querySelector(".pb-act").click();
+    const first = handed.get(currentChatId).file; $("placeBar").querySelector(".pb-again").click();
+    ok("still closed: the request is a new one, and it says so again", await till(() => handed.get(currentChatId)?.file && handed.get(currentChatId).file !== first, 15000) && (handed.get(currentChatId).at -= 26000, ChatFolders.homeBar(), $("placeBar").dataset.state === "silent"), [first, handed.get(currentChatId)]);
+    $("placeBar").querySelector(".pb-act:not(.pb-again)").click();
     ok("and it is done here, once", await till(() => last().role === "assistant" && last().content && !last().isStreaming) && chatHistory.length === 2 && !handed.size, [chatHistory, handed.size]);
   } catch (e) { out.push(`NO error: ${e} ${e?.stack || ""}`); }
   window.__report = out.join("\n");

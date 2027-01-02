@@ -358,13 +358,12 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 }
 .work-timeline > * { position: relative; }
 /* every row hangs a dot on the rail */
-.work-timeline > .think-block::before, .work-timeline > .tool-step::before, .work-timeline > .work-note::before {
+.work-timeline > .think-block::before, .work-timeline > .tool-step::before {
   content: ""; position: absolute; left: -16px; top: 11px; width: 6px; height: 6px; border-radius: 2px;
   background: var(--surface); box-shadow: 0 0 0 2px var(--muted);
 }
 .work-timeline > .tool-step.done::before { background: var(--muted); }
 .work-timeline > .tool-step.running::before { background: var(--orange); box-shadow: 0 0 0 2px var(--orange); }
-.work-timeline > .work-note::before { background: var(--selected); box-shadow: 0 0 0 2px var(--selected); }
 
 .work-timeline summary {
   list-style: none; display: flex; align-items: center; gap: 8px; padding: 6px 0 !important; cursor: pointer;
@@ -412,22 +411,23 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 @media (prefers-reduced-motion: reduce) { .draft-card { animation: none; } }
 @keyframes plBlink { 55% { opacity: 0; } }
 @keyframes plRise { from { opacity: 0; transform: translateY(12px); } }
-  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 36px); mask-image: linear-gradient(to bottom, transparent, #000 36px); }
 .think-peek.gone, .think-block[open] .think-peek { height: 0; margin-top: 0; opacity: 0; }
 .work-timeline .thinking-body {
   margin: 2px 0 8px !important; padding: 10px 12px !important; border-radius: 12px; background: var(--bg) !important;
   border: none !important; color: var(--muted); font-size: 14px; line-height: 1.55; white-space: pre-wrap; max-height: 260px; overflow: auto;
 }
-/* notes written while working: plain text on the rail, never a bubble */
-.work-timeline .work-note {
-  background: none !important; padding: 5px 0 !important; margin: 0 !important; border-radius: 0 !important;
-  display: block !important; max-width: 100% !important; font-size: 14px !important; line-height: 1.5; color: var(--text);
-}
-.work-timeline .work-note p { margin: 0; }
 .work-timeline .tool-detail-wrap, .work-timeline .tool-group-body { margin: 0 0 8px; border-radius: 12px; background: var(--bg); padding: 8px 10px; font-size: 12px; }
 .work-timeline .tool-group-item { padding: 2px 0; color: var(--muted); }
-.work-timeline .work-more { font-size: 12px; color: var(--muted); padding: 4px 0; }
-.work-timeline .steer-bubble { background: var(--bg) !important; border-radius: 12px; padding: 8px 10px; font-size: 14px; margin: 4px 0; }
+/* between one stretch of work and the next, what it says and what the user adds: in the chat, like the rest of the answer */
+.msg.assistant > .said { margin: 12px 0; }
+.msg.assistant > .steer-bubble { width: fit-content; margin: 12px 0 12px auto; }
+.activity-summary + .work-timeline.live { border-radius: 0 0 12px 12px !important; padding-top: 4px !important; }
+.as-part { white-space: nowrap; }
+.activity-summary + .md-body, .work-timeline + .md-body { margin-top: 12px; }
+.activity-summary.now::before { background: var(--orange) !important; }
+.activity-summary .activity-chev { transform: none; }
+.activity-summary.wide .activity-chev { transform: rotate(90deg) !important; }
+.activity-summary.now:not(.wide) .activity-chev { transform: none !important; }
 
 /* ---------- server state: when ready the status tile turns into the dark "selected" tile ---------- */
 
@@ -577,8 +577,6 @@ body { font-optical-sizing: auto; letter-spacing: 0.005em; }
 .work-timeline .todo-card { margin: 4px 0; background: var(--surface-2); }
 .work-timeline .todo-list { max-height: none; }
 .work-timeline .todo-bar i[data-state="wait"] { background: color-mix(in srgb, var(--text) 16%, transparent); }
-.work-timeline button.work-more { all: unset; box-sizing: border-box; display: block; cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0; }
-@media (hover: hover) { .work-timeline button.work-more:hover { color: var(--text); text-decoration: underline; } }
 
 
 
@@ -1590,7 +1588,7 @@ button.on small, button.selected small { color: inherit !important; opacity: .82
 
 /* ---------- the bot: who thinks, what it has to do, a line to talk to it ---------- */
 #tab-bot.tab-panel { padding: 0 !important; gap: 0 !important; overflow: hidden; -webkit-mask-image: none; mask-image: none; }
-.bot-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 0 var(--edge) 26px; -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent); }
+.bot-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 0 var(--edge) 26px; -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent); }
 .bot-body { display: flex; flex-direction: column; gap: 8px; max-width: 760px; margin: 0 auto; }
 .bot-body .set-cap { padding: 14px 0 6px 16px; }
 :is(.bot-body, .bot-card) input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
@@ -2119,6 +2117,13 @@ button.pb-words:not([disabled]) { cursor: pointer; }
 .pb-in .pb-act { all: unset; box-sizing: border-box; flex: none; display: grid; place-items: center; height: 40px; min-width: 48px; padding: 0 12px; border-radius: 16px; font-size: 14px; font-weight: 600; color: var(--text); cursor: pointer; position: relative; -webkit-tap-highlight-color: transparent; }
 .pb-in .pb-act::after { content: ""; position: absolute; inset: -4px 0; }
 .pb-in .pb-act[hidden] { display: none; }
+/* two things to choose from: on a phone they have a line of their own, and nothing is cut */
+.pb-in .pb-again { margin-left: auto; }
+.pb-again:not([hidden]) + .pb-act { margin-left: -10px; }
+@media (max-width: 699px) {
+  .place-bar[data-state="silent"] .pb-in { flex-wrap: wrap; gap: 0 10px; height: auto; padding-bottom: 4px; }
+  .place-bar[data-state="silent"] .pb-words { flex: 1 1 calc(100% - 46px); margin-top: 4px; }
+}
 @media (hover: hover) { .pb-in .pb-act:hover { background: color-mix(in srgb, var(--text) 8%, transparent); } }
 .pb-in .pb-act:focus-visible { box-shadow: inset 0 0 0 2px var(--text); }
 #tab-chat.of-bot .place-bar { display: none; }

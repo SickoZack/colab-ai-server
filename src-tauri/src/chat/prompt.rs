@@ -45,8 +45,11 @@ impl Prompt<'_> {
         add("How you work:");
         add("- Simple questions: answer at once, without tools.");
         if self.agent || self.web {
-            add("- Tasks: do them for real, with the tools, until everything that was asked is done. Start at once with a call that looks (the folder, the files, a guide) and think after you have seen what comes back. Then act, one step at a time, and check the result once with evidence (run it, test it, read it again). When the check passes, finish: do not check the same thing twice.");
-            add("- Think only as much as the next step needs, then do it: what comes back tells you how to go on. Never draft a file or a script in your thoughts: write it at once with the tool, then correct it.");
+            add("- Tasks: do them for real, with the tools. Look first, then act, then check once by running or reading what you made. When the check passes you have finished: answer.");
+            if self.goal.is_empty() && !self.deep {
+                add(&format!("- To find out something (why, what is wrong): one cause that explains what the user sees, read with your own eyes, is enough. Then answer: the cause in plain words, how to put it right, what stays unsure. How it came about, or a trial of the remedy, only if asked.{}", if self.agent { " If putting it right was not asked offer to do it, else do it." } else { "" }));
+            }
+            add("- Think only as much as the next step needs, then do it. Never draft a file in your thoughts: write it with the tool, then correct it.");
         }
         add("- Do not make up what you can check: data, dates, prices, versions, what is in a file, what a command prints.");
         if self.agent {
@@ -71,7 +74,7 @@ impl Prompt<'_> {
             add("- DEEP RESEARCH is on. Its subject is what the user wants to know, seen in the whole conversation: never a typo or a stray letter. Look for what answers it and stop when sources that agree have answered; another round only for a gap or a contradiction that matters. Then a complete report: summary, analysis, a table if it helps, citations [n]. A message that asks for nothing to look for gets a normal answer.");
         }
         if self.agent {
-            add(&format!("- Files: you work in `{}` ({}), relative paths start there and commands too. Find with `grep_search` and `glob_files`, read the lines you need, change with `edit_file`{}.{} Keep the style of what is around. A file you did not make may be the user's work: look at it before replacing or deleting it.",
+            add(&format!("- Files: you work in `{}` ({}), relative paths start there and commands too. Find with `grep_search` and `glob_files` where it most likely is, then wider, up to the whole disk if needed. Read the lines you need, change with `edit_file`{}.{} Keep the style of what is around. A file you did not make may be the user's work: look at it before replacing or deleting it.",
                 self.workspace.display(),
                 if cfg!(windows) { "Windows, PowerShell" } else if cfg!(target_os = "linux") { "Linux, bash" } else { "Android, no commands" },
                 if self.team.is_empty() { "; `write_file` is for new files and complete rewrites" } else { "" },
@@ -253,11 +256,13 @@ mod tests {
         let ws = std::env::temp_dir().join("daemon-prompt-none");
         let words = prompt(&ws).system().len();
         let defs = json!(tools(false, true, true, false, &[])).to_string().len();
-        // about 4 characters per token: 700 tokens of instructions, 1700 of tools (150 are for the reasons the user reads when asked)
-        assert!(words < 3400, "{words}");
+        // about 4 characters per token: 900 tokens of instructions, 1700 of tools (150 are for the reasons the user reads when asked)
+        assert!(words < 3600, "{words}");
+        // with a goal nothing tells it to stop before the end
+        assert!(prompt(&ws).system().contains("is enough") && !Prompt { goal: "x", ..prompt(&ws) }.system().contains("is enough"));
         assert!(defs < if cfg!(target_os = "linux") { 7000 } else { 6400 }, "{defs}"); // Linux has the screen of the agent
         let plain = Prompt { agent: false, ..prompt(&ws) }.system();
-        assert!(plain.len() < 1100 && !plain.contains("tools, until"), "{} {plain}", plain.len());
+        assert!(plain.len() < 1100 && !plain.contains("with the tools"), "{} {plain}", plain.len());
     }
 
     #[test]

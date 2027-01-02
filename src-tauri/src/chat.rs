@@ -425,6 +425,8 @@ pub fn split_tool_image(out: &str) -> (String, Option<String>) {
 /// The most steps of one answer: a safety net, not a limit to the work. Every `CHECK_IN` steps the model is told how many.
 const MAX_STEPS: usize = 300;
 const CHECK_IN: usize = 60;
+/// After how many rounds without writing a file it is asked if it already knows the answer.
+const KNOWS: [usize; 4] = [4, 7, 11, 16];
 
 /// Work on the disk, away from the threads that serve the others: a big folder takes seconds.
 /// This computer, or a device of its network.
@@ -759,6 +761,9 @@ fn has_rules(request: &str) -> bool {
     let clauses = request.matches([';', '。', '；']).count() + request.split_inclusive(". ").filter(|s| s.chars().count() > 25).count();
     n >= 220 && (points >= 3 || clauses >= 4)
 }
+/// Files written with less thought than what was written: the cases nobody looked at are there. Measured on the jobs of
+/// tests/exam: looking again at shorter ones too, or at what is written in commands, took more time and found nothing more.
+fn in_a_hurry(thought: usize, wrote: usize) -> bool { wrote >= 2000 && thought < wrote }
 
 /// How many times an answer is sent back to work for the goal of the session.
 const GOAL_ROUNDS: usize = 12;
@@ -2184,16 +2189,25 @@ pub fn is_network_error(msg: &str) -> bool {
     .any(|k| m.contains(k))
 }
 
+/// "resets in 1h 57m", "try again in 2 hours": in how many seconds, when the service says so.
+fn back_in(error: &str) -> Option<u64> {
+    static WHEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?:reset|renew|refresh|retry|again|available|wait)\w*\s+(?:in\s+|after\s+)?((?:\d+(?:\.\d+)?\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|d|h|m|s)\b[\s,]*(?:and\s+)?)+)").unwrap());
+    static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(\d+(?:\.\d+)?)\s*([dhms])").unwrap());
+    let e = error.to_lowercase();
+    let n: f64 = PART.captures_iter(&WHEN.captures(&e)?[1]).map(|c| c[1].parse::<f64>().unwrap_or(0.0) * match &c[2] { "d" => 86_400.0, "h" => 3600.0, "m" => 60.0, _ => 1.0 }).sum();
+    Some(n as u64)
+}
+
 /// An API that has too much to do right now: in how many seconds it says to ask again (0 = it does not say). None =
 /// another error, or a limit that lasts (the one of the day, the credit).
 fn busy_for(error: &str) -> Option<u64> {
     static AGAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"retry[-_ ]?(?:after|delay|in)(?:[-_ ]seconds)?["':= ]{0,6}(\d{1,4})"#).unwrap());
     let e = error.to_lowercase();
     let busy = ["http 429", "http 529"].iter().any(|c| e.starts_with(c)) || ["rate-limited", "rate limited", "overloaded", "too many requests"].iter().any(|k| e.contains(k));
-    if !busy || ["per day", "per-day", "perday", "daily"].iter().any(|k| e.contains(k)) {
+    if !busy || ["per day", "per-day", "perday", "daily"].iter().any(|k| e.contains(k)) || back_in(error).is_some_and(|n| n > 90) {
         return None;
     }
-    let said = AGAIN.captures(&e).and_then(|c| c[1].parse::<u64>().ok());
+    let said = AGAIN.captures(&e).and_then(|c| c[1].parse::<u64>().ok()).or_else(|| back_in(error));
     if said.is_none() && ["credit", "insufficient", "billing", "payment"].iter().any(|k| e.contains(k)) {
         return None;
     }
@@ -2221,6 +2235,7 @@ fn stuck(error: &str, base_url: &str) -> Option<Stuck> {
     if !crate::providers::is_external(base_url) { return down.then_some(Stuck::Down); }
     if has(&["flagged", "moderation"]) { return None; }
     if matches!(code, 403 | 429) && has(&["per day", "per-day", "perday", "daily"]) { return Some(Stuck::Day); }
+    if matches!(code, 403 | 429) && back_in(error).is_some_and(|n| n > 90) { return Some(Stuck::Quota); }
     if code == 402 || matches!(code, 400 | 403 | 429) && busy_for(error).is_none() && has(&["insufficient", "credit", "balance", "payment"]) { return Some(Stuck::Credit); }
     if matches!(code, 403 | 429) && busy_for(error).is_none() && has(&["quota", "billing"]) { return Some(Stuck::Quota); }
     if code == 400 && has(&["billing"]) { return Some(Stuck::Credit); }
@@ -2260,6 +2275,12 @@ impl Stuck {
             Stuck::Gone => "Scegline un altro dal menu dei modelli.",
             Stuck::Down => "Riprova tra poco, oppure scegli un altro modello.",
         };
+        let again = back_in(error).filter(|n| *n > 90 && matches!(self, Stuck::Quota | Stuck::Day)).map(|n| {
+            let m = n.div_ceil(60);
+            let time = if m < 60 { format!("{m} min") } else if m < 1440 { format!("{} h {} min", m / 60, m % 60) } else { format!("{} g {} h", m / 1440, m % 1440 / 60) };
+            format!("Si rinnova fra {time}: intanto scegli un altro modello.")
+        });
+        let what = again.as_deref().unwrap_or(what);
         format!("{}. {what} Con un modello di riserva, la prossima volta continuo da solo con quello.\n\n{}", self.why(base_url), said(error))
     }
 }
@@ -4389,6 +4410,8 @@ impl LlmChatClient {
         let mut last_modify_seq = 0usize;
         let mut last_check_seq = 0usize;
         let mut verify_nudged = false;
+        let mut rules_nudged = false;
+        let (mut thought_of, mut wrote) = (0usize, 0usize); // letters of its thoughts, and of the files it wrote
         // the files the request names that are not there yet: at the end somebody looks if they are
         let mut to_make = if agent_mode { crate::harness::named_and_missing(&workspace_dir, &asked(&history)) } else { vec![] };
         to_make.retain(|n| !attached(&history).contains(n.as_str()));
@@ -4402,7 +4425,6 @@ impl LlmChatClient {
         let mut last_todo_seq = 0usize;
         let mut own_list = false; // the list of a research, made by the app: it closes by itself, the model is not asked about it
         let mut todo_nudged = false;
-        let mut rules_nudged = false;
         let goal = if agent_mode && !is_sub { opts.goal.trim().to_string() } else { String::new() };
         let (mut goal_asked, mut goal_seq) = (0usize, 0usize); // how many times it was asked about it, and the calls made until then
 
@@ -4531,6 +4553,8 @@ impl LlmChatClient {
             if let Some(t) = res.tps { SPEED.lock().unwrap_or_else(|e| e.into_inner()).insert(endpoint.clone(), t); }
             last_tokens = res.total_tokens.or(last_tokens);
             whole.join(res.whole);
+            // a model that keeps its thoughts to itself still says how many they were
+            thought_of += res.reasoning.chars().count().max(res.think_tokens.unwrap_or(0) as usize * 3);
             last_prompt_tokens = res.prompt_tokens.or(last_prompt_tokens);
             cache_use = CacheUse::add(cache_use, res.cache_tokens, res.prompt_tokens);
             // after every step, not only at the end: context used and cache, on screen while the agent works
@@ -4703,13 +4727,10 @@ impl LlmChatClient {
                 } else if !verify_nudged && last_modify_seq > last_check_seq {
                     // files were changed and nothing was checked after
                     verify_nudged = true;
-                    Some((format!("Before you finish: nothing was checked after your last change. Take the request again{} and check each thing it asks for with evidence: run it or its tests, read the changed files. For every rule it states try the case that would break it (the edges, two rules that meet, a wrong or empty value), and look if the figures make sense. If something is wrong repair it. Then write the final answer.", asked(&history)), "Verifico il risultato prima di concludere".into()))
-                } else if !rules_nudged && matches!(reasoning_effort, "high" | "xhigh" | "max") && last_modify_seq > 0 && goal.is_empty() && !is_sub && has_rules(&asked(&history)) {
-                    // it has tried what it made, but the cases it thought of are the ones it had in mind while writing: once, it looks
-                    // for the ones it did not
-                    // (measured on the jobs of tests/exam: 16 right out of 19 against 14 out of 20, for twice the time: only for who asks for care)
+                    Some(("Nothing was checked after your last change. Check it once (run it or its tests, or read what you changed), repair what is wrong, then write the final answer.".to_string(), "Verifico il risultato prima di concludere".into()))
+                } else if !rules_nudged && in_a_hurry(thought_of, wrote) && matches!(reasoning_effort, "high" | "xhigh" | "max") && goal.is_empty() && !is_sub && has_rules(&asked(&history)) {
                     rules_nudged = true;
-                    Some((format!("Before you finish, try to prove yourself wrong. Here is the request again:\n{}\n\nGo through its rules one by one. For each, think of the case most likely to break what you made and that you have NOT tried yet: the edges (none, one, the first, the last), two rules that meet, something done, undone and done again, a wrong or empty value, data written differently from the example. Run those cases now, all together in one command outside of the work folder, and compare what comes out with what the rule says; look if totals and figures make sense. Repair what is wrong. Then write the final answer.", asked(&history)), "Cerco gli errori che non ho provato".into()))
+                    Some((format!("Here is the request again:\n{}\n\nGo once through its rules, one by one: for each run the case most likely to break it that you have not tried yet (none, one, the last, a wrong or empty value, two rules that meet), all together in one command outside of the work folder. Repair what is wrong, then write the final answer.", asked(&history)), "Cerco gli errori che non ho provato".into()))
                 } else if !todo_nudged && unfinished > 0 {
                     // the plan still has steps to do: finish them, or say in the list that they are done / not needed
                     todo_nudged = true;
@@ -5362,7 +5383,10 @@ impl LlmChatClient {
 
                 call_seq += 1;
                 match call.name.as_str() {
-                    "write_file" | "edit_file" | "extract_zip" => { last_modify_seq = call_seq; edit_epoch += 1; }
+                    "write_file" | "edit_file" | "extract_zip" => {
+                        (last_modify_seq, edit_epoch) = (call_seq, edit_epoch + 1);
+                        wrote += ["content", "new_string"].iter().filter_map(|k| call.arguments[*k].as_str()).map(|t| t.chars().count()).sum::<usize>();
+                    }
                     "run_subagents" => edit_epoch += 1, // what they did can be looked at again
                     "run_shell" => { last_modify_seq = call_seq; last_check_seq = call_seq; }
                     "read_file" | "grep_search" | "glob_files" | "list_files" => last_check_seq = call_seq,
@@ -5429,6 +5453,10 @@ impl LlmChatClient {
                 remind(&mut messages, "The last 3 calls failed. Stop for a moment: read the errors again, check paths and names, and take another way instead of trying the same thing.");
                 step_counter += 1;
                 on_event(step_event(&message_id, &format!("errs_{step_counter}"), "verify", "Tre errori di fila: chiedo di cambiare approccio".into(), None, true, None));
+            }
+            // still looking, and nothing written: who already knows the answer says it (with a goal it goes on to the end)
+            if agent_mode && !is_sub && goal.is_empty() && !opts.deep_research && edit_epoch == 0 && KNOWS.contains(&(turn + 1)) {
+                remind(&mut messages, "If the request was to find out something and you can already say what the user sees and why, this was the last look: write the answer now, with how to put it right and what is still unsure. Otherwise go on with the work.");
             }
             if agent_mode && !is_sub && turn > 0 && turn.is_multiple_of(CHECK_IN) {
                 remind(&mut messages, &format!("{turn} steps so far. If the work is getting nearer to the end go on; if you are going around in circles, stop and tell the user what is done and what is missing."));
@@ -5878,6 +5906,9 @@ mod busy_tests {
         let google = "https://generativelanguage.googleapis.com/v1beta/openai";
         crate::providers::PRETEND.lock().unwrap().push(json!({ "id": "prova-google", "name": "Google di prova", "base": google }));
         let e = "HTTP 429: [{\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"You exceeded your current quota, please check your plan and billing details.\",\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n}]";
+        let plan = r#"HTTP 429: {"error":{"message":"Your 5-hour limit is used up. It resets in 1h 57m."}}"#;
+        assert_eq!((stuck(plan, google), super::back_in(plan), super::back_in("wait 2 days and 3 hours"), super::back_in("HTTP 429: resets soon")), (Some(Stuck::Quota), Some(7020), Some(183_600), None));
+        assert!(Stuck::Quota.told(google, plan, None).contains("Si rinnova fra 1 h 57 min"));
         assert_eq!([stuck(e, google), stuck("HTTP 429: You exceeded your current quota, insufficient_quota", google), stuck("HTTP 400: billing not active", google)], [Some(Stuck::Quota), Some(Stuck::Credit), Some(Stuck::Credit)]);
         assert!(Stuck::Quota.lasts() && said(e) == "HTTP 429: You exceeded your current quota, please check your plan and billing details.");
         let t = Stuck::Day.told("https://openrouter.ai/api", "HTTP 429: free-models-per-day", Some(&("Quota esaurita su Google".into(), said(e))));
@@ -5904,6 +5935,8 @@ mod busy_tests {
             ("HTTP 429: insufficient balance", None),
             ("HTTP 429: retry-after: 3600", None),
             ("HTTP 500: error", None),
+            (r#"HTTP 429: {"error":{"message":"Your 5-hour limit is used up. It resets in 1h 57m (2027-01-02T00:50:32Z)."}}"#, None),
+            ("HTTP 429: too many requests, try again in 20 seconds", Some(20)),
         ] {
             assert_eq!(busy_for(e), n, "{e}");
         }
@@ -6232,6 +6265,12 @@ mod cache_tests {
         assert!(!has_rules("Correggi l'errore in a.py") && !has_rules(&"parola ".repeat(60)));
         assert!(has_rules(&format!("Scrivi un programma:\n{}", "- una regola lunga abbastanza da contare qualcosa, con il suo caso\n".repeat(4))));
         assert!(has_rules(&"Le righe ripetute valgono una volta; quelle senza prezzo si scartano; ".repeat(4)));
+    }
+
+    #[test]
+    fn who_wrote_more_than_it_thought_looks_again() {
+        use super::in_a_hurry;
+        assert!(in_a_hurry(3992, 6444) && in_a_hurry(0, 2000) && !in_a_hurry(11_896, 7539) && !in_a_hurry(0, 400));
     }
 
     #[test]

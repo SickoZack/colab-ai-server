@@ -17,7 +17,8 @@ async fn main() {
     let data = ws.with_extension("data");
     colab_ai_server_lib::journal::global().set_dir(data.join("journal"));
     let client = Arc::new(LlmChatClient::new());
-    client.set_options(ChatOptions { data_dir: Some(data), model_name: name, ..Default::default() });
+    client.set_options(ChatOptions { data_dir: Some(data), model_name: name, goal: std::env::var("EXAM_GOAL").unwrap_or_default(), ..Default::default() });
+    // EXAM_GOAL: the same job with a goal set, like /goal in the app
     // EXAM_TEMPERATURE to compare; without it the one of the model, like in the app
     let temperature: Option<f64> = std::env::var("EXAM_TEMPERATURE").ok().and_then(|t| t.parse().ok());
     let start = Instant::now();
@@ -48,7 +49,7 @@ async fn main() {
     let s = seen.lock().unwrap();
     let end = s.4.as_ref();
     println!("{}", json!({
-        "secs": start.elapsed().as_secs(), "late": late, "requests": s.0, "written": s.1, "cache": s.2, "steps": s.3,
+        "secs": start.elapsed().as_secs(), "late": late, "requests": s.0, "written": s.1, "speed": end.and_then(|e| e.tokens_per_sec), "cache": s.2, "steps": s.3,
         "answer": end.and_then(|e| e.replace_content.clone()), "error": end.and_then(|e| e.error.clone()),
     }));
 }

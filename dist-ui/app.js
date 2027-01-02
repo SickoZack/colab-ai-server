@@ -2210,23 +2210,24 @@ function isPrefillStep(st) {
   return !!st && st.kind === "read" && (String(st.id || "").startsWith("prefill") || /^(Prompt letto|Lettura del prompt|Il modello sta ancora leggendo)/.test(st.label || ""));
 }
 /** As HTML: the number and its word are pieces of their own, each word is translated by itself (i18n.js). */
-function activitySummary(msg) {
-  const steps = (msg.toolSteps || []).filter((st) => !isPrefillStep(st) && st.kind !== "todo");
-  const secs = msg.workMs ? Math.max(1, Math.round(msg.workMs / 1000)) : null;
-  const dur = secs == null ? "" : secs < 60 ? ` ${secs} s` : ` ${Math.floor(secs / 60)} min ${secs % 60} s`;
-  if (!steps.length) return `Ha ragionato${dur}`;
-  const n = (kinds) => steps.filter((st) => kinds.includes(st.kind)).length;
-  const parts = [];
-  const plural = (k, one, many) => `${k} <span>${k === 1 ? one : many}</span>`;
-  if (n(["search"])) parts.push(plural(n(["search"]), "ricerca", "ricerche"));
-  if (n(["fetch"])) parts.push(plural(n(["fetch"]), "pagina aperta", "pagine aperte"));
-  if (n(["read", "fs", "zip"])) parts.push(plural(n(["read", "fs", "zip"]), "file letto", "file letti"));
-  if (n(["write", "edit"])) parts.push(plural(n(["write", "edit"]), "file scritto", "file scritti"));
-  if (n(["shell"])) parts.push(plural(n(["shell"]), "comando", "comandi"));
+const NOT_TOOLS = new Set(["todo", "verify", "approval", "question", "net", "wait", "plan", "compact", "switch", "less", "user"]);
+/** The tools among these steps: what the app does by itself and its questions are not. */
+const toolsOf = (steps) => steps.filter((st) => !isPrefillStep(st) && !NOT_TOOLS.has(st.kind));
+/** A stretch of work in one line: how long, how many tools and which. While it goes on: how many until now, here and in all. */
+function workSummary(steps, secs, live, all) {
+  const tools = toolsOf(steps), n = (kinds) => tools.filter((st) => kinds.includes(st.kind)).length;
+  const whole = (t) => `<span class="as-part">${t}</span>`, plural = (k, one, many) => whole(`${k} <span>${k === 1 ? one : many}</span>`);
+  const dur = !secs ? "" : secs < 60 ? ` ${secs} s` : ` ${Math.floor(secs / 60)} min ${secs % 60} s`;
+  const kinds = [];
+  for (const [k, one, many] of [[["search"], "ricerca", "ricerche"], [["fetch"], "pagina aperta", "pagine aperte"], [["read", "fs", "zip"], "file letto", "file letti"],
+    [["write", "edit"], "file scritto", "file scritti"], [["shell"], "comando", "comandi"], [["browser"], "azione nel browser", "azioni nel browser"], [["image", "video"], "immagine", "immagini"]]) if (n(k)) kinds.push(plural(n(k), one, many));
   const crew = steps.filter((st) => st.kind === "agent").reduce((k, st) => k + (Team.crewOf(st)?.length || 1), 0);
-  if (crew) parts.push(plural(crew, "aiutante", "aiutanti"));
-  if (n(["image", "video"])) parts.push(plural(n(["image", "video"]), "immagine", "immagini"));
-  if (n(["verify"]) && n(["read", "fs", "shell"])) parts.push("<span>controllato</span>");
+  if (crew) kinds.push(plural(crew, "aiutante", "aiutanti"));
+  const parts = [plural(tools.length, "strumento", "strumenti"), ...kinds];
+  if (live) { if (all > tools.length) parts.splice(1, 0, whole(`${all} <span>in tutto</span>`)); return parts.join(" · "); }
+  if (!tools.length) return `<span>${steps.length ? "Ha lavorato" : "Ha ragionato"}${dur}</span>`;
+  if (kinds.length === 1 && n(["read", "fs", "zip", "shell", "search", "fetch", "write", "edit"]) === tools.length) parts.shift(); // one kind only: its number says it all
+  if (steps.some((st) => st.kind === "verify") && n(["read", "fs", "shell"])) parts.push("<span>controllato</span>");
   return [`<span>Ha lavorato${dur}</span>`, ...parts].join(" · ");
 }
 
@@ -2472,19 +2473,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
       if (wrap.childNodes.length) el.appendChild(wrap);
     }
   } else {
-  if (tl.length && !working && steps.length) {
-    const sum = document.createElement("button");
-    sum.className = "activity-summary" + (collapsed ? " collapsed" : "");
-    sum.innerHTML = `<span>${activitySummary(msg)}</span><span class="activity-chev">›</span>`;
-    sum.addEventListener("click", () => {
-      msg.timelineCollapsed = !collapsed;
-      patchOrRender(msg, host, idx);
-    });
-    el.appendChild(sum);
-  }
-  if (tl.length && !(collapsed && !working)) {
-    const wrap = document.createElement("div");
-    wrap.className = "work-timeline" + (working ? " live" : "");
+  if (tl.length && (working || steps.length)) {
     if (!msg.openThinks) msg.openThinks = {};
     if (!msg.openSteps) msg.openSteps = {};
     // the chat is redrawn at every token while the agent works (and the redraw only patches what changed,
@@ -2494,7 +2483,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
       det.open = key in msg.openSteps ? msg.openSteps[key] : def;
       det.dataset.openKey = key;
     };
-    // what is drawn: no prompt-reading steps; while working only the latest thought and the last 4 steps
+    // what is drawn: no prompt-reading steps
     const stepOf = (item) => item.t === "step" ? steps.find((x) => x.id === item.id) : null;
     let shown = tl.map((item, i) => ({ item, i })).filter(({ item }) => {
       const st = stepOf(item);
@@ -2503,20 +2492,52 @@ function buildAssistantInner(el, msg, idx, host = el) {
       return true;
     });
     shown = mergeRetries(shown, (x) => stepOf(x.item));
-    if (working) {
+    // what it says to the user stays in the chat, in its place; between one thing and the next, the work in one line that opens
+    const parts = [];
+    for (const x of shown) {
+      if (x.item.t === "note" || x.item.t === "user") parts.push({ say: x.item });
+      else if (parts.at(-1)?.work) parts.at(-1).work.push(x);
+      else parts.push({ work: [x] });
+    }
+    const count = toolsOf(steps.filter((st) => !Team.isHelpers(st, steps))).length, alone = parts.filter((p) => p.work).length === 1;
+    parts.forEach(({ say, work }, k) => {
+      if (say?.t === "note") {
+        const note = document.createElement("div");
+        note.className = "md-body said";
+        renderMarkdownInto(note, say.text);
+        linkCitations(note, msg.sources || []);
+        el.appendChild(note);
+        return;
+      }
+      if (say) {
+        const u = document.createElement("div");
+        u.className = "steer-bubble";
+        u.innerHTML = `<span class="steer-tag">Hai aggiunto</span>${escapeHtml(say.text)}`;
+        el.appendChild(u);
+        return;
+      }
+      const now = working && k === parts.length - 1, of = work.map((x) => stepOf(x.item)).filter(Boolean), tools = toolsOf(of).length, key = work[0].i;
+      const open = now || of.some((st) => !st.done && waitsForUser(st)) || (msg.openWork?.[key] ?? msg.timelineCollapsed === false);
+      if (!now || tools) {
+        const sum = document.createElement("button"), wide = now ? !!msg.showAllSteps : open;
+        sum.type = "button";
+        sum.className = `activity-summary${open ? "" : " collapsed"}${now ? " now" : ""}${wide ? " wide" : ""}`;
+        sum.dataset.action = "work";
+        sum.dataset.key = now ? "" : key;
+        sum.setAttribute("aria-expanded", String(wide));
+        sum.innerHTML = `<span>${workSummary(of, work[0].item.s || (alone && msg.workMs ? Math.max(1, Math.round(msg.workMs / 1000)) : 0), now, count)}</span>${now && tools <= 4 ? "" : `<span class="activity-chev">›</span>`}`;
+        el.appendChild(sum);
+      }
+      if (open) drawWork(work, now);
+    });
+    function drawWork(shown, now) {
+    const wrap = document.createElement("div");
+    wrap.className = "work-timeline" + (now ? " live" : "");
+    if (now) { // only the latest thought and the last 4 steps
       const lastThink = shown.map((x) => x.item.t).lastIndexOf("think");
       shown = shown.filter((x, k) => x.item.t !== "think" || k === lastThink);
       const stepIdx = shown.map((x, k) => (x.item.t === "step" && !["approval", "question"].includes(stepOf(x.item).kind) ? k : -1)).filter((k) => k >= 0);
-      const hidden = stepIdx.slice(0, Math.max(0, stepIdx.length - 4)).length;
       const hide = new Set(msg.showAllSteps ? [] : stepIdx.slice(0, Math.max(0, stepIdx.length - 4)));
-      if (hidden) {
-        const more = document.createElement("button");
-        more.type = "button";
-        more.className = "work-more";
-        more.textContent = msg.showAllSteps ? "Mostra solo gli ultimi passi" : (hidden === 1 ? "1 passo precedente · mostra" : `${hidden} passi precedenti · mostra`);
-        more.dataset.action = "more-steps";
-        wrap.appendChild(more);
-      }
       shown = shown.filter((_, k) => !hide.has(k));
     }
     // consecutive finished steps of the same kind become one row ("Salvati 3 file: a · b · c")
@@ -2605,20 +2626,10 @@ function buildAssistantInner(el, msg, idx, host = el) {
           : "";
         row.innerHTML = `<summary>${icon}<span class="${st.done ? "" : "activity-live"}">${escapeHtml(st.label)}</span>${timesHtml({ times })}${hasDetail ? `<span class="activity-chev">›</span>` : ""}</summary>` + detHtml;
         wrap.appendChild(row);
-      } else if (item.t === "note") {
-        const note = document.createElement("div");
-        note.className = "md-body work-note";
-        renderMarkdownInto(note, item.text);
-        linkCitations(note, msg.sources || []);
-        wrap.appendChild(note);
-      } else if (item.t === "user") {
-        const u = document.createElement("div");
-        u.className = "steer-bubble";
-        u.innerHTML = `<span class="steer-tag">Hai aggiunto</span>${escapeHtml(item.text)}`;
-        wrap.appendChild(u);
       }
     });
     el.appendChild(wrap);
+    }
   }
   }
   // what was made, big and in view: not folded away with the steps
@@ -2651,7 +2662,7 @@ function buildAssistantInner(el, msg, idx, host = el) {
     // only while it is compared with what is on the screen, and the sources are the same
     const memo = msg.isStreaming && host !== el ? (liveText.get(msg.id)?.sources === (msg.sources || []).length ? liveText.get(msg.id) : { sources: (msg.sources || []).length }) : null;
     if (memo) liveText.set(msg.id, memo); else liveText.delete(msg.id);
-    renderMarkdownInto(mdDiv, shownContent(msg), memo && { memo, old: host.querySelector(":scope > .md-body > div") });
+    renderMarkdownInto(mdDiv, shownContent(msg), memo && { memo, old: host.querySelector(":scope > .md-body:not(.said) > div") });
     linkCitations(mdDiv, msg.sources || []);
   }
   if (msg.isStreaming && msg.content && !msg.draft) {
@@ -2849,8 +2860,10 @@ function wireChatFolds() {
       try { SoundFX.click(); } catch (_) {}
       return;
     }
-    if (msg && e.target.closest('[data-action="more-steps"]')) {
-      msg.showAllSteps = !msg.showAllSteps;
+    const stretch = e.target.closest('[data-action="work"]');
+    if (msg && stretch) {
+      const key = stretch.dataset.key;
+      if (key) (msg.openWork ||= {})[key] = stretch.classList.contains("collapsed"); else msg.showAllSteps = !msg.showAllSteps;
       if (msg.isStreaming) patchStreamingMessage(msg.id); else renderChat(true);
       return;
     }
@@ -2982,11 +2995,16 @@ function patchStreamingMessage(msgId) {
   const pics = fresh.querySelector(":scope > .cm");
   if (pics && !el.querySelector(":scope > .cm")) el.insertBefore(document.createElement("div"), el.children[[...fresh.children].indexOf(pics)] || null);
   const drafted = +el.querySelector(".draft-text ol")?.dataset.n || 0;
+  const folded = (x) => x.querySelectorAll(":scope > .activity-summary.collapsed").length, folds = folded(fresh) > folded(el) ? el.offsetHeight : 0;
   morphChildren(el, fresh);
   draftMoves(el, drafted);
   wireThinkFollow();
   followThinking(el);
   chatStickToBottom(scroller);
+  // a stretch of work has closed in its line: what is over it comes down, it does not jump
+  const less = folds && folds - el.offsetHeight;
+  if (less > 0 && scroller.scrollTop > 0 && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80 && !document.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+    container.animate([{ transform: `translateY(${-Math.min(less, scroller.clientHeight / 2)}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.05, .7, .1, 1)" });
   updateJumpButton();
   if (performance.now() - meterAt > 300) { meterAt = performance.now(); updateContextMeter(); } // a figure that nobody reads 60 times a second
 }
@@ -3018,7 +3036,7 @@ function growText(msg, from, to) {
   let piece = msg.content.slice(from, to);
   const tail = msg.content.slice(Math.max(0, from - 8), from), words = tail.trimEnd();
   if (words.length < 4 || /\s$/.test(piece) || !PLAIN.test(tail) || !PLAIN.test(piece)) return false;
-  let at = document.querySelector(`#chatMessages > [data-msg-id="${msg.id}"] > .md-body`);
+  let at = document.querySelector(`#chatMessages > [data-msg-id="${msg.id}"] > .md-body:not(.said)`);
   while (at && at.nodeType === 1) { at = at.lastChild; while (at && (at.nodeType === 1 ? at.classList.contains("stream-dot") : !at.data?.trim())) at = at.previousSibling; }
   if (at?.nodeType !== 3 || at.parentElement.closest("pre, code, a, .katex, .cite, table")) return false;
   if (!at.data.endsWith(tail)) { if (!at.data.endsWith(words)) return false; piece = tail.slice(words.length) + piece; }

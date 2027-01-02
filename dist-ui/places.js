@@ -72,7 +72,7 @@ const Places = (() => {
   }
 
   // ---------------------------------------------------------------- the tab behind the message box
-  const SAY = { there: ["lavora lì", "Lavora qui"], pass: ["passo il lavoro"], silent: ["non risponde", "Falla qui"], work: ["al lavoro"], wait: ["in coda"], ask: ["chiede permesso"], question: ["ha una domanda"] };
+  const SAY = { there: ["lavora lì", "Lavora qui"], pass: ["passo il lavoro"], silent: ["non risponde", "Falla qui", "Riprova"], work: ["al lavoro"], wait: ["in coda"], ask: ["chiede permesso"], question: ["ha una domanda"] };
   let gone = 0;
   /** `state`: one of SAY, "" = the chat is of this device and nothing is said. */
   function bar(state, d) {
@@ -90,14 +90,15 @@ const Places = (() => {
       b.firstElementChild.animate([{ transform: "none" }, { transform: "translateY(100%)" }], { duration: 200, easing: "cubic-bezier(.3, 0, .8, .15)", fill: "forwards" }).finished.then((a) => { if (b.classList.contains("off")) { end(); glide(-h); } a.cancel(); }).catch(() => {});
       return;
     }
+    const tall = was ? b.offsetHeight : 0;
     const key = `${state}|${d.id}|${d.name}|${I18N.lang}`;
     if (b.dataset.key === key && was) return;
     b.classList.remove("off");
-    const [words, act] = SAY[state], first = !was;
+    const [words, act, more] = SAY[state], first = !was;
     b.hidden = false;
     b.dataset.key = key;
     b.dataset.state = state;
-    const name = b.querySelector("b"), small = b.querySelector("small"), button = b.querySelector(".pb-act");
+    const name = b.querySelector("b"), small = b.querySelector("small"), button = b.querySelector(".pb-act:not(.pb-again)"), again = b.querySelector(".pb-again");
     b.querySelector(".pb-there").innerHTML = glyph(kindOf(d), 20);
     b.querySelector(".pb-here").innerHTML = glyph(window.AndroidFileBridge ? "phone" : "pc", 20);
     name.textContent = d.name;
@@ -105,11 +106,13 @@ const Places = (() => {
     b.querySelector(".pb-words").disabled = state !== "there"; // at work, its place is not changed
     button.hidden = !act;
     if (act) button.textContent = act;
+    again.hidden = !more;
+    if (more) again.textContent = more;
     if (first && !still()) {
       b.firstElementChild.getAnimations().forEach((a) => a.cancel());
       b.firstElementChild.animate([{ transform: "translateY(100%)" }, { transform: "none" }], { duration: 340, easing: "cubic-bezier(.05, .7, .1, 1)" });
       glide(b.offsetHeight);
-    }
+    } else if (!first) glide(b.offsetHeight - tall); // the two buttons take a line more on a phone
   }
   /** The box has just become taller (or shorter) by `h`: what is over it gets there without a jump. */
   function glide(h) {
@@ -130,8 +133,9 @@ const Places = (() => {
     el("plPop").addEventListener("keydown", (e) => arrows(e, el("plPop")));
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); closeShelf(true); } }, true);
     window.addEventListener("resize", () => closeShelf());
-    document.querySelector(".composer-card")?.insertAdjacentHTML("beforebegin", `<div class="place-bar" id="placeBar" role="status" hidden><div class="pb-in"><span class="pb-way" aria-hidden="true"><span class="pb-here"></span><span class="pb-track"><i></i></span><span class="pb-there"></span><i class="pb-live"></i></span><button type="button" class="pb-words" aria-haspopup="dialog"><b data-no-i18n></b><small></small></button><button type="button" class="pb-act"></button></div></div>`);
-    el("placeBar")?.querySelector(".pb-act").addEventListener("click", () => { SoundFX.click(); workHere(); });
+    document.querySelector(".composer-card")?.insertAdjacentHTML("beforebegin", `<div class="place-bar" id="placeBar" role="status" hidden><div class="pb-in"><span class="pb-way" aria-hidden="true"><span class="pb-here"></span><span class="pb-track"><i></i></span><span class="pb-there"></span><i class="pb-live"></i></span><button type="button" class="pb-words" aria-haspopup="dialog"><b data-no-i18n></b><small></small></button><button type="button" class="pb-act pb-again" hidden></button><button type="button" class="pb-act"></button></div></div>`);
+    el("placeBar")?.querySelector(".pb-act:not(.pb-again)").addEventListener("click", () => { SoundFX.click(); workHere(); });
+    el("placeBar")?.querySelector(".pb-again").addEventListener("click", () => { SoundFX.click(); askAgain(); });
     el("placeBar")?.querySelector(".pb-words").addEventListener("click", () => ChatStatus.openMenu());
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire); else wire();

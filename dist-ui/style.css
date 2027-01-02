@@ -1561,9 +1561,6 @@ select { background-color: var(--surface-2); background-repeat: no-repeat; backg
 .think-block[open] .activity-chev { transform: rotate(90deg); }
 @media (hover: hover) { .think-block > summary:hover { color: var(--text); } }
 .think-block .thinking-body { white-space: pre-wrap; font-size: 14px; line-height: 1.55; color: var(--muted); padding: 4px 0 6px; max-height: 340px; overflow: auto; }
-.work-note { font-size: 14px; color: var(--text); margin: 2px 0; }
-.work-note > :first-child { margin-top: 0; }
-.work-note > :last-child { margin-bottom: 0; }
 .steer-bubble { align-self: flex-start; max-width: 90%; background: var(--user-bubble); color: var(--user-text); border-radius: 12px; padding: 7px 12px; font-size: 14px; white-space: pre-wrap; }
 .steer-tag { display: inline-block; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--accent); margin-right: 8px; text-transform: uppercase; }
 .steer-queue { display: flex; flex-direction: column; gap: 6px; margin: 0 auto 8px; width: 100%; max-width: inherit; }
@@ -1730,7 +1727,6 @@ body { font-feature-settings: "ss01", "cv11"; -webkit-font-smoothing: antialiase
 .md-body { font-family: var(--serif); font-size: 16px; line-height: 1.65; letter-spacing: 0.002em; }
 .md-body h1, .md-body h2, .md-body h3, .md-body h4 { font-family: inherit; font-weight: 600; letter-spacing: -0.01em; }
 .md-body code, .md-body pre, .md-body .code-block { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace; }
-.work-note { font-family: var(--serif); font-size: 16px; }
 .msg.user { border-radius: 12px; padding: 10px 14px; font-size: 16px; }
 .assistant-name { text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--muted); }
 .chat-welcome h2 { font-family: var(--serif); font-weight: 500; letter-spacing: -0.01em; font-size: 30px; }
@@ -2141,7 +2137,6 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .tool-group-names { color: var(--muted); opacity: .75; flex: 1 1 auto; }
 .tool-group-body { display: flex; flex-direction: column; gap: 1px; margin: 0 0 6px 23px; font-size: 12px; color: var(--muted); }
 .tool-group-item { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.work-more { font-size: 12px; color: var(--muted); opacity: .7; padding: 1px 0 3px; }
 .work-timeline .think-block > summary { padding: 3px 0; }
 .live-line { display: flex; align-items: baseline; gap: 8px; font-size: 14px; padding: 4px 0 2px; margin: 0 0 8px; }
 .live-line .activity-live { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -144,16 +144,41 @@ async function sendAway(d, text) {
   const chat = currentChatId, how = { agent: agentModeEnabled, web: webSearchEnabled || deepResearchEnabled };
   workOn.set(chat, d.id);
   if (fresh) workOn.delete("");
-  handed.set(chat, { device: d.id, file: "", at: Date.now(), how });
+  handed.set(chat, { device: d.id, file: "", at: Date.now(), order: { chat, kind: "start", id, text, prev, ...how } });
   renderChat();
   updateSendButton();
   handedLook();
   scheduleSync(50); // the other one needs what was said before
+  await hand(chat);
+}
+/** The request goes to the other device. */
+async function hand(chat) {
+  const h = handed.get(chat);
   try {
-    const file = await invoke("live_start", { device: d.id, order: { chat, kind: "start", id, text, prev, ...how } });
-    if (handed.has(chat)) handed.get(chat).file = file;
-  } catch (e) { notify(errText(e), "warn"); if (handed.has(chat)) handed.get(chat).at = 0; }
+    const file = await invoke("live_start", { device: h.device, order: h.order });
+    h.file = file;
+    h.at = h.sent = Date.now();
+  } catch (e) { notify(errText(e), "warn"); h.at = 0; }
   handedLook();
+}
+/** It did not answer, and now it may: the same request goes there once more, never twice at the same time. */
+async function askAgain() {
+  const id = currentChatId, h = handed.get(id);
+  if (!h || h.busy) return;
+  h.busy = true;
+  h.at = Date.now(); // the tab says at once that it is on its way
+  ChatFolders.homeBar();
+  await syncChatsNow();
+  await lookAround();
+  // it has answered, or is at work, since the last look: nothing to ask
+  if (handed.get(id) !== h) return;
+  const back = h.file ? await invoke("live_take_back", { file: h.file }).catch(() => null) : true;
+  h.busy = false;
+  if (back == null) { h.at = 0; notify("Google Drive non risponde: riprova tra poco", "warn", 4000); return ChatFolders.homeBar(); }
+  // taken a moment ago: its answer is coming. A request too old is thrown away by who finds it: that one goes again
+  if (!back && Date.now() - h.sent < 600000) return handedLook();
+  h.file = "";
+  await hand(id);
 }
 /** Is there a sign? Seen at work there, or its answer has come. */
 function handedLook() {
@@ -186,7 +211,9 @@ async function startHere(o) {
   const ready = () => { const c = savedChats.find((x) => x.id === o.chat), l = c?.messages || []; return l.some((m) => m.id === o.id) || (o.prev ? l.at(-1)?.id === o.prev : !l.length); };
   for (let i = 0; i < 8 && !ready(); i++) { await syncChatsNow(); if (!ready()) await new Promise((r) => setTimeout(r, 1500)); }
   if (!ready() || unfinished(o.chat) || snap?.chatRuns?.some((r) => r.chat === o.chat)) return notify("Un altro dispositivo mi ha mandato una chat, ma non mi è arrivata tutta", "warn", 6000);
-  const c = savedChats.find((x) => x.id === o.chat), msg = { id: o.id, role: "user", content: o.text, images: [], files: [], reasoning: "", isStreaming: false };
+  const c = savedChats.find((x) => x.id === o.chat), at = (c?.messages || []).findIndex((m) => m.id === o.id);
+  if (at >= 0 && c.messages[at + 1]) return; // asked twice, and answered already
+  const msg = { id: o.id, role: "user", content: o.text, images: [], files: [], reasoning: "", isStreaming: false };
   workOn.delete(o.chat);
   if (o.chat === currentChatId) { if (!chatHistory.some((m) => m.id === o.id)) chatHistory.push(msg); renderChat(); }
   else {

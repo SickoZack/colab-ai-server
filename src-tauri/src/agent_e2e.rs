@@ -573,8 +573,8 @@ async fn writing_is_careful() {
     assert!(last_text(&r.body(3)).contains("errore di sintassi") && last_text(&r.body(3)).contains("line 1 column 9"), "{}", last_text(&r.body(3)));
     assert!(!last_text(&r.body(4)).contains("sintassi"));
     assert_eq!(std::fs::read_to_string(f).unwrap(), "{\"a\": 1}");
-    // the change was not checked after: one word about it, with the request
-    assert!(last_text(&r.body(5)).contains("«cambia»"));
+    // the change was not checked after: one word about it
+    assert!(last_text(&r.body(5)).contains("Nothing was checked after your last change"));
     // seen in the list of the folder only, and then printed by a command that does not name it
     let r = rig(vec![
         call("list_files", json!({ "path": "." })),

@@ -104,6 +104,11 @@ function stopChat() {
 }
 
 // ---------------------------------------------------------------- the answers
+/** It begins to speak, or it is over: how long the work before these words took stays with it. */
+function workEnds(tl) {
+  const first = tl[tl.findLastIndex((x) => x.t === "note" || x.t === "user") + 1];
+  if (first?.at) first.s = Math.max(1, Math.round((Date.now() - first.at) / 1000));
+}
 /** A piece of an answer, whatever chat it belongs to. */
 function chatDelta(d) {
   const home = homeOf(d.messageId);
@@ -121,6 +126,7 @@ function chatDelta(d) {
   if (d.toolStep || d.done || d.contentDelta || d.reasoningDelta) msg.draft = null;
   if (d.toolStep && d.toolStep.kind === "user") {
     // a message the user added while the agent worked, now read by the model
+    if ((msg.content || "").trim()) { tl.push({ t: "note", text: msg.content }); msg.content = ""; msg._shown = 0; } // what it was saying comes before
     tl.push({ t: "user", text: d.toolStep.label });
     const queue = open ? steerQueue : aside.get(home.id).steer;
     const qi = queue.findIndex((q) => q.text === d.toolStep.label);
@@ -134,7 +140,7 @@ function chatDelta(d) {
       // text written before the tools ran is a progress note: it stays visible, in order
       if ((msg.content || "").trim()) tl.push({ t: "note", text: msg.content });
       msg.content = "";
-      tl.push({ t: "step", id: d.toolStep.id });
+      tl.push({ t: "step", id: d.toolStep.id, at: Date.now() });
     }
     if (!msg.toolSteps) msg.toolSteps = [];
     const existing = msg.toolSteps.find((s) => s.id === d.toolStep.id);
@@ -162,6 +168,7 @@ function chatDelta(d) {
     if (open) msg._shown = Math.min(msg._shown ?? 0, msg.content.length);
   } else if (d.contentDelta) {
     if (open && msg._shown == null) msg._shown = (msg.content || "").length;
+    if (!(msg.content || "").trim()) workEnds(tl);
     msg.content += d.contentDelta;
     if (open) {
       smoothText(msg);
@@ -195,6 +202,7 @@ function answerOver({ id, msg, open }, error) {
   if (open) cancelPendingStreamFrame();
   if (msg.stopping || error) msg.halted = true; // there is more to say: "Continua"
   msg.isStreaming = msg.stopping = false;
+  if (!(msg.content || "").trim()) workEnds(msg.timeline || []);
   msg._shown = null; // the whole answer at once
   // nothing keeps spinning once the answer is over (stopped, failed or finished)
   for (const st of msg.toolSteps || []) if (!st.done && !waitsForUser(st)) st.done = true;
