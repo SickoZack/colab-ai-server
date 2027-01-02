@@ -594,24 +594,6 @@ async fn find_file_meta(token: &str, quota_project: Option<&str>) -> Result<Opti
     Ok(id.map(|i| (i.to_string(), t.to_string())))
 }
 
-/// Cheap change probe (one tiny Drive query, no download): the modification time of the shared file.
-#[tauri::command]
-pub async fn sync_remote_stamp(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
-    if !ctrl.auth.is_signed_in().await {
-        return Ok(String::new());
-    }
-    let Some(qp) = read_quota_project(&ctrl) else {
-        // Wait for `sync_chats` to initialize the quota project rather than hitting 403 every 8s.
-        return Ok(String::new());
-    };
-    let token = ctrl.auth.get_valid_access_token().await?;
-    Ok(find_file_meta(&token, Some(&qp))
-        .await
-        .map_err(|(_, m)| m)?
-        .map(|(_, t)| t)
-        .unwrap_or_default())
-}
-
 pub(crate) async fn download(token: &str, quota_project: Option<&str>, id: &str) -> Result<Value, String> {
     let r = apply_drive_auth(
         http()
@@ -748,10 +730,10 @@ pub async fn drive_folder_link(ctrl: State<'_, Arc<AppController>>) -> Result<St
 }
 
 /// Downloads the chats of the other devices, merges, saves locally and uploads the result.
-/// Returns the merged chat list (JSON) for the UI.
+/// Returns for the UI { chats: the merged list, stamp: the version of the shared file it comes from }.
 #[tauri::command]
 pub async fn sync_chats(ctrl: State<'_, Arc<AppController>>) -> Result<String, String> {
-    let r = sync_core(&ctrl).await;
+    let r = sync_core(&ctrl).await.map(|(chats, stamp)| format!(r#"{{"chats":{chats},"stamp":{}}}"#, json!(stamp)));
     // gallery files go to / come from Drive in the background (big videos must not hold the chat sync)
     if r.is_ok() {
         let c = Arc::clone(ctrl.inner());
@@ -877,22 +859,30 @@ pub async fn gallery_drive_sync(ctrl: &AppController) {
     }
 }
 
-/// The whole sync round (also used by the live test tool).
-pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
+/// The whole sync: the chats (JSON), and the version of the shared file they come from. What another device sends in the middle
+/// would be lost under what is sent from here: then it begins again from its file.
+pub async fn sync_core(ctrl: &AppController) -> Result<(String, String), String> {
+    for _ in 0..3 {
+        if let Some(r) = sync_round(ctrl, false).await? { return Ok(r); }
+    }
+    Ok(sync_round(ctrl, true).await?.unwrap_or_default())
+}
+
+/// None = the shared file has changed in the meantime. `anyway`: sent all the same.
+async fn sync_round(ctrl: &AppController, anyway: bool) -> Result<Option<(String, String)>, String> {
     if !ctrl.auth.is_signed_in().await {
         return Err("Accedi con Google per sincronizzare le chat.".into());
     }
     let mut token = ctrl.auth.get_valid_access_token().await?;
     let mut quota_project = resolve_drive_quota_project(ctrl, &token, true).await;
     let path = ctrl.data_dir.join("chats_store.json");
-    let id = match find_file_meta(&token, quota_project.as_deref()).await {
-        Ok(meta) => meta.map(|(i, _)| i),
+    let found = match find_file_meta(&token, quota_project.as_deref()).await {
+        Ok(meta) => meta,
         Err((401, _)) => {
             token = ctrl.auth.force_refresh_access_token().await?;
             find_file_meta(&token, quota_project.as_deref())
                 .await
                 .map_err(|(_, m)| m)?
-                .map(|(i, _)| i)
         }
         Err((403, _)) => {
             // Cached project may have lost Drive API access: clear and re-discover once.
@@ -901,10 +891,12 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
             find_file_meta(&token, quota_project.as_deref())
                 .await
                 .map_err(|(_, m)| m)?
-                .map(|(i, _)| i)
         }
         Err((_, msg)) => return Err(msg),
     };
+    // read before the download: if it changes in between, one more round is all there is to lose
+    let mut stamp = found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
+    let id = found.as_ref().map(|f| f.0.clone());
     // the first file of all is made inside; the ones that are already there can wait
     if id.is_none() { home::ready(&token, quota_project.as_deref(), &ctrl.data_dir).await; } else { home::soon(&token, quota_project.as_deref(), &ctrl.data_dir); }
     let mut tomb_remote: HashMap<String, i64> = HashMap::new();
@@ -974,9 +966,10 @@ pub async fn sync_core(ctrl: &AppController) -> Result<String, String> {
         || remote_hints != hints
         || remote_gallery != gallery;
     if id.is_none() || changed_remote || remote.len() != had {
-        upload(&token, quota_project.as_deref(), id.as_deref(), FILE_NAME, &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?;
+        if !anyway && find_file_meta(&token, quota_project.as_deref()).await.is_ok_and(|now| now != found) { return Ok(None); }
+        stamp = upload_told(&token, quota_project.as_deref(), id.as_deref(), FILE_NAME, &json!({ "version": 1, "chats": merged, "deleted": tomb, "loras": loras, "modelSettings": msettings, "customModels": custom, "prefs": prefs, "memories": memories, "launchHints": hints, "gallery": gallery })).await?.1;
     }
-    serde_json::to_string(&here).map_err(|e| e.to_string())
+    Ok(Some((serde_json::to_string(&here).map_err(|e| e.to_string())?, stamp)))
 }
 
 #[cfg(test)]

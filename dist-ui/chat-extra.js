@@ -101,7 +101,9 @@ async function cloneChat() {
   await persistChats();
   const now = Date.now(), name = (id) => (id ? `${id}-c${now.toString(36)}` : id), t = ChatFolders.titleOf(chat);
   const copy = { ...structuredClone(savedChats.find((c) => c.id === chat.id)), id: `chat-${now}`, updatedAt: now, createdAt: now };
-  copy.messages = copy.messages.map((m) => ({ ...m, id: name(m.id), ...(m.until ? { until: name(m.until) } : {}) }));
+  // also in the other branches and versions: by these names /undo finds the files of an answer
+  const own = (m) => (m ? { ...m, id: name(m.id), ...(m.until ? { until: name(m.until) } : {}), ...(m.versions ? { versions: m.versions.map(own) } : {}), ...(m.branches ? { branches: m.branches.map((b) => b && b.map(own)) } : {}) } : m);
+  copy.messages = copy.messages.map(own);
   delete copy.rewound;
   savedChats.unshift(copy);
   await ChatFolders.save();
@@ -496,7 +498,7 @@ function wireMediaSession() {
 
 // ---------------------------------------------------------------- chat sync between devices (Google Drive)
 let syncEnabled = localStorage.getItem("syncChats") !== "false";
-let syncTimer = null, syncBusy = false, lastStamp = "";
+let syncTimer = null, syncBusy = false, syncAgain = false, lastStamp = "";
 /** The list after a sync that began at `since`. What was written here in the meantime is newer, and the chats at work
  *  stay as they are (the app does not send them until they are over). */
 function adoptChats(merged, since) {
@@ -512,16 +514,17 @@ function adoptChats(merged, since) {
   savedChats = [...[...here.values()].filter((h) => mine(h) || remote.has(h.id) || (h.updatedAt || 0) >= since), ...out];
 }
 async function syncChatsNow() {
-  if (!syncEnabled || syncBusy || !snap?.isSignedIn) return;
+  if (syncBusy) return void (syncAgain = true); // what it was asked for may not be in the round that is going on
+  if (!syncEnabled || !snap?.isSignedIn) return;
   syncBusy = true;
   const since = Date.now();
   if ($("syncState") && !$("syncState").dataset.synced) {
     $("syncState").textContent = "Sincronizzazione in corso…";
   }
   try {
-    const merged = JSON.parse(await invoke("sync_chats"));
-    try { lastStamp = await invoke("sync_remote_stamp"); } catch (_) {}
+    const { chats: merged, stamp } = JSON.parse(await invoke("sync_chats"));
     if (!Array.isArray(merged)) return;
+    lastStamp = stamp; // of what has really been read: a newer one is then seen by lookAround
     adoptChats(merged, since);
     await window.ChatFolders?.load();
     window.Addons?.load();
@@ -547,6 +550,7 @@ async function syncChatsNow() {
     $("syncState") && ($("syncState").textContent = `Sincronizzazione non riuscita: ${errText(e)}`);
   } finally {
     syncBusy = false;
+    if (syncAgain) { syncAgain = false; scheduleSync(300); }
   }
 }
 function scheduleSync(ms = 1500) { clearTimeout(syncTimer); syncTimer = setTimeout(syncChatsNow, ms); }

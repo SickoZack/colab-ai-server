@@ -28,7 +28,12 @@
     await go("/obiettivo"); ok("the same in its other name, and taken away", !currentGoal() && $("goalBar").hidden, currentGoal());
     const id = currentChatId, n = chatHistory.length;
     await go("/nome La mia prova"); await till(() => ChatFolders.titleOf(savedChats.find((c) => c.id === id)) === "La mia prova", 3000); ok("a name", ChatFolders.titleOf(savedChats.find((c) => c.id === id)) === "La mia prova", savedChats[0]?.title);
+    { const a = chatHistory.findLast((m) => m.role === "assistant"), q = chatHistory.find((m) => m.role === "user"); // an answer made again, a question asked in another way
+      a.versions = [{ id: "a-before", content: "before" }, { id: a.id, content: a.content }]; a.versionIdx = 1;
+      q.branches = [[{ id: "u-other", role: "user", content: "other" }, { id: "a-other", role: "assistant", content: "other", versions: [{ id: "a-deep", content: "1" }, { id: "a-other", content: "2" }] }], null]; q.branchIdx = 1; }
     await go("/clone"); await till(() => currentChatId !== id, 4000); ok("a copy, that is another chat", currentChatId !== id && chatHistory.length === n && !chatHistory.some((m) => savedChats.find((c) => c.id === id).messages.some((x) => x.id && x.id === m.id)) && /copia/.test(ChatFolders.titleOf(savedChats.find((c) => c.id === currentChatId))), [currentChatId, id, chatHistory.length, n]);
+    { const of = (c) => answersIn(savedChats.find((x) => x.id === c).messages), was = of(id), now = of(currentChatId);
+      ok("no answer of the copy has the name of one of the first, nor in its other versions", was.includes("a-before") && was.includes("a-deep") && now.length === was.length && !now.some((x) => was.includes(x)), [was, now]); }
     await go("/thinking"); await wait(200); ok("the levels", $("effortMenu").classList.contains("open"), $("effortMenu").className); document.body.click(); await wait(100);
     await go("/session"); ok("what this chat is", /Modello:.*Messaggi: \d/.test(document.querySelector(".confirm-back")?.textContent || ""), document.querySelector(".confirm-back")?.textContent); document.querySelector(".confirm-back button")?.click(); await wait(100);
     await go("/resume"); ok("the chats of before", $("chatDrawerBackdrop").classList.contains("open")); closeChatDrawer();

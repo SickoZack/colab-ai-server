@@ -1,5 +1,6 @@
 """drive.py <port> [old]: a pretend Google Drive that keeps files in memory, for the tests with two devices (devices.sh). With
-"old" it begins with the loose files that the versions until 1.1.2 left in its first page."""
+"old" it begins with the loose files that the versions until 1.1.2 left in its first page. With "meanwhile" (meanwhile.js),
+after a chat named "arm <x>" has come, another device sends the chat "late-<x>" right after the next time the file is read."""
 import json
 import re
 import sys
@@ -10,7 +11,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-files, lock, calls = {}, threading.Lock(), {"n": 0}
+files, lock, calls, armed = {}, threading.Lock(), {"n": 0}, {"next": "", "done": set()}
+CHATS = "colab-ai-chats.json"
 FOLDER = "application/vnd.google-apps.folder"
 
 
@@ -22,6 +24,15 @@ def make(meta, data=b"{}"):
     f = {"id": uuid.uuid4().hex, "mimeType": "application/json", "parents": ["ROOT"], "appProperties": {}, **meta, "createdTime": now(), "modifiedTime": now(), "data": data}
     files[f["id"]] = f
     return f
+
+
+def arm(f):
+    if "meanwhile" in sys.argv and f["name"] == CHATS:
+        for c in json.loads(f["data"]).get("chats", []):
+            x = c.get("title", "").removeprefix("arm ")
+            if x != c.get("title", "") and x not in armed["done"]:
+                armed["done"].add(x)
+                armed["next"] = x
 
 
 def gone(f):
@@ -111,12 +122,14 @@ class Drive(BaseHTTPRequestHandler):
                 if any(p != "ROOT" and p not in files for p in meta.get("parents", [])):
                     return self.reply({"error": "not found"}, 404)
                 f = make(meta, parts[2].rsplit(b"\r\n--", 1)[0] if len(parts) == 3 else b"{}")
+                arm(f)
                 return self.reply({"id": f["id"], "modifiedTime": f["modifiedTime"], "trashed": gone(f)})
             f = files.get(fid)
             if not f:
                 return self.reply({"error": "not found"}, 404)
             if self.command == "PATCH" and u.path.startswith("/upload/"):
                 f["data"], f["modifiedTime"] = body, now()
+                arm(f)
                 return self.reply({"id": fid, "modifiedTime": f["modifiedTime"]})
             if self.command == "PATCH":  # its place, its name: what is in it stays, and so does its date
                 away = q.get("removeParents", "").split(",")
@@ -126,7 +139,12 @@ class Drive(BaseHTTPRequestHandler):
             if self.command == "DELETE":
                 del files[fid]
                 return self.reply(b"", 204)
-            return self.reply(f["data"])
+            self.reply(f["data"])
+            if armed["next"] and f["name"] == CHATS:
+                x, armed["next"], all_ = armed["next"], "", json.loads(f["data"])
+                all_["chats"].append({"id": f"late-{x}", "title": f"late {x}", "updatedAt": int(time.time() * 1000), "messages": [{"id": f"u-{x}", "role": "user", "content": "from another device"}]})
+                time.sleep(0.02)
+                f["data"], f["modifiedTime"] = json.dumps(all_).encode(), now()
 
     do_GET = do_POST = do_PATCH = do_DELETE = go
 

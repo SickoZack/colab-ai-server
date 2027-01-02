@@ -152,7 +152,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = format!("http://{}/v1", l.local_addr().unwrap());
         tokio::spawn(async move {
-            for n in 0.. {
+            for n in 0..u32::MAX {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut b = [0u8; 4096];
                 let _ = s.read(&mut b).await;

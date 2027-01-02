@@ -59,7 +59,8 @@ pub const STOPPED: &str = "[stopped by the app: these lines are already in the f
 
 /// A file that is there is being written from the top with the lines it has already: who asked for a change would wait for all of it, and
 /// pay for it. → its path as written, its lines. Known after thirty lines, from the beginning only: a file made again in another way is
-/// another thing, and goes on.
+/// another thing, and goes on. This comes before the permissions: only a plain file of the work folder is looked at, never a pipe (it
+/// would wait for ever) nor another computer (Windows would introduce itself there).
 pub fn again(name: &str, args: &str, ws: &std::path::Path) -> Option<(String, std::path::PathBuf, usize)> {
     const ENOUGH: usize = 30;
     if name != "write_file" || args.len() > 20_000 { return None; }
@@ -69,7 +70,10 @@ pub fn again(name: &str, args: &str, ws: &std::path::Path) -> Option<(String, st
     let new = clean(&new[..whole]);
     if new.len() < ENOUGH { return None; }
     let file = crate::harness::resolve_path(ws, &path);
-    if std::fs::metadata(&file).ok()?.len() > 2_000_000 { return None; }
+    if crate::places::far(&file) || crate::permissions::outside_workspace(&file.to_string_lossy(), ws) { return None; }
+    #[cfg(windows)]
+    if crate::places::linked_away(&file).is_some() { return None; }
+    if !std::fs::metadata(&file).ok().is_some_and(|m| m.is_file() && m.len() <= 2_000_000) { return None; }
     let text = std::fs::read_to_string(&file).ok()?;
     let old = clean(&text);
     // short ones are written again before one can say it
@@ -100,6 +104,16 @@ mod tests {
             assert!(again("write_file", &call(path, &text), &ws).is_none(), "{path}");
         }
         assert!(again("edit_file", &call("a.html", &page(0, 40, "x")), &ws).is_none());
+        // nothing is opened outside of the folder, by its name or through a link, nor what is not a file
+        #[cfg(unix)]
+        {
+            let inner = ws.join("inner");
+            std::fs::create_dir_all(&inner).unwrap();
+            std::os::unix::fs::symlink("/etc", inner.join("out")).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(inner.join("pipe")).status().unwrap().success());
+            let t = page(0, 60, "x");
+            for p in ["/proc/self/status", "/etc/services", "out/services", "pipe", "/dev/zero", "."] { assert!(again("write_file", &call(p, &t), &inner).is_none(), "{p}"); }
+        }
         std::fs::remove_dir_all(ws).unwrap();
     }
 

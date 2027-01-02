@@ -142,7 +142,7 @@ fn ask_plainly(label: impl Into<String>, note: impl Into<String>) -> Question {
 /// command with other words is still the same command.
 pub fn take_why(name: &str, args: &mut Value) -> String {
     if !matches!(name, "run_shell" | "read_file" | "list_files" | "grep_search" | "glob_files" | "write_file" | "edit_file") { return String::new(); }
-    args.as_object_mut().and_then(|a| a.remove("why")).and_then(|w| w.as_str().map(|w| one_line(w))).unwrap_or_default()
+    args.as_object_mut().and_then(|a| a.remove("why")).and_then(|w| w.as_str().map(one_line)).unwrap_or_default()
 }
 
 /// Words of the agent in a question: one short line, that cannot look like something else.

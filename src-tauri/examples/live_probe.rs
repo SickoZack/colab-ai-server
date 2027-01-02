@@ -106,7 +106,7 @@ async fn main() {
             let ctrl = colab_ai_server_lib::AppController::new(copy.clone());
             let t0 = std::time::Instant::now();
             match colab_ai_server_lib::sync::sync_core(&ctrl).await {
-                Ok(j) => println!("SYNC OK in {:?}: {} bytes", t0.elapsed(), j.len()),
+                Ok((j, _)) => println!("SYNC OK in {:?}: {} bytes", t0.elapsed(), j.len()),
                 Err(e) => println!("SYNC ERR after {:?}: {e}", t0.elapsed()),
             }
         }

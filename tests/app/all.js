@@ -58,7 +58,7 @@
       await invoke("refresh_status").catch(() => {}); ok("not signed in is not a mistake", (await state()).isSignedIn === false);
       await no("a GPU without an account", "start_or_switch_server", { modelId: null, gpuIndex: null, gpus: null, slot: "media" }, /[Aa]cce|Google|account/);
       await no("no search of a GPU to choose for", "pick_gpu", { what: "keep" }); await no("a wrong sign-in code", "finish_oauth", { code: "wrong" });
-      for (const c of ["sync_chats", "sync_look", "sync_remote_stamp", "drive_folder_link"]) { const r = await invoke(c).then((x) => ["fine", x], (e) => ["said", String(e)]); ok(`${c} without an account`, r[0] === "fine" || (r[1].length > 8 && !/panicked/.test(r[1])), r); }
+      for (const c of ["sync_chats", "sync_look", "drive_folder_link"]) { const r = await invoke(c).then((x) => ["fine", x], (e) => ["said", String(e)]); ok(`${c} without an account`, r[0] === "fine" || (r[1].length > 8 && !/panicked/.test(r[1])), r); }
       await invoke("live_share", { on: false }); const l = await invoke("live_ask", { device: "x", order: { chat: "c", kind: "stop" } }).then(() => "", String); ok("another device that is not there", typeof l === "string", l);
       await invoke("stop_server", { slot: "media" }).catch(() => {}); await invoke("sign_out"); ok("signing out", (await state()).isSignedIn === false);
       const ts = await invoke("tailscale_local_status"); ok("Tailscale: how it is", ts && typeof ts === "object", ts);

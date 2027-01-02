@@ -826,6 +826,7 @@ fn lora_for(id: &str, tags: &[&str]) -> (String, String) {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // they are the choices of the page
 pub async fn hub_search(
     query: String,
     sort: String,

@@ -3916,7 +3916,6 @@ pub fn run() {
             refresh::set_refresh,
             sync::lora_library_get,
             sync::lora_library_put,
-            sync::sync_remote_stamp,
             sync::memory_get,
             sync::memory_put,
             sync::memory_delete,
